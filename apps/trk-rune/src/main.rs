@@ -1,0 +1,419 @@
+//! Native desktop Experiment Tracker UI powered by `anomalyco/rune` and `trk-viz-scene`.
+
+#![forbid(unsafe_code)]
+
+mod chart;
+mod chrome;
+mod compare;
+mod rollouts;
+mod routing;
+mod run;
+mod runs;
+mod state;
+mod theme;
+mod traces;
+
+use clap::Parser;
+use rune::{App, AppSpec, Cx, El, col};
+use state::{AppState, DataSource, LaunchConfig};
+use std::path::PathBuf;
+use std::time::Duration;
+use theme::Colors;
+use trk_viz_scene::{
+    Link,
+    link::{Screen, Theme},
+};
+
+/// trk's native Rune desktop UI.
+#[derive(Parser, Debug)]
+#[command(
+    name = "trk-rune",
+    version,
+    about = "Native wireframe desktop UI for Experiment Tracker (anomalyco/rune)",
+    after_help = "Rune headless flags (--snap, --tree, --script, --settle, --size, --scale, --scene, etc.) are forwarded directly to Rune."
+)]
+struct Args {
+    /// Server to read from.
+    #[arg(long, env = "TRK_SERVER", default_value = "http://127.0.0.1:8080")]
+    server: String,
+    /// Token of a server that asks for one.
+    #[arg(long, env = "TRK_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    /// Read a data directory directly, without any server.
+    #[arg(long, env = "TRK_DIR", value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// Initial screen: runs, run, routing, compare, traces, or rollouts.
+    #[arg(long)]
+    screen: Option<String>,
+    /// Initial project name.
+    #[arg(long)]
+    project: Option<String>,
+    /// Initial run name.
+    #[arg(long)]
+    run: Option<String>,
+    /// Any other part of a link, e.g. `view=all&theme=light&fleet=1`.
+    #[arg(long, env = "TRK_LINK", value_name = "QUERY")]
+    link: Option<String>,
+}
+
+/// Splits process CLI arguments into `(trk_args_for_clap, rune_args_for_headless_or_host)`.
+fn split_cli_args(raw: impl IntoIterator<Item = String>) -> (Vec<String>, Vec<String>) {
+    const VALUE_FLAGS: [&str; 7] = ["--server", "--token", "--dir", "--screen", "--project", "--run", "--link"];
+    const BOOL_FLAGS: [&str; 4] = ["-h", "--help", "-V", "--version"];
+
+    let mut iter = raw.into_iter();
+    let program = iter.next().unwrap_or_else(|| "trk-rune".to_owned());
+    let mut trk_args = vec![program];
+    let mut rune_args = Vec::new();
+
+    while let Some(arg) = iter.next() {
+        if BOOL_FLAGS.contains(&arg.as_str()) {
+            trk_args.push(arg);
+            continue;
+        }
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            trk_args.push(arg);
+            if let Some(val) = iter.next() {
+                trk_args.push(val);
+            }
+            continue;
+        }
+        if VALUE_FLAGS.iter().any(|f| arg.starts_with(&format!("{f}="))) {
+            trk_args.push(arg);
+            continue;
+        }
+        rune_args.push(arg);
+    }
+    (trk_args, rune_args)
+}
+
+fn build_launch_config(args: Args) -> LaunchConfig {
+    let query = args.link.as_deref().map_or("", |l| l.split_once('?').map_or(l, |(_, q)| q));
+    let mut link = Link::parse(query);
+    if let Some(screen) = args.screen {
+        let parsed = Link::parse(&format!("screen={screen}"));
+        link.screen = parsed.screen.or(link.screen);
+    }
+    link.project = args.project.or(link.project);
+    link.run = args.run.or(link.run);
+
+    let source = match args.dir {
+        Some(dir) => DataSource::Dir(dir),
+        None => DataSource::Http { server: args.server, token: args.token },
+    };
+    LaunchConfig { source, link }
+}
+
+/// Top-level Rune view function. Pure & immutable over `&AppState`.
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    cx.keyboard_focus_only();
+    let c = Colors::of(s.scene.theme);
+
+    let screen_el = match s.scene.screen {
+        Screen::Runs => runs::view(s, &c),
+        Screen::Run => run::view(s, &c),
+        Screen::Routing => routing::view(s, &c),
+        Screen::Compare => compare::view(s, &c),
+        Screen::Traces => traces::view(s, &c),
+        Screen::Rollouts => rollouts::view(s, &c),
+    };
+
+    let mut root = col().key("trk-root").w_full().h_full().fill(c.bg_canvas).child(chrome::top_bar(s, &c));
+
+    if let Some(picker) = chrome::project_picker_bar(s, &c) {
+        root = root.child(picker);
+    }
+    if let Some(problem) = chrome::problem_bar(s, &c) {
+        root = root.child(problem);
+    }
+
+    root = root.child(screen_el);
+
+    if let Some(sql) = chrome::sql_drawer(s, &c) {
+        root = root.child(sql);
+    }
+
+    root.child(chrome::footer(s, &c))
+}
+
+type SceneEntry = (&'static str, fn(&mut AppState));
+
+/// Named scenes for Rune's `--scene <name>` headless snapshots.
+const SCENES: &[SceneEntry] = &[
+    ("light", |s| {
+        s.scene.theme = Theme::Light;
+        s.mark_dirty();
+    }),
+    ("fleet", |s| {
+        s.go(Screen::Runs);
+        if !s.scene.fleet {
+            s.toggle_fleet();
+        }
+    }),
+    ("run", |s| {
+        s.go(Screen::Run);
+    }),
+    ("ledger", |s| {
+        s.go(Screen::Run);
+        s.scene.ledger = true;
+        s.mark_dirty();
+    }),
+    ("routing", |s| {
+        s.go(Screen::Routing);
+    }),
+    ("compare", |s| {
+        s.go(Screen::Compare);
+    }),
+    ("traces", |s| {
+        s.go(Screen::Traces);
+    }),
+    ("rollouts", |s| {
+        s.go(Screen::Rollouts);
+    }),
+    ("sql", |s| {
+        if !s.scene.sql.open {
+            s.toggle_sql();
+        }
+    }),
+];
+
+pub fn build_app(state: AppState) -> App<AppState> {
+    let spec = AppSpec::<AppState> {
+        min_size: Some((960.0, 600.0)),
+        setup: Some(state::setup),
+        poll: Some(state::poll),
+        on_key: Some(state::on_key),
+        scenes: SCENES,
+        ..AppSpec::without_init("trk", (1440.0, 900.0), view)
+    };
+    App::new_with(spec, move || state).app_id("trk-rune").settle_ready(Duration::from_secs(15), |s| s.is_settled())
+}
+
+fn main() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "warn,wgpu_hal=error,wgpu_core=error".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+
+    let (trk_args, rune_args) = split_cli_args(std::env::args());
+    let args = Args::parse_from(trk_args);
+    let config = build_launch_config(args);
+
+    let state = match AppState::from_config(config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("trk-rune: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    build_app(state).args(rune_args).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    use trk_store::{Mode, Store, StoreConfig, seed};
+
+    fn seeded_dir() -> &'static std::path::Path {
+        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            tokio::runtime::Runtime::new().expect("tokio").block_on(async {
+                let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.expect("open store");
+                seed::marin(&store, seed::SeedConfig { runs: 16, steps: 4096 }).await.expect("seed marin");
+                store.close().await.expect("close store");
+            });
+            dir
+        })
+        .path()
+    }
+
+    fn make_runtime(link: Link) -> Runtime<AppState> {
+        let cfg = LaunchConfig { source: DataSource::Dir(seeded_dir().to_path_buf()), link };
+        let state = AppState::from_config(cfg).expect("open seeded store");
+        let env = Env { system_dark: true, scale: 1.0 };
+        build_app(state).headless_runtime((1440.0, 900.0), env)
+    }
+
+    fn drive_until_settled(rt: &mut Runtime<AppState>) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        rt.frame(0.0);
+        while !rt.state.is_settled() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for session to settle on {:?}",
+                rt.state.scene.screen
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            rt.frame(0.016);
+        }
+        // One extra frame so derived UI elements are laid out cleanly.
+        rt.frame(0.016);
+    }
+
+    fn press_key(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        rt.frame(0.016);
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("element `{key}` not found"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    }
+
+    #[test]
+    fn cli_partitioning_preserves_rune_and_trk_flags() {
+        let raw = [
+            "trk-rune",
+            "--dir",
+            "/tmp/data",
+            "--snap",
+            "out.png",
+            "--screen=run",
+            "--settle",
+            "--size",
+            "1440x900",
+            "--link",
+            "theme=light",
+        ]
+        .map(String::from);
+        let (trk, rune_flags) = split_cli_args(raw);
+        assert_eq!(trk, ["trk-rune", "--dir", "/tmp/data", "--screen=run", "--link", "theme=light"]);
+        assert_eq!(rune_flags, ["--snap", "out.png", "--settle", "--size", "1440x900"]);
+    }
+
+    #[test]
+    fn theme_toggle_dark_and_light() {
+        let mut rt = make_runtime(Link::default());
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.theme, Theme::Dark);
+
+        // Toggle via Shift+T shortcut.
+        let shift = Mods { shift: true, ..Mods::default() };
+        press_key(&mut rt, Key::Text("T".into()), shift);
+        assert_eq!(rt.state.scene.theme, Theme::Light);
+
+        // Toggle back via Top Bar theme button click.
+        click(&mut rt, "btn-theme");
+        assert_eq!(rt.state.scene.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn screen_switching_fleet_filter_and_sql_drawer() {
+        let mut rt = make_runtime(Link::default());
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.screen, Screen::Runs);
+        assert!(!rt.state.derived.runs.shown.is_empty(), "seeded runs loaded");
+
+        // Toggle Active Fleet via button click.
+        click(&mut rt, "btn-active-fleet");
+        assert!(rt.state.scene.fleet);
+        assert!(rt.state.scene.filter.contains("state:run,stale"));
+        assert!(rt.find("fleet-triage-strip").is_some(), "inline fleet triage strip mounted");
+
+        // Reset filter & fleet via Esc.
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.fleet);
+        assert!(rt.state.scene.filter.is_empty());
+
+        // Type into the filter input and verify runs narrow live.
+        let before_count = rt.state.derived.runs.shown.len();
+        click(&mut rt, "runs-filter-input");
+        for ch in "marin-535b-hero".chars() {
+            press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+        }
+        assert_eq!(rt.state.scene.filter, "marin-535b-hero");
+        assert!(rt.state.derived.runs.shown.len() < before_count);
+        assert!(!rt.state.derived.runs.shown.is_empty());
+        // Esc blurs filter input, then second Esc resets filter.
+        press_key(&mut rt, Key::Escape, Mods::default());
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.scene.filter.is_empty());
+
+        // Toggle SQL drawer with Shift+S and close with Esc.
+        let shift = Mods { shift: true, ..Mods::default() };
+        press_key(&mut rt, Key::Text("S".into()), shift);
+        assert!(rt.state.scene.sql.open);
+        assert!(rt.find("sql-drawer").is_some(), "SQL drawer mounted");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.sql.open);
+
+        // Switch screens 1..6 via keyboard shortcuts.
+        for (digit, expected) in [
+            ("2", Screen::Run),
+            ("3", Screen::Routing),
+            ("4", Screen::Compare),
+            ("5", Screen::Traces),
+            ("6", Screen::Rollouts),
+            ("1", Screen::Runs),
+        ] {
+            press_key(&mut rt, Key::Text(digit.into()), Mods::default());
+            assert_eq!(rt.state.scene.screen, expected);
+        }
+    }
+
+    #[test]
+    fn real_seeded_store_renders_runs_curves_routing_and_compare() {
+        let mut rt = make_runtime(Link::default());
+        drive_until_settled(&mut rt);
+
+        // Screen 1: real seeded runs are visible in virtualized table.
+        let total_runs = rt.state.derived.runs.shown.len();
+        assert!(total_runs >= 16, "expected >= 16 seeded runs, got {total_runs}");
+        assert!(rt.find("runs-table-header").is_some());
+
+        // Switch to Screen 2 (Run): verify real overview curves + docked heatmap + ledger drawer.
+        press_key(&mut rt, Key::Text("2".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert!(rt.state.derived.run.detail.is_some());
+        assert!(!rt.state.derived.run.panels.is_empty(), "overview panels populated");
+        assert!(
+            rt.state.derived.run.panels.iter().any(|p| p.strip.as_ref().is_some_and(|st| !st.rows.is_empty())),
+            "at least one panel has real curve buckets"
+        );
+        assert!(rt.find("overview-plot-grid").is_some());
+
+        // Open Run Integrity Ledger via `i` key.
+        press_key(&mut rt, Key::Text("i".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert!(rt.state.scene.ledger);
+        assert!(rt.state.derived.run.ledger.is_some());
+        assert!(rt.find("ledger-drawer").is_some());
+
+        // Cycle view mode via `v` key and compute policy via `g` key.
+        press_key(&mut rt, Key::Text("v".into()), Mods::default());
+        assert_eq!(rt.state.scene.view, trk_core::api::ViewName::Execution);
+        press_key(&mut rt, Key::Text("g".into()), Mods::default());
+        assert_eq!(rt.state.scene.chosen_compute(), trk_viz_scene::link::ComputePolicy::Gpu);
+
+        // Switch to Screen 3 (Routing) and verify MoE matrix + anomalies.
+        press_key(&mut rt, Key::Text("3".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert!(rt.find("routing-kpi-strip").is_some());
+        assert!(rt.state.derived.routing.matrix.is_some(), "MoE routing matrix loaded");
+
+        // Switch to Screen 4 (Compare) and verify default pair + delta panels.
+        press_key(&mut rt, Key::Text("4".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert!(rt.state.derived.compare.versus.is_some(), "compare versus loaded");
+        assert!(!rt.state.derived.compare.panels.is_empty(), "compare panels populated");
+        assert!(rt.find("compare-plot-grid").is_some());
+
+        // Switch to Screen 5 (Traces) and verify rank bars + flame diff.
+        press_key(&mut rt, Key::Text("5".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert!(rt.state.derived.traces.summary.is_some(), "trace summary loaded");
+        assert!(rt.state.derived.traces.flame.is_some(), "flame diff loaded");
+
+        // Switch to Screen 6 (Rollouts) and verify stand-in RL run + episode list + transcript.
+        press_key(&mut rt, Key::Text("6".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert!(rt.state.derived.rollouts.page.is_some(), "rollouts page loaded");
+        assert!(rt.state.derived.rollouts.episode.is_some(), "rollout transcript loaded");
+    }
+}
