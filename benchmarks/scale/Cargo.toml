@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+publish = false
+license = "MIT"
+name = "dbbench"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+postgres = "0.19"
+zstd = "0.13"
+rocksdb = { version = "0.24", default-features = false, features = ["lz4", "bindgen-runtime"] }
+[profile.release]
+debug = false

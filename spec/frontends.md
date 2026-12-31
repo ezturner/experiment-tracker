@@ -20,10 +20,24 @@ Two codebases, three ways to run them. All use the same server API.
 
 - **The server does the heavy work.** A chart receives about as many points as it has pixels.
 - **Binary data, not JSON,** for metric values.
-- **Charts draw on canvas or WebGL.** React handles layout only, never individual points.
-- **Only visible panels load.** Everything seen once is cached.
+- **All charts share one WebGL canvas.** Browsers keep only about 16 WebGL contexts alive, so one per chart fails: Plotly's charts went blank in our test. React handles layout only, never individual points.
+- **Only visible panels load and draw.** Everything seen once is cached.
+- **Without a GPU,** fall back to canvas with fewer lines, and say so on the page.
 - **Keyboard first:** a command palette, and shortcuts to move between runs.
 - **Every view is a link.** Filters, zoom and selected runs live in the URL.
+
+## Large dashboards
+
+Speed alone doesn't fix "clunky". With 5,000 metrics and 64 ranks, the default view matters as much as the frame rate.
+
+- **Never one chart per metric.** A new project opens on a short overview: loss, learning rate, gradient norm, throughput and anything alerting. Everything else is one search away.
+- **Ranks show as a band, not 64 lines.** The default is the median with a minimum-to-maximum band, plus any rank that stands out. In our test 64 overlapping lines drew quickly but were an unreadable smear.
+- **A rank-by-time heatmap** answers "which node is the odd one out?" in one chart.
+- **Zooming fetches finer detail** in the background. The coarse line stays until it arrives, so the chart never blanks.
+- **Charts zoom together,** and one pointer position shows on all of them.
+- **Views are files.** A team can keep its overview in the repo, as `prime-rl` does today with code.
+
+The [scale benchmark](../benchmarks/scale/README.md) has the drawing measurements, and the [reference dashboard](architecture.md#reference-dashboard) sets the size to test against.
 
 ## Rune
 
@@ -47,7 +61,7 @@ Build the runs table, run page and compare screen in both. Measure on the same d
 | Measure | Why |
 | --- | --- |
 | Download size and time to first chart, uncached | WASM bundles can be large |
-| Frame rate with 100 lines, and with 10,000 table rows | Where GPU drawing should win |
+| Frame rate on the [reference dashboard](architecture.md#reference-dashboard), and with 10,000 table rows | Where GPU drawing should win |
 | Text selection, find-in-page, screen readers | Usually weaker when a page is one canvas |
 | Hours to build each screen | The cost we keep paying |
 

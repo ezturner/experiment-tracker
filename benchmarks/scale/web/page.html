@@ -1,0 +1,52 @@
+<!doctype html><meta charset=utf-8><link rel=stylesheet href=/node_modules/uplot/dist/uPlot.min.css>
+<style>body{margin:0;font:12px sans-serif;background:#fff}#g{display:grid;grid-template-columns:repeat(4,400px);gap:8px;position:relative}.p{width:400px;height:250px;position:relative;overflow:hidden}canvas.gl{position:absolute;left:0;top:0;pointer-events:none}</style>
+<div id=g></div>
+<script src=/node_modules/uplot/dist/uPlot.iife.min.js></script>
+<script>
+const Q=new URLSearchParams(location.search), mode=Q.get('mode'), N=+(Q.get('panels')||50), BK=+(Q.get('buckets')||400), W=64, T=10000;
+const g=document.getElementById('g'), P=[]; let bytes=0;
+const col=i=>`hsl(${i*360/W} 65% 45%)`;
+for(let i=0;i<N;i++){const d=document.createElement('div');d.className='p';g.append(d);P.push({d,i})}
+const get=async u=>{const b=await(await fetch(u)).arrayBuffer();bytes+=b.byteLength;return new Float32Array(b)};
+const raf=()=>new Promise(r=>requestAnimationFrame(r));
+let zoom; // zoom(x0,x1): redraw every panel for a step range
+const script=u=>new Promise(r=>{const s=document.createElement('script');s.src=u;s.onload=r;document.head.append(s)});
+async function plotly(){ // full data sent to the browser, one trace per series: the usual approach
+  await script('/node_modules/plotly.js-dist-min/plotly.min.js'); const x=Float32Array.from({length:T},(_,i)=>i);
+  await Promise.all(P.map(async p=>{const a=await get('/raw?m='+p.i);
+    const tr=Array.from({length:W},(_,w)=>({x,y:a.subarray(w*T,w*T+T),type:mode=='plotlygl'?'scattergl':'scatter',mode:'lines',line:{width:1,color:col(w)}}));
+    await Plotly.newPlot(p.d,tr,{width:400,height:250,margin:{l:30,r:5,t:5,b:20},showlegend:false},{staticPlot:false});p.ok=1}));
+  zoom=(a,b)=>Promise.all(P.map(p=>Plotly.relayout(p.d,{'xaxis.range':[a,b]})));
+}
+async function uplot(raw){ // canvas 2D library, one canvas per panel
+  await Promise.all(P.map(async p=>{let x,ys;
+    if(raw){const a=await get('/raw?m='+p.i);x=Float32Array.from({length:T},(_,i)=>i);ys=Array.from({length:W},(_,w)=>a.subarray(w*T,w*T+T))}
+    else{const a=await get('/chart?m='+p.i+'&buckets='+BK);x=new Float32Array(BK*2);for(let i=0;i<BK*2;i++)x[i]=i*T/(BK*2);ys=Array.from({length:W},(_,w)=>a.subarray(w*BK*2,(w+1)*BK*2))}
+    p.u=new uPlot({width:400,height:250,legend:{show:false},scales:{x:{time:false}},series:[{},...ys.map((_,w)=>({stroke:col(w),width:1,points:{show:false}}))]},[x,...ys],p.d)}));
+  zoom=async(a,b)=>{for(const p of P)p.u.setScale('x',{min:a,max:b});await raf()};
+}
+async function webgl(){ // one WebGL canvas for the whole grid, one draw call per panel
+  const c=document.createElement('canvas');c.className='gl';const w=g.clientWidth>1624?1624:g.clientWidth,h=Math.min(innerHeight,g.clientHeight);c.width=w;c.height=h;c.style.position='fixed';document.body.append(c);
+  const gl=c.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o};
+  const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,`#version 300 es
+  in float a;uniform vec4 v;uniform float n;out vec3 k;vec3 hue(float h){return clamp(abs(mod(h*6.+vec3(0,4,2),6.)-3.)-1.,0.,1.)*.75;}
+  void main(){float s=float(gl_VertexID/int(n)),x=float(gl_VertexID%int(n))/n;k=hue(s/${W}.);gl_Position=vec4((x-v.x)/(v.y-v.x)*2.-1.,(a-v.z)/(v.w-v.z)*2.-1.,0,1);}`));
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,`#version 300 es
+  precision mediump float;in vec3 k;out vec4 o;void main(){o=vec4(k,1);}`));gl.linkProgram(pr);if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw gl.getProgramInfoLog(pr);gl.useProgram(pr);
+  const n=BK*2,ix=new Uint32Array(W*(n+1));for(let s=0,k=0;s<W;s++){for(let i=0;i<n;i++)ix[k++]=s*n+i;ix[k++]=0xffffffff}
+  const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,ix,gl.STATIC_DRAW);const uv=gl.getUniformLocation(pr,'v'),un=gl.getUniformLocation(pr,'n'),la=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(la);gl.uniform1f(un,n);
+  await Promise.all(P.map(async p=>{const a=await get('/chart?m='+p.i+'&buckets='+BK);let lo=1e9,hi=-1e9;for(const v of a){if(v<lo)lo=v;if(v>hi)hi=v}p.y=[lo,hi];p.b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,p.b);gl.bufferData(gl.ARRAY_BUFFER,a,gl.STATIC_DRAW)}));
+  if(gl.isContextLost())throw 'context lost';window.gpu=(()=>{const e=gl.getExtension('WEBGL_debug_renderer_info');return e?gl.getParameter(e.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER)})();
+  window.drawn=0;
+  const draw=(a,b)=>{gl.disable(gl.SCISSOR_TEST);gl.clearColor(1,1,1,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.enable(gl.SCISSOR_TEST);drawn=0;
+    for(const p of P){const r=p.d.getBoundingClientRect();if(r.bottom<0||r.top>h)continue;drawn++;const y=h-r.bottom;gl.viewport(r.left,y,r.width,r.height);gl.scissor(r.left,y,r.width,r.height);gl.uniform4f(uv,a/T,b/T,p.y[0],p.y[1]);gl.bindBuffer(gl.ARRAY_BUFFER,p.b);gl.vertexAttribPointer(la,1,gl.FLOAT,false,0,0);gl.drawElements(gl.LINE_STRIP,ix.length,gl.UNSIGNED_INT,0)}
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4))}; // readPixels waits for the GPU, so times are honest
+  draw(0,T);window.check=()=>{draw(0,T);const px=new Uint8Array(4*400*250);gl.readPixels(0,h-250,400,250,gl.RGBA,gl.UNSIGNED_BYTE,px);let k=0;for(let i=0;i<px.length;i+=4)if(px[i]+px[i+1]+px[i+2]<700)k++;return k};
+  zoom=async(a,b)=>{draw(a,b);if(gl.isContextLost()||gl.getError())throw 'gl failed';await raf()};
+}
+(async()=>{try{
+  await(mode.startsWith('plotly')?plotly():mode=='webgl'?webgl():uplot(mode=='uplotraw'));await raf();await raf();const load=performance.now();
+  const f=[],k=+(Q.get('frames')||20);for(let i=0;i<k;i++){const t=performance.now();const z=4000*(i+1)/k;await zoom(z,T-z/2);f.push(performance.now()-t)}
+  f.sort((a,b)=>a-b);window.R={mode,load:Math.round(load),zoomP50:+f[k>>1].toFixed(1),zoomMax:+f[k-1].toFixed(1),MB:+(bytes/1e6).toFixed(1),heapMB:Math.round((performance.memory||{}).usedJSHeapSize/1e6),gpu:window.gpu,panelsDrawn:window.drawn,inkPixels:window.check?check():undefined};
+}catch(e){window.R={mode,error:String(e.stack||e)}}})();
+</script>

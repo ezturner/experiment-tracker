@@ -1,0 +1,79 @@
+# Scale benchmark: which database, and can a browser keep up?
+
+Run 2026-12-30 on a Ryzen 9 9950X3D and RTX 5070 Ti, btrfs on NVMe. The machine was busy with other work (load average 9 to 27), so treat small differences as noise.
+
+**Data:** 64 writers × 50 metrics × 10,000 steps = 32 million values, arriving in step order from 8 threads. One value is a planted spike.
+**One chart:** one metric, all 64 writers, 1,000 buckets with minimum and maximum. Chart answers were compared with the true values for every store, and matched exactly.
+
+## Storing metric history
+
+| Store | Layout | Load, million values/s | Bytes per value | One chart, ms | 50 charts, ms | Find the spike, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Plain files | Chunks | 24.0 | 4.3 | 0.1 | 1 | under 1 |
+| RocksDB 10.4 | Chunks | 27.7 | 4.3 | 0.4 | 2 | 9 |
+| Postgres 17.12 | Chunks | 15.7 | 5.1 | 1.2 | 13 | 10 |
+| CockroachDB 26.4.3 | Chunks | 9.7 | not measured | 3.2 | 37 | 58 |
+| ClickHouse 26.12 | Row per value | 1.6 | 3.5 | 8.6 | 140 | 5 |
+| ClickHouse 26.12 | Plus rollup rows | 0.17 | +0.7 | 3.8 | 38 | 1 |
+| Postgres 17.12 | Row per value | 1.7 | 88.9 | 116 | 1,184 | 274 |
+| Postgres 17.12 | Plus rollup rows | 0.75 | +8.9 | 15 | 158 | 262 |
+
+- **Chunks** hold 1,000 steps of one series, compressed, with minimum and maximum precomputed for every 10 steps. Every chunk store also writes a crash-safe log first.
+- **Rollup rows** are the same precomputed values stored as ordinary rows. Their load speed is in rollup rows per second.
+
+CockroachDB refused bulk copy from this driver, so rows were compared separately, using batched inserts and 3.2 million values for both:
+
+| Store | Load, million values/s | One chart, ms | 50 charts, ms | One chart from rollups, ms | 50 from rollups, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Postgres | 0.51 | 138 | 1,281 | 20 | 197 |
+| CockroachDB | 0.39 | 142 | 1,568 | 30 | 451 |
+
+**More metrics:** plain files with 1,000 metrics (640 million values, 2.6 GB) took 0.2 ms per chart and 2 ms for 50. Over HTTP a chart took 0.2 to 0.4 ms from memory and 1.3 to 2.4 ms from disk.
+
+## The runs table
+
+100,000 runs with 50 config keys each, two runs of the test:
+
+| | Postgres | CockroachDB, one node |
+| --- | ---: | ---: |
+| 50 runs, filtered by config and sorted by loss | 0.2–0.4 ms | 1.9 ms |
+| All 10,000 runs in a project | 46–70 ms | 58–65 ms |
+| Committed updates per second, 8 connections | 460–479 | 690–709 |
+
+## Drawing in a browser
+
+Chromium on the GPU, 64 lines per panel. "Zoom step" is the median time to redraw the whole dashboard. Memory is the JavaScript heap.
+
+| Data sent | Drawn with | Panels | Download | First drawn | Zoom step | Memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Every point | Plotly (SVG) | 50 | 128 MB | 9.7 s | 6,586 ms | 3,129 MB |
+| Every point | uPlot (canvas) | 50 | 128 MB | 1.0 s | 410 ms | 140 MB |
+| Precomputed | uPlot (canvas) | 50 | 10 MB | 0.30–0.37 s | 105–136 ms | 18–22 MB |
+| Precomputed | One shared WebGL canvas | 50 | 10 MB | 0.33–0.40 s | 5.4–5.6 ms | 13–14 MB |
+| Precomputed | One shared WebGL canvas | 200, 16 visible | 41 MB | 0.49 s | 2.0 ms | 8 MB |
+| Every point | Plotly (SVG) | 12 | 31 MB | 2.7 s | 1,524 ms | 2,089 MB |
+| Precomputed | uPlot (canvas) | 12 | 2.5 MB | 0.11–0.29 s | 25–46 ms | 7–10 MB |
+| Precomputed | One shared WebGL canvas | 12 | 2.5 MB | 0.27–0.42 s | 1.8–3.6 ms | 5 MB |
+
+**Plotly's WebGL mode is left out because its charts went blank.** It opens three WebGL contexts per chart and the browser keeps about 16 alive. At 12 panels 20 of 36 were lost, and at 50 panels 134 of 150.
+
+## Limits of this test
+
+- Synthetic data, one machine, and mostly data already in memory.
+- The WebGL page has no axes, labels or hover. uPlot and Plotly draw axes, and uPlot redraws hidden panels here.
+- Zooming only rescales data already loaded. It doesn't fetch finer detail.
+- Not tested: reading while a run is still writing, runs over 10,000 steps, object storage, a slow network, integrated graphics, or CockroachDB on several nodes, which is what it is built for.
+
+## Rerun
+
+Needs Rust, libclang, Node, Chromium and about 5 GB of disk. `BIG=1` at build time selects 1,000 metrics, which needs about 6 GB more.
+
+    cargo build --release && T=target/release/dbbench && D=/var/tmp/scale && mkdir -p $D
+    $T files $D && $T rocks $D
+    docker run -d --name b-pg --shm-size=8g -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=bench postgres:17-alpine -c shared_buffers=4GB -c work_mem=256MB -c max_wal_size=4GB -c effective_cache_size=32GB -c random_page_cost=1.1 -c max_parallel_workers_per_gather=4 -c max_parallel_workers=16 -c max_worker_processes=20 -c jit=off
+    docker run -d --name b-cr -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v26.4.3 start-single-node --insecure --cache=4GiB --max-sql-memory=4GiB
+    docker run -d --name b-ch -p 127.0.0.1:18123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.12
+    $T pg x; $T pgc $D; $T pgmeta; $T crdbc $D; INS=1 $T crdb x 5; INS=1 $T pg x 5; $T ch
+    docker exec b-cr ./cockroach sql --insecure -e "create database m2"; $T crdbmeta
+    (cd web && npm i playwright-core uplot plotly.js-dist-min) && $T serve $D web &
+    cd web && node run.js webgl 50 400 45 3400    # or uplot, uplotraw, plotly, plotlygl
