@@ -7,7 +7,7 @@ Each step ends with something usable and a test that proves it.
 | **0. Remove the big unknowns** | A test suite that runs existing clients; `trk bench` and the [reference dashboard](architecture.md#reference-dashboard); a small Rune chart, native and WASM; five [user conversations](motivation.md#how-to-find-out) | The suite runs in CI against a stub. The reference sizes come from real users. Rune draws the reference dashboard smoothly on this machine, or we choose the fallback |
 | **1. Useful to one person** | Rust server, the [storage layer](storage.md) with SQLite and Postgres, runs table, run page, compare, Docker image | A real training script logs through the adapter, and every stored value matches. The reference dashboard meets its targets while data is arriving |
 | **2. More data types** | Media, tables, artifacts, resume, shared mode, project reads; the Helm chart | Hugging Face Trainer, Lightning and `prime-rl` examples pass without code changes. The chart installs on a clean k3s in CI |
-| **3. Native logging** | Our Python client, every rank, disk-only mode, hardware sampling | Speed targets met, and nothing lost across repeated `kill -9` tests |
+| **3. Native logging** | Our Python client, every rank, disk-only mode, hardware sampling, restarts and forks shown as one line, a Levanter plugin | Speed targets met, including the long run, and nothing lost across repeated `kill -9` tests |
 | **4. Native and WASM** | Rune desktop app and the WASM build | The comparison in [front ends](frontends.md#judging-the-wasm-test) is written up |
 | **5. Teams** | Accounts, share links, S3 storage, project import, sweeps | A small team moves a real project over |
 

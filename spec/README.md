@@ -36,7 +36,7 @@ The server and storage are Rust, the main website is React, and the native apps 
 ## Decided
 
 - **License:** MIT.
-- **Audience:** ML researchers, and teams like Prime Intellect, running their own server. No public hosting in v1.
+- **Audience:** ML researchers, and teams like Prime Intellect and Marin, running their own server. No public hosting in v1.
 - **Storage:** two stores behind one data access layer. Runs and users go in SQLite locally or Postgres for teams. Metric history goes in our own files, the fastest option tested.
 
 ## Still open

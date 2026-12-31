@@ -4,6 +4,7 @@ use postgres::{Client, NoTls};
 use std::{fs, io::{BufRead, BufReader, Read, Write}, net::TcpStream, os::unix::fs::FileExt, sync::Arc, thread, time::Instant};
 
 mod live;
+mod long;
 const W: usize = 64; const M: usize = if option_env!("BIG").is_some() { 1000 } else { 50 }; const S: usize = W * M; const T: usize = 10_000;
 const BATCH: usize = 100; const SEG: usize = 1000; const K: usize = 10; const NB: usize = T / K; const TH: usize = 8;
 const SPIKE: (usize, usize) = (1234, 7777);
@@ -216,5 +217,5 @@ fn main() -> R<()> {
     let a: Vec<String> = std::env::args().collect(); let g = |i: usize| a.get(i).map(|s| s.as_str()).unwrap_or(""); let nm = g(3).parse().unwrap_or(M);
     let (pg, cr) = ("host=127.0.0.1 port=15432 user=postgres password=bench", "host=127.0.0.1 port=26257 user=root dbname=defaultdb");
     match g(1) { "pg" => sql_rows("postgres", pg, nm, false), "crdb" => sql_rows("cockroach", cr, nm, true), "pgc" => sql_chunks("postgres", pg, g(2), true), "crdbc" => sql_chunks("cockroach", cr, g(2), false),
-        "rocks" => rocks(g(2)), "pgmeta" => meta("postgres", pg), "crdbmeta" => meta("cockroach", &cr.replace("defaultdb","m2")), "files" => files(g(2)), "live" => live::run(g(3), g(2)), "ch" => clickhouse(), "serve" => serve(g(2), g(3)), _ => Err("usage".into()) }
+        "rocks" => rocks(g(2)), "pgmeta" => meta("postgres", pg), "crdbmeta" => meta("cockroach", &cr.replace("defaultdb","m2")), "files" => files(g(2)), "long" => long::run(g(2)), "live" => live::run(g(3), g(2)), "ch" => clickhouse(), "serve" => serve(g(2), g(3)), _ => Err("usage".into()) }
 }

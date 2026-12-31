@@ -11,3 +11,5 @@ Translate run setup, configuration, metric history, summary updates and file upl
 Run the client against a local endpoint and compare every stored value with the original series. Check duplicate delivery, interrupted uploads, non-finite numbers and restart behavior.
 
 Check integrations with Hugging Face Trainer, Lightning and `prime-rl` separately. A successful scalar test tells us little about tables or shared runs.
+
+A client can discard older steps before sending them. Use the native attempt model for rewinds, forks and per-host writers.

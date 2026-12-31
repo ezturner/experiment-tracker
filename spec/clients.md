@@ -25,6 +25,8 @@ I tested step 3's core idea: 50,000 appends of 4 KB, then `kill -9`, three times
 
 - **Forked processes.** Background threads don't survive a fork, which some data loaders use. The library must detect a fork and restart cleanly.
 - **Network drives.** Appends to shared cluster storage can stall. Default to local disk and copy across in the background.
+- **Machines that disappear.** On preemptible machines the local disk goes too, so a file alone isn't safe. The uploader sends new data every second or so by default, and disk-only mode warns when it detects one.
+- **Never hold up training.** `finish()` has a time limit, and whatever is left uploads later.
 - **Power loss** can still lose the last moments, unlike a killed process.
 - **Slow hardware readings.** One PCIe reading took 24 ms on an RTX 5070 Ti. Sampling must run on its own thread, outside Python's lock.
 - **Partial steps.** Define how nested dictionaries flatten, when steps advance, and when a partial step is complete.

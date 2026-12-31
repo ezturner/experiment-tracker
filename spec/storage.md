@@ -56,7 +56,18 @@ trait MetricStore {
 - **Every 1,000 steps** a background job writes two sets of files, both sorted by metric:
   - **Chart files** hold minimum, maximum, last and NaN counts at several zoom levels. This is a small format of our own.
   - **Parquet** holds every value, one per row, so DuckDB, pandas and agents can read it directly. Chart files can be rebuilt from it.
+- **Older files are merged** into large segments, so a run of 393,000 steps opens from a few files, not hundreds.
+- **Bands across ranks are precomputed:** minimum, median and maximum for every metric. Working them out on demand for 704 GPUs took 120–180 ms per dashboard when zoomed in, against 0.2 ms from memory.
 - **With S3,** the log stays on a local volume and recent files are cached on local disk.
+
+## Restarts and forks
+
+Precomputed charts make restarts tricky. If training rewinds from step 352,561 to 352,321, the bucket covering that range already includes 240 steps that no longer count.
+
+- **Each attempt has its own files** and owns every bucket from its resume step onward.
+- **Its first bucket at each zoom level is rebuilt** from the earlier steps that still count plus its own. Forks work the same way, so they share their parent's files instead of copying them.
+
+With 12 restarts, simply merging the attempts got 282 of 24,192 buckets wrong. This rule got them all right.
 
 ## Why files are the metric store
 
@@ -92,6 +103,7 @@ While a run of 64 ranks × 1,000 metrics was being written:
 ## Not tested yet
 
 - S3, and how much a local cache hides its delay.
-- Runs longer than 10,000 steps.
+- Merging old files while a run is live. The [long run test](../benchmarks/scale/README.md#a-very-long-run) wrote merged files directly.
+- All 1,000 metrics of the long run at once. That test charted 50.
 - The same live test with data arriving through the client adapter.
 - SQLite with many runs updating at once.

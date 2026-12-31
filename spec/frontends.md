@@ -31,7 +31,7 @@ Two codebases, three ways to run them. All use the same server API.
 Speed alone doesn't fix "clunky". With 5,000 metrics and 64 ranks, the default view matters as much as the frame rate.
 
 - **Never one chart per metric.** A new project opens on a short overview: loss, learning rate, gradient norm, throughput and anything alerting. Everything else is one search away.
-- **Ranks show as a band, not 64 lines.** The default is the median with a minimum-to-maximum band, plus any rank that stands out. In our test 64 overlapping lines drew quickly but were an unreadable smear.
+- **Ranks show as a band, not 64 lines.** The default is the median with a minimum-to-maximum band, plus any rank that stands out. The server precomputes the band, so 704 GPUs cost the same as 8. In our test 64 overlapping lines drew quickly but were an unreadable smear.
 - **A rank-by-time heatmap** answers "which node is the odd one out?" in one chart.
 - **Zooming fetches finer detail** in the background. The coarse line stays until it arrives, so the chart never blanks.
 - **Charts zoom together,** and one pointer position shows on all of them.

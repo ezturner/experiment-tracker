@@ -46,6 +46,25 @@ CockroachDB refused bulk copy from this driver, so rows were compared separately
 
 RocksDB stores one key per series per batch here. Bigger blocks would speed it up, at the cost of building the log and memory buffer that the file version already has. Both stores were called through the same Rust interface, so these times include that layer.
 
+## A very long run
+
+`src/long.rs`: shaped like Marin's 535B run, with 704 GPUs and 393,216 steps. It builds chart files for 50 metrics, which is 13.8 billion values. Chart files keep minimum and maximum per 64, 256 and 1,024 steps. Sampled answers were checked against the true values. Three runs, load average 13 to 17:
+
+| | Result |
+| --- | ---: |
+| 50 charts, whole run, 704 GPUs each, bands worked out on demand | 31–43 ms |
+| 50 charts, 100,000-step zoom, bands worked out on demand | 120–179 ms |
+| Either one, bands precomputed and in memory | 0.1–0.2 ms |
+| Heatmap of 704 GPUs over the whole run | 0.8–1.2 ms |
+| Find the one GPU that ran slow for 600 steps, across 50 metrics | 0.5–0.6 ms |
+| 1,000 exact steps from all 704 GPUs, one thread | 4.5–5.1 ms |
+| Chart files | 0.16 bytes per value |
+| Exact values, measured on one metric | 3.4 bytes per value |
+
+**Restarts:** 12 attempts, each resuming at an arbitrary earlier step. Simply merging their chart files got 282 of 24,192 buckets wrong. Rebuilding each attempt's first bucket from the steps that still count got every one right.
+
+Not covered: 1,000 metrics at once, merging files while the run is live, or files that aren't already in memory.
+
 ## The runs table
 
 100,000 runs with 50 config keys each, two runs of the test:
@@ -79,7 +98,7 @@ Chromium on the GPU, 64 lines per panel. "Zoom step" is the median time to redra
 - The WebGL page has no axes, labels or hover. uPlot and Plotly draw axes, and uPlot redraws hidden panels here.
 - Zooming only rescales data already loaded. It doesn't fetch finer detail.
 - The live test doesn't include the network, client protocol translation or a browser, and packs data as compressed chunks, not Parquet.
-- Not tested: runs over 10,000 steps, object storage, a slow network, integrated graphics, or CockroachDB on several nodes, which is what it is built for.
+- Not tested: object storage, a slow network, integrated graphics, or CockroachDB on several nodes, which is what it is built for.
 
 ## Rerun
 
@@ -88,6 +107,7 @@ Needs Rust, libclang, Node, Chromium and about 5 GB of disk. `BIG=1` at build ti
     cargo build --release && T=target/release/dbbench && D=/var/tmp/scale && mkdir -p $D
     $T files $D && $T rocks $D
     BIG=1 cargo build --release && $T live $D files && $T live $D rocks    # then rebuild without BIG
+    $T long $D    # 3.2 GB
     docker run -d --name b-pg --shm-size=8g -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=bench postgres:17-alpine -c shared_buffers=4GB -c work_mem=256MB -c max_wal_size=4GB -c effective_cache_size=32GB -c random_page_cost=1.1 -c max_parallel_workers_per_gather=4 -c max_parallel_workers=16 -c max_worker_processes=20 -c jit=off
     docker run -d --name b-cr -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v26.4.3 start-single-node --insecure --cache=4GiB --max-sql-memory=4GiB
     docker run -d --name b-ch -p 127.0.0.1:18123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.12

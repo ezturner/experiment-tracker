@@ -26,6 +26,8 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 ## Data model
 
 - **Project → run → attempt.** Each restart is a new attempt, so resumes are visible rather than blended together.
+- **Restarts can go back.** Training often resumes from a checkpoint a few hundred steps earlier. Charts show the newest attempt for each step, and the abandoned steps stay available behind a toggle.
+- **Runs can fork.** A run can name a parent and the step it started from. Charts follow that line back to the beginning, so a long training effort reads as one curve, and two forks can be compared from where they split.
 - **Writer.** One process: its node, rank and label. Every value belongs to a writer, so any metric can be split by rank.
 - **Series.** One metric from one writer, stored as step, time and value.
 - **Run identity, recorded at start:** git commit and uncommitted changes, config, command, environment, resume point and checkpoint path. Most of this can't be reliably rebuilt later.
@@ -46,6 +48,9 @@ This is the size that has to stay fast. The numbers are assumptions until [real 
 | Dashboard | 50 charts, 64 lines each, all zooming together |
 | Workspace | 5,000 metric names, without creating 5,000 charts |
 | Project | 10,000 runs |
+| Long run, shaped like [Marin's](motivation.md#what-marins-runs-show) | 704 GPUs × 1,000 metrics × 393,000 steps with 12 restarts: 277 billion values, about 1.2 TB |
+
+The long run is mostly a history problem, not a speed one. At about 17 seconds a step it writes only 41,000 values a second.
 
 `trk bench` generates this data and runs the checks below, so anyone can repeat them. CI runs a smaller version on every change and the full size nightly.
 
@@ -90,3 +95,4 @@ trk query "select ..."                       # read-only SQL, for people and age
 
 - **On one machine:** listens only on localhost and needs no account.
 - **For a team:** user accounts, API keys, and share links that can be read-only.
+- **In public:** a team can open a project to anyone, read-only. Finished chart files never change, so a web cache can serve a large audience without loading the server.
