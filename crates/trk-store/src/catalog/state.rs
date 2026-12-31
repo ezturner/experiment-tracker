@@ -1,0 +1,836 @@
+//! The catalog's rules, independent of where it is persisted.
+//!
+//! A mutation is planned against [`State`] as a list of [`Op`]s, which are plain upserts. A journal
+//! commits them, and only then are they applied here. Both backends therefore enforce the same
+//! rules, and memory never runs ahead of the disk or the database.
+
+use crate::{
+    now_ms,
+    summary::SummaryCache,
+    traits::{
+        CompactionSwap, LiveSummary, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
+        SegmentPart,
+    },
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
+use trk_core::{
+    AttemptRecord, Error, Event, GlobalAttemptId, HistoryParent, MetricDef, MetricId, MetricSpec, ProjectId,
+    ProjectRecord, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord,
+    WriterSpec, check_slug, check_step, check_text,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunHead {
+    /// Highest revision recorded here. The WAL may hold newer ones.
+    pub head: i64,
+    /// Everything up to this revision is in segments, so recovery skips it.
+    pub covered_rev: i64,
+    /// Oldest snapshot that still reads exactly.
+    pub snapshot_floor: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageRef {
+    pub parent: RunId,
+    pub child: RunId,
+    pub pinned_snapshot: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lease {
+    pub run: RunId,
+    pub owner: String,
+    pub epoch: i64,
+    pub until_ms: i64,
+}
+
+/// One upsert. Journals store these; replaying them in order rebuilds the catalog.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", content = "v", rename_all = "snake_case")]
+pub enum Op {
+    Project(ProjectRecord),
+    Run(Box<RunRecordV4>),
+    Attempt(AttemptRecord),
+    Writer(WriterRecord),
+    Metric(MetricDef),
+    Schema {
+        run: RunId,
+        id: u32,
+        spec: SchemaOrPlacementSpec,
+    },
+    Event {
+        run: RunId,
+        event: Event,
+    },
+    LineageRef(LineageRef),
+    Part(SegmentPart),
+    Head {
+        run: RunId,
+        head: RunHead,
+    },
+    #[serde(with = "packed_receipts")]
+    Receipts(ReceiptBlock),
+    Lease(Lease),
+}
+
+/// Receipts are 48 bytes each and come by the thousand, so they are packed rather than spelled out.
+mod packed_receipts {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error as _};
+
+    #[derive(Serialize, Deserialize)]
+    struct Packed {
+        run: RunId,
+        attempt: GlobalAttemptId,
+        writer: WriterId,
+        min: i64,
+        data: String,
+    }
+
+    pub fn serialize<S: Serializer>(b: &ReceiptBlock, s: S) -> Result<S::Ok, S::Error> {
+        let mut data = Vec::with_capacity(b.entries.len() * 48);
+        for e in &b.entries {
+            data.extend_from_slice(&e.seq.to_le_bytes());
+            data.extend_from_slice(&e.snapshot.to_le_bytes());
+            data.extend_from_slice(&e.digest);
+        }
+        Packed { run: b.run, attempt: b.attempt, writer: b.writer, min: b.min_retained_seq, data: B64.encode(data) }
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ReceiptBlock, D::Error> {
+        let p = Packed::deserialize(d)?;
+        let data = B64.decode(&p.data).map_err(D::Error::custom)?;
+        let (rows, rest) = data.as_chunks::<48>();
+        if !rest.is_empty() {
+            return Err(D::Error::custom("receipt block is truncated"));
+        }
+        let word = |r: &[u8; 48], at: usize| {
+            let mut w = [0; 8];
+            w.copy_from_slice(&r[at..at + 8]);
+            i64::from_le_bytes(w)
+        };
+        let entries = rows.iter().map(|r| {
+            let mut digest = [0; 32];
+            digest.copy_from_slice(&r[16..]);
+            ReceiptEntry { seq: word(r, 0), snapshot: word(r, 8), digest }
+        });
+        Ok(ReceiptBlock {
+            run: p.run,
+            attempt: p.attempt,
+            writer: p.writer,
+            min_retained_seq: p.min,
+            entries: entries.collect(),
+        })
+    }
+}
+
+/// What queries need to know about a run, behind an `Arc` so a read clones nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunGraph {
+    pub run: RunId,
+    pub project: ProjectId,
+    pub name: Arc<str>,
+    pub parent: Option<HistoryParent>,
+    /// Ordered by number, which is also id order.
+    pub attempts: Vec<AttemptRecord>,
+    /// Ordered by id.
+    pub writers: Vec<WriterRecord>,
+    pub schemas: BTreeMap<u32, Arc<SchemaOrPlacementSpec>>,
+    pub deleted: bool,
+}
+
+impl RunGraph {
+    pub fn attempt(&self, id: GlobalAttemptId) -> Option<&AttemptRecord> {
+        self.attempts.iter().find(|a| a.id == id)
+    }
+    pub fn writer(&self, id: WriterId) -> Option<&WriterRecord> {
+        self.writers.binary_search_by_key(&id, |w| w.id).ok().map(|i| &self.writers[i])
+    }
+}
+
+#[derive(Default)]
+struct RunEntry {
+    record: RunRecordV4,
+    graph: Arc<RunGraph>,
+    events: Vec<Event>,
+    parts: BTreeMap<String, SegmentPart>,
+    head: RunHead,
+    receipts: HashMap<(GlobalAttemptId, WriterId), ReceiptBlock>,
+    children: Vec<LineageRef>,
+    lease: Option<Lease>,
+}
+
+#[derive(Default)]
+struct ProjectEntry {
+    metrics: Arc<MetricDict>,
+    summary: SummaryCache,
+    names: HashMap<String, RunId>,
+}
+
+#[derive(Default)]
+pub struct State {
+    projects: BTreeMap<ProjectId, (ProjectRecord, ProjectEntry)>,
+    slugs: HashMap<String, ProjectId>,
+    runs: HashMap<RunId, RunEntry>,
+    pub next: Next,
+}
+
+/// Next free ids. One process owns the store, so handing them out in memory is safe.
+#[derive(Clone, Copy, Debug)]
+pub struct Next {
+    pub project: i64,
+    pub run: i64,
+    pub attempt: i32,
+    pub writer: i32,
+    pub metric: i32,
+    pub event: i64,
+}
+impl Default for Next {
+    fn default() -> Self {
+        Self { project: 1, run: 1, attempt: 1, writer: 1, metric: 1, event: 1 }
+    }
+}
+
+fn no_run(run: RunId) -> Error {
+    Error::NotFound(format!("run {run} not found"))
+}
+fn exhausted() -> Error {
+    Error::Unavailable("identifier space is exhausted".into())
+}
+fn take32(next: &mut i32) -> Result<i32> {
+    let id = *next;
+    *next = id.checked_add(1).ok_or_else(exhausted)?;
+    Ok(id)
+}
+
+impl State {
+    // ---------------------------------------------------------------------------------- apply
+
+    pub fn apply(&mut self, op: Op) {
+        match op {
+            Op::Project(p) => {
+                self.next.project = self.next.project.max(p.id.0 + 1);
+                self.slugs.insert(p.slug.clone(), p.id);
+                match self.projects.entry(p.id) {
+                    std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().0 = p,
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert((p, ProjectEntry::default()));
+                    }
+                }
+            }
+            Op::Run(r) => {
+                self.next.run = self.next.run.max(r.id.0 + 1);
+                let entry = self.runs.entry(r.id).or_default();
+                let graph = Arc::make_mut(&mut entry.graph);
+                (graph.run, graph.project, graph.parent) = (r.id, r.project, r.history_parent);
+                (graph.name, graph.deleted) = (r.name.as_str().into(), r.deleted_at.is_some());
+                if let Some((_, p)) = self.projects.get_mut(&r.project) {
+                    if r.deleted_at.is_none() {
+                        p.names.insert(r.name.clone(), r.id);
+                        p.summary.upsert(&r);
+                    } else {
+                        if p.names.get(&r.name) == Some(&r.id) {
+                            p.names.remove(&r.name);
+                        }
+                        p.summary.remove(r.id);
+                    }
+                }
+                entry.record = *r;
+            }
+            Op::Attempt(a) => {
+                self.next.attempt = self.next.attempt.max(a.id.0.saturating_add(1));
+                let Some(entry) = self.runs.get_mut(&a.run) else { return };
+                entry.head.head = entry.head.head.max(a.created_rev);
+                let list = &mut Arc::make_mut(&mut entry.graph).attempts;
+                match list.iter_mut().find(|x| x.id == a.id) {
+                    Some(old) => *old = a,
+                    None => {
+                        list.push(a);
+                        list.sort_by_key(|a| a.number);
+                    }
+                }
+            }
+            Op::Writer(w) => {
+                self.next.writer = self.next.writer.max(w.id.0.saturating_add(1));
+                let Some(entry) = self.runs.get_mut(&w.run) else { return };
+                let list = &mut Arc::make_mut(&mut entry.graph).writers;
+                match list.binary_search_by_key(&w.id, |x| x.id) {
+                    Ok(i) => list[i] = w,
+                    Err(i) => list.insert(i, w),
+                }
+            }
+            Op::Metric(m) => {
+                self.next.metric = self.next.metric.max(m.id.0.saturating_add(1));
+                let Some((_, p)) = self.projects.get_mut(&m.project) else { return };
+                let dict = Arc::make_mut(&mut p.metrics);
+                dict.by_name.insert(m.spec.name.as_str().into(), m.id);
+                dict.by_id.insert(m.id, Arc::new(m));
+            }
+            Op::Schema { run, id, spec } => {
+                if let Some(entry) = self.runs.get_mut(&run) {
+                    Arc::make_mut(&mut entry.graph).schemas.insert(id, Arc::new(spec));
+                }
+            }
+            Op::Event { run, event } => {
+                self.next.event = self.next.event.max(event.id + 1);
+                if let Some(entry) = self.runs.get_mut(&run) {
+                    entry.events.push(event);
+                }
+            }
+            Op::LineageRef(r) => {
+                if let Some(entry) = self.runs.get_mut(&r.parent) {
+                    entry.children.retain(|c| c.child != r.child);
+                    entry.children.push(r);
+                }
+            }
+            Op::Part(p) => {
+                if let Some(entry) = self.runs.get_mut(&p.run) {
+                    entry.parts.insert(p.path.clone(), p);
+                }
+            }
+            Op::Head { run, head } => {
+                if let Some(entry) = self.runs.get_mut(&run) {
+                    entry.head = head;
+                }
+            }
+            Op::Receipts(b) => {
+                let Some(entry) = self.runs.get_mut(&b.run) else { return };
+                match entry.receipts.entry((b.attempt, b.writer)) {
+                    Entry::Vacant(e) => {
+                        e.insert(b);
+                    }
+                    Entry::Occupied(mut e) => {
+                        let old = e.get_mut();
+                        old.min_retained_seq = b.min_retained_seq;
+                        old.entries.retain(|x| x.seq >= b.min_retained_seq);
+                        old.entries.extend(b.entries);
+                    }
+                }
+            }
+            Op::Lease(l) => {
+                if let Some(entry) = self.runs.get_mut(&l.run) {
+                    entry.lease = Some(l);
+                }
+            }
+        }
+    }
+
+    /// The whole catalog as upserts, for a compacted snapshot.
+    pub fn dump(&self) -> Vec<Op> {
+        let mut ops = vec![];
+        for (record, p) in self.projects.values() {
+            ops.push(Op::Project(record.clone()));
+            let mut metrics: Vec<_> = p.metrics.by_id.values().collect();
+            metrics.sort_by_key(|m| m.id);
+            ops.extend(metrics.into_iter().map(|m| Op::Metric((**m).clone())));
+        }
+        let mut runs: Vec<_> = self.runs.values().collect();
+        runs.sort_by_key(|r| r.record.id);
+        for r in runs {
+            let run = r.record.id;
+            ops.push(Op::Run(Box::new(r.record.clone())));
+            ops.extend(r.graph.attempts.iter().cloned().map(Op::Attempt));
+            ops.extend(r.graph.writers.iter().cloned().map(Op::Writer));
+            ops.extend(r.graph.schemas.iter().map(|(id, s)| Op::Schema { run, id: *id, spec: (**s).clone() }));
+            ops.extend(r.events.iter().cloned().map(|event| Op::Event { run, event }));
+            ops.extend(r.parts.values().cloned().map(Op::Part));
+            ops.push(Op::Head { run, head: r.head });
+            ops.extend(r.receipts.values().cloned().map(Op::Receipts));
+            ops.extend(r.children.iter().copied().map(Op::LineageRef));
+            ops.extend(r.lease.clone().map(Op::Lease));
+        }
+        ops
+    }
+
+    // ----------------------------------------------------------------------------------- read
+
+    fn entry(&self, run: RunId) -> Result<&RunEntry> {
+        self.runs.get(&run).ok_or_else(|| no_run(run))
+    }
+    pub fn project(&self, slug: &str) -> Result<&ProjectRecord> {
+        let id = self.slugs.get(slug).ok_or_else(|| Error::NotFound(format!("project '{slug}' not found")))?;
+        Ok(&self.projects[id].0)
+    }
+    pub fn projects(&self) -> impl Iterator<Item = (&ProjectRecord, usize)> {
+        self.projects.values().map(|(r, p)| (r, p.names.len()))
+    }
+    pub fn summary(&self, project: ProjectId) -> Result<&SummaryCache> {
+        let p = self.projects.get(&project).ok_or_else(|| Error::NotFound(format!("project {project} not found")))?;
+        Ok(&p.1.summary)
+    }
+    pub fn run(&self, run: RunId) -> Result<&RunRecordV4> {
+        Ok(&self.entry(run)?.record)
+    }
+    pub fn run_named(&self, project: ProjectId, name: &str) -> Result<&RunRecordV4> {
+        let id = self.projects.get(&project).and_then(|(_, p)| p.names.get(name));
+        self.run(*id.ok_or_else(|| Error::NotFound(format!("run '{name}' not found")))?)
+    }
+    pub fn graph(&self, run: RunId) -> Result<Arc<RunGraph>> {
+        Ok(self.entry(run)?.graph.clone())
+    }
+    pub fn metrics(&self, project: ProjectId) -> Result<Arc<MetricDict>> {
+        let p = self.projects.get(&project).ok_or_else(|| Error::NotFound(format!("project {project} not found")))?;
+        Ok(p.1.metrics.clone())
+    }
+    pub fn events(&self, run: RunId) -> Result<&[Event]> {
+        Ok(&self.entry(run)?.events)
+    }
+    pub fn head(&self, run: RunId) -> Result<RunHead> {
+        Ok(self.entry(run)?.head)
+    }
+    pub fn heads(&self) -> HashMap<RunId, RunHead> {
+        self.runs.iter().map(|(id, r)| (*id, r.head)).collect()
+    }
+    pub fn parts(&self, run: RunId) -> Result<Vec<SegmentPart>> {
+        Ok(self.entry(run)?.parts.values().filter(|p| p.retired_at.is_none()).cloned().collect())
+    }
+    pub fn all_parts(&self) -> Vec<SegmentPart> {
+        self.runs.values().flat_map(|r| r.parts.values().cloned()).collect()
+    }
+    pub fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>> {
+        Ok(self.entry(run)?.receipts.values().cloned().collect())
+    }
+    /// Revisions that live forks of `parent` still read.
+    pub fn fork_pins(&self, parent: RunId) -> Result<Vec<i64>> {
+        Ok(self.live_children(parent)?.map(|c| c.pinned_snapshot).collect())
+    }
+    fn live_children(&self, parent: RunId) -> Result<impl Iterator<Item = &LineageRef>> {
+        let children = &self.entry(parent)?.children;
+        Ok(children.iter().filter(|c| self.runs.get(&c.child).is_some_and(|r| r.record.deleted_at.is_none())))
+    }
+
+    // ----------------------------------------------------------------------------------- plan
+
+    pub fn plan_project(&mut self, org: &str, slug: &str) -> Result<Result<ProjectRecord, Op>> {
+        check_slug("project", slug)?;
+        check_slug("organization", org)?;
+        if let Ok(p) = self.project(slug) {
+            return Ok(Ok(p.clone()));
+        }
+        let id = ProjectId(self.next.project);
+        self.next.project += 1;
+        Ok(Err(Op::Project(ProjectRecord { id, org: org.into(), slug: slug.into(), created_at: now_ms() })))
+    }
+
+    pub fn plan_put_run(&mut self, new: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version, Vec<Op>)> {
+        check_slug("run", &new.name)?;
+        for (kind, text) in [
+            ("display name", &new.display_name),
+            ("group", &new.group),
+            ("notes", &new.notes),
+            ("command", &new.command),
+            ("git sha", &new.git_sha),
+        ] {
+            text.as_deref().map_or(Ok(()), |t| check_text(kind, t, 1 << 20))?;
+        }
+        new.tags.iter().try_for_each(|t| check_text("tag", t, 256))?;
+        new.summary.keys().try_for_each(|k| check_text("summary key", k, 1024))?;
+        let mut r = new.clone();
+        trk_core::redact::json(&mut r.config);
+        trk_core::redact::json(&mut r.host_meta);
+        r.command = r.command.as_deref().map(trk_core::redact::text);
+        let now = now_ms();
+        r.updated_at = now;
+        let mut ops = vec![];
+        match expected {
+            None => {
+                if self.run_named(r.project, &r.name).is_ok() {
+                    return Err(Error::Conflict(format!("run '{}' already exists", r.name)));
+                }
+                if !self.projects.contains_key(&r.project) {
+                    return Err(Error::NotFound(format!("project {} not found", r.project)));
+                }
+                r.id = RunId(self.next.run);
+                r.version = 1;
+                r.created_at = now;
+                if let Some(h) = r.history_parent {
+                    check_step(h.fork_step)?;
+                    let parent = self.entry(h.parent_run)?;
+                    if parent.record.project != r.project || parent.record.deleted_at.is_some() {
+                        return Err(Error::NotFound("history parent not found in this project".into()));
+                    }
+                    if h.pinned_snapshot < parent.head.snapshot_floor {
+                        return Err(Error::SnapshotExpired {
+                            requested: h.pinned_snapshot,
+                            floor: parent.head.snapshot_floor,
+                        });
+                    }
+                }
+                self.next.run += 1;
+                ops.push(Op::Run(Box::new(r.clone())));
+                if let Some(h) = r.history_parent {
+                    let averaged = |i: &&trk_core::CheckpointInput| i.role == trk_core::CheckpointRole::Weights;
+                    let detail = json!({
+                        "parent_run": self.run(h.parent_run)?.name,
+                        "pinned_snapshot": h.pinned_snapshot,
+                        "weights_averaged": r.checkpoint_inputs.iter().filter(averaged).count(),
+                    });
+                    ops.push(Op::LineageRef(LineageRef {
+                        parent: h.parent_run,
+                        child: r.id,
+                        pinned_snapshot: h.pinned_snapshot,
+                    }));
+                    ops.push(self.event(r.id, None, Some(h.fork_step), "fork", detail));
+                }
+            }
+            Some(version) => {
+                let old = self.run(r.id)?;
+                if old.deleted_at.is_some() {
+                    return Err(no_run(r.id));
+                }
+                if old.version != version {
+                    return Err(Error::Conflict(format!("run is at version {}, not {version}", old.version)));
+                }
+                if (old.name.as_str(), old.project, old.history_parent)
+                    != (r.name.as_str(), r.project, r.history_parent)
+                {
+                    return Err(Error::invalid("a run's name, project and history parent never change"));
+                }
+                if !old.state.can_become(r.state) {
+                    let (a, b) = (old.state.as_str(), r.state.as_str());
+                    return Err(Error::Conflict(format!("a {a} run cannot become {b}")));
+                }
+                // Facts that follow from data may have moved since the caller read the record.
+                (r.last_step, r.last_visible_ms) = (old.last_step, old.last_visible_ms);
+                (r.spike_count, r.nan_count) = (old.spike_count, old.nan_count);
+                for (k, v) in &old.summary {
+                    if v.lst.is_some() {
+                        r.summary.entry(k.clone()).or_default().lst = v.lst;
+                    }
+                }
+                r.version = version + 1;
+                r.finished_at = if r.state.is_terminal() { old.finished_at.or(Some(now)) } else { None };
+                let changed = (old.state != r.state).then_some((old.state, old.last_step));
+                ops.push(Op::Run(Box::new(r.clone())));
+                if let Some((from, step)) = changed {
+                    let detail = json!({ "from": from.as_str(), "to": r.state.as_str() });
+                    ops.push(self.event(r.id, None, step, "state", detail));
+                    if r.state.is_terminal() {
+                        ops.extend(self.end_attempt(r.id, now, r.state.as_str())?);
+                    }
+                }
+            }
+        }
+        Ok((r.id, r.version, ops))
+    }
+
+    /// Closes the newest attempt if nothing has closed it yet.
+    fn end_attempt(&self, run: RunId, at: i64, reason: &str) -> Result<Option<Op>> {
+        let open = self.entry(run)?.graph.attempts.iter().rev().find(|a| !a.deleted).filter(|a| a.ended_at.is_none());
+        let end = |a: &AttemptRecord| AttemptRecord {
+            ended_at: Some(at.max(a.started_at)),
+            exit_reason: Some(reason.into()),
+            ..a.clone()
+        };
+        Ok(open.map(|a| Op::Attempt(end(a))))
+    }
+
+    fn event(
+        &mut self,
+        run: RunId,
+        attempt: Option<GlobalAttemptId>,
+        step: Option<i64>,
+        kind: &str,
+        detail: serde_json::Value,
+    ) -> Op {
+        let id = self.next.event;
+        self.next.event += 1;
+        Op::Event { run, event: Event { id, attempt, time_ms: now_ms(), step, kind: kind.into(), detail } }
+    }
+
+    pub fn find_attempt(&self, run: RunId, token: &str) -> Result<Option<AttemptRecord>> {
+        let graph = &self.entry(run)?.graph;
+        Ok(graph.attempts.iter().find(|a| a.client_token.as_deref() == Some(token)).cloned())
+    }
+
+    pub fn plan_attempt(&mut self, run: RunId, new: &NewAttempt) -> Result<Result<AttemptRecord, Vec<Op>>> {
+        let entry = self.entry(run)?;
+        if entry.record.deleted_at.is_some() {
+            return Err(no_run(run));
+        }
+        if let Some(token) = &new.spec.client_attempt_token {
+            check_text("client_attempt_token", token, 256)?;
+            if let Some(found) = self.find_attempt(run, token)? {
+                return Ok(Ok(found));
+            }
+        }
+        new.spec.resume_step.map_or(Ok(()), check_step)?;
+        let number = entry.graph.attempts.last().map_or(1, |a| a.number + 1);
+        let mut record = entry.record.clone();
+        let id = GlobalAttemptId(take32(&mut self.next.attempt)?);
+        let a = AttemptRecord {
+            id,
+            run,
+            number,
+            client_token: new.spec.client_attempt_token.clone(),
+            resume_step: new.spec.resume_step,
+            created_rev: new.created_rev,
+            started_at: new.spec.started_at.unwrap_or_else(now_ms),
+            ended_at: None,
+            exit_reason: None,
+            checkpoint_inputs: new.spec.checkpoint_inputs.clone(),
+            deleted: false,
+        };
+        // The caller takes the new attempt from the front.
+        let mut ops = vec![Op::Attempt(a.clone())];
+        // Nobody reported how the previous attempt ended; it was last heard of with its last data.
+        let last_seen = record.last_visible_ms.unwrap_or(a.started_at).min(a.started_at);
+        ops.extend(self.end_attempt(run, last_seen, "restarted")?);
+        if number > 1 {
+            let rewound = a.resume_step.zip(new.previous_last_step).is_some_and(|(resume, last)| resume <= last);
+            let kind = if rewound { "rewind" } else { "restart" };
+            let detail = json!({ "attempt_number": number, "abandoned_to": new.previous_last_step });
+            ops.push(self.event(run, Some(id), a.resume_step, kind, detail));
+        }
+        if record.state != RunState::Running {
+            record.state = RunState::Running;
+            record.finished_at = None;
+            record.version += 1;
+            record.updated_at = now_ms();
+            ops.push(Op::Run(Box::new(record)));
+        }
+        Ok(Err(ops))
+    }
+
+    pub fn plan_delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<Vec<Op>> {
+        let entry = self.entry(run)?;
+        let Some(a) = entry.graph.attempt(attempt) else {
+            return Err(Error::NotFound(format!("attempt {attempt} not found")));
+        };
+        if a.deleted {
+            return Ok(vec![]);
+        }
+        if self.live_children(run)?.next().is_some() {
+            return Err(Error::Conflict("a live fork still reads this run".into()));
+        }
+        let mut ops = vec![Op::Attempt(AttemptRecord { deleted: true, ..a.clone() })];
+        let now = now_ms();
+        let parts = entry.parts.values().filter(|p| p.attempt == attempt && p.retired_at.is_none());
+        ops.extend(parts.map(|p| Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() })));
+        Ok(ops)
+    }
+
+    pub fn plan_writer(&mut self, run: RunId, spec: &WriterSpec) -> Result<Result<WriterRecord, Op>> {
+        if spec.label.is_empty() {
+            return Err(Error::invalid("a writer needs a label"));
+        }
+        for t in [Some(&spec.label), spec.cluster.as_ref(), spec.node.as_ref()].into_iter().flatten() {
+            check_text("writer field", t, 256)?;
+        }
+        check_text("writer role", spec.role.as_str(), 64)?;
+        let entry = self.entry(run)?;
+        if entry.record.deleted_at.is_some() {
+            return Err(no_run(run));
+        }
+        let logical_slot = spec.logical_slot();
+        // One rank is one writer for the whole run. A restart may move it to another host.
+        if let Some(w) = entry.graph.writers.iter().find(|w| w.logical_slot == logical_slot) {
+            let mut w = w.clone();
+            if w.spec == *spec {
+                return Ok(Ok(w));
+            }
+            w.spec = spec.clone();
+            return Ok(Err(Op::Writer(w)));
+        }
+        let id = WriterId(take32(&mut self.next.writer)?);
+        let record = WriterRecord { id, run, logical_slot, spec: spec.clone(), ..WriterRecord::default() };
+        Ok(Err(Op::Writer(record)))
+    }
+
+    /// Returns the op to persist, or `None` when a recent heartbeat is already stored.
+    pub fn heartbeat(&mut self, run: RunId, writer: WriterId, step: Option<i64>) -> Result<Option<Op>> {
+        step.map_or(Ok(()), check_step)?;
+        let entry = self.runs.get_mut(&run).ok_or_else(|| no_run(run))?;
+        let graph = Arc::make_mut(&mut entry.graph);
+        let at = graph.writers.binary_search_by_key(&writer, |w| w.id);
+        let w = &mut graph.writers[at.map_err(|_| Error::NotFound(format!("writer {writer} not found")))?];
+        let now = now_ms();
+        let persist = w.last_heartbeat_at.is_none_or(|t| now - t > 30_000);
+        w.step_finalized = w.step_finalized.max(step);
+        if persist {
+            w.last_heartbeat_at = Some(now);
+        }
+        Ok(persist.then(|| Op::Writer(w.clone())))
+    }
+
+    pub fn plan_metrics(&mut self, project: ProjectId, specs: &[MetricSpec]) -> Result<(Vec<MetricId>, Vec<Op>)> {
+        let dict = self.metrics(project)?;
+        let mut fresh: HashMap<&str, (MetricId, &MetricSpec)> = HashMap::new();
+        let (mut ids, mut ops) = (Vec::with_capacity(specs.len()), vec![]);
+        let clash = |name: &str, old: &MetricSpec, new: &MetricSpec| {
+            if old.kind != new.kind {
+                Err(Error::Invalid(format!("metric '{name}' is {:?}, not {:?}", old.kind, new.kind)))
+            } else if old.clock != new.clock {
+                Err(Error::Invalid(format!("metric '{name}' uses the {:?} clock, not {:?}", old.clock, new.clock)))
+            } else {
+                Ok(())
+            }
+        };
+        let mut next = self.next.metric;
+        for spec in specs {
+            if spec.name.is_empty() {
+                return Err(Error::invalid("a metric needs a name"));
+            }
+            check_text("metric name", &spec.name, 1024)?;
+            if let Some(id) = dict.by_name.get(spec.name.as_str()) {
+                clash(&spec.name, &dict.by_id[id].spec, spec)?;
+                ids.push(*id);
+            } else if let Some((id, first)) = fresh.get(spec.name.as_str()) {
+                clash(&spec.name, first, spec)?;
+                ids.push(*id);
+            } else {
+                let id = MetricId(take32(&mut next)?);
+                fresh.insert(&spec.name, (id, spec));
+                ids.push(id);
+                ops.push(Op::Metric(MetricDef { id, project, spec: spec.clone() }));
+            }
+        }
+        self.next.metric = next;
+        Ok((ids, ops))
+    }
+
+    pub fn plan_schema(&self, run: RunId, spec: &SchemaOrPlacementSpec) -> Result<Result<u32, (u32, Op)>> {
+        spec.check()?;
+        let schemas = &self.entry(run)?.graph.schemas;
+        if let Some((id, _)) = schemas.iter().find(|(_, s)| ***s == *spec) {
+            return Ok(Ok(*id));
+        }
+        // 0 is reserved for "no placement".
+        let id = schemas.last_key_value().map_or(1, |(id, _)| id + 1);
+        Ok(Err((id, Op::Schema { run, id, spec: spec.clone() })))
+    }
+
+    pub fn plan_event(&mut self, run: RunId, event: &Event) -> Result<Event> {
+        check_text("event kind", &event.kind, 64)?;
+        let entry = self.entry(run)?;
+        if event.kind.is_empty() {
+            return Err(Error::invalid("an event needs a kind"));
+        }
+        if event.attempt.is_some_and(|a| entry.graph.attempt(a).is_none()) {
+            return Err(Error::NotFound("the event's attempt is not part of this run".into()));
+        }
+        event.step.map_or(Ok(()), check_step)?;
+        let mut event = event.clone();
+        trk_core::redact::json(&mut event.detail);
+        event.id = self.next.event;
+        self.next.event += 1;
+        if event.time_ms == 0 {
+            event.time_ms = now_ms();
+        }
+        Ok(event)
+    }
+
+    pub fn plan_lease(&self, run: RunId, owner: &str, ttl: Duration, now: i64) -> Result<Lease> {
+        let old = &self.entry(run)?.lease;
+        let epoch = match old {
+            Some(l) if l.owner == owner && l.until_ms > now => l.epoch,
+            Some(l) if l.until_ms > now => {
+                return Err(Error::Conflict(format!("run {run} is leased by another node")));
+            }
+            Some(l) => l.epoch + 1,
+            None => 1,
+        };
+        Ok(Lease { run, owner: owner.into(), epoch, until_ms: now + ttl.as_millis() as i64 })
+    }
+
+    pub fn plan_release(&self, run: RunId, owner: &str, epoch: i64) -> Result<Option<Lease>> {
+        let lease = self.entry(run)?.lease.as_ref();
+        Ok(lease.filter(|l| l.owner == owner && l.epoch == epoch).map(|l| Lease { until_ms: 0, ..l.clone() }))
+    }
+
+    pub fn plan_seal(&self, seal: &SealCommit) -> Result<Vec<Op>> {
+        let entry = self.entry(seal.run)?;
+        let covered = entry.head.covered_rev.max(seal.covered_rev);
+        let mut ops: Vec<Op> = seal.parts.iter().cloned().map(Op::Part).collect();
+        ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
+        let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, ..entry.head };
+        ops.push(Op::Head { run: seal.run, head });
+        let mut record = entry.record.clone();
+        merge_live(&mut record, &seal.live);
+        ops.push(Op::Run(Box::new(record)));
+        Ok(ops)
+    }
+
+    pub fn plan_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<Vec<Op>> {
+        let entry = self.entry(run)?;
+        let mut ops: Vec<Op> = swap.add.iter().cloned().map(Op::Part).collect();
+        let now = now_ms();
+        for path in &swap.retire {
+            match entry.parts.get(path) {
+                Some(p) if p.retired_at.is_none() => {
+                    ops.push(Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() }));
+                }
+                // Someone else replaced an input: publishing this result would duplicate its rows.
+                _ => return Err(Error::Conflict("a segment being compacted is already retired".into())),
+            }
+        }
+        let floor = entry.head.snapshot_floor.max(swap.snapshot_floor);
+        ops.push(Op::Head { run, head: RunHead { snapshot_floor: floor, ..entry.head } });
+        Ok(ops)
+    }
+
+    pub fn plan_delete_run(&self, run: RunId, force_detach: bool) -> Result<Vec<Op>> {
+        let record = &self.entry(run)?.record;
+        if record.deleted_at.is_some() {
+            return Ok(vec![]);
+        }
+        let children = self.live_children(run)?.count();
+        if children > 0 && !force_detach {
+            return Err(Error::Conflict(format!("{children} live fork(s) still read this run; use ?force=detach")));
+        }
+        let mut record = record.clone();
+        record.deleted_at = Some(now_ms());
+        record.version += 1;
+        Ok(vec![Op::Run(Box::new(record))])
+    }
+
+    pub fn plan_pin(&self, parent: RunId, child: RunId, pinned_snapshot: i64) -> Result<Op> {
+        self.entry(child)?;
+        let floor = self.entry(parent)?.head.snapshot_floor;
+        if pinned_snapshot < floor {
+            return Err(Error::SnapshotExpired { requested: pinned_snapshot, floor });
+        }
+        Ok(Op::LineageRef(LineageRef { parent, child, pinned_snapshot }))
+    }
+
+    pub fn update_live(&mut self, run: RunId, live: &LiveSummary) -> Result<()> {
+        let entry = self.runs.get_mut(&run).ok_or_else(|| no_run(run))?;
+        merge_live(&mut entry.record, live);
+        if entry.record.deleted_at.is_none()
+            && let Some((_, p)) = self.projects.get_mut(&entry.record.project)
+        {
+            p.summary.update_live(&entry.record, live);
+        }
+        Ok(())
+    }
+}
+
+fn merge_live(record: &mut RunRecordV4, live: &LiveSummary) {
+    // Not a maximum: after a rewind the visible run is shorter than it was.
+    record.last_step = live.last_step.or(record.last_step);
+    record.last_visible_ms = record.last_visible_ms.max(live.last_visible_ms);
+    record.updated_at = record.updated_at.max(live.last_visible_ms.unwrap_or(0));
+    record.spike_count = live.spike_count.unwrap_or(record.spike_count);
+    record.nan_count = live.nan_count.unwrap_or(record.nan_count);
+    for (name, value) in &live.latest {
+        record.summary.entry(name.clone()).or_default().lst = Some(*value);
+    }
+    for (name, [min, max]) in &live.extremes {
+        let s = record.summary.entry(name.clone()).or_default();
+        (s.min, s.max) = (Some(*min), Some(*max));
+    }
+}
+
+impl SegmentPart {
+    pub fn is_scalars(&self) -> bool {
+        self.kind == PartKind::Scalars
+    }
+}

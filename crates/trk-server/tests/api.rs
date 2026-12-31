@@ -1,0 +1,518 @@
+//! The `/v1` API over real HTTP, in both storage modes.
+
+mod common;
+
+use arrow_array::{Array, RecordBatch, cast::AsArray, types::*};
+use common::*;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use trk_core::{Counts, FixedCountsBatch, FixedCountsSeries, ScalarColumns, api::headers, frame::Key};
+use trk_server::Options;
+
+fn ints<T: ArrowPrimitiveType>(b: &RecordBatch, name: &str) -> Vec<T::Native> {
+    b.column_by_name(name)
+        .unwrap_or_else(|| panic!("no {name} in {:?}", b.schema()))
+        .as_primitive::<T>()
+        .values()
+        .to_vec()
+}
+/// Values as `f64`, whichever float type the server picked; NULL and NaN both come out as NaN.
+fn floats(b: &RecordBatch, name: &str) -> Vec<f64> {
+    let c = b.column_by_name(name).unwrap_or_else(|| panic!("no {name} in {:?}", b.schema()));
+    let at = |i: usize| match c.data_type() {
+        _ if c.is_null(i) => f64::NAN,
+        arrow_schema::DataType::Float32 => f64::from(c.as_primitive::<Float32Type>().value(i)),
+        _ => c.as_primitive::<Float64Type>().value(i),
+    };
+    (0..c.len()).map(at).collect()
+}
+
+both_modes!(everything_a_client_logs_can_be_queried, env, {
+    let api = env.serve(Options::default()).await;
+    assert_eq!(api.get("/livez").await.ok().body, "ok");
+    assert_eq!(api.get("/readyz").await.ok().body, "ready");
+    let ids = api.register(2, &["loss", "layers.0.norm", "layers.1.norm"]).await;
+    let [loss, l0, l1] = ids.metrics[..] else { panic!() };
+
+    // Rank 0 sends TRKB with routing counts, rank 1 JSON, and rank 0 again Arrow.
+    let (schema, placement) = {
+        let s = api.post(&format!("{RUN}/schemas"), json!({ "type": "routing", "experts": 3 })).await.ok().json();
+        let p =
+            api.post(&format!("{RUN}/schemas"), json!({ "type": "placement", "logical": [2, 0, 1] })).await.ok().json();
+        (s["schema_id"].as_u64().unwrap() as u32, p["placement_id"].as_u64().unwrap() as u32)
+    };
+    let intern = json!({ "metrics": [{ "name": "moe/layer_4/expert_counts", "kind": "fixed_counts" }] });
+    let moe = api.post("/v1/projects/demo/metrics:intern", intern).await.ok().json()["ids"][0].as_i64().unwrap() as i32;
+    let mut c = series(loss, 0..1000, |s| if s == 500 { f64::NAN } else { 1000.0 - s as f64 });
+    for (m, scale) in [(l0, 1.0), (l1, 2.0)] {
+        (0..1000).for_each(|s| c.push(m, Some(s), None, None, scale * s as f64));
+    }
+    let counts = |placement_id, steps: Vec<i64>| FixedCountsSeries {
+        metric: moe,
+        schema_id: schema,
+        placement_id,
+        width: 3,
+        times_ms: vec![1; steps.len()],
+        counts: Counts::U32([1, 10, 100].repeat(steps.len())),
+        steps,
+    };
+    let routed = FixedCountsBatch { series: vec![counts(0, vec![0, 1, 2]), counts(placement, vec![3, 4])] };
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    let receipt = api.frame(RUN, key, &c, &routed).await.ok().json();
+    assert_eq!(receipt["duplicate"], false);
+    assert_eq!(receipt["watermarks"]["visible_step"], 999);
+
+    let points = json!({ "attempt": ids.attempt, "writer": ids.writers[1], "seq": 1,
+        "points": [{ "metric": "loss", "step": 7, "value": "Infinity" }, { "metric": "loss", "step": 8, "value": null }],
+        "series": [{ "metric": "power", "times_ms": [1000, 2000], "values": [250.5, 251] }] });
+    api.post(&format!("{RUN}/batches"), points).await.ok();
+
+    let batch = series(loss, 1000..1010, |s| s as f64).into_batch().unwrap();
+    let mut stream = vec![];
+    let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut stream, &batch.schema()).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    drop(w);
+    let path = format!("{RUN}/batches?attempt={}&writer={}&seq=2", ids.attempt, ids.writers[0]);
+    let arrow = api.request(Method::POST, &path).header("content-type", trk_core::ipc::STREAM_TYPE).body(stream);
+    api.send(arrow).await.ok();
+
+    let check = async |sealed: bool| {
+        // scan: exact rows, NULL for NaN
+        let r = api.query(RUN, json!({ "kind": "scan", "metric": "loss", "step_range": [499, 502] })).await;
+        let t = r.table();
+        assert_eq!(ints::<Int64Type>(&t, "step"), [499, 500, 501]);
+        let v = floats(&t, "value");
+        assert!(v[0] == 501.0 && v[1].is_nan() && v[2] == 499.0);
+        assert!(t.column_by_name("is_nan").unwrap().as_boolean().value(1));
+        for h in [
+            headers::SNAPSHOT,
+            headers::LINEAGE_EPOCH,
+            headers::PATH,
+            headers::WIDTH,
+            headers::SERVER_US,
+            headers::INSTANCE,
+        ] {
+            assert!(!r.header(h).is_empty(), "{h}");
+        }
+        let want = if sealed { "byte_range_exact" } else { "live_ring" };
+        assert!([want, "cache"].contains(&r.header(headers::PATH)), "{}", r.header(headers::PATH));
+
+        // bands: one row per bucket, both ranks merged, the infinity visible as the maximum
+        let t = api.query(RUN, json!({ "kind": "bands", "metric": "loss", "max_buckets": 4 })).await.table();
+        assert!((2..=4).contains(&t.num_rows()));
+        assert!(floats(&t, "max").contains(&f64::INFINITY));
+        assert_eq!(ints::<Int64Type>(&t, "count").iter().sum::<i64>(), 1012);
+        assert_eq!(ints::<Int64Type>(&t, "nan_count").iter().sum::<i64>(), 2);
+
+        let t = api.query(RUN, json!({ "kind": "chart", "metric": "loss", "writers": [ids.writers[1]] })).await.table();
+        assert!(ints::<Int32Type>(&t, "writer").iter().all(|w| *w == ids.writers[1]));
+
+        // summary: the highest step wins
+        let t = api.query(RUN, json!({ "kind": "summary", "metrics": ["loss", "layers.1.norm"] })).await.table();
+        let latest: Vec<_> = ints::<Int32Type>(&t, "metric").into_iter().zip(floats(&t, "last")).collect();
+        assert!(latest.contains(&(loss, 1009.0)) && latest.contains(&(l1, 1998.0)), "{latest:?}");
+
+        // heatmap of the folded group
+        let t = api.query(RUN, json!({ "kind": "heatmap", "group": "layers.N.norm", "max_buckets": 8 })).await.table();
+        let mut layers = ints::<Int32Type>(&t, "layer");
+        layers.dedup();
+        assert_eq!(layers, [0, 1]);
+
+        // find: every NaN
+        let t = api.query(RUN, json!({ "kind": "find", "test": { "kind": "nan" } })).await.table();
+        assert_eq!(ints::<Int64Type>(&t, "step"), [8, 500]);
+
+        // routing: slots 0, 1, 2 hold logical experts 2, 0, 1 in the last two steps
+        let t = api.query(RUN, json!({ "kind": "routing_sum", "metric": "moe/layer_4/expert_counts" })).await.table();
+        assert_eq!(ints::<Int32Type>(&t, "layer"), [0, 0, 0], "metrics asked for by name count from 0");
+        assert_eq!(ints::<UInt64Type>(&t, "count"), [3 + 20, 30 + 200, 300 + 2]);
+        assert_eq!(ints::<Int64Type>(&t, "observed_steps"), [5, 5, 5]);
+    };
+    check(false).await;
+    assert_eq!(api.post(&format!("{RUN}/seal"), json!({})).await.ok().json()["sealed"], 2);
+    // A cached answer would prove nothing about the segments, so make the snapshot a new one.
+    api.post(&format!("{RUN}/attempts"), json!({})).await.ok();
+    check(true).await;
+
+    let d = api.get(RUN).await.ok().json();
+    assert_eq!(d["run"]["state"], "running");
+    assert_eq!(d["run"]["nan_count"], 2);
+    assert_eq!(d["writers"].as_array().unwrap().len(), 2);
+    assert_eq!(d["attempts"][0]["steps"], json!([0, 1009]));
+    let group = d["groups"].as_array().unwrap().iter().find(|g| g["key"] == "layers.N.norm").unwrap();
+    assert_eq!(group["metrics"], json!([l0, l1]));
+
+    let e = json!({ "kind": "note", "step": 12, "detail": { "text": "hello" } });
+    api.post(&format!("{RUN}/events"), e).await.ok();
+    let events = api.get(&format!("{RUN}/events")).await.ok().json();
+    assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "note" && e["step"] == 12), "{events}");
+    let beat = json!({ "writer": ids.writers[0], "step_finalized": 1009 });
+    assert_eq!(api.post(&format!("{RUN}/heartbeat"), beat).await.ok().json()["durable_step"], 1009);
+    let stats = api.get("/v1/stats").await.ok().json();
+    assert_eq!(stats["engine"]["batches"], 3);
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(a_restart_changes_nothing, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let send = async |api: &Api, seq: i64, scale: f64| {
+        let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq };
+        api.frame(RUN, key, &series(ids.metrics[0], 0..5000, |s| scale * s as f64), &FixedCountsBatch::default()).await
+    };
+    send(&api, 1, 1.0).await.ok();
+    let ask = json!({ "kind": "bands", "metric": "loss", "max_buckets": 50 });
+    let before = api.query(RUN, ask.clone()).await;
+    api.server.stop().await.unwrap();
+
+    let api = env.serve(Options::default()).await;
+    let after = api.query(RUN, ask.clone()).await;
+    assert_eq!(before.table(), after.table());
+    assert_eq!(before.header(headers::SNAPSHOT), after.header(headers::SNAPSHOT));
+    // Receipts survive too: a retry is recognized, a different batch under the same key is not one.
+    assert_eq!(send(&api, 1, 1.0).await.ok().json()["duplicate"], true);
+    send(&api, 1, 2.0).await.error(409, "Conflict");
+    // A late correction replaces sealed values.
+    send(&api, 2, 3.0).await.ok();
+    let t = api.query(RUN, json!({ "kind": "scan", "metric": "loss", "step_range": [100, 102] })).await.table();
+    assert_eq!(floats(&t, "value"), [300.0, 303.0]);
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(polling_with_since_snapshot_catches_up, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let log = async |seq: i64, steps: std::ops::Range<i64>, scale: f64| {
+        let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq };
+        let r = api
+            .frame(RUN, key, &series(ids.metrics[0], steps, |s| scale * s as f64), &FixedCountsBatch::default())
+            .await;
+        r.ok().json()["snapshot"].as_i64().unwrap()
+    };
+    let rows = |t: &RecordBatch| -> Vec<(i64, f64, f64)> {
+        let v = ints::<Int64Type>(t, "bucket").into_iter().zip(floats(t, "min")).zip(floats(t, "max"));
+        v.map(|((b, lo), hi)| (b, lo, hi)).collect()
+    };
+    let range = [0, 8192];
+    let ask = |extra: Value| {
+        let mut q = json!({ "kind": "bands", "metric": "loss", "max_buckets": 128, "step_range": range });
+        q.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        q
+    };
+    log(1, 0..4000, 1.0).await;
+    let full = api.query(RUN, ask(json!({}))).await;
+    let mut view: std::collections::BTreeMap<_, _> = rows(&full.table()).into_iter().map(|r| (r.0, r)).collect();
+    let since = full.number(headers::SNAPSHOT);
+
+    // Nothing new, nothing returned.
+    assert_eq!(api.query(RUN, ask(json!({ "since_snapshot": since }))).await.table().num_rows(), 0);
+    // New steps, then a late correction of old ones. Only their buckets come back.
+    let (mut since, mut head) = (since, since);
+    let mut delta = full;
+    for (seq, steps, scale, buckets) in [(2, 4000..4100, 1.0, 3), (3, 10..12, -5.0, 1)] {
+        head = log(seq, steps, scale).await;
+        delta = api.query(RUN, ask(json!({ "since_snapshot": since }))).await;
+        since = delta.number(headers::SNAPSHOT);
+        assert_eq!(since, head);
+        let changed = rows(&delta.table());
+        assert_eq!(changed.len(), buckets, "{changed:?}");
+        view.extend(changed.into_iter().map(|r| (r.0, r)));
+    }
+    let full = rows(&api.query(RUN, ask(json!({}))).await.table());
+    assert_eq!(view.into_values().collect::<Vec<_>>(), full);
+
+    // A rewind tells the client from where to drop what it has.
+    let a = api.post(&format!("{RUN}/attempts"), json!({ "resume_step": 3000 })).await.ok().json();
+    let r = api.query(RUN, ask(json!({ "since_snapshot": head }))).await;
+    assert_eq!(r.number(headers::TRUNCATE_FROM), 3000);
+    assert!(r.number(headers::LINEAGE_EPOCH) > delta.number(headers::LINEAGE_EPOCH));
+    let first = ids.attempt;
+    let last = async |view: Value| {
+        let mut q = json!({ "kind": "scan", "metric": "loss" });
+        q.as_object_mut().unwrap().extend(view.as_object().unwrap().clone());
+        ints::<Int64Type>(&api.query(RUN, q).await.table(), "step").into_iter().max()
+    };
+    assert_eq!(last(json!({})).await, Some(2999));
+    assert_eq!(last(json!({ "view": "execution", "attempt": first })).await, Some(4099));
+    assert_eq!(last(json!({ "view": "all_attempts" })).await, Some(4099));
+    assert_eq!(last(json!({ "view": "execution", "attempt": a["attempt_id"] })).await, None);
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(forks_inherit_through_the_api, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let none = FixedCountsBatch::default();
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    api.frame(RUN, key, &series(ids.metrics[0], 0..100, |_| 1.0), &none).await.ok();
+    let fork = json!({ "name": "child", "history_parent": { "parent_run": "r1", "fork_step_inclusive": 49 },
+        "checkpoint_inputs": [{ "uri": "gs://x", "role": "weights", "weight": 1.0 }] });
+    let made = api.post("/v1/projects/demo/runs", fork).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    // The parent moves on; the fork does not notice.
+    api.frame(RUN, Key { seq: 2, ..key }, &series(ids.metrics[0], 0..200, |_| 9.0), &none).await.ok();
+    let child = "/v1/projects/demo/runs/child";
+    let t = api.query(child, json!({ "kind": "scan", "metric": "loss" })).await.table();
+    assert_eq!(ints::<Int64Type>(&t, "step"), (0..50).collect::<Vec<_>>());
+    assert!(floats(&t, "value").iter().all(|v| *v == 1.0));
+    assert_eq!(api.get(child).await.ok().json()["parent"]["fork_step"], 49);
+
+    api.send(api.request(Method::DELETE, RUN)).await.error(409, "Conflict");
+    api.send(api.request(Method::DELETE, &format!("{RUN}?force=yes"))).await.error(400, "Invalid");
+    api.send(api.request(Method::DELETE, &format!("{RUN}?force=detach"))).await.ok();
+    api.get(RUN).await.error(404, "NotFound");
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(edits_and_the_runs_table, env, {
+    let api = env.serve(Options::default()).await;
+    let new = |i: usize| json!({ "name": format!("run-{i}"), "group": "g", "tags": ["t"], "config": { "optim": { "learning_rate": i as f64 * 1e-4 } } });
+    for i in 0..5 {
+        assert_eq!(api.post("/v1/projects/demo/runs", new(i)).await.status, StatusCode::CREATED);
+    }
+    let again = api.post("/v1/projects/demo/runs", new(3)).await;
+    assert_eq!((again.status, again.json()["created"].clone()), (StatusCode::OK, json!(false)));
+
+    let path = |i: usize| format!("/v1/projects/demo/runs/run-{i}");
+    let patch = |i: usize, body: Value| api.request(Method::PATCH, &path(i)).json(&body);
+    let version = api.get(&path(1)).await.ok().json()["run"]["version"].as_i64().unwrap();
+    let edit = json!({ "notes": "n", "summary": { "loss": { "sum": 1.5 }, "x": { "sum": "NaN" } }, "config": { "api_key": "hunter2" } });
+    let r = api.send(patch(1, edit.clone()).header("if-match", version.to_string())).await.ok().json();
+    assert_eq!(r["version"], version + 1);
+    assert_eq!((&r["summary"]["loss"]["sum"], &r["summary"]["x"]["sum"]), (&json!(1.5), &json!("NaN")));
+    assert_eq!(r["config"]["api_key"], "[redacted]");
+    api.send(patch(1, edit.clone()).header("if-match", version.to_string())).await.error(409, "Conflict");
+    api.send(patch(1, edit).header("if-match", "soon")).await.error(400, "Invalid");
+    api.send(patch(2, json!({ "state": "finished", "summary": { "loss": { "sum": 0.5 } } }))).await.ok();
+    api.send(patch(2, json!({ "state": "failed" }))).await.error(409, "Conflict");
+    assert_eq!(api.get(&path(2)).await.ok().json()["run"]["state"], "finished");
+
+    let columns = "/v1/projects/demo/runs/columns";
+    let r = api.get(&format!("{columns}?sort=loss:asc&cols=loss,lr,group")).await;
+    let t = r.table();
+    assert_eq!((r.number(headers::TOTAL), r.number(headers::MATCHED)), (5, 5));
+    let names: Vec<_> =
+        t.column_by_name("name").unwrap().as_string::<i32>().iter().map(|n| n.unwrap().to_owned()).collect();
+    assert_eq!(names[..2], ["run-2", "run-1"], "runs without a value come last");
+    let r = api.get(&format!("{columns}?filter=lr%20%3E%202e-4%20state%3Acreated&limit=1&sort=lr:desc")).await;
+    assert_eq!((r.number(headers::MATCHED), r.table().num_rows()), (2, 1));
+    let next = r.header(headers::NEXT_CURSOR);
+    let r = api
+        .get(&format!("{columns}?filter=lr%20%3E%202e-4%20state%3Acreated&limit=1&sort=lr:desc&cursor={next}"))
+        .await;
+    let t = r.table();
+    assert_eq!(t.column_by_name("name").unwrap().as_string::<i32>().value(0), "run-3");
+    api.get(&format!("{columns}?cursor=junk")).await.error(400, "Invalid");
+    api.get(&format!("{columns}?limit=many")).await.error(400, "Invalid");
+    assert_eq!(api.get("/v1/projects").await.ok().json()["projects"][0]["runs"], 5);
+    api.server.stop().await.unwrap();
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_input_gets_a_clear_answer() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    let good = series(ids.metrics[0], 0..10, |s| s as f64);
+    api.frame(RUN, key, &good, &FixedCountsBatch::default()).await.ok();
+
+    let q = |body: Value| api.query(RUN, body);
+    for body in [
+        json!({}),
+        json!([]),
+        json!({ "kind": "nope" }),
+        json!({ "kind": "bands" }),
+        json!({ "kind": "bands", "metric": "loss", "max_buckets": 0 }),
+        json!({ "kind": "bands", "metric": "loss", "max_buckets": 1_000_000 }),
+        json!({ "kind": "bands", "metric": "loss", "step_range": [5, 5] }),
+        json!({ "kind": "bands", "metric": "loss", "steprange": [1, 5] }),
+        json!({ "kind": "find" }),
+        json!({ "kind": "scan", "metric": "loss", "limit": 5 }),
+        json!({ "kind": "bands", "metric": "loss", "snapshot": 1_000_000 }),
+        json!({ "kind": "bands", "metric": "loss", "snapshot": -4 }),
+    ] {
+        q(body).await.error(400, "Invalid");
+    }
+    q(json!({ "kind": "bands", "metric": "ghost" })).await.error(404, "NotFound");
+    q(json!({ "kind": "bands", "metric": 999 })).await.error(404, "NotFound");
+    q(json!({ "kind": "scan", "metric": "loss", "view": "execution", "attempt": 77 })).await.error(404, "NotFound");
+    // Extremes that must neither overflow nor scan forever.
+    for body in [
+        json!({ "kind": "bands", "metric": "loss", "step_range": [i64::MIN, i64::MAX] }),
+        json!({ "kind": "scan", "metric": "loss", "step_range": [i64::MAX - 1, i64::MAX] }),
+        json!({ "kind": "find", "test": { "kind": "above", "value": 1e308 }, "limit": 0 }),
+        json!({ "kind": "bands", "metric": "loss", "time_range_ms": [0, i64::MAX], "max_buckets": 1 }),
+    ] {
+        let r = q(body.clone()).await;
+        assert!(r.status == StatusCode::OK || r.status == StatusCode::BAD_REQUEST, "{body}: {} {:?}", r.status, r.body);
+    }
+
+    let batches = format!("{RUN}/batches");
+    let raw = |kind: &str, body: Vec<u8>| {
+        api.send(api.request(Method::POST, &batches).header("content-type", kind).body(body))
+    };
+    let frame = trk_core::frame::encode(Key { seq: 2, ..key }, &good, &FixedCountsBatch::default()).0;
+    for cut in [0, 3, 31, 40, frame.len() - 1] {
+        raw("application/vnd.trk.batch.v1", frame[..cut].to_vec()).await.error(400, "Invalid");
+    }
+    for at in (0..frame.len()).step_by(17) {
+        let mut bad = frame.clone();
+        bad[at] ^= 0x55;
+        let r = raw("application/vnd.trk.batch.v1", bad).await;
+        assert!(r.status.is_client_error(), "byte {at}: {}", r.status);
+    }
+    raw("text/plain", b"{}".to_vec()).await.error(415, "Invalid");
+    raw("application/json", b"{".to_vec()).await.error(400, "Invalid");
+    raw(trk_core::ipc::STREAM_TYPE, b"ARROW1".to_vec()).await.error(400, "Invalid");
+    raw("application/json", vec![b' '; trk_server::MAX_BODY + 1]).await.error(413, "TooLarge");
+    let mut big = ScalarColumns::default();
+    big.push(ids.metrics[0], Some(1 << 60), None, None, 1.0);
+    api.frame(RUN, Key { seq: 2, ..key }, &big, &FixedCountsBatch::default()).await.error(400, "Invalid");
+    for k in [Key { attempt: 99, ..key }, Key { writer: 99, ..key }] {
+        api.frame(RUN, Key { seq: 9, ..k }, &good, &FixedCountsBatch::default()).await.error(404, "NotFound");
+    }
+    api.frame(RUN, Key { seq: -1, ..key }, &good, &FixedCountsBatch::default()).await.error(400, "Invalid");
+
+    for name in ["columns", "", "a/b", "..", "a b"] {
+        api.post("/v1/projects/demo/runs", json!({ "name": name })).await.error(400, "Invalid");
+    }
+    let text = api.request(Method::POST, "/v1/projects/demo/runs").header("content-type", "text/plain").body("{}");
+    api.send(text).await.error(415, "Invalid");
+    let clash = json!({ "metrics": [{ "name": "loss", "kind": "fixed_counts" }] });
+    api.post("/v1/projects/demo/metrics:intern", clash).await.error(400, "Invalid");
+    api.post(&format!("{RUN}/schemas"), json!({ "type": "placement", "logical": [0, 0] })).await.error(400, "Invalid");
+    api.post(&format!("{RUN}/attempts/x/writers"), json!({ "label": "a" })).await.error(400, "Invalid");
+    api.get("/v1/projects/nope/runs/r1").await.error(404, "NotFound");
+    api.get("/v1/what").await.error(404, "NotFound");
+    api.get("/what").await.error(404, "NotFound");
+    api.get(&batches).await.error(405, "Invalid");
+    for later in ["/v1/query/sql", "/v1/mcp", &format!("{RUN}/stream"), "/v1/projects/demo/artifacts/x"] {
+        api.post(later, json!({})).await.error(501, "Unsupported");
+    }
+    // None of it changed the run.
+    let t = q(json!({ "kind": "scan", "metric": "loss" })).await.table();
+    assert_eq!(floats(&t, "value"), (0..10).map(f64::from).collect::<Vec<_>>());
+    api.server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn equal_queries_are_computed_once() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    api.frame(RUN, key, &series(ids.metrics[0], 0..200_000, |s| s as f64), &FixedCountsBatch::default()).await.ok();
+    let ask = json!({ "kind": "bands", "metric": "loss", "max_buckets": 2000 });
+    let all = futures::future::join_all((0..64).map(|_| api.query(RUN, ask.clone()))).await;
+    assert!(all.iter().all(|r| r.body == all[0].body && r.status == StatusCode::OK));
+    let q = api.get("/v1/stats").await.ok().json()["queries"].clone();
+    assert_eq!(q["computed"], 1, "{q}");
+    assert_eq!(q["joined"].as_u64().unwrap() + q["cached"].as_u64().unwrap(), 63);
+    let r = api.query(RUN, ask.clone()).await;
+    assert_eq!(r.header(headers::PATH), "cache");
+
+    // Compression is the client's choice; the rows are the same.
+    let plain = api.request(Method::POST, &format!("{RUN}/query")).header(headers::COMPRESSION, "none").json(&ask);
+    let plain = api.send(plain).await;
+    assert_eq!(plain.table(), r.table());
+    assert!(plain.body.len() > r.body.len());
+    let bad = api.request(Method::POST, &format!("{RUN}/query")).header(headers::COMPRESSION, "gzip").json(&ask);
+    api.send(bad).await.error(400, "Invalid");
+    api.server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_live_ring_pushes_back_and_recovers() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let mut cfg = env.config();
+    cfg.engine.live_ring_bytes = 8 << 20;
+    let api = env.serve_with(cfg, Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let (mut refused, mut seq, n) = (0, 1, 20_000);
+    let start = std::time::Instant::now();
+    while seq <= 60 {
+        let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq };
+        let c = series(ids.metrics[0], (seq - 1) * n..seq * n, |s| s as f64);
+        let r = api.frame(RUN, key, &c, &FixedCountsBatch::default()).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            r.error(429, "Busy");
+            assert_eq!(r.header("retry-after"), "1");
+            refused += 1;
+            assert!(start.elapsed().as_secs() < 60, "sealing never made room");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            continue;
+        }
+        r.ok();
+        seq += 1;
+    }
+    // 1.2 M samples went through 8 MiB, whether or not a request had to wait on this machine.
+    eprintln!("{refused} requests were told to wait");
+    let t = api.query(RUN, json!({ "kind": "bands", "metric": "loss", "max_buckets": 16 })).await.table();
+    assert_eq!(ints::<Int64Type>(&t, "count").iter().sum::<i64>(), 60 * n);
+    assert!(api.get("/v1/stats").await.ok().json()["engine"]["seals"].as_u64().unwrap() > 0);
+    api.server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_right_callers_get_in() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let open = env.serve(Options::default()).await;
+    let with = |api: &Api, headers: &[(&str, &str)]| {
+        let request = api.request(Method::GET, "/v1/projects");
+        headers.iter().fold(request, |r, (k, v)| r.header(*k, *v))
+    };
+    open.get("/v1/projects").await.ok();
+    // A page on another site: refused by its origin, or by the name it reached us under.
+    open.send(with(&open, &[("origin", "https://evil.example")])).await.error(403, "Forbidden");
+    open.send(with(&open, &[("host", "evil.example:8080")])).await.error(403, "Forbidden");
+    let r = open.send(with(&open, &[("origin", "http://localhost:5173")])).await.ok();
+    assert_eq!(r.header("access-control-allow-origin"), "http://localhost:5173");
+    assert!(r.header("access-control-expose-headers").contains(headers::SNAPSHOT));
+    let preflight = open.request(Method::OPTIONS, &format!("{RUN}/query"));
+    let preflight = preflight.header("origin", "http://localhost:5173").header("access-control-request-method", "POST");
+    let r = open.send(preflight.header("access-control-request-headers", "content-type")).await.ok();
+    assert!(r.header("access-control-allow-headers").contains("content-type"));
+    open.server.stop().await.unwrap();
+
+    let token = "a-long-enough-secret";
+    let closed = env.serve(Options { token: Some(token.into()), ..Options::default() }).await;
+    let r = closed.get("/v1/projects").await;
+    r.error(401, "Unauthorized");
+    assert_eq!(r.header("www-authenticate"), "Bearer");
+    closed.send(with(&closed, &[("authorization", "Bearer wrong")])).await.error(401, "Unauthorized");
+    closed.send(with(&closed, &[("authorization", &format!("Bearer {token}"))])).await.ok();
+    closed.send(closed.request(Method::GET, "/v1/projects").basic_auth("api", Some(token))).await.ok();
+    closed.get("/livez").await.ok();
+    closed.post("/graphql", json!({ "query": "{ viewer { id } }" })).await.error(401, "Unauthorized");
+    closed.server.stop().await.unwrap();
+
+    let options = |listen: &str, token: Option<&str>| Options {
+        listen: listen.parse().unwrap(),
+        token: token.map(Into::into),
+        ..Options::default()
+    };
+    assert!(trk_server::start(env.config(), options("0.0.0.0:0", None)).await.is_err(), "public without a token");
+    assert!(trk_server::start(env.config(), options("127.0.0.1:0", Some("short"))).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_the_web_ui_next_to_the_api() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let web = env.dir.path().join("web");
+    std::fs::create_dir(&web).unwrap();
+    let options = Options { web_dir: Some(web.clone()), ..Options::default() };
+    assert!(trk_server::start(env.config(), options.clone()).await.is_err(), "no index.html");
+    std::fs::write(web.join("index.html"), "<p>trk</p>").unwrap();
+    std::fs::write(web.join("app.wasm"), "\0asm").unwrap();
+    let api = env.serve(options).await;
+    assert_eq!(api.get("/").await.ok().body, "<p>trk</p>");
+    let wasm = api.get("/app.wasm").await.ok();
+    assert_eq!(wasm.header("content-type"), "application/wasm");
+    assert_eq!(api.get("/east/runs/marin-535b-hero").await.ok().body, "<p>trk</p>", "the page routes itself");
+    api.get("/v1/typo").await.error(404, "NotFound");
+    let r = api.get("/../../etc/passwd").await;
+    assert_eq!(r.body, "<p>trk</p>");
+    api.server.stop().await.unwrap();
+}

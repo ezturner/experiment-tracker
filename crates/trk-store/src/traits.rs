@@ -1,0 +1,366 @@
+//! The Draft 4.1 data access layer. The server, CLI and adapters see only these traits and the
+//! [`Store`](crate::Store) façade over them; no SQL, path or file format crosses this line.
+
+use crate::catalog::{Op, RunGraph, RunHead};
+use arrow_array::RecordBatch;
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use trk_core::{
+    AttemptRecord, BatchV4, Event, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4, ProjectId, ProjectRecord,
+    Receipt, Result, RunId, RunRecordV4, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId, WriterRecord,
+    WriterSpec,
+    api::{MetricInfo, RunsTableQuery, Test},
+    schema::PrecisionMode,
+};
+
+// ------------------------------------------------------------------------------------- queries
+
+/// Everything a metric read needs, resolved once per request, so all panels of a dashboard and
+/// every backend agree on what is visible.
+#[derive(Clone, Debug)]
+pub struct QueryScope {
+    pub project: ProjectId,
+    pub run: RunId,
+    /// Revision of `run` this read is pinned to. Inherited pieces carry their own.
+    pub snapshot: i64,
+    pub view: ViewMode,
+    pub pieces: Vec<PieceV4>,
+    /// `None` means every metric.
+    pub metrics: Option<Vec<MetricId>>,
+    /// Any writer id of the lineage; ranks match across forks by logical slot.
+    pub writers: Option<Vec<WriterId>>,
+    /// The requested window. It also fixes the bucket width, so panning does not depend on data.
+    pub step_range: Option<Range<i64>>,
+    pub time_range_ms: Option<Range<i64>>,
+    pub since_snapshot: Option<i64>,
+    pub precision: PrecisionMode,
+}
+
+/// Which code path produced a result (`X-Trk-Path`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadPath {
+    LiveRing,
+    PyramidBand,
+    PyramidWriter,
+    #[default]
+    ByteRangeExact,
+    Mixed,
+}
+
+impl ReadPath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveRing => "live_ring",
+            Self::PyramidBand => "pyramid_band",
+            Self::PyramidWriter => "pyramid_writer",
+            Self::ByteRangeExact => "byte_range_exact",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub batch: RecordBatch,
+    pub path: ReadPath,
+    /// Bucket width in steps (or milliseconds when only wall-time metrics were asked for).
+    pub width: i64,
+    /// Extra facts for the IPC footer, e.g. `missing_layers`.
+    pub metadata: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnId {
+    Writer,
+    Metric,
+    Step,
+    Value,
+    IsNan,
+    TimeMs,
+    SourceStep,
+    Attempt,
+    Seq,
+    Revision,
+}
+
+impl ColumnId {
+    pub const ALL: [Self; 10] = [
+        Self::Writer,
+        Self::Metric,
+        Self::Step,
+        Self::Value,
+        Self::IsNan,
+        Self::TimeMs,
+        Self::SourceStep,
+        Self::Attempt,
+        Self::Seq,
+        Self::Revision,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Writer => "writer",
+            Self::Metric => "metric",
+            Self::Step => "step",
+            Self::Value => "value",
+            Self::IsNan => "is_nan",
+            Self::TimeMs => "time_ms",
+            Self::SourceStep => "source_step",
+            Self::Attempt => "attempt",
+            Self::Seq => "seq",
+            Self::Revision => "revision",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ColumnarScanRequest {
+    pub scope: QueryScope,
+    pub projection: Vec<ColumnId>,
+    /// `writer, metric, step` order. Unordered scans still deduplicate.
+    pub ordered: bool,
+    /// The scan fails with `TooLarge` instead of exceeding this.
+    pub memory_budget_bytes: usize,
+    pub deadline: Duration,
+}
+
+/// A layer of a heatmap or routing matrix and the metric that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer {
+    pub layer: i32,
+    pub metric: MetricId,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct EngineStats {
+    pub hot_runs: usize,
+    pub live_bytes: usize,
+    pub wal_bytes: u64,
+    pub wal_files: usize,
+    pub batches: u64,
+    pub points: u64,
+    pub group_commits: u64,
+    pub seals: u64,
+    pub compactions: u64,
+    pub range_reads: u64,
+    pub range_bytes: u64,
+    pub tile_cache_bytes: u64,
+}
+
+/// Metric history. Every read takes a [`QueryScope`], so snapshot isolation holds uniformly.
+#[async_trait]
+pub trait MetricStoreV4: Send + Sync {
+    /// Returns once the batch is durable and visible.
+    async fn append(&self, batch: BatchV4) -> Result<Receipt>;
+    /// Moves the live tail into immutable segments; returns how many were written.
+    async fn seal(&self, run: RunId) -> Result<usize>;
+    /// Merges a run's segments when there are at least `min_parts` per attempt.
+    async fn compact(&self, run: RunId, min_parts: usize) -> Result<usize>;
+
+    fn scan_arrow(&self, req: ColumnarScanRequest) -> BoxStream<'_, Result<RecordBatch>>;
+    /// Where a scan of this scope finds its rows.
+    async fn scan_path(&self, scope: &QueryScope) -> Result<ReadPath>;
+    async fn bands(&self, scope: &QueryScope, max_buckets: u32) -> Result<Answer>;
+    async fn chart(&self, scope: &QueryScope, max_buckets: u32) -> Result<Answer>;
+    async fn heatmap(&self, scope: &QueryScope, layers: &[Layer], max_buckets: u32) -> Result<Answer>;
+    async fn summary(&self, scope: &QueryScope) -> Result<Answer>;
+    /// The first `limit` winning hits, ordered `metric, step, writer`.
+    async fn find(&self, scope: &QueryScope, test: Test, limit: usize) -> Result<Answer>;
+    /// Exact totals per logical expert.
+    async fn routing_sum(&self, scope: &QueryScope, layers: &[Layer]) -> Result<Answer>;
+
+    /// Metrics with data in the scope.
+    async fn contents(&self, scope: &QueryScope) -> Result<Vec<MetricInfo>>;
+    /// First and last step logged by an attempt.
+    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId) -> Result<Option<[i64; 2]>>;
+    /// Newest visible revision.
+    async fn head(&self, run: RunId) -> Result<i64>;
+    async fn watermarks(&self, run: RunId) -> Result<Watermarks>;
+    /// Per attempt that `writer` logged to: the oldest `seq` whose retry is still recognized, and
+    /// the newest one accepted.
+    async fn seqs(&self, run: RunId, writer: WriterId) -> Result<Vec<(GlobalAttemptId, [i64; 2])>>;
+    /// Durably advances the revision without data, to order lifecycle changes among batches.
+    async fn bump_revision(&self, run: RunId) -> Result<i64>;
+    async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()>;
+
+    /// Publishes finished segments that never went through the WAL (seeders, importers).
+    async fn import_segments(&self, seal: SealCommit) -> Result<()>;
+    fn stats(&self) -> EngineStats;
+}
+
+// ------------------------------------------------------------------------------------- catalog
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartKind {
+    #[default]
+    Scalars,
+    FixedCounts,
+}
+
+/// Manifest row for one immutable segment.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegmentPart {
+    /// Path below the data directory; unique, never reused.
+    pub path: String,
+    pub run: RunId,
+    pub attempt: GlobalAttemptId,
+    pub kind: PartKind,
+    /// 0 sealed, 1 compacted, 2 final archive of an ended run.
+    pub level: i16,
+    /// `parquet_v1`.
+    pub format: String,
+    pub schema_version: i16,
+    pub bytes: i64,
+    /// CRC32C of the whole file. The sidecar checks itself.
+    pub crc32c: u32,
+    /// Pyramid and series index. Rebuilt from the Parquet file when missing.
+    pub sidecar: Option<String>,
+    pub sidecar_bytes: i64,
+    pub rows: i64,
+    pub rev_lo: i64,
+    pub rev_hi: i64,
+    /// Steps covered by metrics on the step clock.
+    pub steps: Option<[i64; 2]>,
+    /// Every value fits `f32`, so the file stores `f32`.
+    pub single: bool,
+    pub created_at: i64,
+    /// Replaced by compaction or deleted with its attempt; kept for readers until GC.
+    pub retired_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiptEntry {
+    pub seq: i64,
+    pub snapshot: i64,
+    pub digest: [u8; 32],
+}
+
+/// Idempotency receipts of one `(attempt, writer)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiptBlock {
+    pub run: RunId,
+    pub attempt: GlobalAttemptId,
+    pub writer: WriterId,
+    /// Retries below this can no longer be recognized.
+    pub min_retained_seq: i64,
+    pub entries: Vec<ReceiptEntry>,
+}
+
+/// Facts about a run that follow from its data rather than from a user's edit.
+#[derive(Clone, Debug, Default)]
+pub struct LiveSummary {
+    pub last_step: Option<i64>,
+    pub last_visible_ms: Option<i64>,
+    pub spike_count: Option<i32>,
+    pub nan_count: Option<i32>,
+    /// Latest sample per metric name.
+    pub latest: Vec<(String, f64)>,
+    /// Smallest and largest number per metric name, for the metrics the runs table shows.
+    pub extremes: Vec<(String, [f64; 2])>,
+}
+
+/// One atomic publication: segments, receipts and the revision they cover.
+#[derive(Clone, Debug, Default)]
+pub struct SealCommit {
+    pub run: RunId,
+    pub covered_rev: i64,
+    pub parts: Vec<SegmentPart>,
+    pub receipts: Vec<ReceiptBlock>,
+    pub live: LiveSummary,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CompactionSwap {
+    pub add: Vec<SegmentPart>,
+    /// Paths to mark `retired_at = now`.
+    pub retire: Vec<String>,
+    /// Snapshots below this may have lost superseded rows.
+    pub snapshot_floor: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NewAttempt {
+    pub spec: trk_core::AttemptSpec,
+    pub created_rev: i64,
+    /// Last step of the attempts this one follows; decides between `rewind` and `restart`.
+    pub previous_last_step: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunsPage {
+    pub batch: RecordBatch,
+    pub total: usize,
+    pub matched: usize,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MetricDict {
+    pub by_name: HashMap<Arc<str>, MetricId>,
+    pub by_id: HashMap<MetricId, Arc<MetricDef>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum IdKind {
+    Run,
+    Attempt,
+    Writer,
+}
+
+/// Catalog and operations. Mode 1 journals to `catalog.log`, Mode 2 to PostgreSQL 17.
+#[async_trait]
+pub trait RunStoreV4: Send + Sync {
+    async fn ensure_project(&self, org: &str, slug: &str) -> Result<ProjectRecord>;
+    async fn get_project(&self, slug: &str) -> Result<ProjectRecord>;
+    /// Projects with their live run counts.
+    async fn list_projects(&self) -> Result<Vec<(ProjectRecord, usize)>>;
+
+    /// Creates when `expected` is `None`, otherwise updates if the version still matches.
+    async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version)>;
+    async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)>;
+    async fn get_run_by_id(&self, run: RunId) -> Result<RunRecordV4>;
+    async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<RunsPage>;
+    /// Attempts, writers and schemas of one run, shared without copying.
+    async fn graph(&self, run: RunId) -> Result<Arc<RunGraph>>;
+
+    async fn create_or_join_attempt(&self, run: RunId, new: &NewAttempt) -> Result<AttemptRecord>;
+    async fn find_attempt(&self, run: RunId, token: &str) -> Result<Option<AttemptRecord>>;
+    async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()>;
+    async fn register_writer(&self, run: RunId, spec: &WriterSpec) -> Result<WriterRecord>;
+    async fn heartbeat(&self, run: RunId, writer: WriterId, step_finalized: Option<i64>) -> Result<()>;
+    async fn intern_metrics(&self, project: ProjectId, specs: &[MetricSpec]) -> Result<Vec<Arc<MetricDef>>>;
+    async fn metrics(&self, project: ProjectId) -> Result<Arc<MetricDict>>;
+    async fn register_schema(&self, run: RunId, spec: &SchemaOrPlacementSpec) -> Result<u32>;
+    async fn add_event(&self, run: RunId, event: &Event) -> Result<Event>;
+    async fn events(&self, run: RunId) -> Result<Vec<Event>>;
+
+    async fn acquire_or_renew_lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<i64>;
+    async fn release_lease(&self, run: RunId, owner: &str, epoch: i64) -> Result<()>;
+    async fn run_head(&self, run: RunId) -> Result<RunHead>;
+    /// Segments that are not retired.
+    async fn list_parts(&self, run: RunId) -> Result<Vec<SegmentPart>>;
+    async fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>>;
+    async fn commit_seal(&self, seal: &SealCommit) -> Result<()>;
+    async fn commit_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<()>;
+    /// Updates the in-memory summary cache. The next seal makes it durable.
+    async fn update_live(&self, run: RunId, live: &LiveSummary) -> Result<()>;
+
+    async fn pin_fork_lineage(&self, parent: RunId, child: RunId, pinned_snapshot: i64) -> Result<()>;
+    /// Revisions of `parent` that live forks read.
+    async fn fork_pins(&self, parent: RunId) -> Result<Vec<i64>>;
+    async fn soft_delete_run(&self, run: RunId, force_detach: bool) -> Result<()>;
+
+    /// Reserves `n` consecutive ids for a bulk import.
+    async fn reserve(&self, kind: IdKind, n: i32) -> Result<i64>;
+    /// Commits prepared records in one transaction.
+    async fn import(&self, ops: Vec<Op>) -> Result<()>;
+    /// Every segment, retired or not, for GC and checks.
+    async fn all_parts(&self) -> Result<Vec<SegmentPart>>;
+    async fn all_heads(&self) -> Result<HashMap<RunId, RunHead>>;
+    async fn ping(&self) -> Result<()>;
+    fn now_ms(&self) -> i64 {
+        crate::now_ms()
+    }
+}

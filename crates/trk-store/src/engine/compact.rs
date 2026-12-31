@@ -1,0 +1,210 @@
+//! Merges sealed segments into fewer, larger ones and drops replaced samples.
+
+use super::{
+    Engine,
+    counts::{self, CountRow, CountSource},
+    publish,
+    rows::Rows,
+    segment::{Columns, Opened, Segment},
+    segment_path, sync_parts,
+    write::{self, SeriesSource, SeriesSpec},
+};
+use crate::{blocking, traits::*};
+use rayon::prelude::*;
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
+use trk_core::{Error, GlobalAttemptId, Result, RunId};
+
+/// Several segments of one attempt read as one. Inputs are ordered by age.
+struct Merge {
+    parts: Vec<(Arc<Segment>, Arc<Opened>)>,
+    specs: Vec<SeriesSpec>,
+    /// `(part, series ordinal)` behind each output series.
+    inputs: Vec<Vec<(usize, u32)>>,
+    count_specs: Vec<(i32, i32, usize)>,
+}
+
+impl Merge {
+    fn new(segments: &[Arc<Segment>]) -> Result<Self> {
+        let parts: Vec<(Arc<Segment>, Arc<Opened>)> =
+            segments.par_iter().map(|s| Ok((s.clone(), s.open()?))).collect::<Result<_>>()?;
+        let mut all: BTreeMap<(i32, i32), (SeriesSpec, Vec<(usize, u32)>)> = BTreeMap::new();
+        let mut width = 0;
+        for (i, (_, o)) in parts.iter().enumerate() {
+            width = o.index.blocks.iter().map(|b| b.width as usize * 8).fold(width, usize::max);
+            for m in &o.index.metrics {
+                for k in m.series.clone() {
+                    let s = &o.index.series[k as usize];
+                    let spec = SeriesSpec { metric: s.metric, writer: s.writer, clock: m.clock, rows: 0 };
+                    let e = all.entry((s.metric, s.writer)).or_insert((spec, vec![]));
+                    e.0.rows += s.rows as usize;
+                    e.1.push((i, k));
+                }
+            }
+        }
+        let (specs, inputs): (Vec<SeriesSpec>, Vec<_>) = all.into_values().unzip();
+        let count_specs = specs.iter().map(|s| (s.metric, s.writer, s.rows * (width + 64))).collect();
+        Ok(Self { parts, specs, inputs, count_specs })
+    }
+
+    /// Rows each part contributes to a range of output series, as one contiguous span per part.
+    fn ranges(&self, range: &Range<usize>) -> Vec<(usize, Range<u64>)> {
+        let mut spans: BTreeMap<usize, Range<u64>> = BTreeMap::new();
+        for (part, k) in self.inputs[range.clone()].iter().flatten() {
+            let r = self.parts[*part].1.index.series[*k as usize].row_range();
+            let s = spans.entry(*part).or_insert(r.clone());
+            *s = s.start.min(r.start)..s.end.max(r.end);
+        }
+        spans.into_iter().collect()
+    }
+}
+
+impl SeriesSource for Merge {
+    fn specs(&self) -> &[SeriesSpec] {
+        &self.specs
+    }
+    fn load(&self, range: Range<usize>) -> Result<Vec<Rows>> {
+        let blocks: BTreeMap<usize, _> = self
+            .ranges(&range)
+            .into_par_iter()
+            .map(|(i, r)| Ok((i, self.parts[i].0.read(&self.parts[i].1, vec![r], Columns::ALL)?)))
+            .collect::<Result<_>>()?;
+        range
+            .into_par_iter()
+            .map(|i| {
+                let mut out = Rows::default();
+                for (part, k) in &self.inputs[i] {
+                    let s = &self.parts[*part].1.index.series[*k as usize];
+                    let rows = blocks[part].rows(s, self.specs[i].clock, s.row_range())?;
+                    if out.is_empty() { out = rows } else { out.append(&rows) }
+                }
+                if out.src.iter().all(|s| *s == trk_core::NULL) {
+                    out.src.clear();
+                }
+                out.sort();
+                Ok(out)
+            })
+            .collect()
+    }
+    fn single(&self) -> bool {
+        self.parts.iter().all(|p| p.0.part.single)
+    }
+    fn has_source_steps(&self) -> bool {
+        self.parts.iter().any(|p| p.1.has_source_steps())
+    }
+}
+
+impl CountSource for Merge {
+    fn specs(&self) -> &[(i32, i32, usize)] {
+        &self.count_specs
+    }
+    fn load(&self, range: Range<usize>) -> Result<Vec<Vec<CountRow>>> {
+        let mut out: Vec<Vec<CountRow>> = range.clone().map(|_| vec![]).collect();
+        for (part, (seg, o)) in self.parts.iter().enumerate() {
+            let mut wanted = vec![];
+            for i in range.clone() {
+                wanted.extend(self.inputs[i].iter().filter(|(p, _)| *p == part).map(|(_, k)| (i, *k)));
+            }
+            let rows: Vec<Range<u64>> = wanted.iter().map(|(_, k)| o.index.series[*k as usize].row_range()).collect();
+            for ((i, _), rows) in wanted.iter().zip(counts::read(seg, o, &rows)?) {
+                out[i - range.start].extend(rows);
+            }
+        }
+        out.par_iter_mut().for_each(|rows| rows.sort_by_key(|r| (r.at, r.seq)));
+        Ok(out)
+    }
+}
+
+/// Segments that may merge. A fork reads its parent at a pinned revision forever, so inputs never
+/// straddle a pin: whatever a pin could see stays apart from what came later.
+fn interval(pins: &[i64], s: &SegmentPart) -> Option<usize> {
+    let of = |rev: i64| pins.partition_point(|p| *p < rev);
+    (of(s.rev_lo) == of(s.rev_hi)).then(|| of(s.rev_lo))
+}
+
+impl Engine {
+    /// Merges each attempt's segments once there are `min_parts` of a kind. Below 3 it merges
+    /// everything into a final archive.
+    pub(super) async fn compact_run(&self, run: RunId, min_parts: usize) -> Result<usize> {
+        if self.wal.is_none() {
+            return Err(Error::Unsupported("the store is open read-only".into()));
+        }
+        let hot = self.hot(run).await?;
+        let _guard = hot.maintenance.lock().await;
+        let mut pins = self.runs.fork_pins(run).await?;
+        pins.sort_unstable();
+        let archive = min_parts < 3;
+        let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
+        let (segments, covered) = {
+            let s = hot.state.read();
+            (s.segments.clone(), s.covered)
+        };
+        for s in segments.iter() {
+            if let Some(i) = interval(&pins, &s.part) {
+                let level = if archive { 0 } else { s.part.level };
+                groups.entry((s.part.attempt.0, s.part.is_scalars(), i, level)).or_default().push(s.clone());
+            }
+        }
+        let mut merged = 0;
+        for ((attempt, is_scalars, _, _), mut inputs) in groups {
+            if inputs.len() < min_parts.max(2) {
+                continue;
+            }
+            inputs.sort_by_key(|s| s.part.rev_lo);
+            let level = if archive { 2 } else { (inputs[0].part.level + 1).min(2) };
+            let kind = if is_scalars { PartKind::Scalars } else { PartKind::FixedCounts };
+            let name = if is_scalars { "scalars" } else { "counts" };
+            let path = segment_path(run, attempt, level, covered, self.serial.fetch_add(1, Relaxed), name);
+            let (io, taken) = (self.io.clone(), inputs.clone());
+            let part = blocking(move || {
+                let merge = Merge::new(&taken)?;
+                let staged = io.staging(&path)?;
+                let single = is_scalars && merge.single();
+                let w = if is_scalars {
+                    write::write_scalars(&staged, &merge, true)?
+                } else {
+                    counts::write_counts(&staged, &merge, true)?
+                };
+                let part = publish(&*io, &staged, path, run, attempt, kind, level, single, w)?;
+                sync_parts(&*io, std::slice::from_ref(&part))?;
+                Ok(part)
+            })
+            .await?;
+            let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
+            // Dropping replaced samples changes what older snapshots would read.
+            let floor = if part.rows < before { covered } else { 0 };
+            let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
+            let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
+            self.runs.commit_compaction(run, &swap).await?;
+            let mut s = hot.state.write();
+            let mut list: Vec<Arc<Segment>> =
+                s.segments.iter().filter(|x| !swap.retire.contains(&x.part.path)).cloned().collect();
+            list.push(Arc::new(Segment::new(part, self.io.clone())));
+            s.segments = Arc::new(list);
+            s.floor = s.floor.max(floor);
+            drop(s);
+            self.compactions.fetch_add(1, Relaxed);
+            merged += 1;
+        }
+        Ok(merged)
+    }
+
+    /// Segments per attempt and kind that a background pass would look at.
+    pub fn needs_compaction(&self, min_parts: usize) -> Vec<RunId> {
+        let hot: Vec<_> = self.hot.read().values().cloned().collect();
+        let mut out = vec![];
+        for h in hot {
+            let mut n: BTreeMap<(GlobalAttemptId, bool, i16), usize> = BTreeMap::new();
+            for s in h.state.read().segments.iter() {
+                *n.entry((s.part.attempt, s.part.is_scalars(), s.part.level)).or_default() += 1;
+            }
+            if n.iter().any(|(k, n)| *n >= min_parts && k.2 < 2) {
+                out.push(h.run);
+            }
+        }
+        out
+    }
+}

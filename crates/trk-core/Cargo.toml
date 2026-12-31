@@ -1,0 +1,25 @@
+[package]
+name = "trk-core"
+description = "Data model, TRKB wire frames, layer folding and Arrow schemas shared by the server and the WASM UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# C zstd for compressed ingest frames. Never enable on wasm32.
+zstd = ["dep:zstd"]
+
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zstd = { workspace = true, optional = true }

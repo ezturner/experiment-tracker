@@ -1,0 +1,675 @@
+//! Mode 2 catalog: PostgreSQL 17.
+//!
+//! Every commit is one transaction of bulk upserts, fenced by an instance epoch: when a second
+//! `trk` opens the same database, the first one's next commit fails instead of interleaving.
+
+use super::{Journal, Lease, LineageRef, Op, RunHead, State};
+use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart};
+use async_trait::async_trait;
+use serde::{Serialize, de::DeserializeOwned};
+use sqlx::{
+    PgConnection, PgPool, Row,
+    postgres::{PgConnectOptions, PgPoolOptions, PgRow},
+    types::Json as Jsonb,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    hash::Hash,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+use trk_core::{
+    AttemptRecord, Error, Event, GlobalAttemptId, HistoryParent, MetricDef, MetricId, ProjectId, ProjectRecord, Result,
+    RunId, RunRecordV4, RunState, WriterId, WriterRecord, WriterRole, WriterSpec,
+};
+
+/// Versioned, forward-only.
+const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("schema.sql"))];
+const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
+
+fn db(e: sqlx::Error) -> Error {
+    tracing::error!("postgres: {e}");
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => Error::Conflict("the record already exists".into()),
+        _ => Error::Unavailable("the catalog database is unavailable".into()),
+    }
+}
+
+pub struct PgJournal {
+    pool: PgPool,
+    epoch: i64,
+}
+
+pub struct Opened {
+    pub state: State,
+    pub pool: PgPool,
+    /// Identity of the data directory this catalog belongs to, once it has one.
+    pub store_id: Option<String>,
+}
+
+/// Connects, migrates and loads the catalog. `schema` selects a namespace; tests use their own.
+pub async fn load(url: &str, schema: Option<&str>, migrate: bool) -> Result<Opened> {
+    let mut options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::invalid("the database URL is not a valid postgres:// URL"))?;
+    if let Some(schema) = schema {
+        trk_core::check_slug("schema", schema)?;
+        options = options.options([("search_path", schema)]);
+    }
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .map_err(|e| {
+            tracing::error!("postgres: {e}");
+            Error::Unavailable("cannot reach Postgres; start it with `docker compose up -d postgres`".into())
+        })?;
+    if migrate {
+        let mut tx = pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(MIGRATION_LOCK).execute(&mut *tx).await.map_err(db)?;
+        if let Some(schema) = schema {
+            let create = format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"");
+            sqlx::query(&create).execute(&mut *tx).await.map_err(db)?;
+        }
+        for table in [
+            "CREATE TABLE IF NOT EXISTS trk_schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+            "CREATE TABLE IF NOT EXISTS trk_instance (id INTEGER PRIMARY KEY, epoch BIGINT NOT NULL, store_id TEXT)",
+            "INSERT INTO trk_instance VALUES (1, 0, NULL) ON CONFLICT DO NOTHING",
+        ] {
+            sqlx::query(table).execute(&mut *tx).await.map_err(db)?;
+        }
+        let have: Option<i32> = sqlx::query_scalar("SELECT max(version) FROM trk_schema_migrations")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let newest = MIGRATIONS.last().map_or(0, |m| m.0);
+        if have.unwrap_or(0) > newest {
+            return Err(Error::Unsupported("the catalog was written by a newer trk".into()));
+        }
+        for (version, sql) in MIGRATIONS {
+            if version <= have.unwrap_or(0) {
+                continue;
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(sql)).await.map_err(db)?;
+            sqlx::query("INSERT INTO trk_schema_migrations (version) VALUES ($1)")
+                .bind(version)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+    }
+    let store_id = sqlx::query_scalar("SELECT store_id FROM trk_instance").fetch_one(&pool).await.map_err(db)?;
+    let state = read_state(&pool).await?;
+    Ok(Opened { state, pool, store_id })
+}
+
+impl PgJournal {
+    /// Takes over the catalog: any older instance is fenced off from here on.
+    pub async fn take_over(pool: PgPool, store_id: &str) -> Result<Self> {
+        let epoch = sqlx::query_scalar("UPDATE trk_instance SET epoch = epoch + 1, store_id = $1 RETURNING epoch")
+            .bind(store_id)
+            .fetch_one(&pool)
+            .await
+            .map_err(db)?;
+        Ok(Self { pool, epoch })
+    }
+}
+
+#[async_trait]
+impl Journal for PgJournal {
+    async fn commit(&self, ops: Arc<Vec<Op>>) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let current: i64 =
+            sqlx::query_scalar("SELECT epoch FROM trk_instance FOR SHARE").fetch_one(&mut *tx).await.map_err(db)?;
+        if current != self.epoch {
+            return Err(Error::Unavailable("another trk instance took over this catalog".into()));
+        }
+        write_ops(&mut tx, &ops).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn now_ms(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)
+    }
+
+    async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await.map(drop).map_err(db)
+    }
+}
+
+// ----------------------------------------------------------------------------------------- write
+
+/// Keeps the last op per key, since one `INSERT ... ON CONFLICT` may not touch a row twice.
+fn latest<'a, T, K: Hash + Eq>(items: impl Iterator<Item = &'a T>, key: impl Fn(&T) -> K) -> Vec<&'a T> {
+    let mut out: Vec<Option<&T>> = vec![];
+    let mut at: HashMap<K, usize> = HashMap::new();
+    for item in items {
+        if let Some(old) = at.insert(key(item), out.len()) {
+            out[old] = None;
+        }
+        out.push(Some(item));
+    }
+    out.into_iter().flatten().collect()
+}
+
+/// Writes a list of columns as one statement: `$1..$n` are arrays, one per column.
+macro_rules! upsert {
+    ($tx:expr, $rows:expr, $table:literal, $conflict:literal, { $($col:literal: $ty:literal => $value:expr),* $(,)? }) => {{
+        let rows = $rows;
+        if !rows.is_empty() {
+            let columns: &[(&str, &str)] = &[$(($col, $ty)),*];
+            let mut query = sqlx::query(statement($table, $conflict, columns));
+            $( query = query.bind(rows.iter().map($value).collect::<Vec<_>>()); )*
+            query.execute(&mut *$tx).await.map_err(db)?;
+        }
+    }};
+}
+
+/// Statement text is built once per table and kept, which also lets sqlx reuse the prepared plan.
+fn statement(table: &'static str, conflict: &'static str, columns: &[(&str, &str)]) -> &'static str {
+    static CACHE: parking_lot::Mutex<BTreeMap<&'static str, &'static str>> = parking_lot::Mutex::new(BTreeMap::new());
+    CACHE.lock().entry(table).or_insert_with(|| {
+        let keys: Vec<&str> = conflict.split(',').map(str::trim).collect();
+        let list = |f: &dyn Fn(usize, &(&str, &str)) -> String| {
+            columns.iter().enumerate().map(|(i, c)| f(i, c)).collect::<Vec<_>>().join(", ")
+        };
+        let names = list(&|_, (n, _)| (*n).to_owned());
+        // JSON travels as text, which Postgres parses once on the way in.
+        let arrays = list(&|i, (_, ty)| format!("${}::{}[]", i + 1, if *ty == "jsonb" { "text" } else { ty }));
+        let values = list(&|_, (n, ty)| if *ty == "jsonb" { format!("{n}::jsonb") } else { (*n).to_owned() });
+        let updates: Vec<String> =
+            columns.iter().filter(|(n, _)| !keys.contains(n)).map(|(n, _)| format!("{n} = EXCLUDED.{n}")).collect();
+        let sql = format!(
+            "INSERT INTO {table} ({names}) SELECT {values} FROM unnest({arrays}) AS t({names}) \
+             ON CONFLICT ({conflict}) DO UPDATE SET {}",
+            updates.join(", ")
+        );
+        Box::leak(sql.into_boxed_str())
+    })
+}
+
+fn json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+}
+
+macro_rules! pick {
+    ($ops:expr, $variant:ident) => {
+        $ops.iter().filter_map(|op| if let Op::$variant(v) = op { Some(v) } else { None })
+    };
+}
+
+async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
+    upsert!(tx, latest(pick!(ops, Project), |p| p.id), "trk_projects", "project_id", {
+        "project_id": "bigint" => |p| p.id.0,
+        "org_id": "text" => |p| p.org.as_str(),
+        "slug": "text" => |p| p.slug.as_str(),
+        "created_at": "bigint" => |p| p.created_at,
+    });
+    let runs: Vec<&RunRecordV4> =
+        ops.iter().filter_map(|op| if let Op::Run(r) = op { Some(&**r) } else { None }).collect();
+    upsert!(tx, latest(runs.into_iter(), |r| r.id), "trk_runs", "run_id", {
+        "run_id": "bigint" => |r| r.id.0,
+        "project_id": "bigint" => |r| r.project.0,
+        "name": "text" => |r| r.name.as_str(),
+        "display_name": "text" => |r| r.display_name.as_deref(),
+        "group_name": "text" => |r| r.group.as_deref(),
+        "tags": "jsonb" => |r| json(&r.tags),
+        "notes": "text" => |r| r.notes.as_deref(),
+        "state": "text" => |r| r.state.as_str(),
+        "version": "bigint" => |r| r.version,
+        "config": "jsonb" => |r| json(&r.config),
+        "git_sha": "text" => |r| r.git_sha.as_deref(),
+        "git_dirty": "boolean" => |r| r.git_dirty,
+        "command": "text" => |r| r.command.as_deref(),
+        "host_meta": "jsonb" => |r| json(&r.host_meta),
+        "history_parent_id": "bigint" => |r| r.history_parent.map(|h| h.parent_run.0),
+        "fork_step": "bigint" => |r| r.history_parent.map(|h| h.fork_step),
+        "fork_pinned_snapshot": "bigint" => |r| r.history_parent.map(|h| h.pinned_snapshot),
+        "checkpoint_inputs": "jsonb" => |r| json(&r.checkpoint_inputs),
+        "summary": "jsonb" => |r| json(&r.summary),
+        "last_step": "bigint" => |r| r.last_step,
+        "spike_count": "integer" => |r| r.spike_count,
+        "nan_count": "integer" => |r| r.nan_count,
+        "created_at": "bigint" => |r| r.created_at,
+        "updated_at": "bigint" => |r| r.updated_at,
+        "last_visible_ms": "bigint" => |r| r.last_visible_ms,
+        "finished_at": "bigint" => |r| r.finished_at,
+        "deleted_at": "bigint" => |r| r.deleted_at,
+    });
+    upsert!(tx, latest(pick!(ops, Attempt), |a| a.id), "trk_attempts", "attempt_id", {
+        "attempt_id": "integer" => |a| a.id.0,
+        "run_id": "bigint" => |a| a.run.0,
+        "number": "integer" => |a| a.number,
+        "client_token": "text" => |a| a.client_token.as_deref(),
+        "resume_step": "bigint" => |a| a.resume_step,
+        "created_rev": "bigint" => |a| a.created_rev,
+        "started_at": "bigint" => |a| a.started_at,
+        "ended_at": "bigint" => |a| a.ended_at,
+        "exit_reason": "text" => |a| a.exit_reason.as_deref(),
+        "checkpoint_inputs": "jsonb" => |a| json(&a.checkpoint_inputs),
+        "deleted": "boolean" => |a| a.deleted,
+    });
+    upsert!(tx, latest(pick!(ops, Writer), |w| w.id), "trk_writers", "writer_id", {
+        "writer_id": "integer" => |w| w.id.0,
+        "run_id": "bigint" => |w| w.run.0,
+        "logical_slot": "bigint" => |w| w.logical_slot as i64,
+        "label": "text" => |w| w.spec.label.as_str(),
+        "cluster": "text" => |w| w.spec.cluster.as_deref(),
+        "node": "text" => |w| w.spec.node.as_deref(),
+        "rank": "integer" => |w| w.spec.rank,
+        "local_rank": "integer" => |w| w.spec.local_rank,
+        "gpu": "integer" => |w| w.spec.gpu,
+        "role": "text" => |w| w.spec.role.as_str(),
+        "last_heartbeat_at": "bigint" => |w| w.last_heartbeat_at,
+        "step_finalized": "bigint" => |w| w.step_finalized,
+    });
+    upsert!(tx, latest(pick!(ops, Metric), |m| m.id), "trk_metrics", "metric_id", {
+        "metric_id": "integer" => |m| m.id.0,
+        "project_id": "bigint" => |m| m.project.0,
+        "name": "text" => |m| m.spec.name.as_str(),
+        "spec": "jsonb" => |m| json(&m.spec),
+    });
+    let schemas: Vec<_> = ops
+        .iter()
+        .filter_map(|op| if let Op::Schema { run, id, spec } = op { Some((*run, *id, spec)) } else { None })
+        .collect();
+    upsert!(tx, latest(schemas.iter(), |s| (s.0, s.1)), "trk_schemas", "run_id, schema_id", {
+        "run_id": "bigint" => |s| s.0.0,
+        "schema_id": "integer" => |s| s.1 as i32,
+        "spec": "jsonb" => |s| json(s.2),
+    });
+    let events: Vec<_> = ops
+        .iter()
+        .filter_map(|op| if let Op::Event { run, event } = op { Some((*run, event)) } else { None })
+        .collect();
+    upsert!(tx, latest(events.iter(), |e| e.1.id), "trk_events", "event_id", {
+        "event_id": "bigint" => |e| e.1.id,
+        "run_id": "bigint" => |e| e.0.0,
+        "attempt_id": "integer" => |e| e.1.attempt.map(|a| a.0),
+        "time_ms": "bigint" => |e| e.1.time_ms,
+        "step": "bigint" => |e| e.1.step,
+        "kind": "text" => |e| e.1.kind.as_str(),
+        "detail": "jsonb" => |e| json(&e.1.detail),
+    });
+    upsert!(tx, latest(pick!(ops, LineageRef), |r| (r.parent, r.child)), "trk_lineage_refs", "parent_run_id, child_run_id", {
+        "parent_run_id": "bigint" => |r| r.parent.0,
+        "child_run_id": "bigint" => |r| r.child.0,
+        "pinned_snapshot": "bigint" => |r| r.pinned_snapshot,
+    });
+    upsert!(tx, latest(pick!(ops, Part), |p| p.path.clone()), "trk_parts", "path", {
+        "path": "text" => |p| p.path.as_str(),
+        "run_id": "bigint" => |p| p.run.0,
+        "attempt_id": "integer" => |p| p.attempt.0,
+        "kind": "text" => |p| if p.is_scalars() { "scalars" } else { "fixed_counts" },
+        "level": "smallint" => |p| p.level,
+        "format": "text" => |p| p.format.as_str(),
+        "schema_version": "smallint" => |p| p.schema_version,
+        "bytes": "bigint" => |p| p.bytes,
+        "sidecar": "text" => |p| p.sidecar.as_deref(),
+        "sidecar_bytes": "bigint" => |p| p.sidecar_bytes,
+        "crc32c": "bigint" => |p| i64::from(p.crc32c),
+        "row_count": "bigint" => |p| p.rows,
+        "rev_lo": "bigint" => |p| p.rev_lo,
+        "rev_hi": "bigint" => |p| p.rev_hi,
+        "step_lo": "bigint" => |p| p.steps.map(|s| s[0]),
+        "step_hi": "bigint" => |p| p.steps.map(|s| s[1]),
+        "single": "boolean" => |p| p.single,
+        "created_at": "bigint" => |p| p.created_at,
+        "retired_at": "bigint" => |p| p.retired_at,
+    });
+    let heads: Vec<_> =
+        ops.iter().filter_map(|op| if let Op::Head { run, head } = op { Some((*run, *head)) } else { None }).collect();
+    upsert!(tx, latest(heads.iter(), |h| h.0), "trk_heads", "run_id", {
+        "run_id": "bigint" => |h| h.0.0,
+        "head": "bigint" => |h| h.1.head,
+        "covered_rev": "bigint" => |h| h.1.covered_rev,
+        "snapshot_floor": "bigint" => |h| h.1.snapshot_floor,
+    });
+    for b in pick!(ops, Receipts) {
+        upsert!(tx, latest(b.entries.iter(), |e| e.seq), "trk_receipts", "attempt_id, writer_id, seq", {
+            "attempt_id": "integer" => |_| b.attempt.0,
+            "writer_id": "integer" => |_| b.writer.0,
+            "seq": "bigint" => |e| e.seq,
+            "snapshot": "bigint" => |e| e.snapshot,
+            "digest": "bytea" => |e| &e.digest[..],
+        });
+        sqlx::query("DELETE FROM trk_receipts WHERE attempt_id = $1 AND writer_id = $2 AND seq < $3")
+            .bind(b.attempt.0)
+            .bind(b.writer.0)
+            .bind(b.min_retained_seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
+    upsert!(tx, latest(pick!(ops, Receipts), |b| (b.attempt, b.writer)), "trk_receipt_marks", "attempt_id, writer_id", {
+        "attempt_id": "integer" => |b| b.attempt.0,
+        "writer_id": "integer" => |b| b.writer.0,
+        "run_id": "bigint" => |b| b.run.0,
+        "min_retained_seq": "bigint" => |b| b.min_retained_seq,
+    });
+    upsert!(tx, latest(pick!(ops, Lease), |l| l.run), "trk_run_leases", "run_key", {
+        "run_key": "bigint" => |l| l.run.0,
+        "owner_id": "text" => |l| l.owner.as_str(),
+        "epoch": "bigint" => |l| l.epoch,
+        "lease_until": "bigint" => |l| l.until_ms,
+    });
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------ read
+
+fn col<'r, T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>>(r: &'r PgRow, name: &str) -> Result<T> {
+    r.try_get(name).map_err(db)
+}
+fn doc<T: DeserializeOwned + Send + Unpin + 'static>(r: &PgRow, name: &str) -> Result<T> {
+    col::<Jsonb<T>>(r, name).map(|j| j.0)
+}
+
+async fn each(pool: &PgPool, sql: &str, mut f: impl FnMut(&PgRow) -> Result<()>) -> Result<()> {
+    let rows = sqlx::query(sql).fetch_all(pool).await.map_err(db)?;
+    rows.iter().try_for_each(&mut f)
+}
+
+async fn read_state(pool: &PgPool) -> Result<State> {
+    let mut s = State::default();
+    each(pool, "SELECT * FROM trk_projects ORDER BY project_id", |r| {
+        s.apply(Op::Project(ProjectRecord {
+            id: ProjectId(col(r, "project_id")?),
+            org: col(r, "org_id")?,
+            slug: col(r, "slug")?,
+            created_at: col(r, "created_at")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_metrics ORDER BY metric_id", |r| {
+        s.apply(Op::Metric(MetricDef {
+            id: MetricId(col(r, "metric_id")?),
+            project: ProjectId(col(r, "project_id")?),
+            spec: doc(r, "spec")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_runs ORDER BY run_id", |r| {
+        let state: String = col(r, "state")?;
+        let parent = (
+            col::<Option<i64>>(r, "history_parent_id")?,
+            col::<Option<i64>>(r, "fork_step")?,
+            col::<Option<i64>>(r, "fork_pinned_snapshot")?,
+        );
+        let history_parent = match parent {
+            (Some(p), Some(fork_step), Some(pinned_snapshot)) => {
+                Some(HistoryParent { parent_run: RunId(p), fork_step, pinned_snapshot })
+            }
+            _ => None,
+        };
+        s.apply(Op::Run(Box::new(RunRecordV4 {
+            id: RunId(col(r, "run_id")?),
+            project: ProjectId(col(r, "project_id")?),
+            name: col(r, "name")?,
+            display_name: col(r, "display_name")?,
+            group: col(r, "group_name")?,
+            tags: doc(r, "tags")?,
+            notes: col(r, "notes")?,
+            state: RunState::parse(&state).ok_or_else(|| Error::Corrupt(format!("run state '{state}'")))?,
+            version: col(r, "version")?,
+            config: doc(r, "config")?,
+            git_sha: col(r, "git_sha")?,
+            git_dirty: col(r, "git_dirty")?,
+            command: col(r, "command")?,
+            host_meta: doc(r, "host_meta")?,
+            history_parent,
+            checkpoint_inputs: doc(r, "checkpoint_inputs")?,
+            summary: doc(r, "summary")?,
+            last_step: col(r, "last_step")?,
+            spike_count: col(r, "spike_count")?,
+            nan_count: col(r, "nan_count")?,
+            created_at: col(r, "created_at")?,
+            updated_at: col(r, "updated_at")?,
+            last_visible_ms: col(r, "last_visible_ms")?,
+            finished_at: col(r, "finished_at")?,
+            deleted_at: col(r, "deleted_at")?,
+        })));
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_heads", |r| {
+        let head = RunHead {
+            head: col(r, "head")?,
+            covered_rev: col(r, "covered_rev")?,
+            snapshot_floor: col(r, "snapshot_floor")?,
+        };
+        s.apply(Op::Head { run: RunId(col(r, "run_id")?), head });
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_attempts ORDER BY attempt_id", |r| {
+        s.apply(Op::Attempt(AttemptRecord {
+            id: GlobalAttemptId(col(r, "attempt_id")?),
+            run: RunId(col(r, "run_id")?),
+            number: col(r, "number")?,
+            client_token: col(r, "client_token")?,
+            resume_step: col(r, "resume_step")?,
+            created_rev: col(r, "created_rev")?,
+            started_at: col(r, "started_at")?,
+            ended_at: col(r, "ended_at")?,
+            exit_reason: col(r, "exit_reason")?,
+            checkpoint_inputs: doc(r, "checkpoint_inputs")?,
+            deleted: col(r, "deleted")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_writers ORDER BY writer_id", |r| {
+        s.apply(Op::Writer(WriterRecord {
+            id: WriterId(col(r, "writer_id")?),
+            run: RunId(col(r, "run_id")?),
+            logical_slot: col::<i64>(r, "logical_slot")? as u64,
+            spec: WriterSpec {
+                label: col(r, "label")?,
+                cluster: col(r, "cluster")?,
+                node: col(r, "node")?,
+                rank: col(r, "rank")?,
+                local_rank: col(r, "local_rank")?,
+                gpu: col(r, "gpu")?,
+                role: WriterRole::parse(col(r, "role")?),
+            },
+            last_heartbeat_at: col(r, "last_heartbeat_at")?,
+            step_finalized: col(r, "step_finalized")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_schemas ORDER BY run_id, schema_id", |r| {
+        s.apply(Op::Schema {
+            run: RunId(col(r, "run_id")?),
+            id: col::<i32>(r, "schema_id")? as u32,
+            spec: doc(r, "spec")?,
+        });
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_events ORDER BY event_id", |r| {
+        let event = Event {
+            id: col(r, "event_id")?,
+            attempt: col::<Option<i32>>(r, "attempt_id")?.map(GlobalAttemptId),
+            time_ms: col(r, "time_ms")?,
+            step: col(r, "step")?,
+            kind: col(r, "kind")?,
+            detail: doc(r, "detail")?,
+        };
+        s.apply(Op::Event { run: RunId(col(r, "run_id")?), event });
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_lineage_refs", |r| {
+        s.apply(Op::LineageRef(LineageRef {
+            parent: RunId(col(r, "parent_run_id")?),
+            child: RunId(col(r, "child_run_id")?),
+            pinned_snapshot: col(r, "pinned_snapshot")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_parts", |r| {
+        let steps = col::<Option<i64>>(r, "step_lo")?.zip(col::<Option<i64>>(r, "step_hi")?);
+        s.apply(Op::Part(SegmentPart {
+            path: col(r, "path")?,
+            run: RunId(col(r, "run_id")?),
+            attempt: GlobalAttemptId(col(r, "attempt_id")?),
+            kind: if col::<&str>(r, "kind")? == "scalars" { PartKind::Scalars } else { PartKind::FixedCounts },
+            level: col(r, "level")?,
+            format: col(r, "format")?,
+            schema_version: col(r, "schema_version")?,
+            bytes: col(r, "bytes")?,
+            sidecar: col(r, "sidecar")?,
+            sidecar_bytes: col(r, "sidecar_bytes")?,
+            crc32c: col::<i64>(r, "crc32c")? as u32,
+            rows: col(r, "row_count")?,
+            rev_lo: col(r, "rev_lo")?,
+            rev_hi: col(r, "rev_hi")?,
+            steps: steps.map(|(a, b)| [a, b]),
+            single: col(r, "single")?,
+            created_at: col(r, "created_at")?,
+            retired_at: col(r, "retired_at")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    let mut blocks: HashMap<(i32, i32), ReceiptBlock> = HashMap::new();
+    each(pool, "SELECT * FROM trk_receipt_marks", |r| {
+        let (attempt, writer) = (col(r, "attempt_id")?, col(r, "writer_id")?);
+        let block = ReceiptBlock {
+            run: RunId(col(r, "run_id")?),
+            attempt: GlobalAttemptId(attempt),
+            writer: WriterId(writer),
+            min_retained_seq: col(r, "min_retained_seq")?,
+            entries: vec![],
+        };
+        blocks.insert((attempt, writer), block);
+        Ok(())
+    })
+    .await?;
+    each(pool, "SELECT * FROM trk_receipts ORDER BY attempt_id, writer_id, seq", |r| {
+        let digest: &[u8] = col(r, "digest")?;
+        let entry = ReceiptEntry {
+            seq: col(r, "seq")?,
+            snapshot: col(r, "snapshot")?,
+            digest: digest.try_into().map_err(|_| Error::Corrupt("receipt digest is not 32 bytes".into()))?,
+        };
+        if let Some(b) = blocks.get_mut(&(col(r, "attempt_id")?, col(r, "writer_id")?)) {
+            b.entries.push(entry);
+        }
+        Ok(())
+    })
+    .await?;
+    blocks.into_values().for_each(|b| s.apply(Op::Receipts(b)));
+    each(pool, "SELECT * FROM trk_run_leases", |r| {
+        s.apply(Op::Lease(Lease {
+            run: RunId(col(r, "run_key")?),
+            owner: col(r, "owner_id")?,
+            epoch: col(r, "epoch")?,
+            until_ms: col(r, "lease_until")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    Ok(s)
+}
+
+/// Used by tests to give each one an empty catalog and clean up after it.
+pub async fn drop_schema(url: &str, schema: &str) -> Result<()> {
+    trk_core::check_slug("schema", schema)?;
+    let pool = PgPoolOptions::new().max_connections(1).connect(url).await.map_err(db)?;
+    let known: HashSet<String> = sqlx::query_scalar("SELECT nspname::text FROM pg_namespace")
+        .fetch_all(&pool)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .collect();
+    if known.contains(schema) {
+        sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE")).execute(&pool).await.map_err(db)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{catalog::Catalog, testing::PgSchema, traits::*};
+    use trk_core::{MetricSpec, SchemaOrPlacementSpec, SummaryValues};
+
+    #[tokio::test]
+    async fn round_trips_and_fences() {
+        let Some(pg) = PgSchema::new("catalog").await else { return };
+        let open = || async {
+            let o = load(&pg.url, Some(&pg.schema), true).await.unwrap();
+            let journal = PgJournal::take_over(o.pool, "store").await.unwrap();
+            Catalog::new(o.state, Box::new(journal))
+        };
+        let c = open().await;
+        let p = c.ensure_project("local", "east").await.unwrap();
+        let sum = SummaryValues { sum: Some(f64::NAN), min: Some(-1.5), ..SummaryValues::default() };
+        let run = RunRecordV4 {
+            project: p.id,
+            name: "r".into(),
+            tags: vec!["a \"quoted\" tag".into()],
+            config: serde_json::json!({"lr": 0.1, "nested": {"x": [1, null]}}),
+            summary: [("m".to_owned(), sum)].into(),
+            ..RunRecordV4::default()
+        };
+        let (id, _) = c.put_run(&run, None).await.unwrap();
+        let spec = trk_core::AttemptSpec { client_attempt_token: Some("t".into()), ..Default::default() };
+        let new = NewAttempt { spec, ..NewAttempt::default() };
+        let a = c.create_or_join_attempt(id, &new).await.unwrap();
+        let spec = WriterSpec { label: "r7".into(), rank: Some(7), ..WriterSpec::default() };
+        let w = c.register_writer(id, &spec).await.unwrap();
+        let m = c.intern_metrics(p.id, &[MetricSpec::scalar("loss"), MetricSpec::fixed_counts("moe")]).await.unwrap();
+        c.register_schema(id, &SchemaOrPlacementSpec::Routing { experts: 384 }).await.unwrap();
+        let event = Event { kind: "note".into(), time_ms: 5, ..Event::default() };
+        let event = c.add_event(id, &event).await.unwrap();
+        let entry = |seq| ReceiptEntry { seq, snapshot: seq, digest: [seq as u8; 32] };
+        for (lo, hi) in [(1, 4), (3, 6)] {
+            let entries = (lo..=hi).map(entry).collect();
+            let block = ReceiptBlock { run: id, attempt: a.id, writer: w.id, min_retained_seq: lo, entries };
+            let part =
+                SegmentPart { path: format!("p{lo}"), run: id, attempt: a.id, rows: 3, ..SegmentPart::default() };
+            let seal = SealCommit {
+                run: id,
+                covered_rev: hi,
+                parts: vec![part],
+                receipts: vec![block],
+                ..SealCommit::default()
+            };
+            c.commit_seal(&seal).await.unwrap();
+        }
+        c.acquire_or_renew_lease(id, "me", Duration::from_secs(60)).await.unwrap();
+
+        let d = open().await;
+        let (r, _) = d.get_run(p.id, "r").await.unwrap();
+        assert_eq!((r.tags, r.config), (run.tags, run.config));
+        assert!(r.summary["m"].sum.unwrap().is_nan());
+        assert_eq!(*d.graph(id).await.unwrap(), *c.graph(id).await.unwrap());
+        assert_eq!(d.intern_metrics(p.id, &[MetricSpec::scalar("loss")]).await.unwrap()[0], m[0]);
+        assert_eq!(d.events(id).await.unwrap(), [event]);
+        assert_eq!(d.list_parts(id).await.unwrap().len(), 2);
+        let receipts = d.receipts(id).await.unwrap();
+        assert_eq!(receipts[0].entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4, 5, 6]);
+        assert_eq!(receipts[0].min_retained_seq, 3);
+        assert!(matches!(
+            d.acquire_or_renew_lease(id, "you", Duration::from_secs(60)).await,
+            Err(Error::Conflict(_) | Error::Busy(_))
+        ));
+        // The first instance lost its epoch when the second one opened.
+        assert!(matches!(c.ensure_project("local", "other").await, Err(Error::Unavailable(_))));
+        assert!(c.get_project("other").await.is_err(), "a refused commit leaves memory alone");
+        assert!(d.ensure_project("local", "other").await.is_ok());
+        pg.close().await;
+    }
+}

@@ -1,0 +1,37 @@
+# Mode 2 (`trk serve --mode local`): Postgres 17 holds the catalog; `trk` itself runs on the host.
+#   docker compose up -d
+# The `cluster` profile adds an S3-compatible store for the Mode 3 adapter:
+#   TRK_S3_SECRET=... docker compose --profile cluster up -d
+name: trk
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: trk
+      POSTGRES_PASSWORD: trk
+      POSTGRES_DB: trk
+    # Loopback only: the development password must never be reachable from the network.
+    ports: ["127.0.0.1:${TRK_PG_PORT:-5432}:5432"]
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trk -d trk"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rustfs:
+    profiles: ["cluster"]
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: trkstore
+      RUSTFS_SECRET_KEY: ${TRK_S3_SECRET:-trk-local-only}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+    ports: ["127.0.0.1:${TRK_S3_PORT:-9000}:9000"]
+    volumes: ["objects:/data"]
+
+volumes:
+  postgres:
+  objects:

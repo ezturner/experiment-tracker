@@ -1,0 +1,301 @@
+//! `POST /graphql`: starting and resuming runs. Everything else is refused by name.
+
+use crate::{
+    Adapter, Failure, LOCAL, Shared,
+    graphql::{self, Field},
+    history_writer, rows, slug, system_writer, wire,
+};
+use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use trk_core::{
+    AttemptSpec, Error, Event, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
+    api::{CreateRun, PatchRun},
+};
+
+#[derive(Deserialize)]
+struct Request {
+    query: String,
+    #[serde(default, rename = "operationName")]
+    operation: Option<String>,
+    #[serde(default)]
+    variables: Option<Map<String, Value>>,
+}
+
+fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+fn owned(input: &Value, key: &str) -> Option<String> {
+    text(input, key).map(str::to_owned)
+}
+
+/// `{"lr": {"value": 3e-4}}` becomes `{"lr": 3e-4}`; the client's own notes are left out.
+fn config(input: &Value) -> Option<Value> {
+    let wrapped = rows::object(text(input, "config")?)?;
+    let plain = wrapped.into_iter().filter(|(k, _)| k != wire::INTERNAL && k != wire::VERSION).map(|(k, v)| match v {
+        Value::Object(mut m) if m.contains_key("value") => (k, m.remove("value").unwrap_or_default()),
+        other => (k, other),
+    });
+    Some(Value::Object(plain.collect()))
+}
+
+fn now_running(state: RunState) -> Option<RunState> {
+    (state != RunState::Running).then_some(RunState::Running)
+}
+
+impl Adapter {
+    /// Creates or updates a run. The client sends this once when a process starts, and again
+    /// whenever the config or name changes.
+    async fn upsert(&self, input: &Value) -> Result<Value> {
+        let entity = text(input, "entityName").unwrap_or(LOCAL);
+        let project = text(input, "modelName").unwrap_or("uncategorized");
+        let project_id = self.project(entity, project).await?;
+        let raw = owned(input, "name").unwrap_or_else(|| {
+            let seed = format!("{}/{}/{input}", trk_store::now_ms(), std::process::id());
+            blake3::hash(seed.as_bytes()).to_hex()[..8].to_owned()
+        });
+        let tags: Option<Vec<String>> = input
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|t| t.iter().filter_map(Value::as_str).map(Into::into).collect());
+        let config = config(input);
+        let notes = owned(input, "notes").or_else(|| owned(input, "description"));
+        let mut host = Map::new();
+        for (from, to) in [("host", "host"), ("jobType", "job_type"), ("jobRepo", "repo"), ("sweep", "sweep")] {
+            host.extend(text(input, from).map(|v| (to.to_owned(), v.into())));
+        }
+        host.insert("client".into(), "compat".into());
+        let made = self
+            .store
+            .create_run(
+                project_id,
+                CreateRun {
+                    name: slug(&raw),
+                    display_name: owned(input, "displayName"),
+                    group: owned(input, "groupName"),
+                    tags: tags.clone().unwrap_or_default(),
+                    notes: notes.clone(),
+                    config: config.clone().unwrap_or_else(|| json!({})),
+                    git_sha: owned(input, "commit"),
+                    command: owned(input, "jobProgram"),
+                    host_meta: host.into(),
+                    ..CreateRun::default()
+                },
+            )
+            .await?;
+        let id = RunId(made.run_id);
+
+        // Only a process that is starting says where it runs. One that starts over a run with data
+        // is a restart, with its own line numbers.
+        let starting = text(input, "host").is_some() || text(input, "jobProgram").is_some();
+        let run = self.store.runs.get_run_by_id(id).await?;
+        let attempts = self.store.runs.graph(id).await?.attempts.iter().filter(|a| !a.deleted).count();
+        if attempts == 0 || (starting && (run.state.is_terminal() || self.line_count(id, &history_writer()).await? > 0))
+        {
+            self.store.create_attempt(id, AttemptSpec::default()).await?;
+        }
+        let mut summary = vec![];
+        if let Some(row) = text(input, "summaryMetrics").and_then(rows::object) {
+            rows::flatten(
+                &row,
+                &mut |k, v| summary.push((k, SummaryValues { sum: Some(v), ..SummaryValues::default() })),
+                &mut |_| {},
+            );
+        }
+        let state = match text(input, "state").and_then(RunState::parse) {
+            Some(s) if run.state.can_become(s) => Some(s),
+            _ if starting || made.created => now_running(run.state),
+            _ => None,
+        };
+        let mut patch = PatchRun {
+            state,
+            summary: (!summary.is_empty()).then(|| summary.into_iter().collect()),
+            ..PatchRun::default()
+        };
+        if !made.created {
+            patch.display_name = owned(input, "displayName");
+            patch.group = owned(input, "groupName");
+            patch.tags = tags;
+            patch.notes = notes;
+            patch.config = config.filter(|c| c.as_object().is_some_and(|c| !c.is_empty()));
+        }
+        let run = self.store.patch_run(id, patch, None).await?;
+        let mut bucket = self.bucket(&run, &raw).await?;
+        bucket["project"] = project_json(entity, project);
+        Ok(json!({ "bucket": bucket, "inserted": made.created }))
+    }
+
+    /// How many lines a file of this run has, whichever process sent them.
+    async fn line_count(&self, run: RunId, writer: &WriterSpec) -> Result<i64> {
+        let slot = writer.logical_slot();
+        let graph = self.store.runs.graph(run).await?;
+        let Some(w) = graph.writers.iter().find(|w| w.logical_slot == slot) else { return Ok(0) };
+        let seqs = self.store.metrics.seqs(run, w.id).await?;
+        Ok(seqs.iter().map(|(_, [_, newest])| *newest).max().unwrap_or(0))
+    }
+
+    /// A run in the client's terms, with what it needs to resume: line counts, the last step, the
+    /// config and the summary.
+    async fn bucket(&self, r: &RunRecordV4, name: &str) -> Result<Value> {
+        let history = self.line_count(r.id, &history_writer()).await?;
+        let events = self.line_count(r.id, &system_writer()).await?;
+        let runtime = r.summary.get("_runtime").and_then(|s| s.sum).unwrap_or(0.0);
+        let mut summary: Map<String, Value> =
+            r.summary.iter().filter_map(|(k, v)| Some((k.clone(), v.sum.or(v.lst)?.into()))).collect();
+        // The runs table lags behind the data by a moment, and a quick restart must not.
+        let last_step = self.store.metrics.watermarks(r.id).await?.visible_step.or(r.last_step);
+        let mut tail = vec![];
+        if let (Some(step), true) = (last_step, history > 0) {
+            let row = json!({ "_step": step, "_runtime": runtime, "_timestamp": r.last_visible_ms.unwrap_or(r.updated_at) as f64 / 1000.0 });
+            tail.push(row.to_string());
+            summary.insert("_step".into(), step.into());
+        }
+        let config: Map<String, Value> =
+            r.config.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), json!({ "value": v }))).collect();
+        Ok(json!({
+            "id": format!("run-{}", r.id), "name": name, "displayName": r.display_name.as_deref().unwrap_or(name),
+            "description": r.notes, "notes": r.notes, "groupName": r.group, "group": r.group, "tags": r.tags,
+            "state": r.state.as_str(), "commit": r.git_sha, "sweepName": null, "jobType": r.host_meta.get("job_type"),
+            "config": Value::Object(config).to_string(), "summaryMetrics": Value::Object(summary).to_string(),
+            "historyLineCount": history, "eventsLineCount": events, "logLineCount": 0,
+            "historyTail": json!(tail).to_string(), "eventsTail": "[]",
+            // Present once a process has started the run, as opposed to only naming it.
+            (wire::CONFIG): json!({ "t": {} }).to_string(),
+        }))
+    }
+
+    /// `model(name, entityName) { bucket(name) }`.
+    async fn model(&self, f: &Field) -> Result<Value> {
+        let entity = f.text("entityName").filter(|e| !e.is_empty()).unwrap_or(LOCAL);
+        let project = f.text("name").unwrap_or("uncategorized");
+        let mut out = project_json(entity, project);
+        if let Some(b) = f.child(&["bucket", "run"]) {
+            let name = b.text("name").unwrap_or("");
+            let found = match self.run(entity, project, name).await {
+                Ok(r) => self.bucket(&r, name).await?,
+                Err(Error::NotFound(_)) => Value::Null,
+                Err(e) => return Err(e),
+            };
+            out[b.name.as_str()] = found;
+        }
+        Ok(out)
+    }
+
+    async fn alert(&self, input: &Value) -> Result<Value> {
+        let field = |k: &str| text(input, k).unwrap_or("");
+        let run = self.run(field("entityName"), field("projectName"), field("runName")).await?;
+        let detail =
+            json!({ "title": text(input, "title"), "text": text(input, "text"), "severity": text(input, "severity") });
+        self.store
+            .runs
+            .add_event(run.id, &Event { kind: "alert".into(), step: run.last_step, detail, ..Event::default() })
+            .await?;
+        Ok(json!({ "success": true }))
+    }
+
+    async fn mutate(&self, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
+        let input = f.args.get("input").unwrap_or(&Value::Null);
+        Ok(Some(match f.name.as_str() {
+            "upsertBucket" => self.upsert(input).await?,
+            "createRunFiles" => self.create_files(input, headers).await?,
+            "notifyScriptableRunAlert" => self.alert(input).await?,
+            "upsertModel" => {
+                let entity = text(input, "entityName").unwrap_or(LOCAL);
+                let project = text(input, "name").ok_or_else(|| Error::invalid("a project needs a name"))?;
+                self.project(entity, project).await?;
+                json!({ "model": project_json(entity, project), "project": project_json(entity, project), "inserted": true })
+            }
+            // Views and reports only arrange charts, so a script that saves one may go on.
+            name if ["view", "report"].iter().any(|w| name.to_ascii_lowercase().contains(w)) => return Ok(None),
+            // Anything else would lose data if it seemed to work.
+            name => return Err(Error::Unsupported(format!("'{name}' is not supported by trk yet"))),
+        }))
+    }
+
+    async fn query(&self, f: &Field) -> Result<Option<Value>> {
+        Ok(Some(match f.name.as_str() {
+            "viewer" => viewer(),
+            "serverInfo" => json!({
+                "cliVersionInfo": { "max_cli_version": "99.0.0", "min_cli_version": "0.10.0" },
+                "latestLocalVersionInfo": { "outOfDate": false, "latestVersionString": "99.0.0", "versionOnThisInstanceString": "99.0.0" },
+                "features": [], "supportsLargeFilesInUploadUrls": false,
+            }),
+            "entity" => entity_json(f.text("name").unwrap_or(LOCAL)),
+            "model" | "project" => self.model(f).await?,
+            _ => return Ok(None),
+        }))
+    }
+}
+
+fn entity_json(name: &str) -> Value {
+    json!({ "id": format!("entity-{name}"), "name": name, "isTeam": false, "organization": null })
+}
+fn project_json(entity: &str, name: &str) -> Value {
+    json!({ "id": format!("project-{entity}-{name}"), "name": name, "entityName": entity, "entity": entity_json(entity) })
+}
+fn viewer() -> Value {
+    json!({
+        "id": "user-local", "entity": LOCAL, "username": LOCAL, "name": LOCAL, "email": "", "admin": true,
+        "flags": "{}", "deletedAt": null, "teams": { "edges": [{ "node": entity_json(LOCAL) }] },
+        "apiKeys": { "edges": [] }, "entities": [entity_json(LOCAL)],
+    })
+}
+
+pub async fn graphql(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, Failure> {
+    let request: Request = serde_json::from_slice(&body).map_err(|e| Error::Invalid(format!("GraphQL body: {e}")))?;
+    let variables = request.variables.unwrap_or_default();
+    let op = graphql::parse(&request.query, request.operation.as_deref(), &variables)
+        .map_err(|e| Error::Invalid(format!("GraphQL: {e}")))?;
+    let (mut data, mut errors) = (Map::new(), vec![]);
+    for f in &op.fields {
+        let mut fail = |message: String, code: &str| {
+            tracing::warn!("compat client: {message}");
+            errors.push(json!({ "message": message, "path": [f.key], "extensions": { "code": code } }));
+        };
+        let answer = if op.mutation { app.mutate(f, &headers).await } else { app.query(f).await };
+        let value = match answer {
+            Ok(Some(v)) => {
+                let mut missing = vec![];
+                let v = graphql::select(&v, &f.fields, &mut missing);
+                for m in missing {
+                    fail(format!("'{m}' is not supported by trk yet"), "Unsupported");
+                }
+                v
+            }
+            Ok(None) => {
+                fail(format!("'{}' is not supported by trk yet", f.name), "Unsupported");
+                Value::Null
+            }
+            // The client's own mistakes go into the answer. The rest is for its retry logic.
+            Err(e @ (Error::Invalid(_) | Error::NotFound(_) | Error::TooLarge(_))) => {
+                fail(e.to_string(), e.code());
+                Value::Null
+            }
+            Err(e) => return Err(e.into()),
+        };
+        data.insert(f.key.clone(), value);
+    }
+    let mut out = json!({ "data": data });
+    if !errors.is_empty() {
+        out["errors"] = errors.into();
+    }
+    Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configs_are_unwrapped() {
+        let wrapped = json!({
+            "lr": {"value": 3e-4, "desc": null}, "m": {"value": {"d": "NaN"}}, "bare": 1,
+            (wire::INTERNAL): {"value": {}}, (wire::VERSION): 1
+        }).to_string().replace(r#""NaN""#, "NaN");
+        let input = json!({ "config": wrapped });
+        assert_eq!(config(&input).unwrap(), json!({ "lr": 3e-4, "m": { "d": "NaN" }, "bare": 1 }));
+        for none in [json!({}), json!({ "config": null }), json!({ "config": "[" })] {
+            assert_eq!(config(&none), None);
+        }
+    }
+}

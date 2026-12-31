@@ -1,0 +1,484 @@
+//! JSON bodies of the `/v1` API, shared by the server, the CLI and the UI.
+
+use crate::{
+    AttemptRecord, CheckpointInput, Clock, Error, Event, GlobalAttemptId, HistoryParent, MetricId, MetricKind,
+    MetricSpec, PieceV4, Result, RunRecordV4, RunState, SchemaOrPlacementSpec, Summary, ViewMode, Watermarks,
+    WriterRecord, fold::GroupKind, ingest::MetricRef, schema::PrecisionMode,
+};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value as Json;
+use std::ops::Range;
+
+/// Response headers on every query.
+pub mod headers {
+    pub const SNAPSHOT: &str = "x-trk-snapshot";
+    pub const LINEAGE_EPOCH: &str = "x-trk-lineage-epoch";
+    pub const TRUNCATE_FROM: &str = "x-trk-truncate-from";
+    pub const PATH: &str = "x-trk-path";
+    pub const WIDTH: &str = "x-trk-width";
+    pub const ROWS: &str = "x-trk-rows";
+    pub const SERVER_US: &str = "x-trk-server-us";
+    pub const INSTANCE: &str = "x-trk-instance";
+    pub const COMPRESSION: &str = "x-trk-arrow-compression";
+    /// `/runs/columns`: runs in the project, runs that match the filter, and the next page.
+    pub const TOTAL: &str = "x-trk-total";
+    pub const MATCHED: &str = "x-trk-matched";
+    pub const NEXT_CURSOR: &str = "x-trk-next-cursor";
+    pub const ALL: [&str; 12] = [
+        SNAPSHOT,
+        LINEAGE_EPOCH,
+        TRUNCATE_FROM,
+        PATH,
+        WIDTH,
+        ROWS,
+        SERVER_US,
+        INSTANCE,
+        COMPRESSION,
+        TOTAL,
+        MATCHED,
+        NEXT_CURSOR,
+    ];
+}
+
+/// Accepts `"x"` and `["x", "y"]`.
+fn one_or_many<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either<T> {
+        Many(Vec<T>),
+        One(T),
+    }
+    Ok(match Either::deserialize(d)? {
+        Either::Many(v) => v,
+        Either::One(v) => vec![v],
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryKind {
+    Bands,
+    Chart,
+    Scan,
+    Summary,
+    Heatmap,
+    Find,
+    RoutingSum,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewName {
+    #[default]
+    Lineage,
+    #[serde(alias = "exec")]
+    Execution,
+    #[serde(alias = "all")]
+    AllAttempts,
+}
+
+/// What `find` looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Test {
+    Nan,
+    Above {
+        value: f64,
+    },
+    Below {
+        value: f64,
+    },
+    /// See [`Spike`].
+    Spike(Spike),
+    /// Spikes and NaNs together, as the jump table shows them.
+    Anomaly(Spike),
+}
+
+/// A value is a spike when it exceeds both `ratio × |baseline|` and `baseline + spread × range`.
+///
+/// Steps are grouped into zero-aligned 256-wide buckets. `baseline` is the larger band median and
+/// `range` the larger `max - min` of the nearest non-empty buckets on either side, so a spike
+/// cannot raise its own bar. The first bucket has no left neighbour and never contains a spike,
+/// which keeps the initial loss drop from counting as one.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spike {
+    pub ratio: f64,
+    pub spread: f64,
+}
+
+impl Default for Spike {
+    fn default() -> Self {
+        Self { ratio: 2.0, spread: 3.0 }
+    }
+}
+
+pub const DEFAULT_BUCKETS: u32 = 1024;
+pub const MAX_BUCKETS: u32 = 16_384;
+pub const MAX_FIND: usize = 100_000;
+
+fn default_buckets() -> u32 {
+    DEFAULT_BUCKETS
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryRequest {
+    pub kind: QueryKind,
+    #[serde(default)]
+    pub view: ViewName,
+    /// Required for `execution`; defaults to the newest attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<GlobalAttemptId>,
+    /// Omit to pin the current head; echoed in `X-Trk-Snapshot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<i64>,
+    /// Return only buckets that may have changed after this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_snapshot: Option<i64>,
+    #[serde(default)]
+    pub precision: PrecisionMode,
+    /// Names or ids. Empty, with no `groups`, means every metric (`find`, `summary` only).
+    #[serde(default, alias = "metric", deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricRef>,
+    /// Folded group keys such as `grad/norm/stacked_blocks.N.attn.w_o`.
+    #[serde(default, alias = "group", deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writers: Option<Vec<i32>>,
+    /// Half-open `[a, b)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_range: Option<[i64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_range_ms: Option<[i64; 2]>,
+    #[serde(default = "default_buckets")]
+    pub max_buckets: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<Test>,
+}
+
+impl QueryRequest {
+    pub fn new(kind: QueryKind) -> Self {
+        Self {
+            kind,
+            view: ViewName::Lineage,
+            attempt: None,
+            snapshot: None,
+            since_snapshot: None,
+            precision: PrecisionMode::Exact,
+            metrics: vec![],
+            groups: vec![],
+            writers: None,
+            step_range: None,
+            time_range_ms: None,
+            max_buckets: DEFAULT_BUCKETS,
+            limit: None,
+            test: None,
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if !(1..=MAX_BUCKETS).contains(&self.max_buckets) {
+            return Err(Error::Invalid(format!("max_buckets must be between 1 and {MAX_BUCKETS}")));
+        }
+        for (name, r) in [("step_range", self.step_range), ("time_range_ms", self.time_range_ms)] {
+            if r.is_some_and(|[a, b]| a >= b) {
+                return Err(Error::Invalid(format!("{name} must be a non-empty [start, end)")));
+            }
+        }
+        if self.kind == QueryKind::Find && self.test.is_none() {
+            return Err(Error::invalid("find needs a test"));
+        }
+        if self.kind != QueryKind::Find && (self.test.is_some() || self.limit.is_some()) {
+            return Err(Error::invalid("test and limit only apply to find"));
+        }
+        let everything = matches!(self.kind, QueryKind::Find | QueryKind::Summary);
+        if !everything && self.metrics.is_empty() && self.groups.is_empty() {
+            return Err(Error::invalid("name at least one metric or group"));
+        }
+        Ok(())
+    }
+}
+
+pub fn range(r: Option<[i64; 2]>) -> Option<Range<i64>> {
+    r.map(|[a, b]| a..b)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunsTableQuery {
+    /// Space-separated terms, all of which must hold: `lr <= 3e-4 loss < 2.2 state:run moe`.
+    #[serde(default)]
+    pub filter: String,
+    /// `column:asc` or `column:desc`.
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Comma-separated columns after the fixed ones.
+    #[serde(default)]
+    pub cols: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub id: i64,
+    pub org: String,
+    pub slug: String,
+    pub runs: usize,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectList {
+    pub mode: String,
+    pub projects: Vec<ProjectInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InternRequest {
+    pub metrics: Vec<MetricSpec>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InternResponse {
+    pub ids: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ForkSpec {
+    /// Name of a run in the same project.
+    pub parent_run: String,
+    #[serde(alias = "fork_step")]
+    pub fork_step_inclusive: i64,
+    /// Defaults to the parent's current head.
+    #[serde(default)]
+    pub pinned_snapshot: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CreateRun {
+    pub name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub config: Json,
+    #[serde(default)]
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub git_dirty: bool,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub host_meta: Json,
+    #[serde(default)]
+    pub history_parent: Option<ForkSpec>,
+    #[serde(default)]
+    pub checkpoint_inputs: Vec<CheckpointInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreatedRun {
+    pub run_id: i64,
+    pub name: String,
+    pub version: i64,
+    pub created: bool,
+}
+
+/// Fields left out stay as they are.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchRun {
+    #[serde(default)]
+    pub state: Option<RunState>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Merged key by key.
+    #[serde(default)]
+    pub config: Option<Json>,
+    #[serde(default)]
+    pub summary: Option<Summary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttemptCreated {
+    pub attempt_id: i32,
+    pub attempt_number: i32,
+    pub snapshot: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WriterCreated {
+    pub writer_id: i32,
+    pub logical_slot: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SchemaCreated {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub writer: i32,
+    #[serde(default)]
+    pub step_finalized: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SealResponse {
+    pub sealed: usize,
+}
+
+/// One metric that has data in the queried run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetricInfo {
+    pub id: MetricId,
+    pub name: String,
+    pub kind: MetricKind,
+    pub clock: Clock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub writers: u32,
+    /// Samples and NaNs across every attempt, before any view masks a rewind.
+    pub samples: i64,
+    pub nan_count: i64,
+    pub first: i64,
+    pub last: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub key: String,
+    pub kind: GroupKind,
+    pub metrics: Vec<MetricId>,
+    /// Index values of each metric, parallel to `metrics`.
+    pub axes: Vec<Vec<i64>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ParentInfo {
+    pub name: String,
+    #[serde(flatten)]
+    pub link: HistoryParent,
+    /// How many checkpoints were averaged into the weights.
+    pub weights_averaged: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttemptInfo {
+    #[serde(flatten)]
+    pub record: AttemptRecord,
+    pub run_name: String,
+    /// Belongs to an ancestor run.
+    pub inherited: bool,
+    /// First and last step this attempt logged.
+    pub steps: Option<[i64; 2]>,
+    /// First step of this attempt that `lineage` hides because a later attempt rewound past it.
+    pub abandoned_from: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WriterInfo {
+    #[serde(flatten)]
+    pub record: WriterRecord,
+    /// Id used for this rank in every query response, whichever run logged the data.
+    pub canonical: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SchemaInfo {
+    pub run: i64,
+    pub id: u32,
+    #[serde(flatten)]
+    pub spec: SchemaOrPlacementSpec,
+}
+
+/// `GET /v1/projects/{project}/runs/{run}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunDetail {
+    pub run: RunRecordV4,
+    pub snapshot: i64,
+    pub lineage_epoch: i64,
+    pub watermarks: Watermarks,
+    pub parent: Option<ParentInfo>,
+    /// This run's attempts and its ancestors', oldest first.
+    pub attempts: Vec<AttemptInfo>,
+    /// Ranks of this run, then ancestor ranks that map onto them.
+    pub writers: Vec<WriterInfo>,
+    /// The `lineage` view, resolved.
+    pub pieces: Vec<PieceV4>,
+    pub metrics: Vec<MetricInfo>,
+    pub groups: Vec<GroupInfo>,
+    pub schemas: Vec<SchemaInfo>,
+    pub events: Vec<Event>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+    pub message: String,
+}
+
+impl QueryRequest {
+    /// `latest` stands in when `execution` names no attempt.
+    pub fn view_mode(&self, latest: Option<GlobalAttemptId>) -> Result<ViewMode> {
+        Ok(match self.view {
+            ViewName::Lineage => ViewMode::Lineage,
+            ViewName::AllAttempts => ViewMode::AllAttempts,
+            ViewName::Execution => ViewMode::Execution(
+                self.attempt.or(latest).ok_or_else(|| Error::NotFound("the run has no attempts yet".into()))?,
+            ),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_accept_the_shapes_the_ui_sends() {
+        let q: QueryRequest = serde_json::from_str(
+            r#"{"kind":"heatmap","group":"grad.N.w","view":"all","step_range":[0,10],"max_buckets":900}"#,
+        )
+        .unwrap();
+        assert_eq!((q.groups.len(), q.view), (1, ViewName::AllAttempts));
+        q.check().unwrap();
+        let q: QueryRequest =
+            serde_json::from_str(r#"{"kind":"find","test":{"kind":"anomaly"},"limit":1000}"#).unwrap();
+        assert_eq!(q.test, Some(Test::Anomaly(Spike::default())));
+        q.check().unwrap();
+    }
+
+    #[test]
+    fn bad_requests_are_named() {
+        for bad in [
+            r#"{"kind":"bands"}"#,
+            r#"{"kind":"bands","metrics":["a"],"max_buckets":0}"#,
+            r#"{"kind":"bands","metrics":["a"],"step_range":[5,5]}"#,
+            r#"{"kind":"find"}"#,
+            r#"{"kind":"scan","metrics":["a"],"limit":5}"#,
+        ] {
+            assert!(serde_json::from_str::<QueryRequest>(bad).unwrap().check().is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<QueryRequest>(r#"{"kind":"bands","metric_names":["a"]}"#).is_err());
+    }
+}

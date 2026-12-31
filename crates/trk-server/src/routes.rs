@@ -1,0 +1,378 @@
+//! Handlers for everything but the queries themselves. They translate HTTP and nothing more.
+
+use crate::{
+    MAX_BODY, Shared,
+    error::{ApiError, ApiResult},
+    header, query,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State, rejection::BytesRejection},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_TYPE, IF_MATCH},
+        request::Parts,
+    },
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use trk_core::{
+    AttemptSpec, Error, Event, FixedCountsBatch, ProjectId, Receipt, RunId, SchemaOrPlacementSpec, Watermarks,
+    WriterId, WriterSpec, api::*, batch::ScalarView, frame::Key, ingest::JsonBatch, ipc,
+};
+
+pub fn router() -> Router<Shared> {
+    const RUN: &str = "/v1/projects/{project}/runs/{run}";
+    let run = |tail: &str| format!("{RUN}{tail}");
+    Router::new()
+        .route("/livez", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
+        .route("/v1/stats", get(stats))
+        .route("/v1/projects", get(projects))
+        .route("/v1/projects/{project}/metrics:intern", post(intern))
+        .route("/v1/projects/{project}/runs", post(create_run))
+        .route("/v1/projects/{project}/runs/columns", get(columns))
+        .route(RUN, get(run_detail).patch(patch_run).delete(delete_run))
+        .route(&run("/attempts"), post(create_attempt))
+        .route(&run("/attempts/{attempt}/writers"), post(create_writer))
+        .route(&run("/schemas"), post(create_schema))
+        .route(&run("/events"), get(events).post(add_event))
+        .route(&run("/batches"), post(batches))
+        .route(&run("/heartbeat"), post(heartbeat))
+        .route(&run("/seal"), post(seal))
+        .route(&run("/query"), post(run_query))
+        // Specified, but not part of this release.
+        .route(&run("/stream"), any(later))
+        .route(&run("/traces/{trace}/query"), any(later))
+        .route(&run("/tables/{table}/query"), any(later))
+        .route("/v1/projects/{project}/blobs/{*rest}", any(later))
+        .route("/v1/projects/{project}/artifacts", any(later))
+        .route("/v1/projects/{project}/artifacts/{*rest}", any(later))
+        .route("/v1/blobs/{*rest}", any(later))
+        .route("/v1/query/sql", any(later))
+        .route("/v1/mcp", any(later))
+        .route("/v1/{*rest}", any(not_found))
+        .method_not_allowed_fallback(wrong_method)
+}
+
+pub async fn not_found() -> ApiError {
+    ApiError::Request(StatusCode::NOT_FOUND, "no such route".into())
+}
+async fn wrong_method() -> ApiError {
+    ApiError::Request(StatusCode::METHOD_NOT_ALLOWED, "this route does not support the method".into())
+}
+async fn later() -> ApiError {
+    Error::Unsupported("this endpoint is specified but not built yet".into()).into()
+}
+
+// -------------------------------------------------------------------------------- extractors
+
+/// A request body as JSON. Demands the content type, because a web page elsewhere can send any
+/// other one to localhost without asking first.
+struct Body<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> ApiResult<Self> {
+        let kind = content_type(req.headers());
+        if kind != "application/json" {
+            let message = format!("expected content type application/json, not '{kind}'");
+            return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+        }
+        parse(&body(Bytes::from_request(req, state).await)?).map(Self)
+    }
+}
+
+fn content_type(headers: &HeaderMap) -> String {
+    let value = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    value.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn body(b: Result<Bytes, BytesRejection>) -> ApiResult<Bytes> {
+    b.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            ApiError::Request(StatusCode::PAYLOAD_TOO_LARGE, format!("a body holds at most {} MiB", MAX_BODY >> 20))
+        }
+        status => ApiError::Request(status, e.body_text()),
+    })
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+    serde_json::from_slice(body).map_err(|e| Error::Invalid(format!("request body: {e}")).into())
+}
+
+/// Path parameters with the usual error body.
+struct Named<T>(T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Named<T> {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let path = Path::<T>::from_request_parts(parts, state).await;
+        path.map(|p| Self(p.0)).map_err(|e| ApiError::Request(e.status(), e.body_text()))
+    }
+}
+
+struct Params<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Params<T> {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> ApiResult<Self> {
+        let query = Query::<T>::from_request_parts(parts, state).await;
+        query.map(|q| Self(q.0)).map_err(|e| ApiError::Request(e.status(), e.body_text()))
+    }
+}
+
+type RunPath = Named<(String, String)>;
+
+async fn find(app: &Shared, (project, run): &(String, String)) -> ApiResult<(ProjectId, RunId)> {
+    let r = app.store.run(project, run).await?;
+    Ok((r.project, r.id))
+}
+
+// -------------------------------------------------------------------------------- operations
+
+async fn readyz(State(app): State<Shared>) -> ApiResult<&'static str> {
+    app.store.runs.ping().await?;
+    Ok("ready")
+}
+
+async fn stats(State(app): State<Shared>) -> Json<Value> {
+    let q = &app.queries;
+    let load = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+    Json(json!({
+        "mode": app.store.mode.as_str(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "instance": app.instance,
+        "uptime_ms": app.started.elapsed().as_millis() as u64,
+        "engine": app.store.metrics.stats(),
+        "queries": {
+            "computed": load(&q.computed), "joined": load(&q.joined), "cached": load(&q.hits), "cache_bytes": q.cached_bytes(),
+        },
+    }))
+}
+
+// ------------------------------------------------------------------------------ registration
+
+async fn projects(State(app): State<Shared>) -> ApiResult<Json<ProjectList>> {
+    let info = |(p, runs): (trk_core::ProjectRecord, usize)| ProjectInfo {
+        id: p.id.0,
+        org: p.org,
+        slug: p.slug,
+        runs,
+        created_at: p.created_at,
+    };
+    let projects = app.store.runs.list_projects().await?.into_iter().map(info).collect();
+    Ok(Json(ProjectList { mode: app.store.mode.as_str().into(), projects }))
+}
+
+async fn intern(
+    State(app): State<Shared>,
+    Named(project): Named<String>,
+    Body(req): Body<InternRequest>,
+) -> ApiResult<Json<InternResponse>> {
+    let project = app.store.runs.ensure_project("local", &project).await?.id;
+    let defs = app.store.runs.intern_metrics(project, &req.metrics).await?;
+    Ok(Json(InternResponse { ids: defs.iter().map(|d| d.id.0).collect() }))
+}
+
+async fn create_run(
+    State(app): State<Shared>,
+    Named(project): Named<String>,
+    Body(req): Body<CreateRun>,
+) -> ApiResult<Response> {
+    if req.name == "columns" {
+        return Err(Error::invalid("'columns' is a route; pick another run name").into());
+    }
+    let project = app.store.runs.ensure_project("local", &project).await?.id;
+    let made = app.store.create_run(project, req).await?;
+    let status = if made.created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(made)).into_response())
+}
+
+async fn run_detail(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<RunDetail>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.run_detail(run).await?))
+}
+
+async fn patch_run(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    headers: HeaderMap,
+    Body(patch): Body<PatchRun>,
+) -> ApiResult<Json<trk_core::RunRecordV4>> {
+    let (_, run) = find(&app, &path).await?;
+    let expected = match headers.get(IF_MATCH).map(|v| v.to_str().unwrap_or("?").trim_matches('"')) {
+        None | Some("*") => None,
+        Some(v) => Some(v.parse().map_err(|_| Error::invalid("If-Match must be the run's version number"))?),
+    };
+    Ok(Json(app.store.patch_run(run, patch, expected).await?))
+}
+
+#[derive(Deserialize)]
+struct Delete {
+    force: Option<String>,
+}
+
+async fn delete_run(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(p): Params<Delete>,
+) -> ApiResult<Json<Value>> {
+    let (_, run) = find(&app, &path).await?;
+    let force = match p.force.as_deref() {
+        None => false,
+        Some("detach") => true,
+        Some(_) => return Err(Error::invalid("the only force option is 'detach'").into()),
+    };
+    app.store.runs.soft_delete_run(run, force).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn create_attempt(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Body(spec): Body<AttemptSpec>,
+) -> ApiResult<Json<AttemptCreated>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.create_attempt(run, spec).await?))
+}
+
+async fn create_writer(
+    State(app): State<Shared>,
+    Named((project, run, attempt)): Named<(String, String, i32)>,
+    Body(spec): Body<WriterSpec>,
+) -> ApiResult<Json<WriterCreated>> {
+    let (_, run) = find(&app, &(project, run)).await?;
+    // A writer belongs to the run; naming the attempt only proves that it exists.
+    let graph = app.store.runs.graph(run).await?;
+    if graph.attempt(trk_core::GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
+        return Err(Error::NotFound(format!("attempt {attempt} not found")).into());
+    }
+    let w = app.store.runs.register_writer(run, &spec).await?;
+    Ok(Json(WriterCreated { writer_id: w.id.0, logical_slot: w.logical_slot }))
+}
+
+async fn create_schema(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Body(spec): Body<SchemaOrPlacementSpec>,
+) -> ApiResult<Json<SchemaCreated>> {
+    let (_, run) = find(&app, &path).await?;
+    let id = Some(app.store.runs.register_schema(run, &spec).await?);
+    Ok(Json(match spec {
+        SchemaOrPlacementSpec::Placement { .. } => SchemaCreated { placement_id: id, ..SchemaCreated::default() },
+        _ => SchemaCreated { schema_id: id, ..SchemaCreated::default() },
+    }))
+}
+
+async fn events(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<Vec<Event>>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.runs.events(run).await?))
+}
+
+async fn add_event(State(app): State<Shared>, Named(path): RunPath, Body(e): Body<Event>) -> ApiResult<Json<Event>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.runs.add_event(run, &e).await?))
+}
+
+// ------------------------------------------------------------------------------------ ingest
+
+/// Arrow batches carry no key of their own.
+#[derive(Deserialize)]
+struct BatchKey {
+    attempt: Option<i32>,
+    writer: Option<i32>,
+    seq: Option<i64>,
+}
+
+async fn batches(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(key): Params<BatchKey>,
+    headers: HeaderMap,
+    data: Result<Bytes, BytesRejection>,
+) -> ApiResult<Json<Receipt>> {
+    let data = body(data)?;
+    let waited = tokio::time::timeout(Duration::from_secs(10), app.ingest.acquire()).await;
+    let _slot = waited.map_err(|_| Error::Busy("too many batches are waiting".into()))?;
+    let (project, run) = find(&app, &path).await?;
+    let receipt = match content_type(&headers).as_str() {
+        "application/vnd.trk.batch.v1" => app.store.append_frame(project, run, data).await?,
+        "application/json" => app.store.append_json(project, run, parse::<JsonBatch>(&data)?).await?,
+        ipc::STREAM_TYPE => {
+            let BatchKey { attempt: Some(attempt), writer: Some(writer), seq: Some(seq) } = key else {
+                return Err(Error::invalid("Arrow batches need ?attempt=, ?writer= and ?seq=").into());
+            };
+            let parts = ipc::read_stream(&data)?;
+            let all = match &parts[..] {
+                [] => return Err(Error::invalid("the Arrow stream holds no batch").into()),
+                [one] => one.clone(),
+                many => arrow_select::concat::concat_batches(&many[0].schema(), many).map_err(Error::from)?,
+            };
+            let columns = ScalarView::new(&all)?.to_columns();
+            let key = Key { attempt, writer, seq };
+            app.store.append_columns(project, run, key, columns, FixedCountsBatch::default()).await?
+        }
+        other => {
+            let message = format!("cannot ingest '{other}'");
+            return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+        }
+    };
+    Ok(Json(receipt))
+}
+
+async fn heartbeat(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Body(h): Body<Heartbeat>,
+) -> ApiResult<Json<Watermarks>> {
+    let (_, run) = find(&app, &path).await?;
+    app.store.runs.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
+    Ok(Json(app.store.metrics.watermarks(run).await?))
+}
+
+async fn seal(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<SealResponse>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(SealResponse { sealed: app.store.seal(run).await? }))
+}
+
+// ----------------------------------------------------------------------------------- queries
+
+async fn run_query(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    headers: HeaderMap,
+    Body(q): Body<QueryRequest>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    query::run(&app, run, q, &headers, start).await
+}
+
+async fn columns(
+    State(app): State<Shared>,
+    Named(project): Named<String>,
+    Params(q): Params<RunsTableQuery>,
+    request: HeaderMap,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let compression = query::compression(&request)?;
+    let project = app.store.project(&project).await?.id;
+    let page = app.store.runs.query_runs_columns(project, &q).await?;
+    let mut response = query::arrow(ipc::write_file(&page.batch, compression, &[])?)?;
+    let h = response.headers_mut();
+    h.insert(headers::ROWS, header(page.batch.num_rows()));
+    h.insert(headers::TOTAL, header(page.total));
+    h.insert(headers::MATCHED, header(page.matched));
+    if let Some(c) = page.next_cursor {
+        h.insert(headers::NEXT_CURSOR, header(c));
+    }
+    h.insert(headers::PATH, header("cache"));
+    h.insert(headers::INSTANCE, header(&app.instance));
+    h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    Ok(response)
+}

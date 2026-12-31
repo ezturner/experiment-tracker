@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "compat"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+trk-core = { path = "crates/trk-core" }
+trk-store = { path = "crates/trk-store" }
+trk-compat = { path = "compat" }
+trk-server = { path = "crates/trk-server" }
+
+arrow-array = "60.3"
+arrow-buffer = "60.3"
+arrow-ipc = { version = "60.3", features = ["lz4"] }
+arrow-schema = "60.3"
+arrow-select = "60.3"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+flate2 = "1"
+futures = "0.3"
+libc = "0.2"
+moka = { version = "0.12", features = ["sync"] }
+parking_lot = "0.12"
+parquet = { version = "60.3", default-features = false, features = ["arrow", "zstd"] }
+rayon = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio-rustls"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.7", features = ["cors", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zstd = "0.14"
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = 0
+
+[profile.dev]
+opt-level = 1
+debug = 0

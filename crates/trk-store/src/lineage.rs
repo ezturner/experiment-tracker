@@ -1,0 +1,219 @@
+//! Turns forks, restarts and rewinds into the disjoint pieces a query reads.
+
+use crate::catalog::RunGraph;
+use std::{ops::Range, sync::Arc};
+use trk_core::{AttemptRecord, Error, GlobalAttemptId, PieceV4, Result, ViewMode};
+
+/// A run on the path from the oldest ancestor to the queried run.
+pub struct Link {
+    pub graph: Arc<RunGraph>,
+    /// Own snapshot for the queried run, `pinned_snapshot` for ancestors.
+    pub snapshot: i64,
+    /// Exclusive end of what the next run inherits: `fork_step + 1`.
+    pub end: Option<i64>,
+    /// First step each attempt logged, parallel to `graph.attempts`.
+    pub first_steps: Vec<Option<i64>>,
+}
+
+pub struct Lineage {
+    /// Oldest ancestor first. Never empty.
+    pub links: Vec<Link>,
+}
+
+const END: i64 = i64::MAX;
+
+impl Link {
+    fn base(&self) -> i64 {
+        self.graph.parent.map_or(0, |p| p.parent_end())
+    }
+
+    /// Attempts this link's snapshot can see, oldest first, with the step each starts at.
+    fn visible(&self) -> impl DoubleEndedIterator<Item = (&AttemptRecord, Option<i64>)> {
+        let base = self.base();
+        self.graph.attempts.iter().zip(&self.first_steps).enumerate().filter_map(move |(i, (a, first))| {
+            // A declared resume step hides the older suffix before the first new sample arrives.
+            let start = match (a.resume_step, i) {
+                (Some(step), _) => Some(step.max(base)),
+                (None, 0) => Some(base),
+                (None, _) => first.map(|f| f.max(base)),
+            };
+            (a.created_rev <= self.snapshot && !a.deleted).then_some((a, start))
+        })
+    }
+}
+
+impl Lineage {
+    fn own(&self) -> &Link {
+        // `links` is built from the queried run outwards, so the last one always exists.
+        &self.links[self.links.len() - 1]
+    }
+
+    /// Changes whenever a rewind, fork or deletion changes which samples `lineage` shows.
+    pub fn epoch(&self) -> i64 {
+        let seen = self.links.iter().flat_map(|l| l.graph.attempts.iter().map(move |a| (l, a)));
+        seen.filter(|(l, a)| a.created_rev <= l.snapshot).map(|(_, a)| 1 + i64::from(a.deleted)).sum()
+    }
+
+    /// First step that changed meaning after `since`, because a newer attempt took over from there.
+    pub fn truncate_from(&self, since: i64) -> Option<i64> {
+        self.own().visible().filter(|(a, _)| a.created_rev > since).filter_map(|(_, start)| start).min()
+    }
+
+    pub fn latest_attempt(&self) -> Option<GlobalAttemptId> {
+        self.links.iter().rev().find_map(|l| l.visible().next_back()).map(|(a, _)| a.id)
+    }
+
+    /// When the run after link `i` started: its ancestors' wall-clock metrics end there.
+    fn handover(&self, i: usize) -> i64 {
+        self.links[i + 1..].iter().find_map(|l| l.visible().next()).map_or(END, |(a, _)| a.started_at)
+    }
+
+    pub fn pieces(&self, view: ViewMode) -> Result<Vec<PieceV4>> {
+        let mut out = vec![];
+        let piece = |l: &Link, a: &AttemptRecord, step_range, time_range_ms| PieceV4 {
+            run: l.graph.run,
+            attempt: a.id,
+            snapshot: l.snapshot,
+            step_range,
+            time_range_ms,
+        };
+        match view {
+            ViewMode::Execution(id) => {
+                for l in &self.links {
+                    if let Some((a, _)) = l.visible().find(|(a, _)| a.id == id) {
+                        return Ok(vec![piece(l, a, None, None)]);
+                    }
+                }
+                Err(Error::NotFound(format!("attempt {id} is not part of this run")))
+            }
+            ViewMode::AllAttempts => {
+                for (i, l) in self.links.iter().enumerate() {
+                    let steps = l.end.map(|end| 0..end);
+                    let times = l.end.map(|_| 0..self.handover(i));
+                    out.extend(l.visible().map(|(a, _)| piece(l, a, steps.clone(), times.clone())));
+                }
+                Ok(out)
+            }
+            ViewMode::Lineage => {
+                for (i, l) in self.links.iter().enumerate() {
+                    let mut own = vec![];
+                    // Newest first: each attempt owns what no later attempt restarted.
+                    let mut cut = l.end.unwrap_or(END);
+                    let mut until = self.handover(i);
+                    let count = l.visible().count();
+                    for (k, (a, start)) in l.visible().rev().enumerate() {
+                        let steps: Range<i64> = match start {
+                            Some(start) => start.min(cut)..cut,
+                            None => 0..0,
+                        };
+                        let from = if k + 1 == count { 0 } else { a.started_at.min(until) };
+                        let times = from..until;
+                        cut = start.map_or(cut, |s| s.min(cut));
+                        until = from;
+                        if !steps.is_empty() || !times.is_empty() {
+                            own.push(piece(l, a, Some(steps), Some(times)));
+                        }
+                    }
+                    own.reverse();
+                    out.extend(own);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trk_core::{HistoryParent, RunId};
+
+    fn link(
+        run: i64,
+        parent: Option<(i64, i64)>,
+        snapshot: i64,
+        attempts: &[(i32, i64, Option<i64>, Option<i64>)],
+    ) -> Link {
+        let graph = RunGraph {
+            run: RunId(run),
+            parent: parent.map(|(p, step)| HistoryParent { parent_run: RunId(p), fork_step: step, pinned_snapshot: 0 }),
+            attempts: attempts
+                .iter()
+                .enumerate()
+                .map(|(i, (id, rev, resume, _))| AttemptRecord {
+                    id: GlobalAttemptId(*id),
+                    run: RunId(run),
+                    number: i as i32 + 1,
+                    created_rev: *rev,
+                    resume_step: *resume,
+                    started_at: i64::from(*id) * 1000,
+                    ..AttemptRecord::default()
+                })
+                .collect(),
+            ..RunGraph::default()
+        };
+        Link { graph: Arc::new(graph), snapshot, end: None, first_steps: attempts.iter().map(|a| a.3).collect() }
+    }
+
+    fn steps(pieces: &[PieceV4]) -> Vec<(i32, i64, i64)> {
+        pieces
+            .iter()
+            .filter_map(|p| p.step_range.as_ref().map(|r| (p.attempt.0, r.start, r.end)))
+            .filter(|r| r.1 < r.2)
+            .collect()
+    }
+
+    /// The hero run: a rewind at 352,321 on the parent, then a fork inclusive of 390,250.
+    fn hero() -> Lineage {
+        let mut parent = link(
+            1,
+            None,
+            50,
+            &[(1, 1, None, Some(0)), (4, 9, Some(310_016), Some(310_016)), (5, 20, Some(352_321), None)],
+        );
+        parent.end = Some(390_251);
+        let child = link(2, Some((1, 390_250)), 9, &[(6, 1, Some(390_251), Some(390_251))]);
+        Lineage { links: vec![parent, child] }
+    }
+
+    #[test]
+    fn lineage_masks_abandoned_steps_and_stitches_forks() {
+        let l = hero();
+        let p = l.pieces(ViewMode::Lineage).unwrap();
+        let want = [(1, 0, 310_016), (4, 310_016, 352_321), (5, 352_321, 390_251), (6, 390_251, END)];
+        assert_eq!(steps(&p), want);
+        assert_eq!(p.iter().map(|p| p.snapshot).collect::<Vec<_>>(), [50, 50, 50, 9]);
+        let times: Vec<_> = p.iter().filter_map(|p| p.time_range_ms.clone()).collect();
+        assert_eq!(times, [0..4000, 4000..5000, 5000..6000, 0..END]);
+        assert_eq!((l.epoch(), l.latest_attempt()), (4, Some(GlobalAttemptId(6))));
+    }
+
+    #[test]
+    fn other_views_do_not_mask() {
+        let l = hero();
+        let all = l.pieces(ViewMode::AllAttempts).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[1].step_range, Some(0..390_251));
+        assert_eq!(all[3].step_range, None);
+        let one = l.pieces(ViewMode::Execution(GlobalAttemptId(4))).unwrap();
+        assert_eq!((one.len(), one[0].step_range.clone()), (1, None));
+        assert!(l.pieces(ViewMode::Execution(GlobalAttemptId(99))).is_err());
+    }
+
+    #[test]
+    fn an_old_snapshot_keeps_the_old_lineage() {
+        let attempts = [(1, 1, None, Some(0)), (2, 10, Some(500), Some(500))];
+        let new = Lineage { links: vec![link(1, None, 10, &attempts)] };
+        let old = Lineage { links: vec![link(1, None, 9, &attempts)] };
+        assert_eq!(steps(&new.pieces(ViewMode::Lineage).unwrap()), [(1, 0, 500), (2, 500, END)]);
+        assert_eq!(steps(&old.pieces(ViewMode::Lineage).unwrap()), [(1, 0, END)]);
+        assert_eq!((new.truncate_from(9), new.truncate_from(10)), (Some(500), None));
+        assert!(new.epoch() > old.epoch());
+    }
+
+    #[test]
+    fn an_attempt_without_data_or_resume_step_hides_nothing() {
+        let l = Lineage { links: vec![link(1, None, 10, &[(1, 1, None, Some(0)), (2, 2, None, None)])] };
+        assert_eq!(steps(&l.pieces(ViewMode::Lineage).unwrap()), [(1, 0, END)]);
+    }
+}

@@ -1,0 +1,142 @@
+//! The `trk` binary as a user runs it.
+
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+};
+
+fn trk(data: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_trk"));
+    // Nothing from the developer's shell may leak in.
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("TRK_")) {
+        c.env_remove(k);
+    }
+    c.env("TRK_DATA", data).env("TRK_MODE", "file").env("TRK_LOG", "warn");
+    c
+}
+
+fn run(data: &Path, args: &[&str]) -> Output {
+    trk(data).args(args).output().unwrap()
+}
+fn stdout(o: &Output) -> String {
+    assert!(o.status.success(), "{o:?}");
+    String::from_utf8(o.stdout.clone()).unwrap()
+}
+fn failure(o: &Output) -> String {
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    String::from_utf8(o.stderr.clone()).unwrap()
+}
+
+/// A server on a free port. Killed when dropped, so a failed test leaves nothing running.
+struct Served {
+    child: Child,
+    base: String,
+}
+
+impl Served {
+    fn new(data: &Path) -> Self {
+        let mut child = trk(data).args(["serve", "--listen", "127.0.0.1:0"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap_or_else(|| panic!("{line}"));
+        Self { base: base.to_owned(), child }
+    }
+    async fn call(&self, path: &str, body: Option<Value>) -> Value {
+        let (http, url) = (reqwest::Client::new(), format!("{}{path}", self.base));
+        let r = match body {
+            Some(b) => http.post(url).json(&b).send().await,
+            None => http.get(url).send().await,
+        };
+        let r = r.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+        r.json().await.unwrap()
+    }
+    fn signal(&self, name: &str) {
+        assert!(Command::new("kill").args([name, &self.child.id().to_string()]).status().unwrap().success());
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn seed_check_and_gc() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = ["bench", "seed-marin", "--runs", "40", "--steps", "32768"];
+    assert!(stdout(&run(dir.path(), &seed)).contains("45 runs"));
+    assert!(stdout(&run(dir.path(), &seed)).contains("already seeded"));
+    let out = stdout(&run(dir.path(), &["store", "check", "--rounds", "14"]));
+    assert!(out.contains("every row, index and tile verified") && out.contains("match the reference"), "{out}");
+    let out = stdout(&run(dir.path(), &["store", "gc", "--dry-run", "--grace", "0"]));
+    assert!(out.contains("nothing was deleted"), "{out}");
+    assert!(failure(&run(dir.path(), &["store", "gc"])).contains("--dry-run"));
+
+    // One flipped byte in a segment is found and named.
+    let run_dir = dir.path().join("segments/1");
+    let file = std::fs::read_dir(run_dir).unwrap().map(|f| f.unwrap().path());
+    let file = file.filter(|p| p.to_string_lossy().ends_with("scalars.parquet")).min().unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let middle = bytes.len() / 3;
+    bytes[middle] ^= 0x10;
+    std::fs::write(&file, bytes).unwrap();
+    let o = run(dir.path(), &["store", "check", "--rounds", "0"]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains("DAMAGED") && out.contains(file.file_name().unwrap().to_str().unwrap()), "{out}");
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(failure(&run(dir.path(), &["serve", "--mode", "cluster"])).contains("cluster"));
+    assert!(failure(&run(dir.path(), &["serve", "--listen", "0.0.0.0:0"])).contains("--token"));
+    assert!(failure(&run(dir.path(), &["store", "gc", "--dry-run"])).contains("no store"));
+    assert!(failure(&run(dir.path(), &["bench", "seed-marin", "--steps", "5"])).contains("--steps"));
+    let dir = tempfile::tempdir().unwrap();
+    let nowhere = "postgres://trk:hunter2@127.0.0.1:1/trk";
+    let o = run(dir.path(), &["serve", "--mode", "local", "--database-url", nowhere]);
+    let text = failure(&o);
+    assert!(text.contains("Postgres") || text.contains("database"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[tokio::test]
+async fn acknowledged_batches_survive_kill_9() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut acknowledged = 0;
+    for round in 0..3 {
+        let server = Served::new(dir.path());
+        server.call("/v1/projects/p/runs", Some(json!({ "name": "r" }))).await;
+        let token = json!({ "client_attempt_token": "one" });
+        let attempt = server.call("/v1/projects/p/runs/r/attempts", Some(token)).await["attempt_id"].clone();
+        let writers = format!("/v1/projects/p/runs/r/attempts/{attempt}/writers");
+        let writer = server.call(&writers, Some(json!({ "label": "w" }))).await["writer_id"].clone();
+        for _ in 0..200 {
+            let points = json!([{ "metric": "loss", "step": acknowledged, "value": acknowledged }]);
+            let batch = json!({ "attempt": attempt, "writer": writer, "seq": acknowledged + 1, "points": points });
+            server.call("/v1/projects/p/runs/r/batches", Some(batch)).await;
+            acknowledged += 1;
+        }
+        // A second server must not touch the same files.
+        if round == 0 {
+            let o = run(dir.path(), &["serve", "--listen", "127.0.0.1:0"]);
+            assert!(failure(&o).contains("another trk process"));
+        }
+        server.signal("-9");
+    }
+    let mut server = Served::new(dir.path());
+    let detail = server.call("/v1/projects/p/runs/r", None).await;
+    let loss = detail["metrics"].as_array().unwrap().iter().find(|m| m["name"] == "loss").unwrap();
+    assert_eq!((&loss["samples"], &loss["last"]), (&json!(acknowledged), &json!(acknowledged - 1)));
+    // A polite stop seals what is in memory.
+    server.signal("-TERM");
+    assert!(server.child.wait().unwrap().success());
+    let out = stdout(&run(dir.path(), &["store", "check", "--rounds", "0"]));
+    assert!(out.contains("1 segments") && out.contains("verified"), "{out}");
+}

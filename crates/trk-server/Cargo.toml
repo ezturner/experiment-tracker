@@ -1,0 +1,34 @@
+[package]
+name = "trk-server"
+description = "Axum /v1 API: registration, ingest and Arrow queries over trk-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+trk-core.workspace = true
+trk-store.workspace = true
+trk-compat.workspace = true
+arrow-array.workspace = true
+arrow-select.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,872 @@
+//! The façade the server, CLI and adapters use. It opens the right backends, resolves requests into
+//! scopes, and keeps sealing and compaction going in the background.
+
+use crate::{
+    blocking,
+    catalog::{Catalog, ReadOnly, file, pg},
+    cluster,
+    engine::{Engine, EngineOptions, io::LocalIo, io::SegmentIo},
+    io_err,
+    lineage::{Lineage, Link},
+    log, now_ms,
+    summary::headline_metrics,
+    traits::*,
+};
+use arrow_array::{
+    RecordBatch,
+    cast::AsArray,
+    types::{Float64Type, Int32Type},
+};
+use bytes::Bytes;
+use futures::TryStreamExt;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use trk_core::{
+    AttemptSpec, BatchV4, Error, FixedCountsBatch, GlobalAttemptId, HistoryParent, MetricId, MetricKind, MetricSpec,
+    ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, ScalarColumns, ViewMode, WriterId,
+    api::*,
+    fold::{Group, GroupKind, fold},
+    frame,
+    ingest::{JsonBatch, MetricRef},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// In-memory catalog journalled to flat files; no other process needed.
+    File,
+    /// Catalog in PostgreSQL 17.
+    #[default]
+    Local,
+    /// Sharded Postgres and object storage. Only the hooks exist so far.
+    Cluster,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Local => "local",
+            Self::Cluster => "cluster",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StoreConfig {
+    pub mode: Mode,
+    pub data: PathBuf,
+    pub database_url: String,
+    /// Postgres schema to live in; tests give each store its own.
+    pub database_schema: Option<String>,
+    pub engine: EngineOptions,
+    /// Inspect without taking the lock or changing anything.
+    pub read_only: bool,
+    /// Seal, compact and refresh the runs table in the background.
+    pub background: bool,
+}
+
+impl StoreConfig {
+    pub fn new(mode: Mode, data: impl Into<PathBuf>) -> Self {
+        Self {
+            mode,
+            data: data.into(),
+            database_url: crate::DEFAULT_DATABASE_URL.into(),
+            database_schema: None,
+            engine: EngineOptions::default(),
+            read_only: false,
+            background: true,
+        }
+    }
+}
+
+/// `store.json`: ties a data directory to the catalog that describes it.
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    store_id: String,
+    mode: Mode,
+}
+
+pub struct Store {
+    pub mode: Mode,
+    pub data: PathBuf,
+    pub runs: Arc<dyn RunStoreV4>,
+    pub metrics: Arc<dyn MetricStoreV4>,
+    engine: Arc<Engine>,
+    /// Serializes attempt creation per run, so 64 ranks with one token create one attempt.
+    creating: Mutex<HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
+    folds: Mutex<HashMap<RunId, (blake3::Hash, Arc<Vec<Group>>)>>,
+    background: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    _lock: Option<File>,
+}
+
+/// A request resolved against one snapshot.
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub scope: QueryScope,
+    pub layers: Vec<Layer>,
+    pub lineage_epoch: i64,
+    pub truncate_from: Option<i64>,
+}
+
+fn lock(data: &Path) -> Result<File> {
+    let path = data.join("writer.lock");
+    let file = File::options().create(true).append(true).open(path).map_err(io_err("open writer.lock"))?;
+    // SAFETY: the descriptor belongs to `file`, which is open.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(Error::Conflict(format!("another trk process is using {}", data.display())));
+    }
+    Ok(file)
+}
+
+fn identity(data: &Path) -> Result<Option<Identity>> {
+    let path = data.join("store.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read(path).map_err(io_err("read store.json"))?;
+    serde_json::from_slice(&text).map(Some).map_err(|_| Error::Corrupt("store.json is unreadable".into()))
+}
+
+fn holds_data(data: &Path) -> bool {
+    ["wal", "segments"].iter().any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
+}
+
+fn new_store_id(data: &Path) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let seed = format!("{nanos}/{}/{}", std::process::id(), data.display());
+    blake3::hash(seed.as_bytes()).to_hex()[..32].to_owned()
+}
+
+impl Store {
+    pub async fn open(cfg: StoreConfig) -> Result<Arc<Self>> {
+        if cfg.mode == Mode::Cluster {
+            return Err(cluster::unavailable());
+        }
+        let data = cfg.data.clone();
+        if cfg.read_only && !data.join("store.json").exists() {
+            return Err(Error::NotFound(format!("no store at {}", data.display())));
+        }
+        std::fs::create_dir_all(&data).map_err(io_err("create data directory"))?;
+        let guard = if cfg.read_only { None } else { Some(lock(&data)?) };
+        let known = identity(&data)?;
+        if let Some(i) = &known
+            && i.mode != cfg.mode
+        {
+            let (have, want) = (i.mode.as_str(), cfg.mode.as_str());
+            return Err(Error::Conflict(format!(
+                "{} holds a --mode {have} store, not --mode {want}; pass another --data",
+                data.display()
+            )));
+        }
+        let id = known.as_ref().map_or_else(|| new_store_id(&data), |i| i.store_id.clone());
+        let runs: Arc<dyn RunStoreV4> = match cfg.mode {
+            Mode::File => {
+                let dir = data.join("catalog");
+                if cfg.read_only {
+                    Arc::new(Catalog::new(file::load(&dir)?.0, Box::new(ReadOnly)))
+                } else {
+                    let (journal, state) = file::FileJournal::open(&dir)?;
+                    Arc::new(Catalog::new(state, Box::new(journal)))
+                }
+            }
+            _ => {
+                let o = pg::load(&cfg.database_url, cfg.database_schema.as_deref(), !cfg.read_only).await?;
+                match (&o.store_id, &known) {
+                    (Some(db), Some(dir)) if *db != dir.store_id => {
+                        return Err(Error::Conflict(format!(
+                            "the database describes another data directory than {}",
+                            data.display()
+                        )));
+                    }
+                    (Some(_), None) if !o.state.heads().is_empty() => {
+                        return Err(Error::Conflict(format!(
+                            "the database already describes a store whose files are not in {}; pass its --data, or \
+                             start over with `docker compose down -v`",
+                            data.display()
+                        )));
+                    }
+                    // Run ids would restart at 1 and collide with what the directory already holds.
+                    (None, Some(_)) if holds_data(&data) => {
+                        return Err(Error::Conflict(format!(
+                            "{} belongs to a database that no longer exists; pass another --data",
+                            data.display()
+                        )));
+                    }
+                    _ => {}
+                }
+                if cfg.read_only {
+                    Arc::new(Catalog::new(o.state, Box::new(ReadOnly)))
+                } else {
+                    Arc::new(Catalog::new(o.state, Box::new(pg::PgJournal::take_over(o.pool, &id).await?)))
+                }
+            }
+        };
+        if known.is_none() {
+            let text = serde_json::to_vec(&Identity { store_id: id, mode: cfg.mode }).unwrap_or_default();
+            log::replace(&data.join("store.json"), &text)?;
+        }
+        let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
+        let engine = Engine::open(runs.clone(), io, data.join("wal"), cfg.engine, cfg.read_only).await?;
+        let store = Arc::new(Self {
+            mode: cfg.mode,
+            data,
+            runs,
+            metrics: engine.clone(),
+            engine,
+            creating: Mutex::default(),
+            folds: Mutex::default(),
+            background: Mutex::default(),
+            _lock: guard,
+        });
+        if cfg.background && !cfg.read_only {
+            *store.background.lock() = Some(tokio::spawn(maintain(Arc::downgrade(&store), store.engine.clone())));
+        }
+        Ok(store)
+    }
+
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    /// Seals every live tail, so the next start has nothing to replay.
+    pub async fn close(&self) -> Result<()> {
+        let task = self.background.lock().take();
+        if let Some(task) = task {
+            task.abort();
+            // An aborted task still holds the engine until it next yields.
+            let _ = task.await;
+        }
+        for run in self.engine.unsealed() {
+            self.seal(run).await?;
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------------------- runs
+
+    pub async fn project(&self, slug: &str) -> Result<ProjectRecord> {
+        self.runs.get_project(slug).await
+    }
+
+    pub async fn run(&self, project: &str, run: &str) -> Result<RunRecordV4> {
+        let project = self.project(project).await?;
+        Ok(self.runs.get_run(project.id, run).await?.0)
+    }
+
+    /// Creates a run, or returns the existing one with that name.
+    pub async fn create_run(&self, project: ProjectId, new: CreateRun) -> Result<CreatedRun> {
+        let reply = |r: RunRecordV4, created| CreatedRun { run_id: r.id.0, name: r.name, version: r.version, created };
+        match self.runs.get_run(project, &new.name).await {
+            Ok((found, _)) => return Ok(reply(found, false)),
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let history_parent = match new.history_parent {
+            None => None,
+            Some(f) => {
+                let (parent, _) = self.runs.get_run(project, &f.parent_run).await?;
+                let head = self.metrics.head(parent.id).await?;
+                let pinned_snapshot = f.pinned_snapshot.unwrap_or(head);
+                if !(0..=head).contains(&pinned_snapshot) {
+                    return Err(Error::Invalid(format!("the parent is at snapshot {head}, not {pinned_snapshot}")));
+                }
+                Some(HistoryParent { parent_run: parent.id, fork_step: f.fork_step_inclusive, pinned_snapshot })
+            }
+        };
+        let record = RunRecordV4 {
+            project,
+            name: new.name,
+            display_name: new.display_name,
+            group: new.group,
+            tags: new.tags,
+            notes: new.notes,
+            config: new.config,
+            git_sha: new.git_sha,
+            git_dirty: new.git_dirty,
+            command: new.command,
+            host_meta: new.host_meta,
+            history_parent,
+            checkpoint_inputs: new.checkpoint_inputs,
+            ..RunRecordV4::default()
+        };
+        match self.runs.put_run(&record, None).await {
+            Ok((id, _)) => Ok(reply(self.runs.get_run_by_id(id).await?, true)),
+            // Another rank created it in between.
+            Err(Error::Conflict(m)) => match self.runs.get_run(project, &record.name).await {
+                Ok((found, _)) => Ok(reply(found, false)),
+                Err(_) => Err(Error::Conflict(m)),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Applies a partial update. Without `expected` the newest version is retried on a race.
+    pub async fn patch_run(
+        self: &Arc<Self>,
+        run: RunId,
+        patch: PatchRun,
+        expected: Option<i64>,
+    ) -> Result<RunRecordV4> {
+        for attempt in 0.. {
+            let old = self.runs.get_run_by_id(run).await?;
+            let mut r = old.clone();
+            r.state = patch.state.unwrap_or(r.state);
+            r.display_name = patch.display_name.clone().or(r.display_name);
+            r.group = patch.group.clone().or(r.group);
+            r.tags = patch.tags.clone().unwrap_or(r.tags);
+            r.notes = patch.notes.clone().or(r.notes);
+            match (&mut r.config, &patch.config) {
+                (serde_json::Value::Object(old), Some(serde_json::Value::Object(new))) => {
+                    old.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                (old, Some(new)) => *old = new.clone(),
+                _ => {}
+            }
+            for (k, v) in patch.summary.iter().flatten() {
+                r.summary.entry(k.clone()).or_default().merge(v);
+            }
+            match self.runs.put_run(&r, Some(expected.unwrap_or(old.version))).await {
+                Ok(_) => {
+                    if r.state.is_terminal() && !old.state.is_terminal() {
+                        self.archive(run);
+                    }
+                    return self.runs.get_run_by_id(run).await;
+                }
+                Err(Error::Conflict(_)) if expected.is_none() && attempt < 8 && old.state.can_become(r.state) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict("the run keeps changing".into()))
+    }
+
+    /// Seals and merges an ended run without making the caller wait.
+    fn archive(self: &Arc<Self>, run: RunId) {
+        if self.background.lock().is_some() {
+            let store = self.clone();
+            tokio::spawn(async move {
+                let done = async {
+                    store.seal(run).await?;
+                    store.metrics.compact(run, 2).await
+                };
+                if let Err(e) = done.await {
+                    tracing::warn!("archiving run {run} failed and will be retried by the next seal: {e}");
+                }
+            });
+        }
+    }
+
+    pub async fn create_attempt(&self, run: RunId, spec: AttemptSpec) -> Result<AttemptCreated> {
+        let guard = self.creating.lock().entry(run).or_default().clone();
+        let _guard = guard.lock().await;
+        if let Some(token) = &spec.client_attempt_token
+            && let Some(a) = self.runs.find_attempt(run, token).await?
+        {
+            let snapshot = self.metrics.head(run).await?;
+            return Ok(AttemptCreated { attempt_id: a.id.0, attempt_number: a.number, snapshot });
+        }
+        let graph = self.runs.graph(run).await?;
+        if graph.deleted {
+            return Err(Error::NotFound(format!("run {run} not found")));
+        }
+        let mut last = None;
+        for a in graph.attempts.iter().filter(|a| !a.deleted) {
+            last = last.max(self.metrics.attempt_steps(run, a.id).await?.map(|s| s[1]));
+        }
+        // The revision comes from the WAL, so the attempt has a place among the batches: snapshots
+        // taken before it keep reading the old lineage.
+        let created_rev = self.metrics.bump_revision(run).await?;
+        let new = NewAttempt { spec, created_rev, previous_last_step: last };
+        let a = self.runs.create_or_join_attempt(run, &new).await?;
+        Ok(AttemptCreated { attempt_id: a.id.0, attempt_number: a.number, snapshot: created_rev })
+    }
+
+    // --------------------------------------------------------------------------------- ingest
+
+    /// A binary TRKB frame, logged to the WAL byte for byte.
+    pub async fn append_frame(&self, project: ProjectId, run: RunId, body: Bytes) -> Result<Receipt> {
+        let f = frame::decode(&body)?;
+        let counts = (!f.counts.series.is_empty()).then_some(f.counts);
+        let scalars = if f.scalars.is_empty() { None } else { Some(f.scalars.into_batch()?) };
+        let batch = BatchV4 {
+            project,
+            run,
+            attempt: GlobalAttemptId(f.key.attempt),
+            writer: WriterId(f.key.writer),
+            seq: f.key.seq,
+            digest: f.digest,
+            scalars,
+            fixed_counts: counts,
+            frame: Some(body),
+        };
+        self.metrics.append(batch).await
+    }
+
+    pub async fn append_columns(
+        &self,
+        project: ProjectId,
+        run: RunId,
+        key: frame::Key,
+        scalars: ScalarColumns,
+        counts: FixedCountsBatch,
+    ) -> Result<Receipt> {
+        let batch = BatchV4 {
+            project,
+            run,
+            attempt: GlobalAttemptId(key.attempt),
+            writer: WriterId(key.writer),
+            seq: key.seq,
+            digest: [0; 32],
+            scalars: if scalars.is_empty() { None } else { Some(scalars.into_batch()?) },
+            fixed_counts: (!counts.series.is_empty()).then_some(counts),
+            frame: None,
+        };
+        self.metrics.append(batch).await
+    }
+
+    /// JSON points. Unknown names are interned: counts as counts, and points that carry only a
+    /// time as wall-clock metrics.
+    pub async fn append_json(&self, project: ProjectId, run: RunId, body: JsonBatch) -> Result<Receipt> {
+        let dict = self.runs.metrics(project).await?;
+        let mut fresh: HashMap<&str, MetricSpec> = HashMap::new();
+        let unknown = |m: &MetricRef| matches!(m, MetricRef::Name(n) if !dict.by_name.contains_key(n.as_str()));
+        let timed = body.points.iter().map(|p| (&p.metric, p.step.is_none() && p.time_ms.is_some()));
+        let timed = timed.chain(body.series.iter().map(|s| (&s.metric, s.steps.is_empty() && !s.times_ms.is_empty())));
+        for (m, wall) in timed.filter(|(m, _)| unknown(m)) {
+            if let MetricRef::Name(n) = m {
+                fresh.entry(n).or_insert_with(|| if wall { MetricSpec::wall_time(n) } else { MetricSpec::scalar(n) });
+            }
+        }
+        for m in body.fixed_counts.iter().map(|c| &c.metric).filter(|m| unknown(m)) {
+            if let MetricRef::Name(n) = m {
+                fresh.entry(n).or_insert_with(|| MetricSpec::fixed_counts(n));
+            }
+        }
+        let specs: Vec<MetricSpec> = fresh.into_values().collect();
+        let dict = if specs.is_empty() {
+            dict
+        } else {
+            self.runs.intern_metrics(project, &specs).await?;
+            self.runs.metrics(project).await?
+        };
+        let key = frame::Key { attempt: body.attempt, writer: body.writer, seq: body.seq };
+        let (scalars, counts) = body.into_columns(|m| Ok(resolve(&dict, m)?.0))?;
+        self.append_columns(project, run, key, scalars, counts).await
+    }
+
+    // -------------------------------------------------------------------------------- queries
+
+    /// The run's ancestry as of `snapshot` of the run itself.
+    pub async fn lineage(&self, run: RunId, snapshot: i64) -> Result<Lineage> {
+        let mut links = vec![];
+        let (mut next, mut end) = (Some((run, snapshot)), None);
+        while let Some((run, snapshot)) = next {
+            let graph = self.runs.graph(run).await?;
+            let mut first_steps = Vec::with_capacity(graph.attempts.len());
+            for a in &graph.attempts {
+                first_steps.push(self.metrics.attempt_steps(run, a.id).await?.map(|s| s[0]));
+            }
+            let parent = graph.parent;
+            links.push(Link { graph, snapshot, end, first_steps });
+            end = parent.map(|p| p.parent_end());
+            next = parent.map(|p| (p.parent_run, p.pinned_snapshot));
+            if links.len() > 1000 {
+                return Err(Error::Corrupt("the fork chain never ends".into()));
+            }
+        }
+        links.reverse();
+        Ok(Lineage { links })
+    }
+
+    fn scope(&self, project: ProjectId, run: RunId, snapshot: i64, view: ViewMode, l: &Lineage) -> Result<QueryScope> {
+        Ok(QueryScope {
+            project,
+            run,
+            snapshot,
+            view,
+            pieces: l.pieces(view)?,
+            metrics: None,
+            writers: None,
+            step_range: None,
+            time_range_ms: None,
+            since_snapshot: None,
+            precision: trk_core::schema::PrecisionMode::Exact,
+        })
+    }
+
+    pub async fn resolve(&self, run: RunId, q: &QueryRequest) -> Result<Resolved> {
+        q.check()?;
+        let graph = self.runs.graph(run).await?;
+        let head = self.metrics.head(run).await?;
+        let snapshot = q.snapshot.unwrap_or(head);
+        if !(0..=head).contains(&snapshot) {
+            return Err(Error::Invalid(format!("the run is at snapshot {head}, not {snapshot}")));
+        }
+        let lineage = self.lineage(run, snapshot).await?;
+        let view = q.view_mode(lineage.latest_attempt())?;
+        let mut scope = self.scope(graph.project, run, snapshot, view, &lineage)?;
+        scope.writers = q.writers.as_ref().map(|w| w.iter().map(|w| WriterId(*w)).collect());
+        (scope.step_range, scope.time_range_ms) = (range(q.step_range), range(q.time_range_ms));
+        scope.precision = q.precision;
+        let truncate_from = q.since_snapshot.and_then(|since| lineage.truncate_from(since));
+        // A lineage change moves samples between attempts, so a delta would not cover it.
+        scope.since_snapshot = q.since_snapshot.filter(|_| truncate_from.is_none());
+        let mut metrics = vec![];
+        let mut layers = vec![];
+        if !q.metrics.is_empty() {
+            let dict = self.runs.metrics(graph.project).await?;
+            for (i, m) in q.metrics.iter().enumerate() {
+                let metric = resolve(&dict, m)?;
+                metrics.push(metric);
+                layers.push(Layer { layer: i as i32, metric });
+            }
+        }
+        if !q.groups.is_empty() {
+            let (names, ids) = self.contents(&scope).await?;
+            let groups = self.folded(run, &names);
+            for key in &q.groups {
+                let g = groups.iter().find(|g| g.key == *key);
+                let g = g.ok_or_else(|| Error::NotFound(format!("group '{key}' not found in this run")))?;
+                for (i, m) in g.members.iter().enumerate() {
+                    let metric = ids[m.input];
+                    // Groups with several indexes have no single layer axis; number their rows.
+                    let axis = if g.kind == GroupKind::LayerAxis { m.axes.first().copied() } else { None };
+                    layers.push(Layer { layer: axis.map_or(i as i32, |a| a as i32), metric });
+                    metrics.push(metric);
+                }
+            }
+        }
+        scope.metrics = (!metrics.is_empty()).then_some(metrics);
+        Ok(Resolved { scope, layers, lineage_epoch: lineage.epoch(), truncate_from })
+    }
+
+    /// Names and ids of the metrics with data anywhere in the lineage.
+    async fn contents(&self, scope: &QueryScope) -> Result<(Vec<String>, Vec<MetricId>)> {
+        let found = self.metrics.contents(scope).await?;
+        Ok(found.into_iter().map(|m| (m.name, m.id)).unzip())
+    }
+
+    fn folded(&self, run: RunId, names: &[String]) -> Arc<Vec<Group>> {
+        let mut h = blake3::Hasher::new();
+        for n in names {
+            h.update(n.as_bytes());
+            h.update(&[0]);
+        }
+        let key = h.finalize();
+        let mut cache = self.folds.lock();
+        if let Some((_, groups)) = cache.get(&run).filter(|c| c.0 == key) {
+            return groups.clone();
+        }
+        let groups = Arc::new(fold(names));
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(run, (key, groups.clone()));
+        groups
+    }
+
+    pub async fn execute(&self, r: &Resolved, q: &QueryRequest) -> Result<Answer> {
+        match q.kind {
+            QueryKind::Bands => self.metrics.bands(&r.scope, q.max_buckets).await,
+            QueryKind::Chart => self.metrics.chart(&r.scope, q.max_buckets).await,
+            QueryKind::Summary => self.metrics.summary(&r.scope).await,
+            QueryKind::Heatmap => self.metrics.heatmap(&r.scope, &r.layers, q.max_buckets).await,
+            QueryKind::RoutingSum => self.metrics.routing_sum(&r.scope, &r.layers).await,
+            QueryKind::Find => {
+                let test = q.test.ok_or_else(|| Error::invalid("find needs a test"))?;
+                self.metrics.find(&r.scope, test, q.limit.unwrap_or(1000).min(MAX_FIND)).await
+            }
+            QueryKind::Scan => {
+                let batches = self.scan(r.scope.clone(), ColumnId::ALL.to_vec(), 256 << 20).await?;
+                let batch = concat(batches)?;
+                let path = self.metrics.scan_path(&r.scope).await?;
+                Ok(Answer { batch, path, width: 1, metadata: vec![] })
+            }
+        }
+    }
+
+    pub async fn query(&self, run: RunId, q: &QueryRequest) -> Result<(Resolved, Answer)> {
+        let r = self.resolve(run, q).await?;
+        let a = self.execute(&r, q).await?;
+        Ok((r, a))
+    }
+
+    pub async fn scan(&self, scope: QueryScope, projection: Vec<ColumnId>, budget: usize) -> Result<Vec<RecordBatch>> {
+        let deadline = Duration::from_secs(60);
+        let req = ColumnarScanRequest { scope, projection, ordered: true, memory_budget_bytes: budget, deadline };
+        self.metrics.scan_arrow(req).try_collect().await
+    }
+
+    pub async fn run_detail(&self, run: RunId) -> Result<RunDetail> {
+        let record = self.runs.get_run_by_id(run).await?;
+        if record.deleted_at.is_some() {
+            return Err(Error::NotFound(format!("run {run} not found")));
+        }
+        let snapshot = self.metrics.head(run).await?;
+        let lineage = self.lineage(run, snapshot).await?;
+        let all = self.scope(record.project, run, snapshot, ViewMode::AllAttempts, &lineage)?;
+        let pieces = lineage.pieces(ViewMode::Lineage)?;
+        let metrics = self.metrics.contents(&all).await?;
+        let names: Vec<String> = metrics.iter().map(|m| m.name.clone()).collect();
+        let folded = self.folded(run, &names);
+        let groups = folded
+            .iter()
+            .map(|g| GroupInfo {
+                key: g.key.clone(),
+                kind: g.kind,
+                metrics: g.members.iter().map(|m| metrics[m.input].id).collect(),
+                axes: g.members.iter().map(|m| m.axes.clone()).collect(),
+            })
+            .collect();
+        let mut attempts = vec![];
+        let mut writers: Vec<WriterInfo> = vec![];
+        let mut schemas = vec![];
+        let mut events = vec![];
+        for l in &lineage.links {
+            let inherited = l.graph.run != run;
+            for a in l.graph.attempts.iter().filter(|a| a.created_rev <= l.snapshot && !a.deleted) {
+                let steps = self.metrics.attempt_steps(l.graph.run, a.id).await?;
+                let shown = pieces.iter().find(|p| p.attempt == a.id).and_then(|p| p.step_range.clone());
+                // A fork point hides steps too, but those belong to the parent's own history.
+                let end = l.end.unwrap_or(i64::MAX);
+                let abandoned_from = match (steps, shown) {
+                    (Some([first, last]), Some(r)) if r.is_empty() => Some(first).filter(|f| *f < end && *f <= last),
+                    (Some([_, last]), Some(r)) => Some(r.end).filter(|e| *e <= last && *e < end),
+                    _ => None,
+                };
+                attempts.push(AttemptInfo {
+                    record: a.clone(),
+                    run_name: l.graph.name.to_string(),
+                    inherited,
+                    steps,
+                    abandoned_from,
+                });
+            }
+            schemas.extend(l.graph.schemas.iter().map(|(id, s)| SchemaInfo {
+                run: l.graph.run.0,
+                id: *id,
+                spec: (**s).clone(),
+            }));
+            events.extend(self.runs.events(l.graph.run).await?);
+        }
+        for l in lineage.links.iter().rev() {
+            for w in &l.graph.writers {
+                let known = writers.iter().find(|x| x.record.logical_slot == w.logical_slot).map(|x| x.canonical);
+                writers.push(WriterInfo { record: w.clone(), canonical: known.unwrap_or(w.id.0) });
+            }
+        }
+        events.sort_by_key(|e| (e.time_ms, e.id));
+        let parent = match record.history_parent {
+            None => None,
+            Some(link) => {
+                let weights = |i: &&trk_core::CheckpointInput| i.role == trk_core::CheckpointRole::Weights;
+                Some(ParentInfo {
+                    name: self.runs.get_run_by_id(link.parent_run).await?.name,
+                    link,
+                    weights_averaged: record.checkpoint_inputs.iter().filter(weights).count(),
+                })
+            }
+        };
+        Ok(RunDetail {
+            run: record,
+            snapshot,
+            lineage_epoch: lineage.epoch(),
+            watermarks: self.metrics.watermarks(run).await?,
+            parent,
+            attempts,
+            writers,
+            pieces,
+            metrics,
+            groups,
+            schemas,
+            events,
+        })
+    }
+
+    // ---------------------------------------------------------------------------- maintenance
+
+    /// Seals a run and refreshes what the runs table shows about its history.
+    pub async fn seal(&self, run: RunId) -> Result<usize> {
+        let sealed = self.metrics.seal(run).await?;
+        if sealed > 0 {
+            self.recount(run).await?;
+        }
+        Ok(sealed)
+    }
+
+    /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
+    pub async fn recount(&self, run: RunId) -> Result<()> {
+        let mut q = QueryRequest::new(QueryKind::Find);
+        q.limit = Some(MAX_FIND);
+        let mut counts = [0, 0];
+        for (n, test) in counts.iter_mut().zip([Test::Spike(Spike::default()), Test::Nan]) {
+            q.test = Some(test);
+            *n = self.query(run, &q).await?.1.batch.num_rows() as i32;
+        }
+        let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;
+        let mut q = QueryRequest::new(QueryKind::Summary);
+        let known = headline_metrics().into_iter().filter_map(|m| dict.by_name.get(m));
+        let scalar = known.filter(|m| dict.by_id.get(*m).is_some_and(|d| d.spec.kind == MetricKind::Scalar));
+        q.metrics = scalar.map(|m| MetricRef::Id(m.0)).collect();
+        let mut extremes: BTreeMap<i32, [f64; 2]> = BTreeMap::new();
+        if !q.metrics.is_empty() {
+            let b = self.query(run, &q).await?.1.batch;
+            let floats = |name: &str| b.column_by_name(name).and_then(|c| c.as_primitive_opt::<Float64Type>());
+            let metric = b.column_by_name("metric").and_then(|c| c.as_primitive_opt::<Int32Type>());
+            if let (Some(metric), Some(min), Some(max)) = (metric, floats("minimum"), floats("maximum")) {
+                for i in 0..b.num_rows() {
+                    let e = extremes.entry(metric.value(i)).or_insert([f64::NAN; 2]);
+                    // `min` and `max` skip NaN, so a writer without numbers changes nothing.
+                    *e = [e[0].min(min.value(i)), e[1].max(max.value(i))];
+                }
+            }
+        }
+        let name = |m: i32| dict.by_id.get(&MetricId(m)).map(|d| d.spec.name.clone());
+        let live = LiveSummary {
+            spike_count: Some(counts[0]),
+            nan_count: Some(counts[1]),
+            extremes: extremes
+                .into_iter()
+                .filter(|e| !e.1[0].is_nan())
+                .filter_map(|(m, e)| Some((name(m)?, e)))
+                .collect(),
+            ..LiveSummary::default()
+        };
+        self.runs.commit_seal(&SealCommit { run, live, ..SealCommit::default() }).await
+    }
+
+    /// Keeps a file that belongs to a run, such as its console log. A later upload replaces it.
+    /// Text is scrubbed of credentials first.
+    pub async fn save_file(&self, run: RunId, name: &str, data: Bytes) -> Result<()> {
+        if self._lock.is_none() {
+            return Err(Error::Unsupported("the store is open read-only".into()));
+        }
+        let safe = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part.len() <= 200
+                && !part.contains(|c: char| c == '\\' || c.is_control())
+        };
+        if name.len() > 1024 || !name.split('/').all(safe) {
+            return Err(Error::Invalid("the file name is not a plain relative path".into()));
+        }
+        self.runs.get_run_by_id(run).await?;
+        let path = self.data.join("files").join(run.to_string()).join(name);
+        static UPLOADS: AtomicU64 = AtomicU64::new(0);
+        let tmp =
+            self.data.join("files").join(format!("{}.{}.part", std::process::id(), UPLOADS.fetch_add(1, Relaxed)));
+        blocking(move || {
+            let clean = std::str::from_utf8(&data).ok().map(trk_core::redact::document);
+            let bytes = clean.as_ref().map_or(&data[..], |t| t.as_bytes());
+            std::fs::create_dir_all(path.parent().unwrap_or(&path))
+                .and_then(|()| std::fs::write(&tmp, bytes))
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
+                .map_err(io_err("save an uploaded file"))
+        })
+        .await
+    }
+
+    /// Files under the data directory that no manifest row needs any more.
+    pub async fn garbage(&self, grace: Duration) -> Result<Garbage> {
+        let parts = self.runs.all_parts().await?;
+        let io = self.engine.io().clone();
+        let cutoff = now_ms() - grace.as_millis() as i64;
+        let files = blocking(move || io.list("segments")).await?;
+        let mut known: HashMap<&str, Option<i64>> = HashMap::new();
+        for p in &parts {
+            known.insert(&p.path, p.retired_at);
+            if let Some(s) = &p.sidecar {
+                known.insert(s, p.retired_at);
+            }
+        }
+        let mut out = Garbage::default();
+        for (path, bytes, modified) in files {
+            let item = GarbageFile { path: path.clone(), bytes };
+            match known.get(path.as_str()) {
+                Some(None) => out.live_bytes += bytes,
+                Some(Some(at)) if *at <= cutoff => out.retired.push(item),
+                // Written by a seal that never reached the manifest.
+                None if modified <= cutoff => out.orphans.push(item),
+                _ => out.in_grace += 1,
+            }
+        }
+        out.retired.sort_by(|a, b| a.path.cmp(&b.path));
+        out.orphans.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GarbageFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Garbage {
+    /// Replaced by compaction or deleted, and past the grace period.
+    pub retired: Vec<GarbageFile>,
+    /// Never committed to the manifest.
+    pub orphans: Vec<GarbageFile>,
+    /// Unneeded, but too recent to touch.
+    pub in_grace: usize,
+    pub live_bytes: u64,
+}
+
+fn resolve(dict: &MetricDict, m: &MetricRef) -> Result<MetricId> {
+    match m {
+        MetricRef::Id(id) if dict.by_id.contains_key(&MetricId(*id)) => Ok(MetricId(*id)),
+        MetricRef::Id(id) => Err(Error::NotFound(format!("metric id {id} not found"))),
+        MetricRef::Name(n) => {
+            dict.by_name.get(n.as_str()).copied().ok_or_else(|| Error::NotFound(format!("metric '{n}' not found")))
+        }
+    }
+}
+
+pub fn concat(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
+    match batches.first() {
+        None => trk_core::schema::Scan::default().into_batch(),
+        Some(first) => {
+            // Batches may differ in whether a column holds nulls, but never in type.
+            let schema = first.schema();
+            Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+        }
+    }
+}
+
+/// Seals due runs, merges small segments and keeps the runs table current.
+async fn maintain(store: Weak<Store>, engine: Arc<Engine>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = engine.pressure.notified() => {}
+        }
+        let Some(store) = store.upgrade() else { return };
+        if let Err(e) = engine.refresh_live().await {
+            tracing::warn!("could not refresh live summaries: {e}");
+        }
+        for run in engine.due() {
+            if let Err(e) = store.seal(run).await {
+                tracing::error!("sealing run {run} failed and will be retried: {e}");
+            }
+        }
+        for run in engine.needs_compaction(8) {
+            if let Err(e) = store.metrics.compact(run, 8).await {
+                tracing::error!("compacting run {run} failed and will be retried: {e}");
+            }
+        }
+    }
+}
