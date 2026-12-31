@@ -1,4 +1,4 @@
-//! The `/v1` HTTP API, the client adapter and, optionally, the web UI, over one [`Store`].
+//! The native HTTP API, optional client adapter and web UI share one store.
 
 mod error;
 mod guard;
@@ -87,18 +87,19 @@ pub fn app(store: Arc<Store>, options: Options) -> Router {
         ingest: Semaphore::new(1024),
         instance: format!("{}-{:x}", std::process::id(), trk_store::now_ms()),
         started: Instant::now(),
-        store: store.clone(),
+        store,
         options,
     });
     let api = routes::router().layer(DefaultBodyLimit::max(MAX_BODY)).with_state(state.clone());
-    let mut all = api.merge(trk_compat::router(store));
-    all = match web {
+    #[cfg(feature = "compat")]
+    let api = api.merge(trk_compat::router(state.store.clone()));
+    let all = match web {
         // Unknown paths get the page itself: the UI routes on the client.
         Some(dir) => {
             let page = ServeFile::new(dir.join("index.html"));
-            all.fallback_service(ServeDir::new(dir).precompressed_br().precompressed_gzip().fallback(page))
+            api.fallback_service(ServeDir::new(dir).precompressed_br().precompressed_gzip().fallback(page))
         }
-        None => all.fallback(routes::not_found),
+        None => api.fallback(routes::not_found),
     };
     all.layer(middleware::from_fn_with_state(state, guard::check)).layer(cors).layer(middleware::map_response(isolate))
 }

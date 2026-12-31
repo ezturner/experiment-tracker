@@ -218,7 +218,7 @@ Without `step`, the newest is used. `GET /tables` of a project lists which runs 
 
 ## Client compatibility
 
-The [compatibility layer](spec/compatibility.md) accepts scalar logs from existing training scripts.
+Build with `cargo build --release -p trk-cli --features compat` to accept scalar logs from existing training scripts. See the [compatibility guide](spec/compatibility.md).
 
 ## Crates
 

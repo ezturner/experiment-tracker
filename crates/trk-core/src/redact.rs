@@ -156,6 +156,15 @@ mod tests {
     }
 
     #[test]
+    fn masks_versioned_credentials_and_keeps_training_parameters() {
+        assert_eq!(text("service_v1_12345678901"), MASK);
+        assert_eq!(text("value=cloud_v1_abcdef123456789"), format!("value={MASK}"));
+        for value in ["model_v1_small", "model_v1_32", "train/model_v1_validation_accuracy"] {
+            assert_eq!(text(value), value);
+        }
+    }
+
+    #[test]
     fn command_lines_keep_their_shape() {
         assert_eq!(
             text("train.py --lr 3e-4 --api-key abc HF_TOKEN=xyz --steps 5"),

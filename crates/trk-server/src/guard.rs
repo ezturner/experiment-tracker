@@ -48,7 +48,9 @@ fn same(a: &str, b: &str) -> bool {
 
 pub async fn check(State(app): State<Shared>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let api = path.starts_with("/v1/") || path == "/graphql" || path.starts_with("/files/");
+    let api = path.starts_with("/v1/");
+    #[cfg(feature = "compat")]
+    let api = api || trk_compat::is_api_path(path);
     let open = !api || path == "/v1/stats" || request.method() == Method::OPTIONS;
     let headers = request.headers();
     let refused = match &app.options.token {

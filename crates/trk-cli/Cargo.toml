@@ -11,6 +11,9 @@ publish.workspace = true
 name = "trk"
 path = "src/main.rs"
 
+[features]
+compat = ["trk-server/compat"]
+
 [dependencies]
 trk-core.workspace = true
 trk-mcp.workspace = true

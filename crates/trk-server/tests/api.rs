@@ -626,7 +626,12 @@ async fn only_the_right_callers_get_in() {
     closed.send(with(&closed, &[("authorization", &format!("Bearer {token}"))])).await.ok();
     closed.send(closed.request(Method::GET, "/v1/projects").basic_auth("api", Some(token))).await.ok();
     closed.get("/livez").await.ok();
+    #[cfg(feature = "compat")]
     closed.post("/graphql", json!({ "query": "{ viewer { id } }" })).await.error(401, "Unauthorized");
+    #[cfg(not(feature = "compat"))]
+    for path in ["/graphql", "/files/local/demo/run/file_stream", "/sdk/otel/events"] {
+        closed.post(path, json!({})).await.error(404, "NotFound");
+    }
     closed.server.stop().await.unwrap();
 
     let options = |listen: &str, token: Option<&str>| Options {

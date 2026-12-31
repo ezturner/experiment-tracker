@@ -291,7 +291,9 @@ mod tests {
         let wrapped = json!({
             "lr": {"value": 3e-4, "desc": null}, "m": {"value": {"d": "NaN"}}, "bare": 1,
             (wire::INTERNAL): {"value": {}}, (wire::VERSION): 1
-        }).to_string().replace(r#""NaN""#, "NaN");
+        })
+        .to_string()
+        .replace(r#""NaN""#, "NaN");
         let input = json!({ "config": wrapped });
         assert_eq!(config(&input).unwrap(), json!({ "lr": 3e-4, "m": { "d": "NaN" }, "bare": 1 }));
         for none in [json!({}), json!({ "config": null }), json!({ "config": "[" })] {

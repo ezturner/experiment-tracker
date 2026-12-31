@@ -37,6 +37,11 @@ struct Adapter {
 
 type Shared = Arc<Adapter>;
 
+/// Requests protected by the server's existing API token policy.
+pub fn is_api_path(path: &str) -> bool {
+    path == "/graphql" || path.starts_with("/files/")
+}
+
 pub fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/graphql", post(api::graphql))
