@@ -1061,9 +1061,12 @@ mod tests {
         assert_eq!(scene.run.as_deref(), Some(FAVORITE_RUN));
         assert_eq!(s.runs().unwrap().len(), 56);
         // A column the table does not have yet is fetched because the filter names it.
-        scene.filter = "mfu > 0".into();
+        scene.filter = "train/loss:min > 0".into();
         drive(&mut s, &mut scene, start, |s, _| {
-            s.runs().unwrap().find(FAVORITE_RUN).is_some_and(|r| s.runs().unwrap().number("mfu", r).is_some())
+            s.runs()
+                .unwrap()
+                .find(FAVORITE_RUN)
+                .is_some_and(|r| s.runs().unwrap().number("train/loss:min", r).is_some())
         });
     }
 

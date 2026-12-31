@@ -151,13 +151,11 @@ impl StateTest {
     pub fn parse(value: &str) -> Result<Self> {
         let mut mask = 0u8;
         let mut stale = false;
-        let mut any = false;
         for part in value.split(',') {
             let part = part.trim().to_lowercase();
             if part.is_empty() {
                 return Err(Error::Invalid(format!("unknown state '{value}'")));
             }
-            any = true;
             if part == "stale" {
                 stale = true;
                 continue;
@@ -168,9 +166,6 @@ impl StateTest {
                 return Err(Error::Invalid(format!("unknown state '{part}'")));
             }
             mask |= m;
-        }
-        if !any {
-            return Err(Error::Invalid(format!("unknown state '{value}'")));
         }
         Ok(Self { mask, stale })
     }

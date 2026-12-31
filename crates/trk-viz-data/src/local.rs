@@ -196,11 +196,11 @@ mod tests {
         let project = "east".to_owned();
         let (_, a) = get(Ask::Projects);
         assert!(matches!(a, Ok(Answer::Projects(p)) if p.mode == "file" && p.projects[0].slug == "east"));
-        let (_, a) = get(Ask::Runs { project: project.clone(), more: vec!["mfu".into()] });
+        let (_, a) = get(Ask::Runs { project: project.clone(), more: vec!["train/loss:min".into()] });
         let Ok(Answer::Runs(t)) = a else { panic!("{a:?}") };
         let hero = t.find("marin-535b-hero").unwrap();
         assert_eq!((t.len(), t.total, t.spikes[hero], t.nans[hero]), (26, 26, 3, 14));
-        assert!(t.number("loss_lst", hero).is_some() && t.number("mfu", hero).is_some());
+        assert!(t.number("loss_lst", hero).is_some() && t.number("train/loss:min", hero).is_some());
         assert_eq!(t.parent[hero], t.id[t.find("marin-535b-v2-parent").unwrap()]);
 
         let run = "marin-535b-hero".to_owned();

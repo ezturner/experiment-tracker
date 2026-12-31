@@ -445,8 +445,7 @@ impl App {
         } else {
             match s.screen {
                 Screen::Runs => {
-                    s.filter.clear();
-                    s.fleet = false;
+                    s.reset_runs_view();
                     l.only_checked = false;
                 }
                 Screen::Run => s.tree_search.clear(),

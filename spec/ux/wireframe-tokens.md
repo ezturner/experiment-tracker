@@ -188,7 +188,7 @@ Left → Right inside a single horizontal row separated by `1px` vertical hairli
 
 - **Filter Bar (`26 px`, `bg_panel`, `1px` bottom hairline):**
   - Left: `[/]` prompt + `360 px` monospace `TextEdit` (`bg_input`, `1px` hairline; placeholder: `lr <= 3e-4 loss < 2.2 state:run`).
-  - Syntax supported in `trk-viz-data`: `col <= val`, `col >= val`, `col < val`, `col > val`, `col = val`, `state:<run|fin|fail|crash|pre|stale>`, bare substrings match `run_id`, `group`, `tags`. Space-separated = logical `AND`.
+  - Syntax supported in `trk-viz-data`: `col <= val`, `col >= val`, `col < val`, `col > val`, `col = val`, `state:<run|fin|fail|crash|pre|stale>` (comma-separated lists like `state:run,stale` match any listed state), bare substrings match `run_id`, `group`, `tags`. Space-separated = logical `AND`.
   - Right of input: live match count `412 / 10,000 runs (0.18 ms)` (`font.mono`, `ink_secondary`), `[State: All ▾]`, `[Reset (Esc)]` (visible only when filter non-empty), `[Compare (N)]` (v1 hook, disabled if `< 2` checked).
 - **Virtualized Table (`egui_extras::TableBuilder`, `row_height = 22.0 px`, `header = 24.0 px`):**
 

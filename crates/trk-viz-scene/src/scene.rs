@@ -38,6 +38,8 @@ pub struct Scene {
     pub sort: Sort,
     pub checked: Vec<i64>,
     pub fleet: bool,
+    /// Saved `state` filter clause from before `[Active Fleet]` was toggled on.
+    prior_state_filter: Option<String>,
 
     // Screen 2
     pub view: ViewName,
@@ -150,6 +152,7 @@ impl Default for Scene {
             sort: Sort::default(),
             checked: vec![],
             fleet: false,
+            prior_state_filter: None,
             view: ViewName::Lineage,
             band: BandMode::Bands,
             zoom: None,
@@ -253,7 +256,7 @@ impl Scene {
             Screen::Rollouts => &mut s.rollouts.filter,
             _ => &mut s.filter,
         } = link.filter.unwrap_or_default();
-        if s.fleet && !s.filter.split_whitespace().any(|w| w.starts_with("state:")) {
+        if s.fleet && !has_state_filter(&s.filter) {
             if !s.filter.is_empty() {
                 s.filter.push(' ');
             }
@@ -349,12 +352,57 @@ impl Scene {
 
     /// Toggles the Screen 1 `[Active Fleet]` triage preset without clobbering other filter terms.
     pub fn toggle_fleet(&mut self) {
-        self.fleet = !self.fleet;
-        let mut words: Vec<&str> = self.filter.split_whitespace().filter(|w| !w.starts_with("state:")).collect();
         if self.fleet {
-            words.push("state:run,stale");
+            self.fleet = false;
+            let (rest, _) = split_state_terms(&self.filter);
+            let mut out = rest;
+            if let Some(prev) = self.prior_state_filter.take() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&prev);
+            }
+            self.filter = out;
+        } else {
+            self.fleet = true;
+            self.sort = Sort::default();
+            let (mut rest, removed) = split_state_terms(&self.filter);
+            let prev = removed.join(" ");
+            self.prior_state_filter = (!prev.is_empty() && prev != "state:run,stale").then_some(prev);
+            if !rest.is_empty() {
+                rest.push(' ');
+            }
+            rest.push_str("state:run,stale");
+            self.filter = rest;
         }
-        self.filter = words.join(" ");
+    }
+
+    /// Resets the Screen 1 filter, Active Fleet preset, and sort back to defaults.
+    pub fn reset_runs_view(&mut self) {
+        self.filter.clear();
+        self.fleet = false;
+        self.prior_state_filter = None;
+        self.sort = Sort::default();
+    }
+
+    /// True if `self.filter` still carries the Active Fleet `state:run,stale` predicate.
+    pub fn sync_fleet_from_filter(&mut self) {
+        if !self.fleet {
+            return;
+        }
+        let matches = trk_core::filter::parse(&self.filter).is_ok_and(|terms| {
+            terms.iter().any(|t| {
+                matches!(
+                    t,
+                    trk_core::filter::Term::Compare { column, op: trk_core::filter::Cmp::Has | trk_core::filter::Cmp::Eq, value }
+                        if column == "state" && value.eq_ignore_ascii_case("run,stale")
+                )
+            })
+        });
+        if !matches {
+            self.fleet = false;
+            self.prior_state_filter = None;
+        }
     }
 
     /// Forgets everything that only made sense for the previous run.
@@ -669,6 +717,33 @@ impl Scene {
 /// Newest step that can be drawn. The run's own record trails it by a moment while it is live.
 pub fn last_step(d: &RunDetail) -> i64 {
     d.watermarks.visible_step.or(d.run.last_step).unwrap_or(0)
+}
+
+fn has_state_filter(filter: &str) -> bool {
+    trk_core::filter::parse(filter).is_ok_and(|terms| {
+        terms.iter().any(|t| matches!(t, trk_core::filter::Term::Compare { column, .. } if column == "state"))
+    })
+}
+
+/// Splits any `state` filter clauses (`state:...`, `state=...`, `state != ...`) from the rest.
+fn split_state_terms(filter: &str) -> (String, Vec<String>) {
+    let words: Vec<&str> = filter.split_whitespace().collect();
+    let (mut kept, mut removed) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        if w.starts_with("state:") || w.starts_with("state=") || w.starts_with("state!=") {
+            removed.push(w.to_owned());
+            i += 1;
+        } else if w == "state" && i + 2 < words.len() && matches!(words[i + 1], "=" | "!=") {
+            removed.push(format!("{} {} {}", words[i], words[i + 1], words[i + 2]));
+            i += 3;
+        } else {
+            kept.push(w);
+            i += 1;
+        }
+    }
+    (kept.join(" "), removed)
 }
 
 #[cfg(test)]
@@ -1021,9 +1096,11 @@ mod tests {
 
     #[test]
     fn active_fleet_toggles_filter_and_survives_link_round_trip() {
-        let mut s = Scene { filter: "moe loss < 2.2".into(), ..Scene::default() };
+        let mut s =
+            Scene { filter: "moe state=fin loss < 2.2".into(), sort: Sort::parse("loss_lst:desc"), ..Scene::default() };
         s.toggle_fleet();
         assert!(s.fleet);
+        assert_eq!(s.sort, Sort::default(), "enabling fleet restores triage sort");
         assert_eq!(s.filter, "moe loss < 2.2 state:run,stale");
         let link = s.link();
         assert!(link.fleet);
@@ -1032,7 +1109,14 @@ mod tests {
         assert_eq!(reopened.filter, "moe loss < 2.2 state:run,stale");
         s.toggle_fleet();
         assert!(!s.fleet);
-        assert_eq!(s.filter, "moe loss < 2.2");
+        assert_eq!(s.filter, "moe loss < 2.2 state=fin", "prior state filter is restored");
+
+        // Replacing state filter deactivates fleet cleanly.
+        s.toggle_fleet();
+        assert!(s.fleet);
+        s.filter = "state:fin".into();
+        s.sync_fleet_from_filter();
+        assert!(!s.fleet);
     }
 
     #[test]
