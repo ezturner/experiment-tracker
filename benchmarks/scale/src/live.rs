@@ -3,7 +3,7 @@
 use super::*;
 use rocksdb::{ColumnFamilyDescriptor as Cfd, DBWithThreadMode, MultiThreaded, Options, ReadOptions, WriteBatch, WriteOptions};
 use std::{sync::{atomic::{AtomicUsize, Ordering::*}, Mutex, RwLock}, time::Duration};
-const PRE: usize = 3; const SEGS: usize = 6; const NBS: usize = SEG / K; type P2 = [f32; 2]; type Tail = Vec<P2>;
+const WIDE: bool = M > 5000; const PRE: usize = if M > 20_000 { 0 } else if WIDE { 1 } else { 3 }; const SEGS: usize = if WIDE { PRE + 1 } else { 6 }; const PACED: usize = if WIDE { 60 } else { 120 }; const END: usize = if WIDE { PRE * SEG + 160 } else { SEGS * SEG }; const NBS: usize = SEG / K; type P2 = [f32; 2]; type Tail = Vec<P2>;
 
 trait Live: Sync + Send {
     fn write(&self, i: usize, t0: usize, v: &[f32], b: &[P2]) -> R<()>; // v: 10 steps x series, b: min/max per series
@@ -61,14 +61,15 @@ pub fn run(name: &str, dir: &str) -> R<()> {
         let mut bo = rocksdb::BlockBasedOptions::default(); bo.set_block_cache(&rocksdb::Cache::new_lru_cache(4 << 30)); op.set_block_based_table_factory(&bo);
         let cfs: Vec<_> = (0..SEGS).map(|g| format!("live{g}")).chain(["hist".into()]).map(|n| Cfd::new(n, op.clone())).collect();
         Arc::new(LRocks { db: DBWithThreadMode::open_cf_descriptors(&op, format!("{dir}/liverocks"), cfs)?, sealed: (0..SEGS).map(|_| AtomicUsize::new(0)).collect() }) };
-    thread::scope(|sc| { let h: Vec<_> = (0..TH).map(|i| { let st = &st; sc.spawn(move || (0..PRE).try_for_each(|g| st.seal(i, g))) }).collect(); for x in h { x.join().unwrap()?; } R::Ok(()) })?;
+    let t0 = Instant::now(); thread::scope(|sc| { let h: Vec<_> = (0..TH).map(|i| { let st = &st; sc.spawn(move || (0..PRE).try_for_each(|g| st.seal(i, g))) }).collect(); for x in h { x.join().unwrap()?; } R::Ok(()) })?;
+    println!("{name}\t{} series\tsealed {} steps in {:.1} s", M * W, PRE * SEG, t0.elapsed().as_secs_f64()); let mem = || fs::read_to_string("/proc/self/statm").unwrap().split(' ').nth(1).unwrap().parse::<f64>().unwrap() * 4096.0 / 1e9;
     // phase 0: no writes, 1: ten steps a second, 2: as fast as possible, 3: done
     let phase = AtomicUsize::new(0); let marks: Vec<AtomicUsize> = (0..TH).map(|_| AtomicUsize::new(PRE * SEG)).collect(); let lat = Mutex::new(vec![vec![]; 3]); let ack = Mutex::new(vec![vec![]; 3]); let mut rate = 0.0; let checked = AtomicUsize::new(0);
     thread::scope(|sc| {
         let rd = sc.spawn(|| { let mut n = 0; while phase.load(SeqCst) < 3 { let p = phase.load(SeqCst); let t = Instant::now(); n += 1;
             thread::scope(|s2| for i in 0..TH { let (st, marks, checked) = (&st, &marks, &checked); s2.spawn(move || for q in (i..50).step_by(TH) { let m = (q * 19 + n * 7) % M; let before: Vec<usize> = marks.iter().map(|x| x.load(SeqCst)).collect();
                 let c = st.chart(m).unwrap(); // every value acknowledged before the read must be there and right: newest bucket, plus one older
-                for w in 0..W { for b in [before[w % TH] / K - 1, (n * 37 + w) % (PRE * NBS)] { let e = (b * K..b * K + K).fold([f32::MAX, f32::MIN], |a, t| { let v = val(m * W + w, t); [a[0].min(v), a[1].max(v)] }); assert!(c[w * NB + b] == e, "metric {m} writer {w} bucket {b}"); checked.fetch_add(1, Relaxed); } } }); });
+                for w in 0..W { for b in [(before[w % TH] / K).max(1) - 1, if PRE > 0 { (n * 37 + w) % (PRE * NBS) } else { 0 }] { let e = (b * K..b * K + K).fold([f32::MAX, f32::MIN], |a, t| { let v = val(m * W + w, t); [a[0].min(v), a[1].max(v)] }); if before[w % TH] == 0 { continue; } assert!(c[w * NB + b] == e, "metric {m} writer {w} bucket {b}"); checked.fetch_add(1, Relaxed); } } }); });
             let e = t.elapsed().as_secs_f64() * 1e3; if phase.load(SeqCst) == p { lat.lock().unwrap()[p].push(e); } thread::sleep(Duration::from_millis(20)); } });
         thread::sleep(Duration::from_secs(2));
         let go = |p: usize, from: usize, to: usize| { phase.store(p, SeqCst); let t = Instant::now(); thread::scope(|s2| for i in 0..TH { let (st, marks, ack) = (&st, &marks, &ack); s2.spawn(move || { let ss = mine(i, M); let mut bg: Option<thread::JoinHandle<()>> = None;
@@ -77,10 +78,10 @@ pub fn run(name: &str, dir: &str) -> R<()> {
                 let a = Instant::now(); st.write(i, t0, &v, &b).unwrap(); ack.lock().unwrap()[p].push(a.elapsed().as_secs_f64() * 1e3); marks[i].store(t0 + K, SeqCst);
                 if (t0 + K) % SEG == 0 { if let Some(h) = bg.take() { h.join().unwrap(); } let st = st.clone(); bg = Some(thread::spawn(move || st.seal(i, t0 / SEG).unwrap())); } }
             if let Some(h) = bg { h.join().unwrap(); } }); }); t.elapsed().as_secs_f64() };
-        let live0 = PRE * SEG; go(1, live0, live0 + 120); let e = go(2, live0 + 120, SEGS * SEG); rate = (M * W * (SEGS * SEG - live0 - 120)) as f64 / e / 1e6; phase.store(3, SeqCst); rd.join().unwrap(); });
-    for m in [0, M / 2, M - 1] { let (c, t) = (st.chart(m)?, truth(m)); for w in 0..W { assert!(c[w * NB..w * NB + SEGS * NBS] == t[w * NB..w * NB + SEGS * NBS]); } }
+        let live0 = PRE * SEG; go(1, live0, live0 + PACED); let e = go(2, live0 + PACED, END); rate = (M * W * (END - live0 - PACED)) as f64 / e / 1e6; phase.store(3, SeqCst); rd.join().unwrap(); });
+    for m in [0, M / 2, M - 1] { let (c, t) = (st.chart(m)?, truth(m)); for w in 0..W { assert!(c[w * NB..w * NB + END / K] == t[w * NB..w * NB + END / K]); } }
     let q = |v: &mut Vec<f64>, p: f64| { v.sort_by(|a, b| a.total_cmp(b)); if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * p) as usize] } };
     let (mut l, mut a) = (lat.into_inner().unwrap(), ack.into_inner().unwrap());
-    for (p, n) in ["no writes", "0.64 M/s", "flat out"].iter().enumerate() { println!("{name}\t{n}\t50 charts p50 {:.1} p99 {:.1} max {:.1} ms (n={})\twrite ack p50 {:.0} p99 {:.0} ms", q(&mut l[p], 0.5), q(&mut l[p], 0.99), q(&mut l[p], 1.0), l[p].len(), q(&mut a[p], 0.5), q(&mut a[p], 0.99)); }
-    println!("{name}\tflat out {rate:.1} M values/s\t{} buckets checked while live", checked.into_inner()); Ok(())
+    for (p, n) in ["no writes", "10 steps/s", "flat out"].iter().enumerate() { println!("{name}\t{n}\t50 charts p50 {:.1} p99 {:.1} max {:.1} ms (n={})\twrite ack p50 {:.0} p99 {:.0} ms", q(&mut l[p], 0.5), q(&mut l[p], 0.99), q(&mut l[p], 1.0), l[p].len(), q(&mut a[p], 0.5), q(&mut a[p], 0.99)); }
+    println!("{name}\tflat out {rate:.1} M values/s\t{} buckets checked while live", checked.into_inner()); println!("{name}\tmemory in use {:.1} GB", mem()); Ok(())
 }

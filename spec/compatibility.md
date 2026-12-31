@@ -13,3 +13,5 @@ Run the client against a local endpoint and compare every stored value with the 
 Check integrations with Hugging Face Trainer, Lightning and `prime-rl` separately. A successful scalar test tells us little about tables or shared runs.
 
 A client can discard older steps before sending them. Use the native attempt model for rewinds, forks and per-host writers.
+
+Profiler data needs its own import path. Preserve rank and step when handing traces to Perfetto.

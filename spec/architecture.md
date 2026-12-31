@@ -4,7 +4,7 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 
 ```text
  our client ──► log file on local disk ──► trk server ──► SQLite or Postgres   runs, config, users
- (Rust core)      (survives a crash)         │       ├──► chart files + Parquet  metric history
+ (Rust core)      (survives a crash)         │       ├──► chart files + Parquet  metrics, traces
                                              │       └──► disk or S3             media, artifacts
                                              ▼
                         React app · Rune app · SQL and MCP for agents
@@ -34,20 +34,24 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 
 ## Storage
 
-There are two stores behind one data access layer: a SQL database for runs and users, and a metric store for history. Each can be swapped without touching the rest of the code. [Storage](storage.md) has the interface, the rules and the benchmark results behind the choices.
+There are two main stores behind one data access layer: a SQL database for runs and users, and a metric store for history. A small third store holds profiler traces. Each can be swapped without touching the rest of the code. [Storage](storage.md) has the interface, the rules and the benchmark results behind the choices.
 
 One server is the v1 limit. Postgres and S3 leave room for several later.
 
 ## Reference dashboard
 
-This is the size that has to stay fast. The numbers are assumptions until [real users](motivation.md#how-to-find-out) correct them.
+This is the size that has to stay fast. The project, workspace and Marin rows come from [Marin's public runs](motivation.md#what-marins-runs-show). The rest are assumptions until [real users](motivation.md#how-to-find-out) correct them.
 
 | | Size |
 | --- | --- |
 | One large run | 64 ranks × 1,000 metrics × 100,000 steps: 6.4 billion values, about 27 GB |
 | Dashboard | 50 charts, 64 lines each, all zooming together |
-| Workspace | 5,000 metric names, without creating 5,000 charts |
-| Project | 10,000 runs |
+| Workspace | 4,000 metric names in about 260 groups, without creating 4,000 charts |
+| Project | 127,000 runs, the largest with 3,000 to 4,000 summary values |
+| Marin's largest run, as logged | 3,806 metrics and 48 histograms from one process, over 393,000 steps |
+| The same run with every machine recorded | Plus 24,640 hardware series: 140 readings from each of 176 machines |
+| Widest live run | 2.8 million series: 4,000 metrics from each of 704 GPUs |
+| One traced step | 704 GPUs, 13.5 million events |
 | Long run, shaped like [Marin's](motivation.md#what-marins-runs-show) | 704 GPUs × 1,000 metrics × 393,000 steps with 12 restarts: 277 billion values, about 1.2 TB |
 
 The long run is mostly a history problem, not a speed one. At about 17 seconds a step it writes only 41,000 values a second.
@@ -69,7 +73,9 @@ These are proposals. CI should fail when one is missed.
 | Browser memory for the reference dashboard | 300 MB | 14 MB in a bare test page; Plotly 3.1 GB |
 | New value visible in an open chart | 2 s | Not measured |
 | All of the above while 64 ranks are writing | Same targets | Server time for 50 charts: 0.6 ms, slowest 1% up to 3.3 ms. Browser not measured |
-| Filter or sort 10,000 runs | 100 ms | Postgres 0.4 ms for a page of 50 |
+| Filter and sort 127,000 runs by any metric | 100 ms | 2 ms from metric columns; 514 ms from JSON in Postgres |
+| Open all 257 of Marin's metric groups, whole run | 100 ms | 4–10 ms |
+| Flame graph across 704 GPUs | 200 ms | 70–77 ms |
 
 The test page had no axes, labels or hover, and the largest data set was a tenth of the reference run. The remaining risk is keeping these numbers in a finished product.
 

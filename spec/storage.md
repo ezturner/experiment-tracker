@@ -1,23 +1,24 @@
 # Storage
 
-Two stores sit behind one data access layer, the `trk-store` crate. The rest of the code never sees SQL, file paths or which backend is in use.
+Two main stores sit behind one data access layer, the `trk-store` crate, plus a small third one for profiler traces. The rest of the code never sees SQL, file paths or which backend is in use.
 
 ```text
-        server · CLI · importers
-                  │
-             trk-store
-         ┌────────┴─────────┐
-     RunStore           MetricStore
-   small, related      huge, append-only
-         │                  │
-  SQLite · Postgres    chart files + Parquet
-                       on disk · on S3
+                    server · CLI · importers
+                               │
+                           trk-store
+        ┌──────────────────────┼──────────────────────┐
+     RunStore              MetricStore            TraceStore
+  small, related        huge, append-only      bursts of events
+        │                      │                      │
+ SQLite · Postgres     chart files + Parquet  Parquet · ClickHouse
+                         on disk · on S3        on disk · on S3
 ```
 
 | Store | Holds | On one machine | For a team |
 | --- | --- | --- | --- |
-| `RunStore` | Runs, configs, summaries, users, keys, saved views | SQLite | Postgres |
-| `MetricStore` | Every metric value, and the precomputed charts | Files on disk | Files on disk or S3 |
+| `RunStore` | Runs, configs, users, keys, saved views, and run events such as restarts, checkpoints and alerts | SQLite | Postgres |
+| `MetricStore` | Every metric value, histograms, hardware readings, the precomputed charts, and the latest value of each metric per run | Files on disk | Files on disk or S3 |
+| `TraceStore` | Profiler events: name, start, length, call path, GPU | Parquet on disk | Parquet on disk or S3, or ClickHouse |
 
 Media and artifacts are ordinary deduplicated files on disk or in S3.
 
@@ -35,24 +36,28 @@ trait MetricStore {
     fn find(&self, run: RunId, test: &Test) -> Result<Vec<Hit>>;
     /// Exact values, for export and close zoom.
     fn values(&self, series: SeriesId, steps: Range<u64>) -> Result<Values>;
+    /// Latest value of these metrics for every run, to filter and sort the runs table.
+    fn latest(&self, metrics: &[MetricId]) -> Result<Columns>;
     fn delete_run(&self, run: RunId) -> Result<()>;
 }
 ```
 
-`RunStore` is the same idea for runs: `create_run`, `update_summary`, `find_runs(filter, sort, page)` and so on.
+`RunStore` is the same idea for runs: `create_run`, `add_event`, `find_runs(filter, sort, page)` and so on. `TraceStore` answers `timeline`, `flame_graph` and `compare`.
 
 ## Rules that keep it fast
 
 1. **Ask for charts, not rows.** A layer that hands back rows forces every backend to work the slow way. The same Postgres took 1,184 ms for a dashboard from rows and 13 ms from precomputed chunks.
 2. **No transaction covers both stores.** A run is created in `RunStore` first. Metric files carry their run ID, so a startup check can find and repair anything left half-done by a crash. Deleting marks the run first and removes files afterwards.
-3. **Summaries are batched.** The latest value of each metric is copied to `RunStore` every few seconds, not on every step, so busy runs can't flood the SQL database.
+3. **Summaries stay out of SQL.** Marin's main project has 127,114 runs, and its largest runs carry 3,000 to 4,000 summary values. Filtering and sorting those took 514 ms as JSON in Postgres, 16 ms as one row per value (3.1 GB), and 2 ms as one file column per metric (0.3 GB).
 4. **Every backend passes the same tests,** for correctness and for [speed](architecture.md#speed-targets). One that misses isn't shipped.
-5. **Backends are added when someone needs one.** Version 1 has two for runs and one for metrics.
+5. **Backends are added when someone needs one.** Version 1 has two for runs, one for metrics and one for traces.
 
 ## How the metric store works
 
 - **Incoming data** goes to an append-only log first, then the server confirms receipt.
-- **The newest steps** also stay in memory as precomputed charts. That is about 50 MB for 64,000 series.
+- **The newest steps** also stay in memory as precomputed charts. That is about 50 MB for 64,000 series. With 2.8 million live series (4,000 metrics from each of 704 GPUs) the test used 2.7 GB and still answered 50 charts in 0.5 ms.
+- **Histograms** are stored as bucket counts and added together when zoomed out, then drawn as a heatmap. In Marin's largest run they hold over ten times as many numbers as the ordinary metrics.
+- **Hardware readings** are keyed by time, not step, and linked to steps when shown.
 - **Every 1,000 steps** a background job writes two sets of files, both sorted by metric:
   - **Chart files** hold minimum, maximum, last and NaN counts at several zoom levels. This is a small format of our own.
   - **Parquet** holds every value, one per row, so DuckDB, pandas and agents can read it directly. Chart files can be rebuilt from it.
@@ -94,6 +99,30 @@ While a run of 64 ranks × 1,000 metrics was being written:
 - **RocksDB** could be made faster by storing bigger blocks, but that means building the same log and chunks inside it.
 - **ClickHouse** is the likeliest second backend, for a team that wants SQL over all its metrics or outgrows one server.
 
+## VictoriaMetrics and ClickHouse
+
+A week of hardware readings, 197 million samples from 176 machines:
+
+| | Our files | VictoriaMetrics | ClickHouse | ClickHouse with rollups |
+| --- | ---: | ---: | ---: | ---: |
+| 50 charts | 5–14 ms | 617 ms | 538 ms | 56 ms |
+| Find the machine with a one-sample spike | 14–35 ms | 95 ms | 4 ms | not tested |
+| Bytes per sample | 2.3 | 0.8 | 1.8 | 1.9 |
+
+One profiled step from 704 GPUs, 13.5 million events:
+
+| | Parquet, read with DuckDB | ClickHouse |
+| --- | ---: | ---: |
+| Flame graph across all GPUs | 70–77 ms | 32 ms |
+| What is different on the slow GPU | 60–80 ms | 30–31 ms |
+| Timeline of one GPU | 11–13 ms | 3 ms |
+| Size | 146 MB | 84 MB |
+
+- **VictoriaMetrics doesn't fit as a store.** It keeps [numbers against timestamps](https://docs.victoriametrics.com/keyconcepts/), so it can't hold events, and training charts need steps, rewinds and forks. Labs often run it or Prometheus already, so we should read hardware data from there and line it up with runs.
+- **Its compression is worth copying.** It stored these readings in about a third of our space.
+- **ClickHouse is the best engine for trace events,** at two to four times the speed of Parquet. Parquet is still fast enough to be the default, because it needs no service. ClickHouse is an optional `TraceStore` for teams that already run it.
+- **Run events need neither.** A run has hundreds or thousands of them, which any SQL database handles.
+
 ## Why Postgres for runs
 
 - Postgres was faster than CockroachDB at charts and at filtering the runs table. CockroachDB committed more small updates per second (about 700 against 470), but both are far above what run heartbeats need. This was one node; CockroachDB is built for many.
@@ -104,6 +133,6 @@ While a run of 64 ranks × 1,000 metrics was being written:
 
 - S3, and how much a local cache hides its delay.
 - Merging old files while a run is live. The [long run test](../benchmarks/scale/README.md#a-very-long-run) wrote merged files directly.
-- All 1,000 metrics of the long run at once. That test charted 50.
 - The same live test with data arriving through the client adapter.
 - SQLite with many runs updating at once.
+- Traces from a large model or from JAX. The recorded one was a 12-layer PyTorch model on one GPU.

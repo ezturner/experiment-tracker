@@ -65,6 +65,65 @@ RocksDB stores one key per series per batch here. Bigger blocks would speed it u
 
 Not covered: 1,000 metrics at once, merging files while the run is live, or files that aren't already in memory.
 
+## Marin's real shape
+
+The template list in `src/marin-groups.txt` comes from public Marin run metadata. It groups numeric indices under `N` and uses a neutral name for a runtime counter.
+
+`src/shape.rs marin` builds that whole run: 3,806 metrics in 257 groups, 24,640 hardware series (140 from each of 176 machines) and 48 histograms of 384 bins, over 393,216 steps. That is 10.2 billion values and 7.2 billion histogram counts. Chart files take 0.55 GB. Three runs:
+
+| | Result |
+| --- | ---: |
+| All 257 metric groups as bands, whole run | 4–10 ms |
+| 50 hardware charts, 176 machines each | 9–18 ms |
+| 48 histogram heatmaps, whole run | 3–9 ms |
+| Find a one-step spike in any of 28,446 series | 2–7 ms |
+
+**More live series:** `live` again, with far wider runs. Every value checked was correct.
+
+| Live series | 50 charts at 10 steps a second, median | Slowest 1% | Memory |
+| --- | ---: | ---: | ---: |
+| 704,000 (1,000 metrics × 704 GPUs) | 0.5 ms | 0.7 ms | 0.7 GB |
+| 2,816,000 (4,000 metrics × 704 GPUs) | 0.5 ms | 0.7 ms | 2.7 GB |
+
+These two were short: 160 live steps, and the widest one had no finished files behind it.
+
+## A project with 127,114 runs
+
+Marin's main project has that many. I gave them 321 summary values each on average, some with 3,860, based on 120 sampled runs. The query filters on one metric, sorts by another and returns the first 50:
+
+| Where summaries live | Time | Size |
+| --- | ---: | ---: |
+| One file column per metric | 2.1 ms | 0.33 GB |
+| Postgres, one row per value | 16 ms | 3.10 GB |
+| Postgres, one JSON per run | 514 ms | 0.49 GB |
+
+## Hardware samples
+
+28 readings from 176 machines every 15 seconds for a week: 197 million samples, one planted spike.
+
+| | Load, million/s | One chart | 50 charts | Find the spike | Bytes per sample |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain files, 3 runs | not comparable | 0.5–0.9 ms | 5–14 ms | 14–35 ms | 2.13 + 0.20 |
+| VictoriaMetrics 1.159 | 12.7 | 25 ms | 617 ms | 95 ms | 0.78 |
+| ClickHouse 26.12 | 44.5 | 14 ms | 538 ms | 4 ms | 1.76 |
+| ClickHouse with rollups | built in 0.3 s | 5 ms | 56 ms | not tested | +0.16 |
+
+VictoriaMetrics' result cache was turned off, and each chart took three queries. The files were packed in one go, not sent over a connection.
+
+## Trace events
+
+`traces/record.py` records a 12-layer transformer in PyTorch on an RTX 5070 Ti: 19,000 to 30,000 events and 6 to 11 MB of JSON per step (0.5 to 0.9 MB compressed). Recording raised the step time from 12 ms to 22–25 ms.
+
+`traces/events.py` repeats one step for 704 GPUs with small timing changes and one slow GPU: 13.5 million events. Two runs, and both engines gave the same answers:
+
+| | Parquet, DuckDB 2.0 | ClickHouse 26.12 |
+| --- | ---: | ---: |
+| Flame graph across all GPUs | 70–77 ms | 32 ms |
+| Difference between the slow GPU and the rest | 60–80 ms | 30–31 ms |
+| Slowest GPU for one kernel | 19–20 ms | 9–10 ms |
+| Timeline of one GPU | 11–13 ms | 3 ms |
+| Size | 146 MB | 84 MB |
+
 ## The runs table
 
 100,000 runs with 50 config keys each, two runs of the test:
@@ -108,6 +167,11 @@ Needs Rust, libclang, Node, Chromium and about 5 GB of disk. `BIG=1` at build ti
     $T files $D && $T rocks $D
     BIG=1 cargo build --release && $T live $D files && $T live $D rocks    # then rebuild without BIG
     $T long $D    # 3.2 GB
+    $T marin $D; $T runs $D; $T hw $D files    # `runs` needs b-pg
+    docker run -d --name b-vm -p 127.0.0.1:18428:8428 victoriametrics/victoria-metrics:latest -retentionPeriod=12
+    $T hw $D vm; $T hw $D ch
+    BIG=11000 cargo build --release && $T live $D files    # 704,000 series; BIG=44000 for 2.8 million
+    python traces/record.py 12 && python traces/events.py tr-12-with_stacks.json $D/ev.parquet    # needs b-ch, torch, duckdb, pyarrow
     docker run -d --name b-pg --shm-size=8g -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=bench postgres:17-alpine -c shared_buffers=4GB -c work_mem=256MB -c max_wal_size=4GB -c effective_cache_size=32GB -c random_page_cost=1.1 -c max_parallel_workers_per_gather=4 -c max_parallel_workers=16 -c max_worker_processes=20 -c jit=off
     docker run -d --name b-cr -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v26.4.3 start-single-node --insecure --cache=4GiB --max-sql-memory=4GiB
     docker run -d --name b-ch -p 127.0.0.1:18123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.12

@@ -28,14 +28,25 @@ Two codebases, three ways to run them. All use the same server API.
 
 ## Large dashboards
 
-Speed alone doesn't fix "clunky". With 5,000 metrics and 64 ranks, the default view matters as much as the frame rate.
+Speed alone doesn't fix "clunky". With 4,000 metrics and 704 GPUs, the default view matters as much as the frame rate.
 
 - **Never one chart per metric.** A new project opens on a short overview: loss, learning rate, gradient norm, throughput and anything alerting. Everything else is one search away.
+- **Per-layer metrics fold into groups.** Names like `grad/norm/blocks.12.attn.w_o` differ only by number, so they become one chart with a layer axis. That turns 3,806 of Marin's metrics into 257 groups.
 - **Ranks show as a band, not 64 lines.** The default is the median with a minimum-to-maximum band, plus any rank that stands out. The server precomputes the band, so 704 GPUs cost the same as 8. In our test 64 overlapping lines drew quickly but were an unreadable smear.
-- **A rank-by-time heatmap** answers "which node is the odd one out?" in one chart.
+- **A heatmap over time** works for ranks, layers and histograms. It answers "which node is the odd one out?" in one chart.
+- **Events are markers on every chart:** restarts, checkpoints, config changes, alerts and notes. A click opens the details.
 - **Zooming fetches finer detail** in the background. The coarse line stays until it arrives, so the chart never blanks.
 - **Charts zoom together,** and one pointer position shows on all of them.
 - **Views are files.** A team can keep its overview in the repo, as `prime-rl` does today with code.
+
+## Traces and flame graphs
+
+- **Timeline:** open a trace in [Perfetto](https://perfetto.dev/docs), which is Apache 2.0 and can be [self-hosted and embedded](https://perfetto.dev/docs/visualization/embedding-the-ui). It loads the file in the browser, so we open one GPU at a time. We shouldn't write our own timeline.
+- **Flame graph across GPUs:** this one is ours to build. It adds up every GPU in the step and can show only what differs between two GPUs, two steps or two runs.
+- **From chart to trace:** a trace is a marker on the step it covers.
+- **Traces are short and on request.** Recording roughly doubled the step time on our small test model, so it can't stay on.
+
+## Measurements
 
 The [scale benchmark](../benchmarks/scale/README.md) has the drawing measurements, and the [reference dashboard](architecture.md#reference-dashboard) sets the size to test against.
 

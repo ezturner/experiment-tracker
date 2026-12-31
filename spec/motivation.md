@@ -19,6 +19,11 @@ From reading [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl), not from
 - **One training effort became about ten runs.** New recipes got new runs, so no single chart shows the whole history.
 - **Restarts went back a few hundred steps.** Keep both attempts so the same steps can be compared.
 - **Only one process reports metrics.** Nothing per host turned up in the code we read.
+- **Runs are wide.** The final stretch of that run logged 3,806 metrics in 257 groups, plus 48 histograms every step. Most are per-layer norms, logged every 10 steps. Hardware readings (140) come from one machine.
+- **History is heavy.** 18,251 steps of that run take up 1.7 GB in the original log.
+- **Projects are huge.** Their main project holds 127,114 runs, and the one for this model 20,587.
+- **They do record traces.** Their public projects contain 17 sets of JAX profiles, 4 of PyTorch profiles and 7 of GPU network diagnostics. Newer code sends profiles to object storage and logs a link instead.
+- **They built their own event store.** [Finelog](https://github.com/marin-community/marin/tree/main/lib/finelog) keeps typed rows that they query with SQL and chart in Grafana.
 - **Bugs were found with detailed norms.** An earlier 8B run was fixed after "extensive norm tracking" showed that one layer was "[exploding](https://marin.readthedocs.io/en/latest/reports/marin-8b-retro/)".
 - **Changes are tested by running 200 steps beside the old run,** which is a comparison from a fork point.
 - **They built a public run log** from GitHub, Discord and training data, because the story of a run isn't in its charts.
