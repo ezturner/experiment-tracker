@@ -8,8 +8,13 @@ use crate::{
     scene::last_step,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 use trk_core::{CheckpointInput, CheckpointRole, Clock, Goal, MetricKind, api::RunDetail};
+use trk_shaders::{BandBucketGpu, FLAG_ALL_NAN};
 use trk_viz_data::RunsTable;
 
 /// Most runs side by side: as many as the series palette keeps apart at a glance.
@@ -36,13 +41,24 @@ pub struct Compare {
     /// In steps of the baseline, so it means the same under every alignment. `None` shows what the
     /// alignment is about.
     pub(crate) zoom: Option<Viewport>,
+    /// Viewport of the sweep frame being drawn.
+    pub(crate) swaying: Option<Viewport>,
     /// Boxes checked in the table when they were last taken over.
     pub(crate) taken: Vec<i64>,
 }
 
 impl Default for Compare {
     fn default() -> Self {
-        Self { runs: vec![], align: Align::Fork, all_keys: false, delta: true, config: true, zoom: None, taken: vec![] }
+        Self {
+            runs: vec![],
+            align: Align::Fork,
+            all_keys: false,
+            delta: true,
+            config: true,
+            zoom: None,
+            swaying: None,
+            taken: vec![],
+        }
     }
 }
 
@@ -77,7 +93,7 @@ impl Compare {
     }
 
     pub fn viewport(&self, axis: &Axis) -> Viewport {
-        self.zoom.map_or(axis.home, |v| v.clamp(axis.full))
+        self.swaying.or(self.zoom.map(|v| v.clamp(axis.full))).unwrap_or(axis.home)
     }
     pub fn is_zoomed(&self) -> bool {
         self.zoom.is_some()
@@ -329,10 +345,84 @@ pub fn improves(goal: Option<Goal>, delta: f64) -> Option<bool> {
 // ------------------------------------------------------------------------------------------- delta
 
 /// Another run minus the baseline, at the baseline's samples.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Delta {
     /// `(step of the baseline, difference)`
     pub points: Vec<(f64, f64)>,
+    /// `(step, baseline, other)` of every sample from the first point to the last. NaN where one of
+    /// the runs has no value.
+    samples: Vec<[f64; 3]>,
+    /// The samples in ever larger groups, made when first drawn.
+    levels: [OnceLock<Arc<Pairs>>; LEVELS],
+}
+
+/// Groups of up to 128 samples: 4,096 buckets on a plot 32 pixels wide.
+const LEVELS: usize = 8;
+
+/// Both runs at the same steps, the way `compare_delta` reads them.
+#[derive(Debug, Default)]
+pub struct Pairs {
+    /// Steps are uploaded relative to this, so `f32` stays exact.
+    pub origin: i64,
+    /// The baseline and the other run, less a constant that the difference does not see.
+    pub a: Vec<BandBucketGpu>,
+    pub b: Vec<BandBucketGpu>,
+    /// `(step, difference)`, parallel to them. NaN where the curve breaks off.
+    pub points: Vec<(f64, f64)>,
+}
+
+impl Pairs {
+    /// The means of every `size` samples. Zero crossings get points of their own, so that the area
+    /// changes sides exactly there.
+    fn new(samples: &[[f64; 3]], size: usize) -> Self {
+        let mut groups: Vec<[f64; 3]> = vec![];
+        for group in samples.chunks(size) {
+            let (mut sum, mut n) = ([0.0; 3], 0.0);
+            for s in group.iter().filter(|s| !(s[2] - s[1]).is_nan()) {
+                sum = [sum[0] + s[0], sum[1] + s[1], sum[2] + s[2]];
+                n += 1.0;
+            }
+            let next = if n > 0.0 { sum.map(|v| v / n) } else { [group[0][0], f64::NAN, f64::NAN] };
+            if let Some([x, a, b]) = groups.last().copied() {
+                let (before, after) = (b - a, next[2] - next[1]);
+                if before * after < 0.0 {
+                    let part = before / (before - after);
+                    let at = |from: f64, to: f64| from + (to - from) * part;
+                    let value = at(a, next[1]);
+                    groups.push([at(x, next[0]), value, value]);
+                }
+            }
+            groups.push(next);
+        }
+        let origin = groups.first().map_or(0, |g| g[0].floor() as i64);
+        let base = groups.iter().map(|g| g[1]).find(|v| !v.is_nan()).unwrap_or(0.0);
+        let bucket = |x: f64, v: f64| {
+            let (med_v, flags) = if v.is_nan() { (0.0, FLAG_ALL_NAN) } else { ((v - base) as f32, 0) };
+            let x_rel = (x - origin as f64) as f32;
+            BandBucketGpu { x_rel, min_v: med_v, max_v: med_v, med_v, flags, count: 1, ..BandBucketGpu::default() }
+        };
+        Self {
+            origin,
+            a: groups.iter().map(|g| bucket(g[0], g[1])).collect(),
+            b: groups.iter().map(|g| bucket(g[0], g[2])).collect(),
+            points: groups.iter().map(|g| (g[0], g[2] - g[1])).collect(),
+        }
+    }
+    /// With one more on either side, so the curve reaches the edges.
+    pub fn visible(&self, v: Viewport) -> Range<usize> {
+        let from = self.points.partition_point(|p| p.0 < v.start).saturating_sub(1);
+        let to = (self.points.partition_point(|p| p.0 < v.end) + 1).min(self.points.len());
+        from.min(to)..to
+    }
+}
+
+/// The sign `compare_delta` takes for what is better.
+pub fn direction(goal: Option<Goal>) -> i32 {
+    match goal {
+        Some(Goal::Minimize) => -1,
+        Some(Goal::Maximize) => 1,
+        None => 0,
+    }
 }
 
 /// The medians of a strip as a function of the step.
@@ -371,41 +461,32 @@ impl Delta {
     /// `ratio` is steps of `b` per step of `a`.
     pub fn new(a: &Strip, b: &Strip, ratio: f64) -> Self {
         let line = Line::new(b);
-        let points = a.rows.iter().filter(|r| !r.median.is_nan()).filter_map(|r| {
+        let samples = a.rows.iter().map(|r| {
             let at = panels::center(r.bucket, a.width);
-            Some((at, line.at(at * ratio)? - r.median))
+            [at, r.median, line.at(at * ratio).unwrap_or(f64::NAN)]
         });
-        Self { points: points.collect() }
+        Self::of(samples.collect())
     }
-    pub fn visible(&self, v: Viewport) -> &[(f64, f64)] {
-        // One more on either side, so the curve reaches the edges.
-        let from = self.points.partition_point(|p| p.0 < v.start).saturating_sub(1);
-        let to = (self.points.partition_point(|p| p.0 < v.end) + 1).min(self.points.len());
-        &self.points[from.min(to)..to]
+    /// From `(step, baseline, other)`.
+    fn of(mut samples: Vec<[f64; 3]>) -> Self {
+        let whole = |s: &[f64; 3]| !(s[2] - s[1]).is_nan();
+        let from = samples.iter().position(whole).unwrap_or(samples.len());
+        samples.truncate(samples.iter().rposition(whole).map_or(0, |i| i + 1));
+        samples.drain(..from.min(samples.len()));
+        let points = samples.iter().filter(|s| whole(s)).map(|s| (s[0], s[2] - s[1])).collect();
+        Self { points, samples, levels: Default::default() }
     }
     /// The difference at the last sample up to `step`.
     pub fn at(&self, step: f64) -> Option<(f64, f64)> {
         self.points.get(self.points.partition_point(|p| p.0 <= step + 0.5).checked_sub(1)?).copied()
     }
-    /// At most one point per column of a plot `pixels` wide: the mean of what falls into it.
-    pub fn columns(&self, v: Viewport, pixels: usize) -> Vec<(f64, f64)> {
-        let shown = self.visible(v);
-        if shown.len() <= pixels.max(1) {
-            return shown.to_vec();
-        }
-        let mut out: Vec<(f64, f64, f64)> = vec![];
-        let mut last = i64::MIN;
-        // Columns stand still while panning, or the curve would flicker.
-        let wide = v.span() / pixels as f64;
-        for (x, d) in shown {
-            let column = (x / wide).floor() as i64;
-            match out.last_mut().filter(|_| column == last) {
-                Some(c) => *c = (c.0 + x, c.1 + d, c.2 + 1.0),
-                None => out.push((*x, *d, 1.0)),
-            }
-            last = column;
-        }
-        out.into_iter().map(|(x, d, n)| (x / n, d / n)).collect()
+    /// What to draw on a plot `pixels` wide: one point per pixel, or up to two. The groups stand
+    /// still while panning, so the curve does not flicker and nothing is uploaded again.
+    pub fn pairs(&self, v: Viewport, pixels: usize) -> &Arc<Pairs> {
+        let from = self.samples.partition_point(|s| s[0] < v.start);
+        let shown = self.samples.partition_point(|s| s[0] < v.end).saturating_sub(from);
+        let level = (shown / pixels.max(1)).max(1).ilog2().min(LEVELS as u32 - 1);
+        self.levels[level as usize].get_or_init(|| Arc::new(Pairs::new(&self.samples, 1 << level)))
     }
 }
 
@@ -793,10 +874,65 @@ mod tests {
         let d = Delta::new(&whole, &holed, 1.0);
         assert!(d.points.iter().all(|p| p.0 < 20.0 || p.0 > 80.0) && d.points.len() == 39);
 
-        let many = Delta { points: (0..1000).map(|i| (f64::from(i), 2.0)).collect() };
-        let columns = many.columns(Viewport::new(0.0, 1000.0), 100);
-        assert!(columns.len() == 100 && columns.iter().all(|c| c.1 == 2.0));
-        assert_eq!(many.columns(Viewport::new(0.0, 50.0), 100).len(), 51);
+        // The curve breaks off there, too.
+        let p = d.pairs(Viewport::new(0.0, 100.0), 400);
+        assert_eq!((p.a.len(), p.points.iter().filter(|p| p.1.is_nan()).count()), (100, 61));
+        assert!(p.a.iter().zip(&p.b).zip(&p.points).all(|((a, b), p)| p.1.is_nan() == ((a.flags | b.flags) & 1 == 1)));
+    }
+
+    #[test]
+    fn a_wide_view_shows_means_and_a_narrow_one_every_sample() {
+        let many = Delta::of((0..1000).map(|i| [f64::from(i), 5.0, 7.0 + f64::from(i % 2)]).collect());
+        let wide = many.pairs(Viewport::new(0.0, 1000.0), 100);
+        assert_eq!((wide.points.len(), wide.points[0]), (125, (3.5, 2.5)), "eight at a time");
+        assert!(Arc::ptr_eq(wide, many.pairs(Viewport::new(-100.0, 900.0), 100)), "the same after a pan");
+        let narrow = many.pairs(Viewport::new(0.0, 50.0), 100);
+        assert_eq!((narrow.points.len(), narrow.visible(Viewport::new(10.0, 50.0))), (1000, 9..51));
+        // However many samples there are, no group grows without end.
+        assert_eq!(many.pairs(Viewport::new(0.0, 1000.0), 1).points.len(), 8);
+        assert!(Delta::default().pairs(Viewport::new(0.0, 9.0), 100).points.is_empty());
+    }
+
+    #[test]
+    fn the_kernel_computes_what_the_readout_shows() {
+        use trk_shaders::{CompareUniforms, FLAG_DELTA_IMPROVE, FLAG_DELTA_REGRESS, run_compare_delta_cpu};
+        // A large value with small differences, which `f32` alone would lose.
+        let series = |seed: u64| (0..900).map(|i| 4e6 + 0.5 * wobble(i, seed)).collect::<Vec<_>>();
+        let (a, b) = (strip(352_000, 2, &series(1), 0.0), strip(352_000, 2, &series(2), 0.0));
+        let d = Delta::new(&a, &b, 1.0);
+        let view = Viewport::new(352_100.0, 353_500.0);
+        for (pixels, goal) in [(900, Some(Goal::Minimize)), (100, Some(Goal::Maximize)), (100, None)] {
+            let p = d.pairs(view, pixels);
+            let (lo, hi) = delta_range(p.points[p.visible(view)].iter().map(|p| p.1));
+            let u = CompareUniforms {
+                x_min: (view.start - p.origin as f64) as f32,
+                x_span: view.span() as f32,
+                y_min: lo as f32,
+                y_span: (hi - lo) as f32,
+                n_buckets: p.a.len() as u32,
+                goal_dir: direction(goal),
+                ..CompareUniforms::default()
+            };
+            let (mut fill, mut line) = (vec![[0.0; 4]; p.a.len() * 2], vec![[0.0; 4]; p.a.len()]);
+            run_compare_delta_cpu(&u, &p.a, &p.b, &mut fill, &mut line);
+            let zero = ((0.0 - lo) / (hi - lo) * 2.0 - 1.0) as f32;
+            for ((l, f), (x, want)) in line.iter().zip(fill.as_chunks::<2>().0).zip(&p.points) {
+                assert!((f64::from(l[3]) - want).abs() < 1e-5, "{} is not {want}", l[3]);
+                let at = [(x - view.start) / view.span(), (want - lo) / (hi - lo)].map(|v| (v * 2.0 - 1.0) as f32);
+                assert!((l[0] - at[0]).abs() < 1e-3 && (l[1] - at[1]).abs() < 1e-3, "{l:?} is not {at:?}");
+                // The area reaches from zero to the curve, and its flags say what the colors do.
+                let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+                assert!(near(f[0][1], l[1].min(zero)) && near(f[1][1], l[1].max(zero)), "{f:?} {l:?} {zero}");
+                let flags = match improves(goal, f64::from(l[3])) {
+                    Some(true) => FLAG_DELTA_IMPROVE,
+                    Some(false) => FLAG_DELTA_REGRESS,
+                    None => 0,
+                };
+                assert_eq!(l[2], flags as f32);
+            }
+            // Every change of sides passes through zero itself.
+            assert!(line.windows(2).all(|w| w[0][3] * w[1][3] >= 0.0));
+        }
     }
 
     #[test]

@@ -463,7 +463,7 @@ fn curves(
         Curves {
             id: ui.scope_id().with(("curves", p.metric)),
             frame: cx.frame,
-            compute: cx.scene.compute(),
+            policy: cx.scene.compute,
             repeat: cx.repeat,
             source,
             viewport: axes.v,

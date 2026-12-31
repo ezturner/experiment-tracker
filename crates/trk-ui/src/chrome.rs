@@ -14,7 +14,7 @@ use trk_core::{
 use trk_viz_data::{Failure, series::median};
 use trk_viz_scene::{
     format,
-    link::{Compute, Kinds, Screen, Theme},
+    link::{Compute, ComputePolicy, Kinds, Screen, Theme},
     timing::{Quantiles, SweepResult, ratio},
 };
 
@@ -27,22 +27,31 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut bar = Bar::new(ui, t, r);
         bar.text(Side::Left, Spans::new("trk", font::brand(), t.ink_primary));
 
-        let (glyph, name, ink) = compute_label(cx, false);
-        // One word where every point counts; the footer has the rest.
-        let name = if r.width() < 1180.0 { name.split(' ').next().unwrap_or(name) } else { name };
-        let dot = if cx.scene.compute() == Compute::Gpu { t.accent_active } else { t.ink_secondary };
-        let label = Spans::new("[", font::mono(), t.ink_muted)
-            .then(glyph, font::mono(), dot)
-            .then(format!(" {name}"), font::mono(), ink)
-            .then("]", font::mono(), t.ink_muted);
-        if let Some(r) = bar.button(Side::Right, "compute", label) {
-            let tip = if cx.gpu.compute {
-                "who runs the kernels: compute shaders or the same Rust on the CPU (g)".to_owned()
-            } else {
-                format!("{} has no compute shaders: the CPU runs the kernels", cx.gpu.backend)
+        if cx.gpu.compute {
+            bar.gap(Side::Right, 6.0);
+            let now = cx.scene.chosen_compute();
+            let items = ComputePolicy::ALL.map(|c| {
+                let name = ["Auto", "GPU", "CPU"][c as usize];
+                (c, Spans::new(name, font::ui(), if c == now { t.ink_primary } else { t.ink_secondary }))
+            });
+            // Where the footer has the live route, this has the choice.
+            if let Some(c) = bar.segments(Side::Right, "compute", &items, |c| c == now) {
+                cx.scene.choose_compute(c);
+            }
+            bar.gap(Side::Right, 4.0);
+        } else {
+            // One word where every point counts; the footer has the rest.
+            let name = match cx.gpu.backend {
+                _ if r.width() < 1180.0 => "CPU",
+                "WebGL2" => "CPU WASM · WebGL2",
+                _ => "CPU Rust · no compute",
             };
-            if r.on_hover_text(tip).clicked() {
-                cx.scene.toggle_compute();
+            let label = Spans::new("[", font::mono(), t.ink_muted)
+                .then("○", font::mono(), t.ink_secondary)
+                .then(format!(" {name}"), font::mono(), t.ink_muted)
+                .then("]", font::mono(), t.ink_muted);
+            if let Some(r) = bar.button(Side::Right, "compute", label) {
+                r.on_hover_text(format!("{} has no compute shaders: the CPU runs the kernels", cx.gpu.backend));
             }
         }
         bar.separator(Side::Right);
@@ -179,15 +188,15 @@ fn selector(cx: &Cx<'_>, ui: &Ui, on_run: bool, room: f32) -> Option<Spans> {
     (4..=name.len()).rev().map(cut).find(fits)
 }
 
-/// `(glyph, name, ink)`
-fn compute_label(cx: &Cx<'_>, footer: bool) -> (&'static str, &'static str, egui::Color32) {
-    match (cx.scene.compute(), cx.gpu.compute) {
-        (Compute::Gpu, _) => ("●", "GPU rust-gpu", cx.t.ink_primary),
-        (_, true) => ("○", "CPU Rust/WASM", cx.t.ink_secondary),
-        _ if footer && cfg!(target_arch = "wasm32") => ("○", "CPU WASM", cx.t.ink_secondary),
-        _ if footer => ("○", "CPU Rust", cx.t.ink_secondary),
-        _ if cx.gpu.backend == "WebGL2" => ("○", "CPU WASM · WebGL2", cx.t.ink_muted),
-        _ => ("○", "CPU Rust · no compute", cx.t.ink_muted),
+/// Who was chosen, and who ran the last kernels: `(glyph, name, ink)`.
+fn route_label(cx: &Cx<'_>) -> (&'static str, &'static str, egui::Color32) {
+    match (cx.scene.chosen_compute(), cx.scene.compute()) {
+        _ if !cx.gpu.compute && cfg!(target_arch = "wasm32") => ("○", "CPU WASM", cx.t.ink_secondary),
+        _ if !cx.gpu.compute => ("○", "CPU Rust", cx.t.ink_secondary),
+        (ComputePolicy::Auto, Compute::Gpu) => ("●", "Auto→GPU", cx.t.ink_primary),
+        (ComputePolicy::Auto, Compute::Cpu) => ("○", "Auto→CPU", cx.t.ink_secondary),
+        (_, Compute::Gpu) => ("●", "GPU rust-gpu", cx.t.ink_primary),
+        (_, Compute::Cpu) => ("○", "CPU Rust/WASM", cx.t.ink_secondary),
     }
 }
 
@@ -413,7 +422,7 @@ fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
         Screen::Run | Screen::Compare => &[("drag", "zoom"), ("wheel", "zoom at cursor"), ("Shift wheel", "pan")],
         _ => &[],
     };
-    let rest: &[_] = &[("g", "GPU/CPU"), ("Shift P", "profiler"), ("Shift T", "theme")];
+    let rest: &[_] = &[("g", "Auto/GPU/CPU"), ("Shift P", "profiler"), ("Shift T", "theme")];
     screens.chain([all, own, plots, rest].into_iter().flatten().copied())
 }
 
@@ -534,7 +543,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     );
     bar.fixed(Side::Right, DIGIT * 13.0, Align2::RIGHT_CENTER, s);
     bar.separator(Side::Right);
-    let (glyph, name, ink) = compute_label(cx, true);
+    let (glyph, name, ink) = route_label(cx);
     let dot = if on_gpu { t.accent_active } else { t.ink_secondary };
     let label = mono("[".into(), t.ink_muted)
         .then(glyph, font::footer(), dot)
@@ -570,7 +579,7 @@ fn pair(q: Option<Quantiles>, decimals: usize) -> String {
     }
 }
 
-const PROFILER: egui::Vec2 = vec2(380.0, 204.0);
+const PROFILER: egui::Vec2 = vec2(380.0, 222.0);
 
 pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
     let t = cx.t;
@@ -581,7 +590,7 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
         ui.allocate_rect(r, Sense::click());
         paint::box_(ui.painter(), t, r);
         let progress = cx.scene.sweep_progress();
-        let swept = cx.scene.swept;
+        let swept = cx.scene.swept();
         let (gpu, cpu) =
             swept.map_or_else(|| (cx.scene.gpu_times.stats(), cx.scene.cpu_times.stats()), |s| (s.gpu, s.cpu));
 
@@ -646,6 +655,12 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
         let host = if cfg!(target_arch = "wasm32") { "WASM" } else { "native" };
         right(ui, 6.0, columns[2], mono(format!("{host} + {}", cx.gpu.backend), t.ink_primary));
 
+        left(ui, 7.0, Spans::new("router", font::ui(), t.ink_secondary));
+        let route = if progress.is_some() { "sweep: GPU, then CPU".into() } else { cx.scene.routed.text() };
+        let line = Rect::from_min_max(pos2(columns[0] + 80.0, row(7.0).top()), pos2(columns[2], row(7.0).bottom()));
+        let ink = if cx.scene.compute() == Compute::Gpu { t.ink_primary } else { t.ink_secondary };
+        place(ui.painter(), line, Align2::RIGHT_CENTER, mono(route, ink));
+
         let clock = if !cx.gpu.compute {
             "sweep needs WebGPU".to_owned()
         } else if !cx.gpu.timestamps {
@@ -655,7 +670,7 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
         } else {
             "GPU time from timestamp queries".into()
         };
-        left(ui, 7.0, Spans::new(clock, font::small(), t.ink_muted));
+        left(ui, 8.0, Spans::new(clock, font::small(), t.ink_muted));
 
         let bottom = Rect::from_min_max(pos2(r.left(), r.bottom() - 28.0), r.max);
         paint::hline(ui.painter(), r.left()..=r.right(), bottom.top(), t.hairline);
@@ -666,13 +681,13 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
                 bar.text(Side::Left, mono(text, t.ink_secondary));
             }
             None => {
-                let on = cx.scene.can_sweep() && cx.session.detail().is_some();
+                let on = cx.scene.can_sweep() && cx.session.viewport(cx.scene).is_some();
                 let ink = if on { t.ink_primary } else { t.ink_muted };
                 let b = bar.button(Side::Left, "sweep", Spans::new("[Run 100-Frame A/B Sweep]", font::ui(), ink));
                 let tip = if on {
                     "10 warm-up and 100 measured frames each, panning ±1 %"
                 } else {
-                    "open a run (2) on a device with compute shaders"
+                    "open a run (2) or a comparison (4) on a device with compute shaders"
                 };
                 if b.is_some_and(|b| b.on_hover_text(tip).clicked()) && on {
                     cx.local.start_sweep = true;
@@ -747,7 +762,7 @@ enum Command {
     Heatmap,
     Tree,
     ResetZoom,
-    Compute,
+    Compute(ComputePolicy),
     Theme,
     Profiler,
     Pin,
@@ -794,7 +809,10 @@ fn commands(screen: Screen, checked: usize) -> Vec<(Command, String, String)> {
     add(Command::Heatmap, "toggle: layer heatmap", "h");
     add(Command::Tree, "toggle: metric tree", "[");
     add(Command::ResetZoom, "reset zoom", "0");
-    add(Command::Compute, "toggle: GPU / CPU", "g");
+    for c in ComputePolicy::ALL {
+        let name = ["auto, by the size of the work", "GPU (rust-gpu)", "CPU (Rust/WASM)"][c as usize];
+        add(Command::Compute(c), &format!("compute: {name}"), "g");
+    }
     add(Command::Theme, "toggle: dark / light", "Shift T");
     add(Command::Profiler, "toggle: profiler", "Shift P");
     add(Command::Pin, "toggle: pin snapshot", "");
@@ -918,7 +936,7 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.tree = !cx.scene.tree;
         }
         Command::ResetZoom => cx.scene.reset_zoom(),
-        Command::Compute => cx.scene.toggle_compute(),
+        Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
         Command::Profiler => cx.scene.profiler = !cx.scene.profiler,
         Command::Pin => {

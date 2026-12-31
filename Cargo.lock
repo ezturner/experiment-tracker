@@ -5735,6 +5735,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trk-core",
+ "trk-mcp",
  "trk-server",
  "trk-sql",
  "trk-store",
@@ -5772,6 +5773,23 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.28",
  "zstd",
+]
+
+[[package]]
+name = "trk-mcp"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "trk-core",
+ "trk-sql",
+ "trk-store",
+ "trk-viz-data",
+ "trk-viz-scene",
 ]
 
 [[package]]

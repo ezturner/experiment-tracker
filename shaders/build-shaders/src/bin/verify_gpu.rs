@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use bytemuck::{Pod, cast_slice};
 use trk_shaders::{
-    BAND_VERTEX_GEN_WGSL, BandBucketGpu, BandUniforms, DECIMATE_BUCKETS_WGSL, DecimateUniforms,
-    FLAG_ALL_NAN, FLAG_HAS_NAN, FLAG_IS_SPIKE, HEATMAP_QUANTIZE_WGSL, HeatmapUniforms, MASK_DEAD,
-    MASK_NAN, MASK_NORMAL, run_band_vertex_gen_cpu, run_decimate_cpu, run_heatmap_quantize_cpu,
+    BAND_VERTEX_GEN_WGSL, BandBucketGpu, BandUniforms, COMPARE_DELTA_WGSL, CompareUniforms,
+    DECIMATE_BUCKETS_WGSL, DecimateUniforms, FLAG_ALL_NAN, FLAG_HAS_NAN, FLAG_IS_SPIKE,
+    HEATMAP_QUANTIZE_WGSL, HeatmapUniforms, MASK_DEAD, MASK_NAN, MASK_NORMAL,
+    run_band_vertex_gen_cpu, run_compare_delta_cpu, run_decimate_cpu, run_heatmap_quantize_cpu,
 };
 use wgpu::util::DeviceExt;
 
@@ -390,7 +391,137 @@ fn run_all() {
     println!(
         "[PASS] heatmap_quantize_cs (48x384=18,432 cells): max_rgba_diff={max_chan_diff}/255 | CPU={cpu_hm_us:.1}us | GPU={gpu_hm_us:.1}us"
     );
-    println!("ALL 3 rust-gpu COMPUTE SHADERS VERIFIED ON REAL HARDWARE GPU!");
+
+    // -------------------------------------------------------------------------
+    // 4. Test `compare_delta_cs`: 16,384 aligned A vs B buckets -> delta strip verts
+    // -------------------------------------------------------------------------
+    let cmp_n = 16_384usize;
+    let mut run_a = Vec::with_capacity(cmp_n);
+    let mut run_b = Vec::with_capacity(cmp_n);
+    for i in 0..cmp_n {
+        let base = 1.85 - (i as f32) * 1e-5;
+        let is_nan = i == 5000;
+        run_a.push(BandBucketGpu {
+            x_rel: i as f32,
+            min_v: base - 0.02,
+            max_v: base + 0.02,
+            med_v: base,
+            flags: if is_nan { FLAG_ALL_NAN } else { 0 },
+            count: 4,
+            nan_count: 0,
+            _pad: 0,
+        });
+        run_b.push(BandBucketGpu {
+            x_rel: i as f32,
+            min_v: base - 0.08,
+            max_v: base - 0.04,
+            med_v: base - 0.06 * ((i as f32 / cmp_n as f32) - 0.25),
+            flags: 0,
+            count: 4,
+            nan_count: 0,
+            _pad: 0,
+        });
+    }
+    let cmp_u = CompareUniforms {
+        x_min: 0.0,
+        x_span: cmp_n as f32,
+        y_min: -0.1,
+        y_span: 0.2,
+        n_buckets: cmp_n as u32,
+        goal_dir: -1,
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let mut cpu_dfill = vec![[0.0_f32; 4]; cmp_n * 2];
+    let mut cpu_dline = vec![[0.0_f32; 4]; cmp_n];
+    let t_cpu3 = Instant::now();
+    for _ in 0..100 {
+        run_compare_delta_cpu(&cmp_u, &run_a, &run_b, &mut cpu_dfill, &mut cpu_dline);
+    }
+    let cpu_cmp_us = t_cpu3.elapsed().as_secs_f64() * 1e6 / 100.0;
+
+    let cmp_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("compare_delta"),
+        source: wgpu::ShaderSource::Wgsl(COMPARE_DELTA_WGSL.into()),
+    });
+    let cmp_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("cmp_pipe"),
+        layout: None,
+        module: &cmp_mod,
+        entry_point: Some("compare_delta_cs"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let cmp_u_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cmp_u"),
+        contents: bytemuck::bytes_of(&cmp_u),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let cmp_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cmp_a"),
+        contents: cast_slice(&run_a),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let cmp_b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("cmp_b"),
+        contents: cast_slice(&run_b),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let cmp_fill_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cmp_fill"),
+        size: (cmp_n * 2 * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let cmp_line_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cmp_line"),
+        size: (cmp_n * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let cmp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("cmp_bg"),
+        layout: &cmp_pipe.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: cmp_u_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: cmp_a_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: cmp_b_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: cmp_fill_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: cmp_line_buf.as_entire_binding() },
+        ],
+    });
+    let t_gpu3 = Instant::now();
+    for _ in 0..100 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&cmp_pipe);
+            pass.set_bind_group(0, &cmp_bg, &[]);
+            pass.dispatch_workgroups((cmp_n as u32).div_ceil(64), 1, 1);
+        }
+        queue.submit(Some(enc.finish()));
+    }
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let gpu_cmp_us = t_gpu3.elapsed().as_secs_f64() * 1e6 / 100.0;
+
+    let gpu_dfill: Vec<[f32; 4]> = readback(&device, &queue, &cmp_fill_buf, cmp_n * 2);
+    let gpu_dline: Vec<[f32; 4]> = readback(&device, &queue, &cmp_line_buf, cmp_n);
+    let mut max_cmp_err = 0.0_f32;
+    for (g, c) in gpu_dfill.iter().zip(cpu_dfill.iter()) {
+        for k in 0..4 {
+            max_cmp_err = max_cmp_err.max((g[k] - c[k]).abs());
+        }
+    }
+    for (g, c) in gpu_dline.iter().zip(cpu_dline.iter()) {
+        for k in 0..4 {
+            max_cmp_err = max_cmp_err.max((g[k] - c[k]).abs());
+        }
+    }
+    assert!(max_cmp_err < 1e-5, "compare_delta_cs error too large: {max_cmp_err}");
+    println!(
+        "[PASS] compare_delta_cs (16,384 buckets): max_err={max_cmp_err:.2e} | CPU={cpu_cmp_us:.1}us | GPU={gpu_cmp_us:.1}us"
+    );
+    println!("ALL 4 rust-gpu COMPUTE SHADERS VERIFIED ON REAL HARDWARE GPU!");
 }
 
 fn main() {

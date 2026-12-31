@@ -3,7 +3,10 @@
 //! Only frames that really ran the kernels are recorded, so an idle window keeps its last numbers
 //! and none of them is made up. A stage nobody could measure stays `None`.
 
-use crate::{axis::Viewport, link::Compute};
+use crate::{
+    axis::Viewport,
+    link::{Compute, ComputePolicy},
+};
 use std::collections::VecDeque;
 
 /// One frame's cost.
@@ -114,7 +117,7 @@ pub struct SweepFrame {
 #[derive(Clone, Debug)]
 pub struct Sweep {
     home: Viewport,
-    restore: Compute,
+    restore: ComputePolicy,
     /// Frames started so far.
     started: usize,
     first_frame: u64,
@@ -172,7 +175,7 @@ pub fn ratio(slow: Option<Quantiles>, fast: Option<Quantiles>) -> Option<f64> {
 }
 
 impl Sweep {
-    pub fn new(home: Viewport, restore: Compute) -> Self {
+    pub fn new(home: Viewport, restore: ComputePolicy) -> Self {
         Self { home, restore, started: 0, first_frame: 0, gpu: vec![None; MEASURED], cpu: vec![None; MEASURED] }
     }
 
@@ -212,7 +215,7 @@ impl Sweep {
     pub fn progress(&self) -> (usize, usize) {
         (self.started, 2 * (WARMUP + MEASURED))
     }
-    pub fn home(&self) -> (Viewport, Compute) {
+    pub fn home(&self) -> (Viewport, ComputePolicy) {
         (self.home, self.restore)
     }
     pub fn result(&self) -> SweepResult {
@@ -253,7 +256,7 @@ mod tests {
     #[test]
     fn a_sweep_runs_both_halves_alike_and_never_repeats_a_viewport() {
         let home = Viewport::new(1000.0, 2000.0);
-        let mut s = Sweep::new(home, Compute::Cpu);
+        let mut s = Sweep::new(home, ComputePolicy::Auto);
         let mut seen = vec![];
         for frame in 500.. {
             let Some(f) = s.next(frame) else { break };
@@ -286,7 +289,7 @@ mod tests {
         assert_eq!((r.gpu.upload_us.unwrap().p95, r.cpu.upload_us.unwrap().p95), (10.0, 140.0), "no warm-ups");
         assert!((r.compute_speedup().unwrap() - 14.0).abs() < 1e-9);
         assert!((r.frame_speedup().unwrap() - 14.0).abs() < 1e-9);
-        assert_eq!(s.home(), (home, Compute::Cpu));
+        assert_eq!(s.home(), (home, ComputePolicy::Auto));
     }
 
     #[test]

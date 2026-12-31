@@ -11,6 +11,7 @@ pub use sides::Versus;
 use crate::{
     anomaly,
     axis::Viewport,
+    compare::Axis,
     heat::Peak,
     link::{BandMode, Screen},
     moe::{self, Epoch, Matrix},
@@ -769,8 +770,22 @@ impl Session {
     pub fn snapshot(&self, scene: &Scene) -> Option<i64> {
         scene.snap.or(self.head)
     }
-    /// Whether everything the run's screen draws is here and nothing more is on its way.
+    /// The part of the step axis the plots of Screen 2 or 4 show.
+    pub fn viewport(&mut self, scene: &Scene) -> Option<Viewport> {
+        match scene.screen {
+            Screen::Run => Some(scene.viewport(self.run.value()?)),
+            Screen::Compare => {
+                let v = self.versus()?;
+                Some(scene.compare.viewport(&Axis::new(scene.compare.align, &v.runs)))
+            }
+            _ => None,
+        }
+    }
+    /// Whether everything that Screen 2 or 4 draws is here and nothing more is on its way.
     pub fn is_settled(&self, scene: &Scene) -> bool {
+        if scene.screen == Screen::Compare {
+            return self.sides.is_complete() && !self.is_loading();
+        }
         let layers = scene.group.is_none() || !scene.heatmap || self.grid.have.is_some();
         self.run.have.is_some() && self.bands.have.is_some() && self.hits_loaded() && layers && !self.is_loading()
     }
@@ -1174,9 +1189,16 @@ mod tests {
         let last = |s: &mut Session| s.strip(1, v).unwrap().rows.last().unwrap().bucket;
         let (before, snapshot) = (last(&mut s), s.snapshot(&scene).unwrap());
         assert!(before >= 4992, "{before}");
-        log(5000, 5050);
-        // The clock runs ahead so the test need not wait for polls.
+        // The clock runs ahead so the test need not wait for polls. The jump makes a full refresh due, which
+        // comes first: whichever of it and the small update wins would show the new steps.
         let mut now = 100.0;
+        s.update(&mut scene, now);
+        while s.is_loading() {
+            std::thread::sleep(Duration::from_millis(5));
+            s.update(&mut scene, now);
+            assert!(start.elapsed().as_secs() < 60, "the run was never refreshed");
+        }
+        log(5000, 5050);
         while last(&mut s) <= before {
             s.update(&mut scene, now);
             now += 0.05;

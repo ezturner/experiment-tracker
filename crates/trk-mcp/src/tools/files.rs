@@ -1,0 +1,215 @@
+//! Profiles and rollouts, which runs keep as one file per step.
+
+use super::{Scope, runs::word};
+use crate::answer::{Answer, clip, exact, rounded};
+use serde_json::{Value, json};
+use std::{cmp::Reverse, collections::BTreeMap};
+use trk_core::{
+    Error, Result,
+    api::Verdict,
+    rollout::{self, Edit, Rollout, RolloutQuery, Status, StatusCounts},
+    trace::{Pick, TraceInfo},
+};
+use trk_viz_scene::traces::{Outlier, outlier};
+
+const SPANS: usize = 5;
+
+pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
+    let (store, run) = (&s.open.store, s.run("run").await?);
+    let step = s.args.int("step");
+    let sum = store.trace_summary(run, step).await?;
+    let flame = store.trace_flame(run, Some(sum.step), Pick::Slowest, Pick::Median).await?;
+    let Some(slow) = sum.ranks.iter().find(|r| r.facts.rank == sum.straggler_rank) else {
+        return Err(Error::Corrupt("the profile lacks its slowest rank".into()));
+    };
+    let verdict = match outlier(slow.total_ms, sum.p50_ms) {
+        Outlier::No => Verdict::Verified,
+        Outlier::Slow => Verdict::Warn,
+        Outlier::Bad => Verdict::Anomaly,
+    };
+    // Metrics know the rank by the label it logs under.
+    let mut writer = None;
+    if let Ok((r, _)) = store.runs.get_run(s.project, &sum.run).await {
+        let graph = store.runs.graph(r.id).await?;
+        writer = graph.writers.iter().find(|w| w.spec.rank == Some(slow.facts.rank)).map(|w| w.spec.label.clone());
+    }
+    let profiles = store.traces(run).await?;
+    let over = |t: &TraceInfo| 100.0 * (t.max_ms / t.p50_ms - 1.0);
+    let worst = profiles.iter().max_by(|a, b| over(a).total_cmp(&over(b)));
+    let name = json!(s.args.text("run"));
+
+    let mut out = Answer::default();
+    out.put("project", s.slug.clone()).put("run", name.clone()).put("snapshot", store.metrics.head(run).await?);
+    if Some(sum.run.as_str()) != s.args.text("run") {
+        out.put("recorded_by", sum.run.clone());
+    }
+    out.put("step", sum.step).put("verdict", word(verdict));
+    let mut slowest = json!({
+        "writer": writer,
+        "gpu": slow.label,
+        "rank": slow.facts.rank,
+        "ms": rounded(slow.total_ms),
+        "over_p50_pct": rounded(100.0 * (slow.total_ms / sum.p50_ms - 1.0)),
+    });
+    if slow.facts.throttled {
+        slowest["throttled"] = json!(true);
+    }
+    if let Some(t) = slow.facts.temp_c {
+        slowest["temp_c"] = exact(f64::from(t));
+    }
+    out.put("slowest", slowest).put("p50_ms", rounded(sum.p50_ms)).put("p99_ms", rounded(sum.p99_ms));
+    out.put("gpus", sum.ranks.len()).put("against", flame.reference.clone());
+    let spans: Vec<Vec<Value>> = flame
+        .top
+        .iter()
+        .take(SPANS)
+        .map(|t| {
+            let pct = t.delta_pct.map_or(Value::Null, rounded);
+            let ms = [t.target_ms, t.ref_ms, t.delta_ms].map(rounded);
+            let mut row = vec![json!(clip(&t.name, 60)), json!(t.category.short())];
+            row.extend(ms);
+            row.push(pct);
+            row
+        })
+        .collect();
+    let total = spans.len();
+    out.table(&["span", "kind", "ms", "median_ms", "delta_ms", "delta_pct"], spans, total);
+    // The worst one first. After that, whether it was slow before as well: a broken node stays slow.
+    let worst = worst.filter(|t| t.step != sum.step);
+    out.put_some("worst_profile", worst.map(|t| json!({ "step": t.step, "over_p50_pct": rounded(over(t)) })));
+    let before = profiles.iter().rev().find(|t| t.step < sum.step);
+    let other = worst.or(before).map(|t| t.step);
+    out.put(
+        "next_hint",
+        match other {
+            Some(other) => s.call("straggler_summary", &[("run", name), ("step", json!(other))]),
+            None => s.call("run_health", &[("run", name)]),
+        },
+    );
+    Ok(out.finish(crate::BRIEF))
+}
+
+fn pass_rate(c: &StatusCounts) -> f64 {
+    c.pass as f64 / c.all.max(1) as f64
+}
+
+/// Earlier steps that a step is judged by: a collapse lasts longer than one.
+const BEFORE: usize = 10;
+/// Reasons listed one by one; the others are counted together.
+const VERIFIERS: usize = 8;
+
+pub async fn rollouts(s: &Scope<'_>) -> Result<String> {
+    let (store, run) = (&s.open.store, s.run("run").await?);
+    let all = RolloutQuery { step: s.args.int("step"), fields: Some("meta".into()), ..RolloutQuery::default() };
+    let page = store.rollouts(run, &all).await?;
+    let Some(step) = page.step else { return Err(Error::NotFound("this run has no rollouts".into())) };
+    let status = s.args.text("status");
+    let wanted = |r: &Rollout| match status {
+        None => r.status != Some(Status::Pass),
+        Some("all") => true,
+        Some(x) => r.status == Status::parse(x),
+    };
+    let mut found: Vec<&Rollout> = page.episodes.iter().map(|e| &e.rollout).filter(|r| wanted(r)).collect();
+    // The worst first: least reward, then furthest from the reference policy.
+    let kl = |r: &Rollout| r.kl_mean.unwrap_or(f64::NEG_INFINITY);
+    found.sort_by(|a, b| {
+        a.reward.total_cmp(&b.reward).then(kl(b).total_cmp(&kl(a))).then(a.episode_id.cmp(&b.episode_id))
+    });
+    let mut verifiers: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for r in &found {
+        *verifiers.entry((&r.verifier, r.status.unwrap_or_default().as_str())).or_default() += 1;
+    }
+    let mut verifiers: Vec<_> = verifiers.into_iter().collect();
+    verifiers.sort_by_key(|v| Reverse(v.1));
+
+    let steps = store.rollout_steps(run).await?;
+    let earlier: Vec<_> = steps.iter().filter(|i| i.step < step).rev().take(BEFORE).collect();
+    let best = earlier.iter().max_by(|a, b| pass_rate(&a.counts).total_cmp(&pass_rate(&b.counts)));
+    let rate = pass_rate(&page.total);
+    let verdict = best.map(|b| match pass_rate(&b.counts) - rate {
+        d if d >= 0.20 => Verdict::Anomaly,
+        d if d >= 0.05 => Verdict::Warn,
+        _ => Verdict::Verified,
+    });
+
+    let (limit, most) = s.args.limit(3);
+    let name = json!(s.args.text("run"));
+    let mut out = Answer::default();
+    out.put("project", s.slug.clone()).put("run", name.clone()).put("snapshot", store.metrics.head(run).await?);
+    out.put("step", step).put_some("verdict", verdict.map(word));
+    let c = page.total;
+    out.put("episodes", json!({ "all": c.all, "pass": c.pass, "fail": c.fail, "trunc": c.trunc }));
+    out.put("pass_rate", rounded(rate));
+    out.put_some("best_before", best.map(|b| json!({ "step": b.step, "pass_rate": rounded(pass_rate(&b.counts)) })));
+    out.put("reward_mean", rounded(page.reward_mean)).put_some("kl_mean", page.kl_mean.map(rounded));
+    let line = |((v, status), n): &((&str, &str), usize)| json!([v, status, n]);
+    out.put("verifiers", verifiers.iter().take(VERIFIERS).map(line).collect::<Vec<_>>());
+    let rest = verifiers.get(VERIFIERS..).unwrap_or_default();
+    if !rest.is_empty() {
+        out.put("other_verifiers", json!({ "kinds": rest.len(), "episodes": rest.iter().map(|v| v.1).sum::<usize>() }));
+    }
+    let row = |r: &&Rollout| {
+        vec![
+            json!(r.episode_id),
+            json!(r.status.unwrap_or_default().as_str()),
+            json!(r.verifier),
+            exact(r.reward),
+            r.kl_mean.map_or(Value::Null, rounded),
+            json!(r.tokens),
+            json!(clip(&r.env_id, 40)),
+        ]
+    };
+    let columns = ["episode", "status", "verifier", "reward", "kl", "tokens", "env"];
+    out.table(&columns, found.iter().take(limit).map(row).collect(), found.len());
+    if let Some(r) = found.iter().find(|r| r.status != Some(Status::Pass)) {
+        out.put("example", example(s, run, step, r.episode_id).await?);
+    }
+    let sql = "SELECT step, verifier, count(*) AS n FROM rollouts WHERE status <> 'pass' GROUP BY step, verifier \
+               ORDER BY step DESC, n DESC";
+    let hint = match best {
+        Some(b) if verdict > Some(Verdict::Verified) => {
+            s.call("rollout_failures", &[("run", name), ("step", json!(b.step))])
+        }
+        _ => s.call("query_sql", &[("run", name), ("sql", json!(sql))]),
+    };
+    out.put("next_hint", hint);
+    Ok(out.finish(most))
+}
+
+/// What one failed episode did differently from the last one that passed on the same prompt.
+async fn example(s: &Scope<'_>, run: trk_core::RunId, step: i64, episode: i64) -> Result<Value> {
+    const LINES: usize = 3;
+    const WIDTH: usize = 90;
+    let store = &s.open.store;
+    let q = RolloutQuery { step: Some(step), ids: Some(episode.to_string()), ..RolloutQuery::default() };
+    let page = store.rollouts(run, &q).await?;
+    let Some(bad) = page.episodes.first() else { return Ok(Value::Null) };
+    let mut out = json!({ "episode": episode, "verifier_says": clip(bad.rollout.verifier_output.trim(), 140) });
+    if let Some(r) = bad.repeats.iter().max_by_key(|r| r.count) {
+        let text = &bad.rollout.completion[r.start..r.end];
+        out["repeats"] = json!({ "times": r.count, "text": clip(text, 60) });
+    }
+    let good = match store.healthy_rollout(run, step, episode).await {
+        Ok(g) => g,
+        Err(Error::NotFound(_)) => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    let old: Vec<&str> = good.episode.rollout.completion.lines().collect();
+    let new: Vec<&str> = bad.rollout.completion.lines().collect();
+    let (mut gone, mut added) = (vec![], vec![]);
+    for e in rollout::diff(&old, &new) {
+        match e {
+            Edit::Gone(i) => gone.push(format!("-{}", clip(old[i], WIDTH))),
+            Edit::New(i) => added.push(format!("+{}", clip(new[i], WIDTH))),
+            Edit::Same(..) => {}
+        }
+    }
+    out["passed"] = json!({
+        "step": good.episode.step,
+        "episode": good.episode.rollout.episode_id,
+        "same_prompt": good.matched_by == "prompt_hash",
+    });
+    out["changed_lines"] = json!({ "gone": gone.len(), "new": added.len() });
+    out["diff"] = gone.iter().take(LINES).chain(added.iter().take(LINES)).map(|l| json!(l)).collect();
+    Ok(out)
+}

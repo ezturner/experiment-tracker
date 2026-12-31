@@ -1,4 +1,5 @@
-//! One panel's curves: `decimate_buckets` → `band_vertex_gen` → bands and antialiased lines.
+//! One panel's curves: `decimate_buckets` → `band_vertex_gen` → bands and antialiased lines. Or
+//! `compare_delta` → the difference between two runs, and the area between it and zero.
 
 use super::{Kernels, STYLE_STRIDE, VERTEX, bind, color, grow, meter::us, uniform};
 use eframe::{
@@ -6,8 +7,14 @@ use eframe::{
     egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu},
 };
 use std::{collections::HashMap, ops::Range, sync::Arc};
-use trk_shaders::{BandBucketGpu, BandUniforms, DecimateUniforms, RenderStyleUniforms};
-use trk_viz_scene::{Viewport, link::Compute, panels::Strip, ranks::Drawing};
+use trk_shaders::{BandBucketGpu, BandUniforms, CompareUniforms, DecimateUniforms, RenderStyleUniforms};
+use trk_viz_scene::{
+    Viewport,
+    compare::Pairs,
+    link::{Compute, ComputePolicy},
+    panels::Strip,
+    ranks::Drawing,
+};
 use web_time::Instant;
 
 /// Where the buckets come from.
@@ -15,6 +22,8 @@ use web_time::Instant;
 pub enum Source {
     Band(Arc<Strip>),
     Ranks(Arc<Drawing>),
+    /// Two runs at the same steps, and the sign of an improvement.
+    Difference(Arc<Pairs>, i32),
 }
 
 impl Source {
@@ -22,18 +31,21 @@ impl Source {
         match self {
             Self::Band(s) => &s.gpu,
             Self::Ranks(r) => &r.gpu,
+            Self::Difference(p, _) => &p.a,
         }
     }
     fn origin(&self) -> i64 {
         match self {
             Self::Band(s) => s.origin,
             Self::Ranks(r) => r.origin,
+            Self::Difference(p, _) => p.origin,
         }
     }
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Band(a), Self::Band(b)) => Arc::ptr_eq(a, b),
             (Self::Ranks(a), Self::Ranks(b)) => Arc::ptr_eq(a, b),
+            (Self::Difference(a, i), Self::Difference(b, j)) => Arc::ptr_eq(a, b) && i == j,
             _ => false,
         }
     }
@@ -43,6 +55,9 @@ impl Source {
 pub enum Shape {
     /// From minimum to maximum.
     Fill,
+    /// The part of a difference's area above or below this row of pixels, where zero is.
+    Above(u32),
+    Below(u32),
     Lower,
     Upper,
     /// Through the medians.
@@ -63,7 +78,7 @@ pub struct Stroke {
 pub struct Curves {
     pub id: egui::Id,
     pub frame: u64,
-    pub compute: Compute,
+    pub policy: ComputePolicy,
     /// Runs the kernels even if nothing changed, this many times.
     pub repeat: Option<u32>,
     pub source: Source,
@@ -115,7 +130,7 @@ fn gcd(a: usize, b: usize) -> usize {
 /// Everything the vertices depend on besides the buckets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Key {
-    on_gpu: bool,
+    policy: ComputePolicy,
     plan: Plan,
     band: BandUniforms,
 }
@@ -123,7 +138,7 @@ struct Key {
 /// What a panel was asked to show, besides its source and strokes.
 #[derive(Clone, Copy, PartialEq)]
 struct View {
-    on_gpu: bool,
+    policy: ComputePolicy,
     viewport: Viewport,
     range: (f64, f64),
     size: [f32; 2],
@@ -135,7 +150,9 @@ struct Panel {
     /// The buckets with padding, which both paths read.
     padded: Vec<BandBucketGpu>,
     uploaded: bool,
+    /// The buckets, or those of the baseline, and those of the run it is compared with.
     buckets: Option<wgpu::Buffer>,
+    others: Option<wgpu::Buffer>,
     decimated: Option<wgpu::Buffer>,
     bands: Option<wgpu::Buffer>,
     lines: Option<wgpu::Buffer>,
@@ -147,6 +164,10 @@ struct Panel {
     /// What `styles` and `draws` were made of.
     styled: Option<(Vec<Stroke>, [f32; 2], u32)>,
     done: Option<Key>,
+    /// Set from one half of `prepare` to the other: whether anything about the panel changed, and
+    /// what to compute then.
+    due: bool,
+    next: Option<(Plan, DecimateUniforms, BandUniforms)>,
     /// The view last drawn, which is quicker to compare than all that follows from it.
     seen: Option<View>,
     vertices: u32,
@@ -171,6 +192,12 @@ impl Curves {
             Source::Band(s) => Plan::new(s.visible(self.viewport), s.gpu.len(), self.size[0]),
             // One vertex per rank and bucket: ranks have to stay apart.
             Source::Ranks(r) => Plan { start: 0, inputs: r.gpu.len(), outputs: r.gpu.len(), stride: 0 },
+            // Already as many as there are pixels.
+            Source::Difference(p, _) => {
+                let shown = p.visible(self.viewport);
+                let start = shown.start / ALIGN * ALIGN;
+                Plan { start, inputs: shown.end - start, outputs: shown.end - start, stride: 0 }
+            }
         }
     }
 
@@ -197,27 +224,35 @@ impl Curves {
         (decimate, band)
     }
 
-    fn compute(
-        &self,
-        k: &mut Kernels,
-        p: &mut Panel,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        use wgpu::BufferUsages as Usage;
+    /// Finds out what there is to compute, if anything.
+    fn look(&self, k: &mut Kernels, p: &mut Panel) {
+        let Self { policy, viewport, range, size, .. } = *self;
+        let view = View { policy, viewport, range, size };
+        let same = p.seen == Some(view)
+            && p.source.as_ref().is_some_and(|s| s.same(&self.source))
+            && p.styled.as_ref().is_some_and(|s| s.0 == self.strokes);
+        // Nothing is uploaded, dispatched or counted for a panel that already shows this.
+        p.due = self.repeat.is_some() || !same;
+        if !p.due {
+            return;
+        }
+        p.seen = Some(view);
         let plan = self.plan();
         let (decimate, band) = self.uniforms(plan);
         if !p.source.as_ref().is_some_and(|s| s.same(&self.source)) {
             p.source = Some(self.source.clone());
             p.padded.clear();
-            p.padded.extend_from_slice(self.source.buckets());
+            if !matches!(self.source, Source::Difference(..)) {
+                p.padded.extend_from_slice(self.source.buckets());
+            }
             if let (Source::Band(_), Some(last)) = (&self.source, p.padded.last().copied()) {
                 p.padded.resize(p.padded.len() + PADDING, last);
             }
             (p.uploaded, p.done, p.groups) = (false, None, None);
         }
-        let key = Key { on_gpu: k.on_gpu(self.compute), plan, band };
+        // Not who computes it: both get the same result, so a frame that is routed elsewhere is no
+        // reason to do it again. A choice by hand is, for the times it shows.
+        let key = Key { policy, plan, band };
         if self.repeat.is_none() && p.done == Some(key) {
             return;
         }
@@ -226,39 +261,68 @@ impl Curves {
         if plan.outputs == 0 {
             return;
         }
+        let count = if let Source::Difference(..) = self.source { &mut k.load.deltas } else { &mut k.load.scalars };
+        *count += plan.inputs as u64;
+        p.next = Some((plan, decimate, band));
+    }
+
+    fn compute(&self, k: &mut Kernels, p: &mut Panel, by: Compute, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use wgpu::BufferUsages as Usage;
+        let Some((plan, decimate, band)) = p.next.take() else { return };
         k.meter.ran();
         let decimates = matches!(self.source, Source::Band(_));
+        let compared = if let Source::Difference(pairs, goal) = &self.source {
+            let BandUniforms { x_min, x_span, y_min, y_span, n_buckets, .. } = band;
+            let u = CompareUniforms { x_min, x_span, y_min, y_span, n_buckets, goal_dir: *goal, _pad0: 0, _pad1: 0 };
+            Some((pairs, u))
+        } else {
+            None
+        };
         let start = Instant::now();
 
         // The same vertex buffers for both paths. WebGL2 has no storage buffers at all.
-        let vertex = Usage::VERTEX | if k.compute.is_some() { Usage::STORAGE } else { Usage::empty() };
+        let vertex = Usage::VERTEX | if k.shaders.is_some() { Usage::STORAGE } else { Usage::empty() };
         let out = plan.outputs as u64;
         let mut fresh = grow(device, &mut p.bands, "band vertices", out * 2 * VERTEX, vertex);
         fresh |= grow(device, &mut p.lines, "line vertices", out * VERTEX, vertex);
 
-        if let Some(kernels) = k.compute.as_ref().filter(|_| key.on_gpu) {
-            let bytes = size_of_val(p.padded.as_slice()) as u64;
+        if fresh {
+            p.groups = None;
+        }
+        if let Some(shaders) = k.shaders.as_ref().filter(|_| by == Compute::Gpu) {
+            let input = compared.map_or(p.padded.as_slice(), |(pairs, _)| pairs.a.as_slice());
+            let bytes = size_of_val(input) as u64;
             fresh |= grow(device, &mut p.buckets, "buckets", bytes, Usage::STORAGE);
+            if compared.is_some() {
+                fresh |= grow(device, &mut p.others, "other buckets", bytes, Usage::STORAGE);
+            }
             if decimates {
                 let size = out * size_of::<BandBucketGpu>() as u64;
                 fresh |= grow(device, &mut p.decimated, "decimated buckets", size, Usage::STORAGE);
             }
             let (Some(buckets), Some(bands), Some(lines)) = (&p.buckets, &p.bands, &p.lines) else { return };
             if !p.uploaded {
-                queue.write_buffer(buckets, 0, bytemuck::cast_slice(&p.padded));
+                queue.write_buffer(buckets, 0, bytemuck::cast_slice(input));
+                if let (Some(others), Some((pairs, _))) = (&p.others, compared) {
+                    queue.write_buffer(others, 0, bytemuck::cast_slice(&pairs.b));
+                }
                 p.uploaded = true;
             }
             let uniforms = p.uniforms.get_or_insert_with(|| uniform::<[u8; BOTH]>(device, "curves"));
             let mut both = [0; BOTH];
             both[..size_of::<DecimateUniforms>()].copy_from_slice(bytemuck::bytes_of(&decimate));
-            both[SECOND..].copy_from_slice(bytemuck::bytes_of(&band));
+            match &compared {
+                Some((_, u)) => both[SECOND..].copy_from_slice(bytemuck::bytes_of(u)),
+                None => both[SECOND..].copy_from_slice(bytemuck::bytes_of(&band)),
+            }
             queue.write_buffer(uniforms, 0, &both);
             k.meter.add(|s| s.upload_us += us(start));
 
             let start = Instant::now();
             if fresh || p.groups.as_ref().is_none_or(|g| g.0 != plan.start) {
                 let offset = (plan.start * size_of::<BandBucketGpu>()) as u64;
-                let source = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buckets, offset, size: None });
+                let from = |buffer| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset, size: None });
+                let source = from(buckets);
                 let part = |offset: usize, size: usize| {
                     let size = wgpu::BufferSize::new(size as u64);
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: uniforms, offset: offset as u64, size })
@@ -267,50 +331,42 @@ impl Curves {
                 let first = decimated.map(|d| {
                     let own = part(0, size_of::<DecimateUniforms>());
                     let entries = [own, source.clone(), d.as_entire_binding()];
-                    bind(device, &kernels.decimate, &entries)
+                    bind(device, &shaders.decimate, &entries)
                 });
                 let input = decimated.map_or(source, wgpu::Buffer::as_entire_binding);
                 let own = part(SECOND, size_of::<BandUniforms>());
-                let entries = [own, input, bands.as_entire_binding(), lines.as_entire_binding()];
-                p.groups = Some((plan.start, first, bind(device, &kernels.vertices, &entries)));
+                let (bands, lines) = (bands.as_entire_binding(), lines.as_entire_binding());
+                let second = match p.others.as_ref().filter(|_| compared.is_some()) {
+                    Some(others) => bind(device, &shaders.delta, &[own, input, from(others), bands, lines]),
+                    None => bind(device, &shaders.vertices, &[own, input, bands, lines]),
+                };
+                p.groups = Some((plan.start, first, second));
             }
             let Some((_, first, second)) = &p.groups else { return };
-            let repeat = self.repeat.unwrap_or(1);
-            let timestamp_writes = k.clock.as_mut().and_then(|c| c.pass(self.frame, repeat));
-            let mut pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("curves"), timestamp_writes });
-            let groups = (plan.outputs as u32).div_ceil(64);
-            let mut once = 0.0;
-            for i in 0..repeat {
-                if i == 1 {
-                    once = us(start);
-                }
-                if let Some(first) = first {
-                    pass.set_pipeline(&kernels.decimate);
-                    pass.set_bind_group(0, first, &[]);
-                    pass.dispatch_workgroups(groups, 1, 1);
-                }
-                pass.set_pipeline(&kernels.vertices);
-                pass.set_bind_group(0, second, &[]);
-                pass.dispatch_workgroups(groups, 1, 1);
+            k.jobs.repeat = self.repeat.unwrap_or(1);
+            if let Some(first) = first {
+                k.jobs.add(0, &shaders.decimate, first, plan.outputs);
             }
-            drop(pass);
-            let took = us(start);
-            let extra = if repeat > 1 { took - once } else { 0.0 };
-            k.meter.add(|s| s.encode_us += took - extra);
-            k.meter.add_repeats(extra);
+            let kernel = if compared.is_some() { &shaders.delta } else { &shaders.vertices };
+            k.jobs.add(first.is_some().into(), kernel, second, plan.outputs);
+            k.meter.add(|s| s.encode_us += us(start));
         } else {
             let c = &mut p.cpu;
             c.bands.resize(plan.outputs * 2, [0.0; 4]);
             c.lines.resize(plan.outputs, [0.0; 4]);
-            let input = if decimates {
-                c.decimated.resize(plan.outputs, BandBucketGpu::default());
-                trk_shaders::run_decimate_cpu(&decimate, &p.padded[plan.start..], &mut c.decimated);
-                &c.decimated
+            if let Some((pairs, u)) = &compared {
+                let (a, b) = (&pairs.a[plan.start..], &pairs.b[plan.start..]);
+                trk_shaders::run_compare_delta_cpu(u, a, b, &mut c.bands, &mut c.lines);
             } else {
-                &p.padded
-            };
-            trk_shaders::run_band_vertex_gen_cpu(&band, input, &mut c.bands, &mut c.lines);
+                let input = if decimates {
+                    c.decimated.resize(plan.outputs, BandBucketGpu::default());
+                    trk_shaders::run_decimate_cpu(&decimate, &p.padded[plan.start..], &mut c.decimated);
+                    &c.decimated
+                } else {
+                    &p.padded
+                };
+                trk_shaders::run_band_vertex_gen_cpu(&band, input, &mut c.bands, &mut c.lines);
+            }
             let took = us(start);
             k.meter.add(|s| *s.compute_us.get_or_insert(0.0) += took);
             let start = Instant::now();
@@ -334,7 +390,7 @@ impl Curves {
                 color: color(s.color, k.linear),
                 spike_color: color(s.spike, k.linear),
                 flags: match s.shape {
-                    Shape::Fill => [0.0; 4],
+                    Shape::Fill | Shape::Above(_) | Shape::Below(_) => [0.0; 4],
                     _ => [self.size[0], self.size[1], s.width, 0.0],
                 },
             })
@@ -379,32 +435,17 @@ impl Curves {
 impl CallbackTrait for Curves {
     fn prepare(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _: &wgpu::Device,
+        _: &wgpu::Queue,
         _: &ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
+        _: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         // Out of the map while in use: the pipelines and the panel live side by side.
         let mut panels: Panels = resources.remove().unwrap_or_default();
         if let Some(k) = resources.get_mut::<Kernels>() {
-            if let Some(c) = &mut k.clock {
-                c.poll(self.frame);
-            }
-            let p = panels.0.entry(self.id).or_default();
-            let Self { viewport, range, size, .. } = *self;
-            let view = View { on_gpu: k.on_gpu(self.compute), viewport, range, size };
-            let same = p.seen == Some(view)
-                && p.source.as_ref().is_some_and(|s| s.same(&self.source))
-                && p.styled.as_ref().is_some_and(|s| s.0 == self.strokes);
-            // Nothing is uploaded, dispatched or counted for a panel that already shows this.
-            if self.repeat.is_some() || !same {
-                self.compute(k, p, device, queue, encoder);
-                let start = Instant::now();
-                self.style(k, p, device, queue);
-                k.meter.add(|s| s.upload_us += us(start));
-                p.seen = Some(view);
-            }
+            k.begin(self.frame);
+            self.look(k, panels.0.entry(self.id).or_default());
         }
         resources.insert(panels);
         vec![]
@@ -412,22 +453,42 @@ impl CallbackTrait for Curves {
 
     fn finish_prepare(
         &self,
-        _: &wgpu::Device,
-        _: &wgpu::Queue,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(c) = resources.get_mut::<Kernels>().and_then(|k| k.clock.as_mut()) {
-            c.finish(encoder);
+        let mut panels: Panels = resources.remove().unwrap_or_default();
+        if let Some(k) = resources.get_mut::<Kernels>() {
+            if let Some(p) = panels.0.get_mut(&self.id)
+                && std::mem::take(&mut p.due)
+            {
+                if p.next.is_some() {
+                    let by = k.route(self.policy);
+                    self.compute(k, p, by, device, queue);
+                }
+                let start = Instant::now();
+                self.style(k, p, device, queue);
+                k.meter.add(|s| s.upload_us += us(start));
+            }
+            k.end(self.policy, encoder);
         }
+        resources.insert(panels);
         vec![]
     }
 
-    fn paint(&self, _: PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &CallbackResources) {
+    fn paint(&self, info: PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &CallbackResources) {
         let start = Instant::now();
         let (Some(k), Some(panels)) = (resources.get::<Kernels>(), resources.get::<Panels>()) else { return };
         let Some(p) = panels.0.get(&self.id) else { return };
         let (Some(bands), Some(lines), Some((_, styles))) = (&p.bands, &p.lines, &p.styles) else { return };
+        let (view, clip) = (info.viewport_in_pixels(), info.clip_rect_in_pixels());
+        // The rows of the clip rectangle from one row of the plot to another.
+        let rows = |from: i32, to: i32| {
+            let top = clip.top_px.max(view.top_px + from);
+            let bottom = (clip.top_px + clip.height_px).min(view.top_px + to);
+            [clip.left_px, top, clip.width_px, bottom - top].map(|v| u32::try_from(v).unwrap_or(0))
+        };
         for (i, (shape, v)) in p.draws.iter().enumerate() {
             let v = v.start..v.end.min(p.vertices);
             // A band or line needs two buckets.
@@ -442,6 +503,19 @@ impl CallbackTrait for Curves {
                     pass.set_pipeline(&k.fill);
                     pass.set_vertex_buffer(0, bands.slice(from * 2..to * 2));
                     pass.draw(0..v.len() as u32 * 2, 0..1);
+                }
+                Shape::Above(zero) | Shape::Below(zero) => {
+                    let zero = *zero as i32;
+                    let part = if let Shape::Above(_) = shape { rows(0, zero) } else { rows(zero, view.height_px) };
+                    let [x, y, w, h] = part;
+                    if w > 0 && h > 0 {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.set_pipeline(&k.area);
+                        pass.set_vertex_buffer(0, bands.slice(from * 2..to * 2));
+                        pass.draw(0..v.len() as u32 * 2, 0..1);
+                        let [x, y, w, h] = rows(0, view.height_px);
+                        pass.set_scissor_rect(x, y, w, h);
+                    }
                 }
                 Shape::Line => {
                     pass.set_pipeline(&k.line);

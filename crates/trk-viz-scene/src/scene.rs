@@ -4,9 +4,10 @@ use crate::{
     anomaly::{self, Row},
     axis::Viewport,
     compare::Compare,
-    link::{BandMode, Colormap, Compute, Kinds, Link, Screen, Theme},
+    link::{BandMode, Colormap, Compute, ComputePolicy, Kinds, Link, Screen, Theme},
     moe,
     rollouts::{Rollouts, sort_word},
+    router::Decision,
     timing::{Rolling, Sample, Sweep, SweepFrame, SweepResult},
     traces::Traces,
     tree::Section,
@@ -78,9 +79,11 @@ pub struct Scene {
     pub ledger: bool,
     pub sql: Drawer,
 
-    pub compute: Compute,
+    pub compute: ComputePolicy,
     /// Whether this device can run compute shaders at all.
     pub gpu_available: bool,
+    /// Where the last frame that had anything to compute did so, and why.
+    pub routed: Decision,
     pub profiler: bool,
     pub palette: bool,
     pub help: bool,
@@ -90,7 +93,9 @@ pub struct Scene {
     pub gpu_times: Rolling,
     pub cpu_times: Rolling,
     sweep: Option<Sweep>,
-    pub swept: Option<SweepResult>,
+    swept: Option<SweepResult>,
+    /// The screen the sweep is or was about.
+    swept_on: Screen,
     /// Viewport of the sweep frame being drawn.
     swaying: Option<Viewport>,
     webgl: bool,
@@ -166,8 +171,9 @@ impl Default for Scene {
             kept: None,
             ledger: false,
             sql: Drawer::default(),
-            compute: Compute::Gpu,
+            compute: ComputePolicy::Auto,
             gpu_available: true,
+            routed: Decision::default(),
             profiler: false,
             palette: false,
             help: false,
@@ -176,6 +182,7 @@ impl Default for Scene {
             cpu_times: Rolling::default(),
             sweep: None,
             swept: None,
+            swept_on: Screen::Run,
             swaying: None,
             webgl: false,
         }
@@ -290,7 +297,7 @@ impl Scene {
             layer: self.layer.filter(|_| self.screen == Screen::Run),
             kinds: run(self.kinds != d.kinds).then_some(self.kinds),
             colormap: run(self.colormap != d.colormap).then_some(self.colormap),
-            compute: (self.chosen_compute() == Compute::Cpu).then_some(Compute::Cpu),
+            compute: Some(self.chosen_compute()).filter(|c| *c != ComputePolicy::Auto),
             theme: (self.theme == Theme::Light).then_some(Theme::Light),
             profiler: self.profiler,
             // Opening the link again should show the view, not measure it again.
@@ -549,44 +556,65 @@ impl Scene {
 
     /// The path that really runs, which is the CPU's wherever compute shaders are missing.
     pub fn compute(&self) -> Compute {
-        if self.gpu_available { self.compute } else { Compute::Cpu }
+        match self.compute {
+            _ if !self.gpu_available => Compute::Cpu,
+            ComputePolicy::Auto => self.routed.compute,
+            ComputePolicy::Gpu => Compute::Gpu,
+            ComputePolicy::Cpu => Compute::Cpu,
+        }
     }
-    fn chosen_compute(&self) -> Compute {
+    /// What the user chose, also while a sweep tries either.
+    pub fn chosen_compute(&self) -> ComputePolicy {
         self.sweep.as_ref().map_or(self.compute, |s| s.home().1)
     }
-    pub fn toggle_compute(&mut self) {
+    pub fn choose_compute(&mut self, policy: ComputePolicy) {
         if self.gpu_available && self.sweep.is_none() {
-            self.compute = if self.compute == Compute::Gpu { Compute::Cpu } else { Compute::Gpu };
+            self.compute = policy;
         }
+    }
+    /// Auto, GPU, CPU, and around again.
+    pub fn cycle_compute(&mut self) {
+        self.choose_compute(ComputePolicy::ALL[(self.compute as usize + 1) % 3]);
     }
 
     /// Without compute shaders there is nothing to compare with.
     pub fn can_sweep(&self) -> bool {
-        self.gpu_available && self.sweep.is_none() && self.screen == Screen::Run
+        self.gpu_available && self.sweep.is_none() && matches!(self.screen, Screen::Run | Screen::Compare)
     }
-    pub fn start_sweep(&mut self, d: &RunDetail) {
+    /// `home` is the part of the axis on screen.
+    pub fn start_sweep(&mut self, home: Viewport) {
         if self.can_sweep() {
             self.swept = None;
-            self.sweep = Some(Sweep::new(self.viewport(d), self.compute));
+            self.swept_on = self.screen;
+            self.sweep = Some(Sweep::new(home, self.compute));
         }
+    }
+    /// The result of the last sweep, on the screen it measured.
+    pub fn swept(&self) -> Option<SweepResult> {
+        self.swept.filter(|_| self.swept_on == self.screen)
     }
     pub fn sweep_progress(&self) -> Option<(usize, usize)> {
         self.sweep.as_ref().map(Sweep::progress)
     }
     /// Called once per frame before drawing. While it returns a frame, every kernel must run.
     pub fn sweep_frame(&mut self, frame: u64) -> Option<SweepFrame> {
+        if self.sweep.is_some() && self.swept_on != self.screen {
+            self.end_sweep();
+        }
         let next = self.sweep.as_mut()?.next(frame);
         match next {
             Some(f) => {
-                self.compute = f.compute;
-                self.swaying = Some(f.viewport);
+                self.compute = f.compute.into();
+                let swaying =
+                    if self.screen == Screen::Compare { &mut self.compare.swaying } else { &mut self.swaying };
+                *swaying = Some(f.viewport);
             }
             None => self.end_sweep(),
         }
         next
     }
     fn end_sweep(&mut self) {
-        self.swaying = None;
+        (self.swaying, self.compare.swaying) = (None, None);
         if let Some(s) = self.sweep.take() {
             self.compute = s.home().1;
             let (done, all) = s.progress();
@@ -730,12 +758,19 @@ mod tests {
         s.writer = Some(7);
         s.toggle_band();
         assert_eq!((s.band, s.writer), (BandMode::Ranks, None));
-        s.toggle_compute();
-        assert_eq!(s.compute(), Compute::Cpu);
-        s.toggle_compute();
+        let mut seen = vec![(s.compute, s.compute())];
+        for _ in 0..3 {
+            s.cycle_compute();
+            seen.push((s.compute, s.compute()));
+        }
+        let auto = (ComputePolicy::Auto, Compute::Gpu);
+        assert_eq!(seen, [auto, (ComputePolicy::Gpu, Compute::Gpu), (ComputePolicy::Cpu, Compute::Cpu), auto]);
+        s.routed.compute = Compute::Cpu;
+        assert_eq!(s.compute(), Compute::Cpu, "where the last frame ran");
+        s.routed.compute = Compute::Gpu;
         s.gpu_available = false;
-        s.toggle_compute();
-        assert_eq!((s.compute, s.compute()), (Compute::Gpu, Compute::Cpu), "no GPU label without a GPU");
+        s.cycle_compute();
+        assert_eq!((s.compute, s.compute()), (ComputePolicy::Auto, Compute::Cpu), "no GPU label without a GPU");
         assert!(!s.can_sweep());
     }
 
@@ -764,7 +799,7 @@ mod tests {
         let copy = Scene::open(Link::parse(&s.link().write()));
         assert_eq!(copy.link(), s.link());
         assert_eq!(copy.viewport(&d), s.viewport(&d));
-        assert!(copy.profiler && copy.compute == Compute::Cpu && copy.theme == Theme::Light);
+        assert!(copy.profiler && copy.compute == ComputePolicy::Cpu && copy.theme == Theme::Light);
 
         assert_eq!(Scene::open(Link::parse("run=x")).screen, Screen::Run);
         assert_eq!(Scene::open(Link::default()).screen, Screen::Runs);
@@ -880,10 +915,10 @@ mod tests {
     #[test]
     fn a_sweep_restores_the_view_and_reports() {
         let d = run();
-        let mut s = Scene { screen: Screen::Run, compute: Compute::Cpu, ..Scene::default() };
+        let mut s = Scene { screen: Screen::Run, ..Scene::default() };
         s.zoom_to(Viewport::around(352_318, 5_000), &d);
         let home = s.viewport(&d);
-        s.start_sweep(&d);
+        s.start_sweep(home);
         let link = s.link();
         let mut frames = 0;
         for frame in 0.. {
@@ -892,19 +927,47 @@ mod tests {
             assert_eq!(s.link(), link, "the address does not flicker");
             let us = if f.compute == Compute::Gpu { 10.0 } else { 90.0 };
             s.record(frame, f.compute, Sample { compute_us: Some(us), ..Sample::default() });
-            s.toggle_compute();
+            s.cycle_compute();
             frames += 1;
         }
-        assert_eq!((frames, s.compute, s.viewport(&d)), (220, Compute::Cpu, home));
-        let r = s.swept.unwrap();
+        assert_eq!((frames, s.compute, s.viewport(&d)), (220, ComputePolicy::Auto, home));
+        let r = s.swept().unwrap();
         assert_eq!((r.gpu.frames, r.cpu.frames, r.compute_speedup()), (100, 100, Some(9.0)));
         assert_eq!(s.gpu_times.stats().compute_us.unwrap().p50, 10.0);
 
-        // Leaving the run aborts a sweep without a result.
-        s.start_sweep(&d);
-        s.sweep_frame(1000);
-        s.open_run("other");
-        assert!(s.swept.is_none() && s.sweep_progress().is_none() && s.compute == Compute::Cpu);
+        // It says nothing about another screen.
+        s.screen = Screen::Compare;
+        assert_eq!(s.swept(), None);
+        s.screen = Screen::Run;
+
+        // Leaving the run aborts a sweep without a result, and so does leaving the screen.
+        for leave in [|s: &mut Scene| s.open_run("other"), |s: &mut Scene| s.go(Screen::Compare)] {
+            s.start_sweep(home);
+            s.sweep_frame(1000);
+            assert_eq!(s.compute, ComputePolicy::Gpu);
+            leave(&mut s);
+            assert_eq!(s.sweep_frame(1001), None);
+            assert!(s.swept().is_none() && s.sweep_progress().is_none() && s.compute == ComputePolicy::Auto);
+        }
+    }
+
+    #[test]
+    fn a_comparison_is_swept_like_a_run() {
+        let runs = [run(), run()].map(std::sync::Arc::new);
+        let axis = crate::compare::Axis::new(Align::Step, &runs);
+        let mut s = Scene::open(Link::parse("screen=compare&runs=a,b&profiler=1&sweep=1"));
+        assert_eq!((s.screen, s.can_sweep()), (Screen::Compare, true));
+        s.compare.zoom_to(Viewport::new(1_000.0, 3_000.0), &axis);
+        let home = s.compare.viewport(&axis);
+        s.start_sweep(home);
+        let link = s.link();
+        for frame in 0.. {
+            let Some(f) = s.sweep_frame(frame) else { break };
+            assert_eq!((s.compute(), s.compare.viewport(&axis), s.is_zoomed()), (f.compute, f.viewport, false));
+            assert_eq!(s.link(), link);
+            s.record(frame, f.compute, Sample { compute_us: Some(1.0), ..Sample::default() });
+        }
+        assert_eq!((s.compare.viewport(&axis), s.swept().map(|r| r.cpu.frames)), (home, Some(100)));
     }
 
     #[test]

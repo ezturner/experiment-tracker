@@ -302,6 +302,9 @@ impl App {
             let (upload_us, draw_us) = (reading.upload_us, reading.draw_us);
             self.local.frames.push_back(Cost { at: now, gap, frame_ms: ms, upload_us, draw_us });
         }
+        if let Some(d) = reading.decision {
+            self.scene.routed = d;
+        }
         if let Some((n, compute, sample)) = reading.frame {
             self.scene.record(n, compute, Sample { frame_ms, ..sample });
             if compute == Compute::Gpu {
@@ -385,7 +388,7 @@ impl App {
             self.scene.help = !self.scene.help;
         }
         if pressed(Modifiers::NONE, Key::G) {
-            self.scene.toggle_compute();
+            self.scene.cycle_compute();
         }
         if matches!(self.scene.screen, Screen::Run | Screen::Routing) && pressed(Modifiers::NONE, Key::V) {
             self.scene.cycle_view();
@@ -484,9 +487,9 @@ impl eframe::App for App {
             self.local.start_sweep |= self.settled.is_none();
         }
         if std::mem::take(&mut self.local.start_sweep)
-            && let Some(d) = self.session.detail().cloned()
+            && let Some(home) = self.session.viewport(&self.scene)
         {
-            self.scene.start_sweep(&d);
+            self.scene.start_sweep(home);
         }
         // A sweep whose last GPU times are still on their way waits for them.
         let swept = self.scene.sweep_progress().is_some_and(|(done, all)| done == all);
@@ -505,7 +508,7 @@ impl eframe::App for App {
         }
 
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        self.gpu.meter.start(self.frame, self.scene.compute());
+        self.gpu.meter.start(self.frame);
         let palette = self.scene.palette;
         let palette_keys = keys;
         if palette {

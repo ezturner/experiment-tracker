@@ -1,8 +1,13 @@
 //! Drawing the plots on the GPU.
 //!
-//! Compute runs only in [`CallbackTrait::prepare`](egui_wgpu::CallbackTrait::prepare), and only when
-//! something changed: a frame without changes writes nothing. The live GPU/CPU switch swaps who fills the vertex buffers and textures:
-//! compute shaders, or the same kernels in Rust followed by an upload. Drawing never knows.
+//! Kernels run before drawing, and only when something changed: a frame without changes writes
+//! nothing. Who fills the vertex buffers and textures is decided once per frame: compute shaders, or
+//! the same kernels in Rust followed by an upload. Drawing never knows.
+//!
+//! In [`prepare`](egui_wgpu::CallbackTrait::prepare) every plot says what it has to compute. In
+//! `finish_prepare`, which follows once all have, the [`Router`] knows the frame's total. On the CPU
+//! each plot then computes its own. On the GPU they hand in their [`Jobs`], and the last one runs them
+//! all in one pass: a pass of its own for each costs more than what most of them compute.
 
 pub mod curves;
 pub mod heat;
@@ -11,8 +16,13 @@ mod meter;
 pub use meter::Meter;
 
 use eframe::egui_wgpu::{RenderState, wgpu};
-use meter::GpuClock;
+use meter::{GpuClock, us};
 use std::sync::Arc;
+use trk_viz_scene::{
+    link::{Compute, ComputePolicy},
+    router::{Decision, Limits, Load, Router},
+};
+use web_time::Instant;
 
 /// What this device can do, honestly.
 #[derive(Clone)]
@@ -28,8 +38,10 @@ pub struct Gpu {
 
 /// Pipelines shared by every plot.
 struct Kernels {
-    compute: Option<Compute>,
+    shaders: Option<Shaders>,
     fill: wgpu::RenderPipeline,
+    /// The same for an area whose flags are of no concern.
+    area: wgpu::RenderPipeline,
     /// Lines through every vertex, and through every other one: the lower or upper edge of a band.
     line: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
@@ -39,12 +51,91 @@ struct Kernels {
     linear: bool,
     clock: Option<GpuClock>,
     meter: Arc<Meter>,
+
+    router: Router,
+    start: Instant,
+    /// The frame that is being prepared, what it has to compute, and where it does.
+    frame: u64,
+    load: Load,
+    decision: Option<Decision>,
+    jobs: Jobs,
+    /// Callbacks that have not finished preparing.
+    open: usize,
 }
 
-struct Compute {
+/// What the compute shaders have to do in one frame.
+#[derive(Default)]
+struct Jobs {
+    /// Kernels that read what was uploaded, and then those that read what the first ones wrote. In this
+    /// order the GPU waits for results once and not for every plot.
+    stages: [Vec<(wgpu::ComputePipeline, wgpu::BindGroup, u32)>; 2],
+    /// Results that go into a texture.
+    copies: Vec<(wgpu::Buffer, wgpu::TexelCopyBufferLayout, wgpu::Texture)>,
+    /// How often to do it all, for a clock that is too coarse for once.
+    repeat: u32,
+}
+
+impl Jobs {
+    /// `n` elements, 64 to a workgroup.
+    fn add(&mut self, stage: usize, kernel: &wgpu::ComputePipeline, group: &wgpu::BindGroup, n: usize) {
+        self.stages[stage].push((kernel.clone(), group.clone(), (n as u32).div_ceil(64)));
+    }
+
+    fn run(&mut self, frame: u64, mut clock: Option<&mut GpuClock>, meter: &Meter, encoder: &mut wgpu::CommandEncoder) {
+        if self.stages.iter().all(Vec::is_empty) {
+            return;
+        }
+        let start = Instant::now();
+        let repeat = self.repeat.max(1);
+        if let (Some(c), Some((kernel, group, _))) = (&mut clock, self.stages.iter().flatten().next()) {
+            // wgpu 30 may write the time at which a pass begins long after its first kernels have started.
+            // The end of a pass is exact, and the kernels cannot start before it: the first of them
+            // writes what this one does.
+            let (label, timestamp_writes) = (Some("clock"), Some(c.start()));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label, timestamp_writes });
+            pass.set_pipeline(kernel);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let timestamp_writes = clock.as_mut().map(|c| c.stop(frame, repeat));
+        let label = Some("plots");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label, timestamp_writes });
+        let mut once = 0.0;
+        for i in 0..repeat {
+            if i == 1 {
+                once = us(start);
+            }
+            for (kernel, group, n) in self.stages.iter().flatten() {
+                pass.set_pipeline(kernel);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(*n, 1, 1);
+            }
+        }
+        drop(pass);
+        let extra = if repeat > 1 { us(start) - once } else { 0.0 };
+        meter.add_repeats(extra);
+        for (buffer, layout, texture) in &self.copies {
+            let from = wgpu::TexelCopyBufferInfo { buffer, layout: *layout };
+            encoder.copy_buffer_to_texture(from, texture.as_image_copy(), texture.size());
+        }
+        if let Some(c) = clock {
+            c.finish(encoder);
+        }
+        meter.add(|s| s.encode_us += us(start) - extra);
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.stages.iter_mut().for_each(Vec::clear);
+        self.copies.clear();
+    }
+}
+
+struct Shaders {
     decimate: wgpu::ComputePipeline,
     vertices: wgpu::ComputePipeline,
     quantize: wgpu::ComputePipeline,
+    delta: wgpu::ComputePipeline,
 }
 
 /// Dynamic uniform offsets are multiples of this on every backend.
@@ -105,10 +196,11 @@ impl Kernels {
                 cache: None,
             })
         };
-        let compute = compute.then(|| Compute {
+        let shaders = compute.then(|| Shaders {
             decimate: kernel("decimate_buckets_cs", trk_shaders::DECIMATE_BUCKETS_WGSL),
             vertices: kernel("band_vertex_gen_cs", trk_shaders::BAND_VERTEX_GEN_WGSL),
             quantize: kernel("heatmap_quantize_cs", trk_shaders::HEATMAP_QUANTIZE_WGSL),
+            delta: kernel("compare_delta_cs", trk_shaders::COMPARE_DELTA_WGSL),
         });
 
         let style = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -163,15 +255,20 @@ impl Kernels {
         };
         const A: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x4];
         const B: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Float32x4];
+        // Only the position: the shader blends flags across a segment, and between "better" and
+        // "worse" lie the ones that dash a curve. Missing components read as zero.
+        const PLACE: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x2];
         let segments = |vertices| {
             let instance = wgpu::VertexStepMode::Instance;
             [vertex(0, vertices, instance, &A), vertex(1, vertices, instance, &B)]
         };
         let strip = wgpu::PrimitiveTopology::TriangleStrip;
         let lines = trk_shaders::LINE_RENDER_WGSL;
-        let corners = [vertex(0, 1, wgpu::VertexStepMode::Vertex, &A)];
+        let corners = |attributes| [vertex(0, 1, wgpu::VertexStepMode::Vertex, attributes)];
+        let bands = trk_shaders::BAND_RENDER_WGSL;
         Self {
-            fill: render("band_render", trk_shaders::BAND_RENDER_WGSL, Some(&layout), strip, &corners),
+            fill: render("band_render", bands, Some(&layout), strip, &corners(&A)),
+            area: render("area_render", bands, Some(&layout), strip, &corners(&PLACE)),
             line: render("line_render", lines, Some(&layout), strip, &segments(1)),
             edge: render("edge_render", lines, Some(&layout), strip, &segments(2)),
             cells: render(
@@ -187,16 +284,49 @@ impl Kernels {
             }),
             linear: target.is_srgb(),
             clock: timestamps.then(|| GpuClock::new(device, queue, meter.clone())),
-            compute,
+            router: Router::new(compute.then_some(LIMITS)),
+            shaders,
             meter,
+            start: Instant::now(),
+            frame: 0,
+            load: Load::default(),
+            decision: None,
+            jobs: Jobs::default(),
+            open: 0,
         }
     }
 
-    /// The compute shaders, unless the CPU was asked for or there are none.
-    fn on_gpu(&self, wanted: trk_viz_scene::link::Compute) -> bool {
-        self.compute.is_some() && wanted == trk_viz_scene::link::Compute::Gpu
+    /// First thing in every callback's `prepare`, which then adds to `load` what it has to compute.
+    fn begin(&mut self, frame: u64) {
+        if self.frame != frame {
+            (self.frame, self.load, self.decision, self.open) = (frame, Load::default(), None, 0);
+            self.jobs.clear();
+            if let Some(c) = &mut self.clock {
+                c.poll(frame);
+            }
+        }
+        self.open += 1;
+    }
+    /// Who computes this frame. Only known once every callback has said what it needs.
+    fn route(&mut self, policy: ComputePolicy) -> Compute {
+        let d = *self.decision.get_or_insert_with(|| {
+            let d = self.router.route(policy, self.load, self.start.elapsed().as_secs_f64());
+            self.meter.decided(d);
+            d
+        });
+        d.compute
+    }
+    /// Last thing in every callback's `finish_prepare`.
+    fn end(&mut self, policy: ComputePolicy, encoder: &mut wgpu::CommandEncoder) {
+        self.open = self.open.saturating_sub(1);
+        if self.open == 0 && self.load != Load::default() {
+            self.route(policy);
+            self.jobs.run(self.frame, self.clock.as_mut(), &self.meter, encoder);
+        }
     }
 }
+
+const LIMITS: Limits = if cfg!(target_arch = "wasm32") { Limits::BROWSER } else { Limits::NATIVE };
 
 /// Bytes of one `vec4<f32>` vertex.
 const VERTEX: u64 = 16;

@@ -12,6 +12,8 @@ pub const BAND_VERTEX_GEN_WGSL: &str = include_str!("../generated/band_vertex_ge
 pub const DECIMATE_BUCKETS_WGSL: &str = include_str!("../generated/decimate_buckets.wgsl");
 /// Compiled from `shaders/trk-gpu-kernels` via on-disk `rust-gpu` (`v0.11.0`) -> SPIR-V -> `naga`.
 pub const HEATMAP_QUANTIZE_WGSL: &str = include_str!("../generated/heatmap_quantize.wgsl");
+/// Compiled from `shaders/trk-gpu-kernels` via on-disk `rust-gpu` (`v0.11.0`) -> SPIR-V -> `naga`.
+pub const COMPARE_DELTA_WGSL: &str = include_str!("../generated/compare_delta.wgsl");
 
 /// WebGL2 + WebGPU + Native portable band/line render shader (uniforms + vertex attributes only).
 pub const BAND_RENDER_WGSL: &str = include_str!("../generated/band_render.wgsl");
@@ -25,6 +27,8 @@ pub const FLAG_ALL_NAN: u32 = 1 << 0;
 pub const FLAG_HAS_NAN: u32 = 1 << 1;
 pub const FLAG_IS_SPIKE: u32 = 1 << 2;
 pub const FLAG_IS_GHOST: u32 = 1 << 3;
+pub const FLAG_DELTA_IMPROVE: u32 = 1 << 4;
+pub const FLAG_DELTA_REGRESS: u32 = 1 << 5;
 
 /// Heatmap mask values shared between CPU and `heatmap_quantize_cs`.
 pub const MASK_NORMAL: u32 = 0;
@@ -84,6 +88,21 @@ pub struct HeatmapUniforms {
     /// 0 = Inferno, 1 = Viridis
     pub colormap: u32,
     pub log_scale: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+/// 32-byte aligned uniform block for `compare_delta_cs` (Screen 4 `B - A` delta strip).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct CompareUniforms {
+    pub x_min: f32,
+    pub x_span: f32,
+    pub y_min: f32,
+    pub y_span: f32,
+    pub n_buckets: u32,
+    /// -1 = lower is better (loss/bpb/grad), +1 = higher is better (mfu), 0 = neutral
+    pub goal_dir: i32,
     pub _pad0: u32,
     pub _pad1: u32,
 }
@@ -295,6 +314,55 @@ pub fn run_heatmap_quantize_cpu(
     }
 }
 
+/// CPU/WASM execution of `compare_delta_cs` — identical algorithm to the `rust-gpu` shader.
+pub fn run_compare_delta_cpu(
+    u: &CompareUniforms,
+    run_a: &[BandBucketGpu],
+    run_b: &[BandBucketGpu],
+    fill_verts: &mut [[f32; 4]],
+    line_verts: &mut [[f32; 4]],
+) {
+    let n = (u.n_buckets as usize).min(run_a.len()).min(run_b.len());
+    let y0 = norm_ndc(0.0, u.y_min, u.y_span);
+    for idx in 0..n {
+        let a = run_a[idx];
+        let b = run_b[idx];
+        let x_ndc = norm_ndc(b.x_rel, u.x_min, u.x_span);
+        let invalid = ((a.flags & FLAG_ALL_NAN) != 0) || ((b.flags & FLAG_ALL_NAN) != 0);
+        let (y_lo_ndc, y_hi_ndc, y_line_ndc, delta, out_flags) = if invalid {
+            (-2.0_f32, -2.0_f32, -2.0_f32, 0.0_f32, FLAG_ALL_NAN)
+        } else {
+            let d = b.med_v - a.med_v;
+            let yd = norm_ndc(d, u.y_min, u.y_span);
+            let (lo, hi) = if y0 <= yd { (y0, yd) } else { (yd, y0) };
+            let mut f = (a.flags | b.flags) & FLAG_HAS_NAN;
+            if u.goal_dir < 0 {
+                if d < 0.0 {
+                    f |= FLAG_DELTA_IMPROVE;
+                } else if d > 0.0 {
+                    f |= FLAG_DELTA_REGRESS;
+                }
+            } else if u.goal_dir > 0 {
+                if d > 0.0 {
+                    f |= FLAG_DELTA_IMPROVE;
+                } else if d < 0.0 {
+                    f |= FLAG_DELTA_REGRESS;
+                }
+            }
+            (lo, hi, yd, d, f)
+        };
+        let f_bits = out_flags as f32;
+        let out_base = idx * 2;
+        if out_base + 1 < fill_verts.len() {
+            fill_verts[out_base] = [x_ndc, y_lo_ndc, f_bits, 0.0];
+            fill_verts[out_base + 1] = [x_ndc, y_hi_ndc, f_bits, 1.0];
+        }
+        if idx < line_verts.len() {
+            line_verts[idx] = [x_ndc, y_line_ndc, f_bits, delta];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,10 +385,11 @@ mod tests {
     }
 
     #[test]
-    fn all_six_shaders_validate_with_strict_webgpu_baseline() {
+    fn all_seven_shaders_validate_with_strict_webgpu_baseline() {
         assert_wgsl_portable("band_vertex_gen.wgsl", BAND_VERTEX_GEN_WGSL);
         assert_wgsl_portable("decimate_buckets.wgsl", DECIMATE_BUCKETS_WGSL);
         assert_wgsl_portable("heatmap_quantize.wgsl", HEATMAP_QUANTIZE_WGSL);
+        assert_wgsl_portable("compare_delta.wgsl", COMPARE_DELTA_WGSL);
         assert_wgsl_portable("band_render.wgsl", BAND_RENDER_WGSL);
         assert_wgsl_portable("line_render.wgsl", LINE_RENDER_WGSL);
         assert_wgsl_portable("heatmap_render.wgsl", HEATMAP_RENDER_WGSL);

@@ -56,6 +56,8 @@ pub struct Ledger {
     pub blend: Vec<Blend>,
     /// The command that checks the same thing from a shell.
     pub cli: String,
+    /// The call that lets an agent do it through `trk mcp`.
+    pub mcp: String,
 }
 
 /// Where the ledger is being read.
@@ -66,8 +68,9 @@ pub struct Place<'a> {
     pub live: bool,
     /// Mode of the server, `local` or `file`.
     pub mode: &'a str,
-    /// Set if the store holds more than one.
-    pub project: Option<&'a str>,
+    pub project: &'a str,
+    /// The store holds other projects too.
+    pub several: bool,
     pub now_ms: i64,
 }
 
@@ -225,7 +228,9 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
 
     // The CLI's default mode needs no flag.
     let mode = if at.mode == "local" { String::new() } else { format!("--mode {} ", at.mode) };
-    let project = at.project.map_or(String::new(), |p| format!("--project {p} "));
+    let project = if at.several { format!("--project {} ", at.project) } else { String::new() };
+    // As JSON, so that no name can end the string early.
+    let quoted = |s: &str| serde_json::Value::from(s).to_string();
     Ledger {
         verdict: h.map(|h| h.verdict(&d.run, at.now_ms)),
         provenance,
@@ -234,6 +239,13 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
         fork: d.parent.as_ref().map(|p| format!("{} @ {}", p.name, format::steps(p.link.fork_step))),
         blend: blend(&d.run.checkpoint_inputs),
         cli: format!("trk query {mode}{project}--run {} --snap {} health", d.run.name, at.snapshot),
+        // Always with its project: whoever reads it may talk to a store with several.
+        mcp: format!(
+            "run_health(project={}, run={}, snapshot={})",
+            quoted(at.project),
+            quoted(&d.run.name),
+            at.snapshot
+        ),
     }
 }
 
@@ -243,7 +255,8 @@ mod tests {
     use crate::panels::tests::detail;
     use trk_core::api::{LayerCheck, LossCheck, NanCheck, SpikeCheck, TopSpike};
 
-    const AT: Place<'_> = Place { snapshot: 4, live: true, mode: "local", project: None, now_ms: 1_000_000 };
+    const AT: Place<'_> =
+        Place { snapshot: 4, live: true, mode: "local", project: "east", several: false, now_ms: 1_000_000 };
 
     fn healthy() -> Health {
         Health {
@@ -268,6 +281,7 @@ mod tests {
         );
         assert!(l.checks.iter().all(|c| c.tone == Tone::Good && c.inspect.is_none()));
         assert_eq!(l.cli, "trk query --run hero --snap 4 health");
+        assert_eq!(l.mcp, r#"run_health(project="east", run="hero", snapshot=4)"#);
 
         d.run.git_dirty = true;
         d.run.host_meta = serde_json::json!({ GIT_DIRTY_FILES: ["a", "b", "c"] });
@@ -288,7 +302,7 @@ mod tests {
             gaps: vec![[1000, 4999], [6000, 6100]],
             ..Health::default()
         };
-        let l = build(&d, Some(&bad), Place { mode: "file", project: Some("east"), live: false, ..AT });
+        let l = build(&d, Some(&bad), Place { mode: "file", several: true, live: false, ..AT });
         assert_eq!(l.verdict.unwrap().0, Verdict::Anomaly);
         assert_eq!(
             texts(&l.checks),

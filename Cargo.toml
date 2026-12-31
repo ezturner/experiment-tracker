@@ -14,6 +14,7 @@ trk-core = { path = "crates/trk-core" }
 trk-store = { path = "crates/trk-store" }
 trk-compat = { path = "compat" }
 trk-server = { path = "crates/trk-server" }
+trk-mcp = { path = "crates/trk-mcp" }
 trk-sql = { path = "crates/trk-sql" }
 trk-shaders = { path = "crates/trk-shaders" }
 trk-viz-data = { path = "crates/trk-viz-data" }

@@ -74,6 +74,39 @@ All of them are read at one snapshot, the run's newest unless you name another. 
 runs. Anything that writes, sets or reads files is refused with 403. An answer has at most 10,000 rows, and a query
 that takes too long or too much memory is stopped. `trk query` does not need the server and may run beside it.
 
+## Let an agent ask
+
+`trk mcp` answers AI agents over the [Model Context Protocol](https://modelcontextprotocol.io) on stdin and stdout. It
+only reads, needs no server and may run beside one. In a cluster it takes the same `TRK_...` settings as a node.
+
+```sh
+claude mcp add trk -- "$PWD/target/release/trk" mcp --mode file --data "$PWD/data/file" --project east
+```
+
+Other clients take the same as JSON:
+
+```json
+{"mcpServers": {"trk": {"command": "/path/to/trk", "args": ["mcp", "--mode", "file", "--data", "/path/to/data/file"]}}}
+```
+
+| Tool | Answers with |
+| --- | --- |
+| `list_runs(filter, sort, limit)` | runs, with the filter language of the table of runs |
+| `run_health(run)` | `VERIFIED`, `WARN` or `ANOMALY`, and the five checks for silent failures |
+| `find_anomalies(run, kind, limit)` | where each spike and NaN is |
+| `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
+| `straggler_summary(run, step)` | the slowest GPU against p50 and p99, and the five spans that cost it most |
+| `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
+| `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
+
+Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of less than
+1,500 bytes, unless `limit` asks for more. It names the `snapshot` it was read at, says how many rows it left out, and ends with
+`next_hint`, mostly a call worth making next. Pass `snapshot` to keep reading the same state while a run goes on. In the
+integrity ledger (`i`), **Copy MCP** copies the call for what is on screen.
+
+Clients with the `initialize` handshake (2024-11-05 to 2025-11-25) and without it (2026-07-28) both work. There is no
+MCP over HTTP yet.
+
 ## Look at runs
 
 One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has six screens: all runs, one
@@ -111,10 +144,10 @@ The browser's address always holds the current view, and the desktop app takes t
 | `sweep` | `1` opens the profiler and runs the A/B sweep once the run is on screen |
 | `q`, `sort` | the runs filter, and a column as in `loss:asc` |
 | `snap` | a pinned snapshot, so every number stays the same |
-| `theme`, `compute`, `renderer` | `dark` or `light`; `gpu` or `cpu`; `webgl2` to try the fallback |
+| `theme`, `compute`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `webgl2` to try the fallback |
 
 `?` shows the keys of a screen. The main ones are `1` to `6` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
-the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on the GPU or the CPU, `Shift+P` for
+the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on `Auto`, the GPU or the CPU, `Shift+P` for
 the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
 
 To compare runs, check them in the table and press `4`. Runs that share history are lined up at their fork, where
@@ -136,9 +169,20 @@ text. `d` compares an episode with the nearest earlier one that passed on the sa
 A filter is a list of terms that must all hold: `lr<=3e-4 loss<2.2 state:run sweep`. States are `run`, `fin`,
 `fail`, `crash`, `pre`, `kill` and `stale` (running, but silent for 30 s). A bare word matches part of a name.
 
-The curves and the heatmaps are computed by the shaders in [`shaders/`](shaders), written in Rust. Where
-there is no WebGPU, the same kernels run on the CPU and the page says so. Their input stays on the GPU: a frame
-without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
+The curves, the heatmaps and the differences between runs are computed by the shaders in [`shaders/`](shaders), written
+in Rust. The same kernels also run on the CPU. `Auto` picks one of them for every frame that has something to compute:
+
+| | GPU | CPU |
+| --- | --- | --- |
+| Heatmap or `B − A` to compute | always | |
+| Curves only, desktop | from 4,096 points | below 2,048 |
+| Curves only, browser | from 512 points | below 256 |
+
+In between it stays where it was, so zooming does not flicker. The footer shows the choice, as in `Auto→GPU`, and the
+profiler (`Shift+P`) the reason, as in `Auto→GPU (47,830 pts >= 4k)`. Its A/B sweep times both on the screen you are on: one
+run, or a comparison. Without WebGPU everything runs on the CPU and the page says so.
+
+The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
 at the latest after five minutes.
 
@@ -184,6 +228,7 @@ The [compatibility layer](spec/compatibility.md) accepts scalar logs from existi
 | `trk-store` | Catalogs, WAL, Parquet segments, pyramids, queries, seeder, checks. Nothing above it sees SQL or a file |
 | `trk-sql` | The read-only SQL engine: DataFusion over tables built from `trk-store`. Never part of the web build |
 | `trk-compat` | Client protocol translation for scalar logging |
+| `trk-mcp` | The tools for AI agents, and the protocol they are called with |
 | `trk-server` | The `/v1` API, access control, the result cache and static files |
 | `trk-cli` | The `trk` binary |
 | `trk-shaders` | The compute and render shaders as WGSL, and the same kernels on the CPU |

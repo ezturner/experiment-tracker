@@ -48,6 +48,17 @@ enum Command {
     ///
     /// Exits with 1 if `health` finds an anomaly.
     Query(query::Query),
+    /// Answer an AI agent's questions about runs: a Model Context Protocol server on stdin and stdout.
+    ///
+    /// Reads only, also next to a running server. Agents start it themselves, for example with
+    /// `claude mcp add trk -- trk mcp --mode file --data /path/to/store`.
+    Mcp {
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Project of the calls that name none. Not needed if the store holds only one.
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Generate sample data.
     Bench {
         #[command(subcommand)]
@@ -168,6 +179,13 @@ async fn run(cli: Cli) -> Result<bool> {
             trk_server::serve(store.config(), options).await?;
         }
         Command::Query(q) => return query::run(q).await,
+        Command::Mcp { store, project } => {
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprintln!("trk mcp talks JSON-RPC to an agent, not to a terminal; Ctrl-D ends it");
+            }
+            let done = trk_mcp::serve(store.config(), project, tokio::io::stdin(), tokio::io::stdout()).await;
+            done.map_err(|e| trk_core::Error::Unavailable(format!("the agent is gone: {e}")))?;
+        }
         Command::Bench { what: Bench::SeedMarin { store, runs, steps } } => {
             let cfg = StoreConfig { background: false, ..store.config() };
             let (mode, data) = (cfg.mode, cfg.data.clone());

@@ -56,12 +56,37 @@ impl Align {
     }
 }
 
-/// Who fills the vertex buffers and textures.
+/// Who fills the vertex buffers and textures of a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Compute {
     #[default]
     Gpu,
     Cpu,
+}
+
+/// Who is to do so. `Auto` leaves it to [`crate::router`], frame by frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ComputePolicy {
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl ComputePolicy {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Gpu, Self::Cpu];
+    pub fn word(self) -> &'static str {
+        ["auto", "gpu", "cpu"][self as usize]
+    }
+}
+
+impl From<Compute> for ComputePolicy {
+    fn from(c: Compute) -> Self {
+        match c {
+            Compute::Gpu => Self::Gpu,
+            Compute::Cpu => Self::Cpu,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,7 +147,7 @@ pub struct Link {
     pub layer: Option<i32>,
     pub kinds: Option<Kinds>,
     pub colormap: Option<Colormap>,
-    pub compute: Option<Compute>,
+    pub compute: Option<ComputePolicy>,
     pub theme: Option<Theme>,
     pub profiler: bool,
     /// Starts the A/B sweep once the run is on screen. Not part of the links trk writes for a view.
@@ -252,14 +277,8 @@ impl Link {
                     }
                 }
                 "map" => l.colormap = Colormap::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(&v)),
-                "compute" => {
-                    l.compute = match v.as_str() {
-                        "gpu" => Some(Compute::Gpu),
-                        "cpu" => Some(Compute::Cpu),
-                        _ => None,
-                    }
-                }
-                "gpu" => l.compute = flag(&v).map(|on| if on { Compute::Gpu } else { Compute::Cpu }),
+                "compute" => l.compute = ComputePolicy::ALL.into_iter().find(|c| c.word() == v),
+                "gpu" => l.compute = flag(&v).map(|on| if on { ComputePolicy::Gpu } else { ComputePolicy::Cpu }),
                 "theme" => {
                     l.theme = match v.as_str() {
                         "dark" => Some(Theme::Dark),
@@ -360,7 +379,7 @@ impl Link {
             put("map", &v.name().to_lowercase());
         }
         if let Some(v) = self.compute {
-            put("compute", ["gpu", "cpu"][v as usize]);
+            put("compute", v.word());
         }
         if let Some(v) = self.theme {
             put("theme", ["dark", "light"][v as usize]);
@@ -426,7 +445,7 @@ mod tests {
             screen: Some(Screen::Run),
             run: Some("marin-535b-hero".into()),
             view: Some(ViewName::AllAttempts),
-            compute: Some(Compute::Cpu),
+            compute: Some(ComputePolicy::Cpu),
             theme: Some(Theme::Light),
             profiler: true,
             band: Some(BandMode::Ranks),
@@ -470,7 +489,7 @@ mod tests {
             layer: Some(31),
             kinds: Some(Kinds::Nans),
             colormap: Some(Colormap::LogRatio),
-            compute: Some(Compute::Gpu),
+            compute: Some(ComputePolicy::Gpu),
             theme: Some(Theme::Dark),
             profiler: true,
             sweep: true,

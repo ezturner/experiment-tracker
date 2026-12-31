@@ -160,6 +160,11 @@ impl Sides {
             run.or(s.hits.failed.as_ref().map(|f| (&f.1, f.2))).or(bands)
         })
     }
+    /// Whether every run has curves and spikes to show.
+    pub fn is_complete(&self) -> bool {
+        self.all.len() >= 2
+            && self.all.iter().all(|s| s.run.have.is_some() && s.hits.have.is_some() && s.whole.have.is_some())
+    }
     pub fn is_loading(&self) -> bool {
         self.all.iter().any(|s| {
             let bands = [&s.whole, &s.near, &s.window].into_iter().any(|b| b.sent.is_some());

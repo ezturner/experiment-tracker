@@ -10,8 +10,8 @@ use crate::{
 };
 use eframe::{
     egui::{
-        self, Align2, Area, Color32, CursorIcon, Frame, Id, Mesh, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
-        Ui, pos2, vec2,
+        self, Align2, Area, Color32, CursorIcon, Frame, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
+        vec2,
     },
     egui_wgpu::Callback,
 };
@@ -21,7 +21,7 @@ use trk_core::filter;
 use trk_viz_scene::{
     Scene, Session, Viewport,
     axis::tick_label,
-    compare::{self, Axis, Delta, Diff, MOST, Panel, letter},
+    compare::{self, Axis, Delta, Diff, MOST, Pairs, Panel, letter},
     format,
     link::Align,
     panels::{Strip, YRange, center},
@@ -505,7 +505,7 @@ fn panel(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, axis: &Axis, p: &Panel, cell:
 
     let deltas: Vec<Option<Arc<Delta>>> = (1..v.runs.len()).map(|i| cx.session.side_delta(axis, i, p, view)).collect();
     if let Some(b) = below {
-        differences(&painter, t, cell, b, p, &deltas);
+        differences(cx, ui, &painter, cell, b, p, &deltas);
     }
     label_lines(&plot, t, axes, &lines, |r| {
         let r = r.expand(2.0);
@@ -544,7 +544,7 @@ fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, p: &Panel, strip: &Arc<S
         Curves {
             id: ui.scope_id().with(("side", run, &p.name)),
             frame: cx.frame,
-            compute: cx.scene.compute(),
+            policy: cx.scene.compute,
             repeat: cx.repeat,
             source: Source::Band(strip.clone()),
             viewport: axis.own(run, axes.v),
@@ -627,28 +627,33 @@ fn label_lines(
     }
 }
 
-/// `B − A`, green where that is better.
+/// `B − A`, green where that is better. The curve and its area are the `compare_delta` kernel's.
 fn differences(
+    cx: &Cx<'_>,
+    ui: &Ui,
     painter: &egui::Painter,
-    t: &WireframeTheme,
     cell: Rect,
     axes: Axes,
     p: &Panel,
     deltas: &[Option<Arc<Delta>>],
 ) {
+    let t = cx.t;
+    let ppp = ui.ctx().pixels_per_point();
     let pane = axes.rect;
     paint::hline(painter, cell.left()..=cell.right(), pane.top() - 1.0, t.hairline);
     let pixels = pane.width() as usize;
-    let columns: Vec<Vec<(f64, f64)>> =
-        deltas.iter().map(|d| d.as_ref().map_or(vec![], |d| d.columns(axes.v, pixels))).collect();
-    let inside = columns.iter().flatten().filter(|c| axes.v.contains(c.0)).map(|c| c.1);
-    let (lo, hi) = compare::delta_range(inside);
+    let pairs: Vec<Option<&Arc<Pairs>>> = deltas.iter().map(|d| Some(d.as_ref()?.pairs(axes.v, pixels))).collect();
+    let inside = || {
+        let shown = pairs.iter().flatten().flat_map(|p| &p.points[p.visible(axes.v)]);
+        shown.filter(|p| axes.v.contains(p.0)).map(|p| p.1)
+    };
+    let (lo, hi) = compare::delta_range(inside());
     let y = |v: f64| pane.bottom() - ((v - lo) / (hi - lo)) as f32 * pane.height();
-    let zero = y(0.0).round();
+    let zero = paint::snap(painter, pos2(pane.left(), y(0.0))).y;
 
     let plot = painter.with_clip_rect(pane);
     paint::hline(&plot, pane.left()..=pane.right(), zero, t.hairline);
-    let flat = columns.iter().flatten().all(|c| c.1 == 0.0);
+    let flat = inside().all(|d| d == 0.0 || d.is_nan());
     let (mut values, apart) = trk_viz_scene::axis::ticks(lo, hi, 3);
     values.retain(|v| !flat && v.abs() > apart * 0.5);
     let label = |v: f64| format!("{}{}", if v > 0.0 { "+" } else { "" }, tick_label(v, apart));
@@ -666,45 +671,36 @@ fn differences(
         Some(false) => t.nan_vermilion,
         None => t.ink_secondary,
     };
-    for (i, c) in columns.iter().enumerate().rev() {
-        let points: Vec<Pos2> = c.iter().map(|(x, d)| pos2(axes.x(*x), y(*d))).collect();
+    let stroke = |shape, color, width: f32| Curve { shape, vertices: None, color, spike: color, width: width * ppp };
+    // The first row of pixels below zero.
+    let row = ((zero - pane.top()) * ppp).round().max(0.0) as u32;
+    for (i, pairs) in pairs.iter().enumerate().rev() {
+        let Some(pairs) = pairs.filter(|p| !p.points.is_empty()) else { continue };
         // Only the first is about better or worse. The others keep their runs' colors.
-        if i > 0 {
-            plot.add(Shape::line(points, Stroke::new(1.0, t.series[i + 1])));
-            continue;
-        }
-        plot.add(Shape::mesh(area(&points, zero, [tint(true), tint(false)].map(|c| faded(c, 0.16)))));
-        plot.add(Shape::line(points, Stroke::new(1.25, t.ink_secondary)));
-    }
-}
-
-fn faded(c: Color32, alpha: f32) -> Color32 {
-    c.gamma_multiply(alpha)
-}
-
-/// The area between a curve and `zero`, in one color above it and another below.
-fn area(points: &[Pos2], zero: f32, [above, below]: [Color32; 2]) -> Mesh {
-    let mut m = Mesh::default();
-    let mut part = |a: Pos2, b: Pos2| {
-        let color = if a.y.min(b.y) < zero { above } else { below };
-        let first = m.vertices.len() as u32;
-        for p in [a, b, pos2(a.x, zero), pos2(b.x, zero)] {
-            m.colored_vertex(p, color);
-        }
-        m.add_triangle(first, first + 1, first + 2);
-        m.add_triangle(first + 1, first + 3, first + 2);
-    };
-    for w in points.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if (a.y < zero) != (b.y < zero) && a.y != b.y {
-            let x = a.x + (b.x - a.x) * (zero - a.y) / (b.y - a.y);
-            part(a, pos2(x, zero));
-            part(pos2(x, zero), b);
+        let strokes = if i > 0 {
+            vec![stroke(CurveShape::Line, t.series[i + 1], 1.0)]
         } else {
-            part(a, b);
-        }
+            vec![
+                stroke(CurveShape::Above(row), tint(true).gamma_multiply(0.16), 0.0),
+                stroke(CurveShape::Below(row), tint(false).gamma_multiply(0.16), 0.0),
+                stroke(CurveShape::Line, t.ink_secondary, 1.25),
+            ]
+        };
+        plot.add(Callback::new_paint_callback(
+            pane,
+            Curves {
+                id: ui.scope_id().with(("difference", i, &p.name)),
+                frame: cx.frame,
+                policy: cx.scene.compute,
+                repeat: cx.repeat,
+                source: Source::Difference(Arc::clone(pairs), compare::direction(p.goal)),
+                viewport: axes.v,
+                range: (lo, hi),
+                size: [pane.width() * ppp, pane.height() * ppp],
+                strokes,
+            },
+        ));
     }
-    m
 }
 
 /// The numbers under the crosshair, or the last ones A and B both have.
@@ -836,16 +832,5 @@ mod tests {
         assert_eq!((line((0.0, 0.0), (60.0, 5.0)), line((0.0, 30.0), (60.0, 24.0))), (0, 0));
         assert_eq!((line((0.0, 15.0), (9.0, 15.0)), line((20.0, 0.0), (20.0, 40.0))), (0, 1));
         assert_eq!(crossings(r, [pos2(20.0, 15.0)].into_iter()), 1);
-    }
-
-    #[test]
-    fn the_area_changes_color_where_the_curve_crosses_zero() {
-        let (up, down) = (Color32::GREEN, Color32::RED);
-        let m = area(&[pos2(0.0, 0.0), pos2(10.0, 20.0)], 10.0, [up, down]);
-        assert_eq!(m.vertices.len(), 8);
-        assert!(m.vertices[..4].iter().all(|v| v.color == up && v.pos.x <= 5.0 && v.pos.y <= 10.0));
-        assert!(m.vertices[4..].iter().all(|v| v.color == down && v.pos.x >= 5.0 && v.pos.y >= 10.0));
-        assert_eq!(area(&[pos2(0.0, 5.0), pos2(1.0, 5.0)], 10.0, [up, down]).vertices.len(), 4);
-        assert!(area(&[pos2(0.0, 5.0)], 10.0, [up, down]).vertices.is_empty());
     }
 }

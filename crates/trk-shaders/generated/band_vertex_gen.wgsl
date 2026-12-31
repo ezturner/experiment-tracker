@@ -13,27 +13,27 @@ struct type_4 {
     member_7: u32,
 }
 
-struct type_5 {
-    member: type_4,
-}
-
-struct type_8 {
+struct type_6 {
     member: array<type_4>,
 }
 
-struct type_12 {
+struct type_10 {
     member: array<vec4<f32>>,
+}
+
+struct type_18 {
+    member: type_4,
 }
 
 var<private> id_1: vec3<u32>;
 @group(0) @binding(0)
-var<uniform> uniforms: type_5;
+var<uniform> uniforms: type_18;
 @group(0) @binding(1)
-var<storage> buckets: type_8;
+var<storage> buckets: type_6;
 @group(0) @binding(2)
-var<storage, read_write> band_verts: type_12;
+var<storage, read_write> band_verts: type_10;
 @group(0) @binding(3)
-var<storage, read_write> line_verts: type_12;
+var<storage, read_write> line_verts: type_10;
 
 fn function_() {
     var phi_145_: f32;

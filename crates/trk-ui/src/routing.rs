@@ -150,7 +150,7 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
         Heat {
             id: ui.scope_id().with("matrix"),
             frame: cx.frame,
-            compute: cx.scene.compute(),
+            policy: cx.scene.compute,
             repeat: cx.repeat,
             source: Source::Experts(m.clone()),
             map,

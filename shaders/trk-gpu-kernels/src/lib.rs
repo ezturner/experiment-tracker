@@ -69,6 +69,21 @@ pub struct HeatmapUniforms {
     pub _pad1: u32,
 }
 
+/// 32-byte aligned uniform block for `compare_delta_cs` (Screen 4 `B - A` delta strip).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompareUniforms {
+    pub x_min: f32,
+    pub x_span: f32,
+    pub y_min: f32,
+    pub y_span: f32,
+    pub n_buckets: u32,
+    /// -1 = lower is better (loss/bpb/grad), +1 = higher is better (mfu), 0 = neutral
+    pub goal_dir: i32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
 #[inline]
 pub fn clamp01(x: f32) -> f32 {
     if x < 0.0 {
@@ -319,6 +334,61 @@ pub fn decimate_buckets_cs(
     decimate_one(id.x as usize, uniforms, src, dst);
 }
 
+/// Single-bucket cross-run `B - A` delta strip vertex generation kernel (shared by GPU & CPU/WASM!).
+/// Encodes bit 4 (`16`) for goal-aware improvement and bit 5 (`32`) for regression.
+#[inline]
+pub fn compare_delta_one(
+    idx: usize,
+    u: &CompareUniforms,
+    run_a: &[BandBucketGpu],
+    run_b: &[BandBucketGpu],
+    fill_verts: &mut [Vec4],
+    line_verts: &mut [Vec4],
+) {
+    let n = u.n_buckets as usize;
+    if idx >= n || idx >= run_a.len() || idx >= run_b.len() {
+        return;
+    }
+    let a = run_a[idx];
+    let b = run_b[idx];
+    let x_ndc = norm_ndc(b.x_rel, u.x_min, u.x_span);
+    let invalid = ((a.flags & 1) != 0) || ((b.flags & 1) != 0);
+
+    let (y_lo_ndc, y_hi_ndc, y_line_ndc, delta, out_flags) = if invalid {
+        (-2.0_f32, -2.0_f32, -2.0_f32, 0.0_f32, 1_u32)
+    } else {
+        let d = b.med_v - a.med_v;
+        let y0 = norm_ndc(0.0, u.y_min, u.y_span);
+        let yd = norm_ndc(d, u.y_min, u.y_span);
+        let (lo, hi) = if y0 <= yd { (y0, yd) } else { (yd, y0) };
+        let mut f = (a.flags | b.flags) & 2; // preserve has_nan bit
+        if u.goal_dir < 0 {
+            if d < 0.0 {
+                f |= 16; // improvement
+            } else if d > 0.0 {
+                f |= 32; // regression
+            }
+        } else if u.goal_dir > 0 {
+            if d > 0.0 {
+                f |= 16; // improvement
+            } else if d < 0.0 {
+                f |= 32; // regression
+            }
+        }
+        (lo, hi, yd, d, f)
+    };
+
+    let f_bits = out_flags as f32;
+    let out_base = idx * 2;
+    if out_base + 1 < fill_verts.len() {
+        fill_verts[out_base] = Vec4::new(x_ndc, y_lo_ndc, f_bits, 0.0);
+        fill_verts[out_base + 1] = Vec4::new(x_ndc, y_hi_ndc, f_bits, 1.0);
+    }
+    if idx < line_verts.len() {
+        line_verts[idx] = Vec4::new(x_ndc, y_line_ndc, f_bits, delta);
+    }
+}
+
 #[spirv(compute(threads(64)))]
 pub fn heatmap_quantize_cs(
     #[spirv(global_invocation_id)] id: UVec3,
@@ -328,4 +398,16 @@ pub fn heatmap_quantize_cs(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] rgba_out: &mut [u32],
 ) {
     heatmap_quantize_one(id.x as usize, uniforms, values, masks, rgba_out);
+}
+
+#[spirv(compute(threads(64)))]
+pub fn compare_delta_cs(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &CompareUniforms,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] run_a: &[BandBucketGpu],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] run_b: &[BandBucketGpu],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] fill_verts: &mut [Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] line_verts: &mut [Vec4],
+) {
+    compare_delta_one(id.x as usize, uniforms, run_a, run_b, fill_verts, line_verts);
 }

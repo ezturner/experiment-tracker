@@ -72,7 +72,7 @@ pub fn router() -> Router<Shared> {
         .route("/v1/projects/{project}/artifacts", any(later))
         .route("/v1/projects/{project}/artifacts/{*rest}", any(later))
         .route("/v1/blobs/{*rest}", any(later))
-        .route("/v1/mcp", any(later))
+        .route("/v1/mcp", any(mcp))
         .route("/v1/{*rest}", any(not_found))
         .method_not_allowed_fallback(wrong_method)
 }
@@ -82,6 +82,9 @@ pub async fn not_found() -> ApiError {
 }
 async fn wrong_method() -> ApiError {
     ApiError::Request(StatusCode::METHOD_NOT_ALLOWED, "this route does not support the method".into())
+}
+async fn mcp() -> ApiError {
+    Error::Unsupported("agents talk to `trk mcp` on stdin and stdout; there is no MCP over HTTP yet".into()).into()
 }
 async fn later() -> ApiError {
     Error::Unsupported("this endpoint is specified but not built yet".into()).into()

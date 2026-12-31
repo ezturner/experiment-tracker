@@ -566,16 +566,16 @@ fn pointer(ui: &Ui, r: Rect) -> Option<egui::Pos2> {
 
 // ------------------------------------------------------------------------------------ flame graph
 
-/// Fill, and whether it is one of the flat ones that get an outline.
-fn fill(t: &WireframeTheme, n: &FlameNode, absolute: bool) -> (Color32, bool) {
-    if absolute {
-        return (t.alpha(color(t, n.category), 0.75), false);
-    }
-    match traces::heat_of(n) {
-        Heat::Same => (t.bg_hover, true),
-        Heat::Slower(s) => (t.alpha(t.spike_amber, 0.35 + 0.40 * s), false),
-        Heat::Hot(s) => (t.alpha(t.nan_vermilion, 0.65 + 0.25 * s), false),
-        Heat::Faster => (t.alpha(t.healthy_green, 0.35), false),
+/// Fill and border of a block in the difference.
+fn fill(t: &WireframeTheme, heat: Heat) -> (Color32, Option<Color32>) {
+    let between = |[a, b]: [f32; 2], s: f32| a + (b - a) * s;
+    match heat {
+        Heat::Same => (t.bg_hover, Some(t.hairline)),
+        Heat::Slower(s) => (t.alpha(t.spike_amber, between(t.flame_slower, s)), None),
+        Heat::Hot(s) => {
+            (t.alpha(t.nan_vermilion, between(t.flame_hot, s)), t.flame_hot_border.then_some(t.nan_vermilion))
+        }
+        Heat::Faster => (t.alpha(t.healthy_green, 0.35), None),
     }
 }
 
@@ -608,9 +608,11 @@ fn flame(cx: &mut Cx<'_>, ui: &mut Ui, f: &Flame, r: Rect) {
         let at = rect(b);
         let seen = traces::matches(&n.name, &state.filter);
         let dim = |c: Color32| if seen { c } else { t.alpha(c, 0.15) };
-        let (inside, flat) = fill(t, n, state.absolute);
-        if flat && at.width() > 2.0 {
-            mesh.add_colored_rect(at, dim(t.hairline));
+        let heat = traces::heat_of(n);
+        let flat = !state.absolute && heat == Heat::Same;
+        let (inside, border) = if state.absolute { (t.alpha(color(t, n.category), 0.75), None) } else { fill(t, heat) };
+        if let Some(border) = border.filter(|_| at.width() > 2.0) {
+            mesh.add_colored_rect(at, dim(border));
             mesh.add_colored_rect(at.shrink(1.0), t.bg_canvas);
             mesh.add_colored_rect(at.shrink(1.0), dim(inside));
         } else {
@@ -691,17 +693,19 @@ fn flame(cx: &mut Cx<'_>, ui: &mut Ui, f: &Flame, r: Rect) {
         bar.text(Side::Right, small("width and color: what the target did", t.ink_muted));
     } else if r.width() > 640.0 {
         // Right to left.
-        for (c, name) in [
-            (t.alpha(t.healthy_green, 0.35), "faster"),
-            (t.alpha(t.nan_vermilion, 0.85), ">+20%"),
-            (t.alpha(t.spike_amber, 0.6), "+2..20%"),
-            (t.hairline_strong, "same"),
+        let same = (t.hairline_strong, None);
+        for ((c, border), name) in [
+            (fill(t, Heat::Faster), "faster"),
+            (fill(t, Heat::Hot(0.8)), ">+20%"),
+            (fill(t, Heat::Slower(0.6)), "+2..20%"),
+            (same, "same"),
         ] {
             bar.text(Side::Right, small(name, t.ink_muted));
             bar.gap(Side::Right, 3.0);
             if let Some(at) = bar.take(Side::Right, 8.0) {
                 let swatch = Rect::from_center_size(at.center(), vec2(8.0, 8.0));
-                bar.ui.painter().rect_filled(swatch, 0.0, c);
+                let border = border.map_or(Stroke::NONE, |b| Stroke::new(1.0, b));
+                bar.ui.painter().rect(swatch, 0.0, c, border, StrokeKind::Inside);
             }
             bar.gap(Side::Right, 8.0);
         }

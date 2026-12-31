@@ -5,7 +5,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
 };
-use trk_viz_scene::{link::Compute, timing::Sample};
+use trk_viz_scene::{link::Compute, router::Decision, timing::Sample};
 
 /// Collects the cost of a frame across its callbacks, which run after the UI code has returned.
 #[derive(Default)]
@@ -14,7 +14,8 @@ pub struct Meter(Mutex<State>);
 #[derive(Default)]
 struct State {
     frame: u64,
-    compute: Compute,
+    /// Where this frame's kernels run.
+    decision: Option<Decision>,
     /// Whether any kernel ran in this frame.
     ran: bool,
     sample: Sample,
@@ -30,6 +31,7 @@ struct State {
 pub struct Reading {
     /// The frame, if it ran kernels.
     pub frame: Option<(u64, Compute, Sample)>,
+    pub decision: Option<Decision>,
     /// What any frame costs, with or without them.
     pub upload_us: f64,
     pub draw_us: f64,
@@ -47,9 +49,9 @@ impl Meter {
     }
 
     /// Before the first callback of a frame.
-    pub fn start(&self, frame: u64, compute: Compute) {
+    pub fn start(&self, frame: u64) {
         self.with(|s| {
-            (s.frame, s.compute, s.ran) = (frame, compute, false);
+            (s.frame, s.decision, s.ran) = (frame, None, false);
             s.sample = Sample::default();
             s.repeats_us = 0.0;
         });
@@ -57,7 +59,8 @@ impl Meter {
     /// After the last one.
     pub fn read(&self) -> Reading {
         self.with(|s| Reading {
-            frame: std::mem::take(&mut s.ran).then_some((s.frame, s.compute, s.sample)),
+            frame: s.decision.filter(|_| std::mem::take(&mut s.ran)).map(|d| (s.frame, d.compute, s.sample)),
+            decision: s.decision.take(),
             upload_us: s.sample.upload_us,
             draw_us: s.sample.draw_us,
             gpu: std::mem::take(&mut s.gpu),
@@ -77,6 +80,9 @@ impl Meter {
     pub(super) fn add_repeats(&self, us: f64) {
         self.with(|s| s.repeats_us += us);
     }
+    pub(super) fn decided(&self, d: Decision) {
+        self.with(|s| s.decision = Some(d));
+    }
     pub(super) fn ran(&self) {
         self.with(|s| s.ran = true);
     }
@@ -86,8 +92,6 @@ pub(super) fn us(since: web_time::Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e6
 }
 
-/// Compute passes measured per frame.
-const PASSES: u32 = 15;
 const READBACKS: usize = 4;
 const FREE: u8 = 0;
 /// Written by a submitted frame, not mapped yet.
@@ -96,15 +100,15 @@ const MAPPING: u8 = 2;
 const MAPPED: u8 = 3;
 const FAILED: u8 = 4;
 
-/// Times from the start of a frame's first compute pass to the end of its last.
+/// Times each frame's compute pass from its start to its end.
 pub(super) struct GpuClock {
     set: wgpu::QuerySet,
     resolved: wgpu::Buffer,
     slots: Vec<Slot>,
     /// Nanoseconds per tick.
     period: f64,
-    /// Passes begun in this frame, and how often each kernel repeats.
-    open: Option<(u64, u32, u32)>,
+    /// Frame of the pass that is not read back yet, and how often its kernels repeat.
+    open: Option<(u64, u32)>,
     meter: Arc<Meter>,
 }
 
@@ -113,12 +117,11 @@ struct Slot {
     state: Arc<AtomicU8>,
     frame: u64,
     repeat: u32,
-    last: usize,
 }
 
 impl GpuClock {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, meter: Arc<Meter>) -> Self {
-        let size = u64::from(PASSES + 1) * 8;
+        let size = 16;
         let buffer = |usage| {
             let label = Some("timestamps");
             device.create_buffer(&wgpu::BufferDescriptor { label, size, usage, mapped_at_creation: false })
@@ -127,7 +130,7 @@ impl GpuClock {
             set: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("compute time"),
                 ty: wgpu::QueryType::Timestamp,
-                count: PASSES + 1,
+                count: 2,
             }),
             resolved: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
             slots: (0..READBACKS)
@@ -136,7 +139,6 @@ impl GpuClock {
                     state: Arc::default(),
                     frame: 0,
                     repeat: 1,
-                    last: 0,
                 })
                 .collect(),
             period: f64::from(queue.get_timestamp_period()),
@@ -145,29 +147,31 @@ impl GpuClock {
         }
     }
 
-    /// Where the next compute pass of `frame` writes its times.
-    pub fn pass(&mut self, frame: u64, repeat: u32) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        let passes = self.open.filter(|o| o.0 == frame).map_or(0, |o| o.1);
-        if passes == PASSES {
-            return None;
-        }
-        self.open = Some((frame, passes + 1, repeat));
-        Some(wgpu::ComputePassTimestampWrites {
+    /// For the pass after which the clock starts, and for the one after which it stops.
+    pub fn start(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+        self.end_of_pass(0)
+    }
+    pub fn stop(&mut self, frame: u64, repeat: u32) -> wgpu::ComputePassTimestampWrites<'_> {
+        self.open = Some((frame, repeat));
+        self.end_of_pass(1)
+    }
+    fn end_of_pass(&self, index: u32) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
             query_set: &self.set,
-            beginning_of_pass_write_index: (passes == 0).then_some(0),
-            end_of_pass_write_index: Some(passes + 1),
-        })
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(index),
+        }
     }
 
-    /// Once all of a frame's passes are recorded. Later calls in the same frame do nothing.
+    /// Once the pass is recorded.
     pub fn finish(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let Some((frame, passes, repeat)) = self.open.take() else { return };
+        let Some((frame, repeat)) = self.open.take() else { return };
         // With every slot in flight this frame goes unmeasured, which beats waiting.
         let Some(slot) = self.slots.iter_mut().find(|s| s.state.load(Ordering::Acquire) == FREE) else { return };
-        encoder.resolve_query_set(&self.set, 0..passes + 1, &self.resolved, 0);
-        encoder.copy_buffer_to_buffer(&self.resolved, 0, &slot.buffer, 0, u64::from(passes + 1) * 8);
+        encoder.resolve_query_set(&self.set, 0..2, &self.resolved, 0);
+        encoder.copy_buffer_to_buffer(&self.resolved, 0, &slot.buffer, 0, 16);
         slot.state.store(WRITTEN, Ordering::Release);
-        (slot.frame, slot.repeat, slot.last) = (frame, repeat, passes as usize);
+        (slot.frame, slot.repeat) = (frame, repeat);
         self.meter.with(|s| s.waiting += 1);
     }
 
@@ -186,7 +190,7 @@ impl GpuClock {
                 MAPPED => {
                     let ticks = slot.buffer.get_mapped_range(..).ok().map(|b| {
                         let at = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or_default());
-                        at(slot.last).saturating_sub(at(0))
+                        at(1).saturating_sub(at(0))
                     });
                     slot.buffer.unmap();
                     slot.state.store(FREE, Ordering::Release);

@@ -12,7 +12,7 @@ use trk_viz_data::series::LayerGrid;
 use trk_viz_scene::{
     Viewport,
     heat::{self, Cells, Scale, Tiling},
-    link::{Colormap, Compute},
+    link::{Colormap, Compute, ComputePolicy},
     moe::{self, Matrix},
 };
 use web_time::Instant;
@@ -71,7 +71,7 @@ impl Source {
 pub struct Heat {
     pub id: egui::Id,
     pub frame: u64,
-    pub compute: Compute,
+    pub policy: ComputePolicy,
     /// Runs the kernel even if nothing changed, this many times.
     pub repeat: Option<u32>,
     pub source: Source,
@@ -86,8 +86,10 @@ struct Map {
     input: HeatmapUniforms,
     /// Whether the buffers hold `cells`, which only the compute shader needs.
     uploaded: bool,
-    /// Who colored the texture, if it shows `cells`.
-    colored: Option<bool>,
+    /// The policy under which the texture was colored, if it shows `cells`.
+    colored: Option<ComputePolicy>,
+    /// Set from one half of `prepare` to the other when the texture has to be colored.
+    due: bool,
     values: Option<wgpu::Buffer>,
     masks: Option<wgpu::Buffer>,
     colors: Option<wgpu::Buffer>,
@@ -102,17 +104,9 @@ struct Map {
 struct Maps(HashMap<egui::Id, Map>);
 
 impl Heat {
-    fn run(
-        &self,
-        k: &mut Kernels,
-        m: &mut Map,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        use wgpu::BufferUsages as Usage;
+    /// Joins buckets into cells and finds out whether they have to be colored.
+    fn look(&self, k: &mut Kernels, m: &mut Map, device: &wgpu::Device, queue: &wgpu::Queue) {
         let start = Instant::now();
-        let on_gpu = k.on_gpu(self.compute);
         let (tiling, window) = self.source.layout(device.limits().max_texture_dimension_2d as usize);
         let filled = m.filled.as_ref();
         if !filled.is_some_and(|f| f.0.same(&self.source) && (f.1, f.2) == (tiling, self.map)) {
@@ -132,22 +126,31 @@ impl Heat {
             queue.write_buffer(&shown.0, 0, bytemuck::cast_slice(&window));
             shown.1 = window;
         }
-        if self.repeat.is_none() && m.colored == Some(on_gpu) {
-            if moved {
-                k.meter.add(|s| s.upload_us += us(start));
-            }
-            return;
+        // As for curves: another processor would paint the same colors.
+        m.due = self.repeat.is_some() || m.colored != Some(self.policy);
+        if m.due {
+            k.load.cells += c.len() as u64;
         }
+        if m.due || moved {
+            k.meter.add(|s| s.upload_us += us(start));
+        }
+    }
+
+    fn color(&self, k: &mut Kernels, m: &mut Map, by: Compute, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use wgpu::BufferUsages as Usage;
+        let start = Instant::now();
+        let c = &m.cells;
+        let Some((window, _)) = &m.window else { return };
         k.meter.ran();
         let extent = wgpu::Extent3d { width: c.columns as u32, height: c.rows as u32, depth_or_array_layers: 1 };
         if m.texture.as_ref().is_none_or(|t| t.0.size() != extent) {
-            m.texture = Some(texture(k, device, extent, &shown.0));
+            m.texture = Some(texture(k, device, extent, window));
         }
         let Some((texture, _)) = &m.texture else { return };
         let layout =
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(c.stride as u32 * 4), rows_per_image: None };
 
-        if let Some(kernels) = k.compute.as_ref().filter(|_| on_gpu) {
+        if let Some(shaders) = k.shaders.as_ref().filter(|_| by == Compute::Gpu) {
             let size = c.len() as u64 * 4;
             let mut fresh = grow(device, &mut m.values, "cells", size, Usage::STORAGE);
             fresh |= grow(device, &mut m.masks, "masks", size, Usage::STORAGE);
@@ -165,30 +168,14 @@ impl Heat {
             let start = Instant::now();
             if fresh || m.group.is_none() {
                 let entries = [uniforms, values, masks, colors].map(wgpu::Buffer::as_entire_binding);
-                m.group = Some(bind(device, &kernels.quantize, &entries));
+                m.group = Some(bind(device, &shaders.quantize, &entries));
             }
-            let repeat = self.repeat.unwrap_or(1);
-            let timestamp_writes = k.clock.as_mut().and_then(|c| c.pass(self.frame, repeat));
-            let mut pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("heatmap"), timestamp_writes });
-            pass.set_pipeline(&kernels.quantize);
-            pass.set_bind_group(0, &m.group, &[]);
-            let mut once = 0.0;
-            for i in 0..repeat {
-                if i == 1 {
-                    once = us(start);
-                }
-                pass.dispatch_workgroups((c.len() as u32).div_ceil(64), 1, 1);
+            if let Some(group) = &m.group {
+                k.jobs.repeat = self.repeat.unwrap_or(1);
+                k.jobs.add(0, &shaders.quantize, group, c.len());
+                k.jobs.copies.push((colors.clone(), layout, texture.clone()));
             }
-            drop(pass);
-            let extra = if repeat > 1 { us(start) - once } else { 0.0 };
-            k.meter.add_repeats(extra);
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo { buffer: colors, layout },
-                texture.as_image_copy(),
-                extent,
-            );
-            k.meter.add(|s| s.encode_us += us(start) - extra);
+            k.meter.add(|s| s.encode_us += us(start));
         } else {
             k.meter.add(|s| s.upload_us += us(start));
             let start = Instant::now();
@@ -200,7 +187,7 @@ impl Heat {
             queue.write_texture(texture.as_image_copy(), bytemuck::cast_slice(&m.rgba), layout, extent);
             k.meter.add(|s| s.upload_us += us(start));
         }
-        m.colored = Some(on_gpu);
+        m.colored = Some(self.policy);
         k.meter.add(|s| s.points += c.len() as u64);
     }
 }
@@ -240,15 +227,13 @@ impl CallbackTrait for Heat {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _: &ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
+        _: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let mut maps: Maps = resources.remove().unwrap_or_default();
         if let Some(k) = resources.get_mut::<Kernels>() {
-            if let Some(c) = &mut k.clock {
-                c.poll(self.frame);
-            }
-            self.run(k, maps.0.entry(self.id).or_default(), device, queue, encoder);
+            k.begin(self.frame);
+            self.look(k, maps.0.entry(self.id).or_default(), device, queue);
         }
         resources.insert(maps);
         vec![]
@@ -256,14 +241,22 @@ impl CallbackTrait for Heat {
 
     fn finish_prepare(
         &self,
-        _: &wgpu::Device,
-        _: &wgpu::Queue,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(c) = resources.get_mut::<Kernels>().and_then(|k| k.clock.as_mut()) {
-            c.finish(encoder);
+        let mut maps: Maps = resources.remove().unwrap_or_default();
+        if let Some(k) = resources.get_mut::<Kernels>() {
+            if let Some(m) = maps.0.get_mut(&self.id)
+                && std::mem::take(&mut m.due)
+            {
+                let by = k.route(self.policy);
+                self.color(k, m, by, device, queue);
+            }
+            k.end(self.policy, encoder);
         }
+        resources.insert(maps);
         vec![]
     }
 

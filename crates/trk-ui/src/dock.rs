@@ -157,7 +157,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
         Heat {
             id: ui.scope_id().with("layers"),
             frame: cx.frame,
-            compute: cx.scene.compute(),
+            policy: cx.scene.compute,
             repeat: cx.repeat,
             source: Source::Layers {
                 grid: grid.clone(),

@@ -59,7 +59,8 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         snapshot,
         live: cx.scene.snap.is_none(),
         mode: &mode,
-        project: cx.scene.project.as_deref().filter(|_| several),
+        project: cx.scene.project.as_deref().unwrap_or_default(),
+        several,
         now_ms: cx.now_ms,
     };
     let l = ledger::build(d, health.as_deref(), place_);
@@ -202,8 +203,11 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         let at = row(ACTIONS + 1.0);
         section(ui, "AGENT / CLI VERIFICATION", at);
         let mut bar = Bar::new(ui, t, at);
-        for (name, text) in [("[Copy SQL]", CHECK), ("[Copy CLI]", l.cli.as_str())] {
-            if bar.button(Side::Right, name, mono(name, t.ink_primary)).is_some_and(|r| r.clicked()) {
+        // Right to left.
+        for (name, text) in [("[Copy SQL]", CHECK), ("[Copy CLI]", &l.cli), ("[Copy MCP]", &l.mcp)] {
+            if let Some(b) = bar.button(Side::Right, name, mono(name, t.ink_primary))
+                && b.on_hover_text(text).clicked()
+            {
                 copy = Some((text.to_owned(), name == "[Copy SQL]"));
             }
         }

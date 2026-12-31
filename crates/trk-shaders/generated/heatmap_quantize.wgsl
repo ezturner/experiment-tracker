@@ -2,7 +2,7 @@
 // Source: shaders/trk-gpu-kernels/src/lib.rs (heatmap_quantize_cs)
 // Validated with naga::valid::Capabilities::empty() (WebGPU + Native portable)
 
-struct type_9 {
+struct type_10 {
     member: u32,
     member_1: u32,
     member_2: f32,
@@ -13,11 +13,11 @@ struct type_9 {
     member_7: u32,
 }
 
-struct type_10 {
-    member: type_9,
+struct type_11 {
+    member: type_10,
 }
 
-struct type_13 {
+struct type_14 {
     member: array<f32>,
 }
 
@@ -25,7 +25,7 @@ struct read_only {
     member: array<u32>,
 }
 
-struct type_17 {
+struct type_18 {
     member: array<u32>,
 }
 
@@ -37,13 +37,13 @@ struct type_20 {
 
 var<private> id_1: vec3<u32>;
 @group(0) @binding(0)
-var<uniform> uniforms: type_10;
+var<uniform> uniforms: type_11;
 @group(0) @binding(1)
-var<storage> values: type_13;
+var<storage> values: type_14;
 @group(0) @binding(2)
 var<storage> masks: read_only;
 @group(0) @binding(3)
-var<storage, read_write> rgba_out: type_17;
+var<storage, read_write> rgba_out: type_18;
 
 fn function_() {
     var phi_346_: bool;

@@ -37,6 +37,12 @@ pub struct WireframeTheme {
     /// For a band that would otherwise tint most of its plot.
     pub band_wide_alpha: u8,
     pub muted_rank_alpha: u8,
+    /// Shares of amber and vermilion in slower flame blocks, from the slightest to the strongest.
+    /// Text on them must stay easy to read.
+    pub flame_slower: [f32; 2],
+    pub flame_hot: [f32; 2],
+    /// A hot block too pale to stand out by its fill gets a border.
+    pub flame_hot_border: bool,
 }
 
 /// Bar heights and gutters, in points.
@@ -124,6 +130,9 @@ impl WireframeTheme {
         band_fill_alpha: 46,  // 18%
         band_wide_alpha: 26,  // 10%
         muted_rank_alpha: 38, // 15%
+        flame_slower: [0.35, 0.70],
+        flame_hot: [0.65, 0.90],
+        flame_hot_border: false,
     };
 
     pub const LIGHT: Self = Self {
@@ -163,6 +172,9 @@ impl WireframeTheme {
         band_fill_alpha: 41,  // 16%
         band_wide_alpha: 26,  // 10%
         muted_rank_alpha: 38, // 15%
+        flame_slower: [0.20, 0.45],
+        flame_hot: [0.25, 0.40],
+        flame_hot_border: true,
     };
 
     pub fn of(theme: Theme) -> &'static Self {
@@ -294,6 +306,25 @@ mod tests {
             // These are written out as small text too.
             for ink in [t.spike_amber, t.annotation_cyan] {
                 assert!(contrast(ink, t.bg_canvas) >= 4.5, "{ink:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flame_blocks_carry_readable_text() {
+        let over = |c: Color32, bg: Color32| {
+            let mix =
+                |c: u8, bg: u8, a: u8| (f64::from(c) + f64::from(bg) * (1.0 - f64::from(a) / 255.0)).round() as u8;
+            Color32::from_rgb(mix(c.r(), bg.r(), c.a()), mix(c.g(), bg.g(), c.a()), mix(c.b(), bg.b(), c.a()))
+        };
+        for (t, least) in [(&WireframeTheme::LIGHT, 7.0), (&WireframeTheme::DARK, 3.0)] {
+            let fills = [(t.spike_amber, t.flame_slower), (t.nan_vermilion, t.flame_hot), (t.healthy_green, [0.35; 2])];
+            for (c, shares) in fills {
+                for share in shares {
+                    let fill = over(t.alpha(c, share), t.bg_canvas);
+                    let got = contrast(t.ink_primary, fill);
+                    assert!(got >= least, "{c:?} at {share}: {got:.2}");
+                }
             }
         }
     }
