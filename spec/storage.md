@@ -118,9 +118,10 @@ One profiled step from 704 GPUs, 13.5 million events:
 | Timeline of one GPU | 11–13 ms | 3 ms |
 | Size | 146 MB | 84 MB |
 
-- **VictoriaMetrics doesn't fit as a store.** It keeps [numbers against timestamps](https://docs.victoriametrics.com/keyconcepts/), so it can't hold events, and training charts need steps, rewinds and forks. Labs often run it or Prometheus already, so we should read hardware data from there and line it up with runs.
+- **VictoriaMetrics doesn't fit as a store.** It keeps [numbers against timestamps](https://docs.victoriametrics.com/keyconcepts/), so it can't hold events, and training charts need steps, rewinds and forks. Precomputing older data ([downsampling](https://docs.victoriametrics.com/victoriametrics/enterprise/)) is only in its paid version. Labs often run it or Prometheus already, so we should read hardware data from there and line it up with runs.
 - **Its compression is worth copying.** It stored these readings in about a third of our space.
 - **ClickHouse is the best engine for trace events,** at two to four times the speed of Parquet. Parquet is still fast enough to be the default, because it needs no service. ClickHouse is an optional `TraceStore` for teams that already run it.
+- **Marin reached a similar design.** Its event store, [Finelog](https://github.com/marin-community/marin/blob/main/lib/finelog/ARCHITECTURE.md), is Rust with Parquet files on object storage, SQLite as a local journal, and DataFusion for SQL. DataFusion is a Rust library, so it's the first engine to compare with DuckDB for our `TraceStore`.
 - **Run events need neither.** A run has hundreds or thousands of them, which any SQL database handles.
 
 ## Why Postgres for runs
