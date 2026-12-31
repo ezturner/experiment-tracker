@@ -2,10 +2,17 @@
 
 use arrow_array::{cast::AsArray, types::*};
 use std::sync::Arc;
-use trk_core::{RunId, RunRecordV4, RunState, ViewMode, api::*, filter::is_stale, ingest::MetricRef};
+use trk_core::{
+    RunId, RunRecordV4, RunState, ViewMode,
+    api::*,
+    filter::is_stale,
+    ingest::MetricRef,
+    rollout::{RolloutQuery, StatusCounts},
+    trace::Pick,
+};
 use trk_store::{
     Mode, Store, StoreConfig,
-    seed::{self, FORK, HERO, PARENT, PROJECT, SeedConfig},
+    seed::{self, FORK, HERO, PARENT, POLICY, PROJECT, SeedConfig},
     testing::PgSchema,
 };
 
@@ -53,7 +60,7 @@ async fn check_states(store: &Arc<Store>, cfg: SeedConfig) {
     assert!(after.iter().zip(&before).all(|(a, b)| a > b));
     assert!(store.run(PROJECT, HERO).await.unwrap().last_visible_ms > hero.last_visible_ms);
     assert_eq!(store.run(PROJECT, "marin-535b-moe-rebal").await.unwrap(), quiet);
-    assert_eq!(runs.len(), cfg.runs + 5);
+    assert_eq!(runs.len(), cfg.runs + 6);
 }
 
 /// The fork leaves the hero at the hero's own first step, with other settings and a better loss.
@@ -130,10 +137,63 @@ async fn check_health(store: &Arc<Store>, _: SeedConfig) {
     assert!(h.gaps.is_empty() && h.layers.is_some_and(|l| l.layers == 48 && l.dead.is_empty()), "{:?}", h.gaps);
 }
 
+/// The profiles explain the dip before the rewind, and the RL run explains its lost reward.
+async fn check_tables(store: &Arc<Store>, cfg: SeedConfig) {
+    let id = async |name| store.run(PROJECT, name).await.unwrap().id;
+    let (hero, parent) = (id(HERO).await, id(PARENT).await);
+    let detail = store.run_detail(hero).await.unwrap();
+    let rewind = detail.events.iter().find(|e| e.kind == "rewind").unwrap().step.unwrap();
+    let all = store.traces(hero).await.unwrap();
+    let list: Vec<(i64, &str, i64)> = all.iter().map(|t| (t.step, t.run.as_str(), t.ranks)).collect();
+    assert_eq!(list, [(rewind - 3, PARENT, 64), (cfg.steps, HERO, 64)]);
+    let (steps, runs) =
+        (|t: &RunSteps| t.steps.clone(), |l: &[RunSteps]| l.iter().map(|r| r.run.clone()).collect::<Vec<_>>());
+    assert_eq!(detail.traces.iter().map(|t| t.step).collect::<Vec<_>>(), [rewind - 3, cfg.steps]);
+    let project = store.project(PROJECT).await.unwrap().id;
+    let tables = store.table_list(project).await.unwrap();
+    assert_eq!(runs(&tables.rollouts), [POLICY]);
+    assert_eq!(steps(&tables.rollouts[0]), [11_200, 11_800, 12_400]);
+    assert_eq!(tables.traces.len(), 3, "{tables:?}");
+    let slow = store.trace_flame(hero, Some(rewind - 3), Pick::Slowest, Pick::Median).await.unwrap();
+    assert_eq!((slow.target.as_str(), slow.top[0].name.as_str()), ("gpu_07", "ncclKernel_AllToAll"));
+    assert!((slow.top[0].delta_ms - 168.3).abs() < 1e-3 && (slow.delta_ms - 224.0).abs() < 1e-3);
+    let calm = store.trace_summary(hero, None).await.unwrap();
+    assert!((calm.p99_ms - calm.p50_ms).abs() < 4.0);
+    assert_eq!(store.trace_summary(id(FORK).await, None).await.unwrap().ranks.len(), 256);
+    // Throughput of the rank that overheated drops against the others at the same time.
+    let q = QueryRequest {
+        metrics: vec![MetricRef::Name("throughput/mfu".into())],
+        step_range: Some([rewind - 64, rewind]),
+        max_buckets: 1,
+        ..QueryRequest::new(QueryKind::Bands)
+    };
+    let b = store.query(parent, &q).await.unwrap().1.batch;
+    let of = |n: &str| f64::from(b.column_by_name(n).unwrap().as_primitive::<Float32Type>().value(0));
+    assert!(of("min") < 0.87 * of("median"), "{} {}", of("min"), of("median"));
+
+    let rl = id(POLICY).await;
+    let page = store.rollouts(rl, &RolloutQuery::default()).await.unwrap();
+    assert_eq!((page.step, &page.steps[..]), (Some(12_400), &[11_200, 11_800, 12_400][..]));
+    assert_eq!(page.total, StatusCounts { all: 512, pass: 184, fail: 241, trunc: 87 });
+    for e in page.episodes.iter().filter(|e| e.rollout.verifier != "ok").take(4) {
+        let h = store.healthy_rollout(rl, 12_400, e.rollout.episode_id).await.unwrap();
+        assert_eq!((h.matched_by.as_str(), h.episode.step), ("prompt_hash", 11_200));
+    }
+    // The curve says what the episodes add up to.
+    let q = QueryRequest {
+        metrics: vec![MetricRef::Name("train/reward".into())],
+        step_range: Some([12_400, 12_401]),
+        ..QueryRequest::new(QueryKind::Bands)
+    };
+    let b = store.query(rl, &q).await.unwrap().1.batch;
+    let logged = b.column_by_name("max").unwrap().as_primitive::<Float32Type>().value(0);
+    assert!((f64::from(logged) - page.reward_mean).abs() < 1e-3, "{logged} {}", page.reward_mean);
+}
+
 async fn check(store: Arc<Store>, cfg: SeedConfig) {
     let done = seed::marin(&store, cfg).await.unwrap();
     eprintln!("{done:?}");
-    assert_eq!(done.runs, cfg.runs + 5);
+    assert_eq!(done.runs, cfg.runs + 6);
     let project = store.project(PROJECT).await.unwrap().id;
     let hero = store.run(PROJECT, HERO).await.unwrap();
     let parent = store.run(PROJECT, PARENT).await.unwrap();
@@ -211,7 +271,7 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     // Small runs carry the numbers a query over their own data gives.
     let q = RunsTableQuery { limit: Some(100_000), cols: Some("train/loss:lst".into()), ..RunsTableQuery::default() };
     let page = store.runs.query_runs_columns(project, &q).await.unwrap();
-    assert_eq!(page.total, cfg.runs + 5);
+    assert_eq!(page.total, cfg.runs + 6);
     let id = page.batch.column_by_name("run_id").unwrap().as_primitive::<Int64Type>().values().to_vec();
     let of = |n: &str| page.batch.column_by_name(n).unwrap().as_primitive::<Int32Type>().values().to_vec();
     let (spikes, nans) = (of("spike_count"), of("nan_count"));
@@ -227,12 +287,15 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     check_states(&store, cfg).await;
     check_fork(&store, cfg).await;
     check_health(&store, cfg).await;
+    check_tables(&store, cfg).await;
 
     // Seeding again replaces the runs and their files, and nothing else.
     let files = store.engine().io().list("segments").unwrap().len();
+    assert_eq!(store.engine().io().list("tables").unwrap().len(), 6);
     let again = seed::marin(&store, cfg).await.unwrap();
-    assert_eq!((again.runs, again.replaced), (cfg.runs + 5, cfg.runs + 5));
+    assert_eq!((again.runs, again.replaced), (cfg.runs + 6, cfg.runs + 6));
     assert_eq!(store.engine().io().list("segments").unwrap().len(), files);
+    assert_eq!(store.engine().io().list("tables").unwrap().len(), 6);
     let fresh = store.run(PROJECT, HERO).await.unwrap();
     assert!(fresh.id > hero.id && (fresh.spike_count, fresh.nan_count) == (3, 14));
     assert!(store.runs.get_run_by_id(hero.id).await.is_err());

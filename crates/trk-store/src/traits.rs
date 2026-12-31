@@ -251,7 +251,7 @@ pub struct ReceiptBlock {
 }
 
 /// Facts about a run that follow from its data rather than from a user's edit.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LiveSummary {
     pub last_step: Option<i64>,
     pub last_visible_ms: Option<i64>,
@@ -261,6 +261,44 @@ pub struct LiveSummary {
     pub latest: Vec<(String, f64)>,
     /// Smallest and largest number per metric name, for the metrics the runs table shows.
     pub extremes: Vec<(String, [f64; 2])>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableKind {
+    #[default]
+    Trace,
+    Rollouts,
+}
+
+impl TableKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Rollouts => "rollouts",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Trace, Self::Rollouts].into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// Manifest row of one Parquet file that is not metric history: a profile or the rollouts of a step.
+/// A run has at most one live file per kind and step.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableFile {
+    /// Path below the data directory; unique, never reused.
+    pub path: String,
+    pub run: RunId,
+    pub kind: TableKind,
+    pub step: i64,
+    pub rows: i64,
+    pub bytes: i64,
+    /// What a list of files shows without opening them.
+    pub facts: serde_json::Value,
+    pub created_at: i64,
+    /// Replaced by a later upload; kept for readers until GC.
+    pub retired_at: Option<i64>,
 }
 
 /// One atomic publication: segments, receipts and the revision they cover.
@@ -311,7 +349,7 @@ pub enum IdKind {
     Writer,
 }
 
-/// Catalog and operations. Mode 1 journals to `catalog.log`, Mode 2 to PostgreSQL 17.
+/// Catalog and operations. Mode 1 journals to `catalog.log`, Modes 2 and 3 to PostgreSQL 17.
 #[async_trait]
 pub trait RunStoreV4: Send + Sync {
     async fn ensure_project(&self, org: &str, slug: &str) -> Result<ProjectRecord>;
@@ -340,6 +378,8 @@ pub trait RunStoreV4: Send + Sync {
     async fn add_event(&self, run: RunId, event: &Event) -> Result<Event>;
     async fn events(&self, run: RunId) -> Result<Vec<Event>>;
 
+    /// The right to write a run, until `ttl` from now. Returns the fencing token: it goes up whenever
+    /// the run changes hands, and commits under an older one are refused.
     async fn acquire_or_renew_lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<i64>;
     async fn release_lease(&self, run: RunId, owner: &str, epoch: i64) -> Result<()>;
     async fn run_head(&self, run: RunId) -> Result<RunHead>;
@@ -350,6 +390,20 @@ pub trait RunStoreV4: Send + Sync {
     async fn commit_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<()>;
     /// Updates the in-memory summary cache. The next seal makes it durable.
     async fn update_live(&self, run: RunId, live: &LiveSummary) -> Result<()>;
+
+    /// Replaces the file of the same run, kind and step, if there is one.
+    async fn put_table(&self, table: &TableFile) -> Result<()>;
+    /// Files that are not retired, by step.
+    async fn tables(&self, run: RunId, kind: TableKind) -> Result<Vec<TableFile>>;
+    /// Every table file, retired or not.
+    async fn all_tables(&self) -> Result<Vec<TableFile>>;
+
+    /// Catches up with what other nodes committed. Nothing to do when this is the only one.
+    async fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Changes whenever the segments, the head or an attempt of the run do.
+    async fn manifest_version(&self, run: RunId) -> Result<u64>;
 
     /// Keeps the live runs of the sample project looking alive, in memory only.
     async fn touch_samples(&self);

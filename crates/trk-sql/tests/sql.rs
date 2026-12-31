@@ -43,7 +43,7 @@ async fn the_tables_say_what_the_ui_says() {
     let health: Health = store.health(hero.id, None).await.unwrap();
 
     let b = table(&sql, "SELECT count(*) n, count(DISTINCT name) d, sum(nans) nans FROM runs").await;
-    assert_eq!((number(&b, "n", 0), number(&b, "d", 0)), ((RUNS + 5) as f64, (RUNS + 5) as f64));
+    assert_eq!((number(&b, "n", 0), number(&b, "d", 0)), ((RUNS + 6) as f64, (RUNS + 6) as f64));
     let b = table(&sql, "SELECT * FROM runs WHERE name = 'marin-535b-fork-lr2e4'").await;
     let row = &json(&b)[0];
     assert_eq!((&row["forked_from"], &row["state"]), (&seed::HERO.into(), &"running".into()));
@@ -65,6 +65,20 @@ async fn the_tables_say_what_the_ui_says() {
 
     let b = table(&sql, "SELECT kind, count(*) n, max(last_step) last FROM metrics GROUP BY kind ORDER BY kind").await;
     assert_eq!((number(&b, "n", 0), number(&b, "n", 1), number(&b, "last", 1)), (48.0, 3806.0, 32_768.0));
+
+    // Every logged episode of the RL run; the other runs have none.
+    let rl = |q: &str| SqlRequest { run: Some(seed::POLICY.into()), ..ask(q) };
+    let q = "SELECT step, status, count(*) n, avg(kl_mean) kl FROM rollouts GROUP BY 1, 2 ORDER BY 1, 2";
+    let b = sql.query(&rl(q)).await.unwrap().batch;
+    let counts: Vec<f64> = (0..b.num_rows()).map(|i| number(&b, "n", i)).collect();
+    assert_eq!(counts, [108.0, 391.0, 13.0, 178.0, 287.0, 47.0, 241.0, 184.0, 87.0]);
+    let q = "SELECT verifier, count(DISTINCT prompt_hash) p FROM rollouts WHERE step = 12400 AND status <> 'pass' \
+             GROUP BY 1 ORDER BY count(*) DESC";
+    assert!(sql.query(&rl(q)).await.unwrap().batch.num_rows() >= 5);
+    let b = sql.query(&rl("SELECT * FROM rollouts LIMIT 1")).await.unwrap().batch;
+    let names: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names.join(" "), "step episode_id prompt_hash env_id reward kl_mean tokens status verifier");
+    assert_eq!(number(&table(&sql, "SELECT count(*) n FROM rollouts").await, "n", 0), 0.0);
 
     // The older snapshot of a run that has grown since stays readable.
     let pinned = SqlRequest { snapshot: Some(hero.version.min(1)), ..ask("SELECT count(*) n FROM metrics") };
@@ -124,7 +138,7 @@ async fn nothing_can_be_written_or_read_from_outside() {
     }
     assert!(!out.exists());
     for (q, says) in [
-        ("SELECT * FROM secrets", "there are runs, anomalies, routing, metrics"),
+        ("SELECT * FROM secrets", "there are runs, anomalies, routing, metrics, rollouts"),
         ("SELECT * FROM information_schema.tables", "not found"),
         ("SELECT nope FROM runs", "nope"),
         ("SELECT name, group FROM runs", "double quotes"),
@@ -141,7 +155,7 @@ async fn nothing_can_be_written_or_read_from_outside() {
     let e = sql.query(&SqlRequest { run: Some("nope".into()), ..ask("SELECT 1") }).await.unwrap_err();
     assert_eq!(e.http_status(), 404);
     // And everything is as it was.
-    assert_eq!(number(&table(&sql, "SELECT count(*) n FROM runs").await, "n", 0), (RUNS + 5) as f64);
+    assert_eq!(number(&table(&sql, "SELECT count(*) n FROM runs").await, "n", 0), (RUNS + 6) as f64);
 }
 
 #[tokio::test(flavor = "multi_thread")]

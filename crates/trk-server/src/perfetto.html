@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>trk → Perfetto</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0E1013; color: #E6E9EF; font: 12px/28px ui-monospace, monospace; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; gap: 14px; height: 28px; padding: 0 8px; background: #14171C; border-bottom: 1px solid #262B33; white-space: nowrap; }
+  #what { overflow: hidden; text-overflow: ellipsis; }
+  #state { color: #A3ACBA; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  #state.bad { color: #F59E0B; }
+  a { color: #A3ACBA; }
+  iframe { flex: 1; border: 0; }
+</style>
+<header><b>trk</b><span id="what"></span><span id="state">fetching…</span><a id="save" hidden>Download JSON</a></header>
+<script>
+// Hands one rank's calls to Perfetto. They go from this server into the frame below and nowhere else:
+// Perfetto runs in the browser and takes a trace as a message.
+const PERFETTO = "{{PERFETTO}}";
+const byId = (id) => document.getElementById(id);
+const say = (text, bad) => { byId("state").textContent = text; byId("state").classList.toggle("bad", !!bad); };
+const q = new URLSearchParams(location.search);
+const [project, run, step, rank] = ["project", "run", "step", "rank"].map((k) => q.get(k) ?? "");
+
+async function trace() {
+  const path = `/v1/projects/${encodeURIComponent(project)}/runs/${encodeURIComponent(run)}/traces/perfetto?` +
+    new URLSearchParams({ step, rank });
+  const token = localStorage.getItem("trk_token");
+  const r = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (!r.ok) {
+    const why = await r.json().then((e) => e.message, () => r.statusText);
+    throw new Error(`${r.status}: ${why}`);
+  }
+  const name = /filename="([^"]+)"/.exec(r.headers.get("content-disposition") ?? "")?.[1] ?? "trace.json";
+  return [name, await r.arrayBuffer()];
+}
+
+async function main() {
+  const gpu = `gpu_${rank.padStart(2, "0")}`;
+  byId("what").textContent = `${run} · step ${Number(step).toLocaleString("en-US")} · ${gpu}`;
+  document.title = `${gpu} @ ${step} · ${run}`;
+  const [name, buffer] = await trace();
+  const save = byId("save");
+  save.href = URL.createObjectURL(new Blob([buffer], { type: "application/json" }));
+  save.download = name;
+  save.hidden = false;
+
+  say("opening Perfetto…");
+  const frame = document.createElement("iframe");
+  frame.src = PERFETTO + "/";
+  frame.allow = "clipboard-write; fullscreen";
+  document.body.append(frame);
+  let ready = false;
+  addEventListener("message", (e) => {
+    if (e.source !== frame.contentWindow || e.origin !== PERFETTO || e.data !== "PONG" || ready) return;
+    ready = true;
+    frame.contentWindow.postMessage({ perfetto: { buffer, title: document.title, fileName: name } }, PERFETTO);
+    say("");
+  });
+  // It answers once it has loaded.
+  for (let i = 0; i < 150 && !ready; i++) {
+    try { frame.contentWindow.postMessage("PING", PERFETTO); } catch { /* still loading */ }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  if (!ready) say(`${PERFETTO} does not answer; download the file and open it in any Perfetto`, true);
+}
+main().catch((e) => say(String(e.message ?? e), true));
+</script>
+</html>

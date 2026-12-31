@@ -13,9 +13,11 @@ pub mod link;
 pub mod moe;
 pub mod panels;
 pub mod ranks;
+pub mod rollouts;
 pub mod scene;
 pub mod session;
 pub mod timing;
+pub mod traces;
 pub mod tree;
 
 pub use axis::Viewport;

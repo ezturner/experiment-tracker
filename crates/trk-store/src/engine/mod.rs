@@ -1,4 +1,7 @@
-//! The metric engine behind Modes 1 and 2: WAL, live tail, Parquet segments, pyramids and queries.
+//! The metric engine: commit log, live tail, Parquet segments, pyramids and queries.
+//!
+//! In a cluster every node can read every run, but only the holder of a run's lease changes it. The
+//! others rebuild their view whenever the manifest moves, and follow the commit log in between.
 
 pub mod compact;
 pub mod counts;
@@ -14,7 +17,11 @@ pub mod sidecar;
 pub mod wal;
 pub mod write;
 
-use crate::{catalog::RunGraph, traits::*};
+use crate::{
+    catalog::RunGraph,
+    cluster::{self, Node},
+    traits::*,
+};
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -77,6 +84,9 @@ struct HotState {
     active: Arc<RwLock<MemTable>>,
     /// Frozen while it is being written out, with the revision it covers.
     sealing: Option<(Arc<RwLock<MemTable>>, i64)>,
+    /// Newest revision that is in a segment or in `active`. Unlike `head` it never counts one that
+    /// only the catalog has heard of, so a batch that arrives twice is recognized.
+    applied: i64,
     receipts: FxHashMap<(i32, i32), WriterReceipts>,
     /// Step extent per attempt.
     steps: BTreeMap<i32, [i64; 2]>,
@@ -92,6 +102,12 @@ pub struct Hot {
     maintenance: tokio::sync::Mutex<()>,
     dirty: AtomicBool,
     used: AtomicI64,
+    /// Catalog version this was built from.
+    version: u64,
+    /// Set when the commit log and this may disagree. It is then loaded again.
+    pub(crate) stale: AtomicBool,
+    /// When the commit log was last asked for batches of other nodes.
+    followed: tokio::sync::Mutex<i64>,
 }
 
 /// A consistent set of sources for one query.
@@ -147,6 +163,10 @@ impl Hot {
     fn publish(&self, p: Published, f: &Frame) -> usize {
         let dict = self.dict.read().clone();
         let mut s = self.state.write();
+        if p.revision <= s.applied {
+            return 0;
+        }
+        s.applied = p.revision;
         let mut steps: Option<[i64; 2]> = None;
         let mut widen = |step: i64| {
             let s = steps.get_or_insert([step, step]);
@@ -179,6 +199,7 @@ impl Hot {
     fn publish_bump(&self, revision: i64) {
         let mut s = self.state.write();
         s.head = s.head.max(revision);
+        s.applied = s.applied.max(revision);
     }
 
     pub fn view(&self) -> View {
@@ -194,7 +215,8 @@ pub struct Engine {
     hot: RwLock<FxHashMap<RunId, Arc<Hot>>>,
     loading: tokio::sync::Mutex<()>,
     /// `None` when the store is open for inspection only.
-    wal: Option<Wal>,
+    log: Option<Log>,
+    node: Option<Arc<Node>>,
     counters: Arc<Counters>,
     cache: TileCache,
     options: EngineOptions,
@@ -206,6 +228,15 @@ pub struct Engine {
     pub pressure: Notify,
 }
 
+/// Where batches become durable before they are acknowledged.
+pub(crate) enum Log {
+    Local(Wal),
+    Shared(cluster::BatchLog),
+}
+
+/// How long a view of another node's run may go without asking for new batches.
+const FOLLOW_MS: i64 = 100;
+
 pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await.map_err(|e| {
         tracing::error!("storage task failed: {e}");
@@ -214,6 +245,27 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + 
 }
 
 impl Engine {
+    fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
+        Self {
+            runs,
+            io,
+            hot: RwLock::default(),
+            loading: tokio::sync::Mutex::default(),
+            log: None,
+            node: None,
+            counters: Arc::default(),
+            cache: moka::sync::Cache::builder()
+                .max_capacity(options.tile_cache_bytes)
+                .weigher(|_, t: &Arc<sidecar::Tiles>| t.weight().min(u32::MAX as usize) as u32)
+                .build(),
+            options,
+            seals: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            serial: AtomicU64::new(0),
+            pressure: Notify::new(),
+        }
+    }
+
     /// Opens the engine and replays whatever the last process had not sealed.
     pub async fn open(
         runs: Arc<dyn RunStoreV4>,
@@ -242,24 +294,8 @@ impl Engine {
             Ok((records, files, last))
         })
         .await?;
-        let counters = Arc::new(Counters::default());
-        let mut engine = Self {
-            runs,
-            io,
-            hot: RwLock::default(),
-            loading: tokio::sync::Mutex::default(),
-            wal: None,
-            counters: counters.clone(),
-            cache: moka::sync::Cache::builder()
-                .max_capacity(options.tile_cache_bytes)
-                .weigher(|_, t: &Arc<sidecar::Tiles>| t.weight().min(u32::MAX as usize) as u32)
-                .build(),
-            options,
-            seals: AtomicU64::new(0),
-            compactions: AtomicU64::new(0),
-            serial: AtomicU64::new(0),
-            pressure: Notify::new(),
-        };
+        let mut engine = Self::new(runs, io, options);
+        let counters = engine.counters.clone();
         if !records.is_empty() {
             tracing::info!("replaying {} WAL records", records.len());
         }
@@ -278,22 +314,192 @@ impl Engine {
             counters.live_bytes.fetch_add(bytes, Relaxed);
         }
         if !read_only {
-            engine.wal = Some(Wal::start(wal_dir, files, last, counters)?);
+            engine.log = Some(Log::Local(Wal::start(wal_dir, files, last, counters)?));
         }
         Ok(Arc::new(engine))
     }
 
+    /// The engine of one node among several. Nothing is replayed: whoever needs a run reads its tail.
+    pub fn join(
+        runs: Arc<dyn RunStoreV4>,
+        io: Arc<dyn SegmentIo>,
+        node: Arc<Node>,
+        options: EngineOptions,
+        read_only: bool,
+    ) -> Arc<Self> {
+        let mut engine = Self::new(runs, io, options);
+        if !read_only {
+            engine.log = Some(Log::Shared(cluster::BatchLog::start(node.clone(), engine.counters.clone())));
+        }
+        engine.node = Some(node);
+        Arc::new(engine)
+    }
+
     /// The in-memory state of a run, loaded from the catalog on first use.
     pub async fn hot(&self, run: RunId) -> Result<Arc<Hot>> {
-        if let Some(h) = self.hot.read().get(&run) {
-            h.used.store(crate::now_ms(), Relaxed);
-            return Ok(h.clone());
+        if let Some(h) = self.current(run).await? {
+            return Ok(h);
         }
         let _guard = self.loading.lock().await;
-        if let Some(h) = self.hot.read().get(&run) {
-            return Ok(h.clone());
+        if let Some(h) = self.current(run).await? {
+            return Ok(h);
         }
+        self.evict(run);
+        for _ in 0..16 {
+            let hot = self.load(run).await?;
+            let Some(node) = &self.node else {
+                self.keep(&hot);
+                return Ok(hot);
+            };
+            // Between the catalog and the log another node may have sealed. Then neither has the
+            // batches that moved, and both must be read again.
+            if self.follow(node, &hot).await? {
+                self.keep(&hot);
+                return Ok(hot);
+            }
+            self.release_memory(&hot);
+        }
+        Err(Error::Unavailable(format!("run {run} keeps changing hands; retry shortly")))
+    }
+
+    /// What is in memory, if it is up to date.
+    async fn current(&self, run: RunId) -> Result<Option<Arc<Hot>>> {
+        let Some(hot) = self.hot.read().get(&run).cloned() else { return Ok(None) };
+        hot.used.store(crate::now_ms(), Relaxed);
+        let Some(node) = &self.node else { return Ok(Some(hot)) };
+        if hot.stale.load(Relaxed) {
+            return Ok(None);
+        }
+        // Its own changes are in memory before anyone hears of them.
+        if node.holds(run) {
+            return Ok(Some(hot));
+        }
+        if hot.version != self.runs.manifest_version(run).await? {
+            return Ok(None);
+        }
+        Ok(self.follow(node, &hot).await?.then_some(hot))
+    }
+
+    /// Adds the batches other nodes committed. `false` if some of them have moved into segments.
+    async fn follow(&self, node: &Node, hot: &Hot) -> Result<bool> {
+        let mut followed = hot.followed.lock().await;
+        if crate::now_ms() - *followed < FOLLOW_MS {
+            return Ok(true);
+        }
+        let (applied, covered) = {
+            let s = hot.state.read();
+            (s.applied, s.covered)
+        };
+        let tail = node.tail(hot.run, applied).await?;
+        if tail.covered != covered || !tail.batches.is_empty() {
+            // Names, attempts and segments that these batches or the new head refer to.
+            self.runs.sync().await?;
+        }
+        if tail.covered != covered {
+            return Ok(false);
+        }
+        if !tail.batches.is_empty() {
+            let graph = self.runs.graph(hot.run).await?;
+            *hot.dict.write() = self.runs.metrics(graph.project).await?;
+            for b in tail.batches {
+                match b.frame {
+                    Some(f) if graph.attempt(GlobalAttemptId(f.key.attempt)).is_some_and(|a| !a.deleted) => {
+                        let p = Published { digest: f.digest, revision: b.revision, received_ms: b.received_ms };
+                        self.counters.live_bytes.fetch_add(hot.publish(p, &f), Relaxed);
+                    }
+                    _ => hot.publish_bump(b.revision),
+                }
+            }
+        }
+        *followed = crate::now_ms();
+        Ok(true)
+    }
+
+    fn release_memory(&self, hot: &Hot) {
+        let s = hot.state.read();
+        let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |(t, _)| t.read().bytes);
+        self.counters.live_bytes.fetch_sub(bytes, Relaxed);
+    }
+
+    fn evict(&self, run: RunId) {
+        let old = self.hot.write().remove(&run);
+        if let Some(old) = old {
+            // Batches still queued for it must not land in memory nobody looks at.
+            old.stale.store(true, Relaxed);
+            self.release_memory(&old);
+        }
+    }
+
+    /// The state of a run that is about to change. In a cluster that takes the run's lease, which
+    /// fails while another node holds it.
+    async fn own(&self, run: RunId) -> Result<Arc<Hot>> {
+        if self.log.is_none() {
+            return Err(Error::Unsupported("the store is open read-only".into()));
+        }
+        if let Some(node) = &self.node
+            && !node.holds(run)
+        {
+            let _guard = node.acquiring.lock().await;
+            if !node.holds(run) {
+                self.runs.graph(run).await?;
+                let epoch = node.acquire(run).await?;
+                // From here on the last holder can commit nothing, so this reads its final state.
+                self.runs.sync().await?;
+                {
+                    let _guard = self.loading.lock().await;
+                    self.evict(run);
+                }
+                self.hot(run).await?;
+                node.hold(run, epoch);
+            }
+        }
+        self.hot(run).await
+    }
+
+    /// Passes an error on. If it says that another node took the run over, this one lets go of it.
+    fn lost<T>(&self, run: RunId, result: Result<T>) -> Result<T> {
+        if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
+            && m == cluster::FENCED
+        {
+            node.forget(run);
+            self.evict(run);
+        }
+        result
+    }
+
+    /// Renews what this node writes and lets go of what it has not written for a while.
+    pub async fn renew(&self) -> Result<()> {
+        let Some(node) = &self.node else { return Ok(()) };
+        for run in node.renew().await? {
+            tracing::warn!("another node took over run {run}");
+            self.evict(run);
+        }
+        for run in node.idle() {
+            let hot = self.hot.read().get(&run).cloned();
+            if hot.is_none_or(|h| !h.needs_seal()) {
+                node.release(run).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands every run back, so that other nodes need not wait for the leases to run out.
+    pub async fn leave(&self) -> Result<()> {
+        let Some(node) = &self.node else { return Ok(()) };
+        for run in node.held() {
+            node.release(run).await?;
+        }
+        Ok(())
+    }
+
+    fn mine(&self, run: RunId) -> bool {
+        self.node.as_ref().is_none_or(|n| n.holds(run))
+    }
+
+    async fn load(&self, run: RunId) -> Result<Arc<Hot>> {
         let graph = self.runs.graph(run).await?;
+        // Taken before the rest, so that a change in between is noticed.
+        let version = self.runs.manifest_version(run).await?;
         let head = self.runs.run_head(run).await?;
         let parts = self.runs.list_parts(run).await?;
         let mut receipts: FxHashMap<(i32, i32), WriterReceipts> = FxHashMap::default();
@@ -318,6 +524,7 @@ impl Engine {
                 segments: Arc::new(parts.into_iter().map(|p| Arc::new(Segment::new(p, self.io.clone()))).collect()),
                 active: Arc::default(),
                 sealing: None,
+                applied: head.covered_rev,
                 receipts,
                 steps,
             }),
@@ -325,7 +532,14 @@ impl Engine {
             maintenance: tokio::sync::Mutex::default(),
             dirty: AtomicBool::new(false),
             used: AtomicI64::new(crate::now_ms()),
+            version,
+            stale: AtomicBool::new(false),
+            followed: tokio::sync::Mutex::new(0),
         });
+        Ok(hot)
+    }
+
+    fn keep(&self, hot: &Arc<Hot>) {
         let mut map = self.hot.write();
         if map.len() >= MAX_HOT {
             // Only the map holds an idle run, and it can be rebuilt from the catalog.
@@ -337,8 +551,7 @@ impl Engine {
             idle.sort_unstable();
             idle.iter().take(MAX_HOT / 4).for_each(|(_, id)| drop(map.remove(id)));
         }
-        map.insert(run, hot.clone());
-        Ok(hot)
+        map.insert(hot.run, hot.clone());
     }
 
     /// Checks a batch against the catalog and turns it into its canonical frame.
@@ -382,16 +595,28 @@ impl Engine {
     }
 
     async fn submit(&self, hot: Arc<Hot>, body: Body) -> Result<Receipt> {
-        let wal = self.wal.as_ref().ok_or_else(|| Error::Unsupported("the store is open read-only".into()))?;
+        let run = hot.run;
         let (reply, done) = oneshot::channel();
-        wal.submit(Job { hot, body, reply })?;
-        done.await.map_err(|_| Error::Unavailable("the WAL stopped".into()))?
+        let job = Job { hot, body, reply };
+        match &self.log {
+            None => return Err(Error::Unsupported("the store is open read-only".into())),
+            Some(Log::Local(wal)) => wal.submit(job)?,
+            Some(Log::Shared(log)) => log.submit(job)?,
+        }
+        let result = done.await.map_err(|_| Error::Unavailable("the commit log stopped".into()))?;
+        // The batch is fine and belongs with the node that has the run now, so the client retries.
+        self.lost(run, result).map_err(|e| match e {
+            Error::Conflict(m) if m == cluster::FENCED => {
+                Error::Unavailable("another node took over this run; retry".into())
+            }
+            e => e,
+        })
     }
 
     /// Runs whose live tail is due for sealing. Under memory pressure the largest go first.
     pub fn due(&self) -> Vec<RunId> {
         let now = crate::now_ms();
-        let hot: Vec<Arc<Hot>> = self.hot.read().values().cloned().collect();
+        let hot: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| self.mine(h.run)).cloned().collect();
         let mut out = vec![];
         let mut sizes = vec![];
         for h in hot {
@@ -421,24 +646,31 @@ impl Engine {
 
     /// Drops what is cached about runs that no longer exist, and deletes their files.
     pub async fn forget(&self, runs: &[RunId], files: Vec<String>) -> Result<()> {
-        {
-            let mut hot = self.hot.write();
-            runs.iter().for_each(|r| drop(hot.remove(r)));
-        }
+        runs.iter().for_each(|r| self.evict(*r));
         let io = self.io.clone();
         blocking(move || io.remove(&files)).await
     }
 
     /// Runs with unsealed revisions, for a clean shutdown.
     pub fn unsealed(&self) -> Vec<RunId> {
-        self.hot.read().values().filter(|h| h.needs_seal()).map(|h| h.run).collect()
+        self.hot.read().values().filter(|h| h.needs_seal() && self.mine(h.run)).map(|h| h.run).collect()
     }
 
     /// Pushes the newest values of runs that changed since the last call into the runs table.
     pub async fn refresh_live(&self) -> Result<()> {
         let dirty: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| h.dirty.swap(false, Relaxed)).cloned().collect();
+        let mut told = vec![];
         for h in dirty {
-            self.runs.update_live(h.run, &h.live_summary()).await?;
+            let live = h.live_summary();
+            self.runs.update_live(h.run, &live).await?;
+            told.push((h.run, live));
+        }
+        if let Some(node) = &self.node {
+            told.retain(|(run, _)| node.holds(*run));
+            for (run, live) in node.exchange(told).await? {
+                // Runs this node has not heard of yet come with the next change of the catalog.
+                let _ = self.runs.update_live(run, &live).await;
+            }
         }
         Ok(())
     }
@@ -483,7 +715,7 @@ impl Engine {
             live.last_visible_ms = Some(crate::now_ms());
         }
         let commit = SealCommit { run: hot.run, covered_rev: covered, parts: parts.clone(), receipts, live };
-        self.runs.commit_seal(&commit).await?;
+        self.lost(hot.run, self.runs.commit_seal(&commit).await)?;
         let freed = table.read().bytes;
         {
             let mut s = hot.state.write();
@@ -500,7 +732,8 @@ impl Engine {
     }
 
     fn retire_wal(&self) {
-        if let Some(wal) = &self.wal {
+        // A shared log forgets sealed batches in the same transaction that commits the segments.
+        if let Some(Log::Local(wal)) = &self.log {
             // A run with unsealed data is always hot, so one that is not hot needs no WAL.
             let hot = self.hot.read();
             wal.files.lock().retire(|run| hot.get(&run).map(|h| h.state.read().covered));
@@ -535,15 +768,13 @@ pub(crate) fn publish(
     single: bool,
     w: write::Written,
 ) -> Result<SegmentPart> {
-    let sidecar = match &w.sidecar {
-        Some(bytes) => {
-            let side = format!("{path}.trkp");
-            io.put(&side, bytes)?;
-            Some(side)
-        }
-        None => None,
-    };
-    io.publish(staged, &path)?;
+    let sidecar = w.sidecar.as_ref().map(|_| format!("{path}.trkp"));
+    // Together, since object storage takes its time for each.
+    let (side, file) = rayon::join(
+        || w.sidecar.as_ref().zip(sidecar.as_ref()).map_or(Ok(()), |(bytes, side)| io.put(side, bytes)),
+        || io.publish(staged, &path),
+    );
+    side.and(file)?;
     Ok(SegmentPart {
         path,
         run,
@@ -731,16 +962,13 @@ impl MetricStoreV4 for Engine {
         if live > ring / 100 * 95 {
             return Err(Error::Busy("the live ring is full; retry shortly".into()));
         }
-        let hot = self.hot(batch.run).await?;
+        let hot = self.own(batch.run).await?;
         let body = self.prepare(&hot, batch).await?;
         self.submit(hot, body).await
     }
 
     async fn seal(&self, run: RunId) -> Result<usize> {
-        if self.wal.is_none() {
-            return Err(Error::Unsupported("the store is open read-only".into()));
-        }
-        let hot = self.hot(run).await?;
+        let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
         let mut sealed = 0;
         // A table left over from a seal that failed goes first.
@@ -835,14 +1063,14 @@ impl MetricStoreV4 for Engine {
         Ok(out)
     }
     async fn bump_revision(&self, run: RunId) -> Result<i64> {
-        let hot = self.hot(run).await?;
+        let hot = self.own(run).await?;
         Ok(self.submit(hot, Body::Bump).await?.snapshot)
     }
 
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
-        let hot = self.hot(run).await?;
+        let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
-        self.runs.delete_attempt(run, attempt).await?;
+        self.lost(run, self.runs.delete_attempt(run, attempt).await)?;
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
         s.steps.remove(&attempt.0);
@@ -855,13 +1083,13 @@ impl MetricStoreV4 for Engine {
     }
 
     async fn import_segments(&self, seal: SealCommit) -> Result<()> {
-        let hot = self.hot(seal.run).await?;
+        let hot = self.own(seal.run).await?;
         let _guard = hot.maintenance.lock().await;
         // Covering revisions that only the WAL holds would lose them after a crash.
         if hot.needs_seal() {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
-        self.runs.commit_seal(&seal).await?;
+        self.lost(seal.run, self.runs.commit_seal(&seal).await)?;
         let mut s = hot.state.write();
         let mut segments = (*s.segments).clone();
         for p in &seal.parts {
@@ -874,12 +1102,18 @@ impl MetricStoreV4 for Engine {
         s.segments = Arc::new(segments);
         s.head = s.head.max(seal.covered_rev);
         s.covered = s.covered.max(seal.covered_rev);
+        s.applied = s.applied.max(seal.covered_rev);
         Ok(())
     }
 
     fn stats(&self) -> EngineStats {
         let (range_reads, range_bytes) = self.io.counters();
-        let (wal_bytes, wal_files) = self.wal.as_ref().map_or((0, 0), |w| w.files.lock().size());
+        // The cache settles its accounts lazily.
+        self.cache.run_pending_tasks();
+        let (wal_bytes, wal_files) = match &self.log {
+            Some(Log::Local(wal)) => wal.files.lock().size(),
+            _ => (0, 0),
+        };
         EngineStats {
             hot_runs: self.hot.read().len(),
             live_bytes: self.counters.live_bytes.load(Relaxed),

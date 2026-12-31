@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 use trk_core::Result;
-use trk_store::{Mode, Store, StoreConfig, check, seed};
+use trk_store::{Mode, Store, StoreConfig, check, cluster::S3Config, seed};
 
 /// `println!` that does not panic when the reader, such as `head`, has seen enough.
 macro_rules! say {
@@ -40,6 +40,9 @@ enum Command {
         /// Origins allowed to call the API from a browser; by default any localhost port.
         #[arg(long, env = "TRK_CORS_ORIGIN", value_delimiter = ',')]
         cors_origin: Vec<String>,
+        /// Perfetto to open traces in, for networks where the public one is out of reach.
+        #[arg(long, env = "TRK_PERFETTO_URL", default_value = trk_server::PERFETTO)]
+        perfetto_url: String,
     },
     /// Ask a store with SQL, or check the health of a run. Reads only, also next to a running server.
     ///
@@ -98,7 +101,8 @@ enum StoreCommand {
 
 #[derive(Args)]
 struct StoreArgs {
-    /// `file` needs nothing else; `local` keeps the catalog in Postgres; `cluster` is not built yet.
+    /// `file` needs nothing else; `local` keeps the catalog in Postgres; `cluster` also keeps the
+    /// data in S3, so that any number of nodes can serve it.
     #[arg(long, env = "TRK_MODE", default_value = "local", value_parser = parse_mode)]
     mode: Mode,
     /// Data directory [default: ./data/<mode>].
@@ -106,6 +110,16 @@ struct StoreArgs {
     data: Option<PathBuf>,
     #[arg(long, env = "TRK_DATABASE_URL", default_value = trk_store::DEFAULT_DATABASE_URL, hide_env_values = true)]
     database_url: String,
+    /// S3 endpoint of a cluster [default: http://127.0.0.1:9000]. The keys come from TRK_S3_ACCESS_KEY
+    /// and TRK_S3_SECRET_KEY.
+    #[arg(long, env = "TRK_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+    /// Bucket of a cluster, created if there is none [default: trk].
+    #[arg(long, env = "TRK_S3_BUCKET")]
+    s3_bucket: Option<String>,
+    /// Postgres schema of the catalog [default: `trk_cluster` for a cluster, else the user's own].
+    #[arg(long, env = "TRK_DATABASE_SCHEMA", hide_short_help = true)]
+    database_schema: Option<String>,
     /// Memory for rows that are not in a segment yet, in MiB.
     #[arg(long, env = "TRK_LIVE_RING_MIB", default_value_t = 1024, hide_short_help = true)]
     live_ring_mib: usize,
@@ -127,6 +141,13 @@ impl StoreArgs {
     fn config(&self) -> StoreConfig {
         let data = self.data.clone().unwrap_or_else(|| PathBuf::from("data").join(self.mode.as_str()));
         let mut cfg = StoreConfig { database_url: self.database_url.clone(), ..StoreConfig::new(self.mode, data) };
+        cfg.database_schema = self.database_schema.clone();
+        let env = S3Config::from_env();
+        cfg.s3 = S3Config {
+            endpoint: self.s3_endpoint.clone().unwrap_or(env.endpoint),
+            bucket: self.s3_bucket.clone().unwrap_or(env.bucket),
+            ..env
+        };
         cfg.engine.live_ring_bytes = self.live_ring_mib << 20;
         cfg.engine.tile_cache_bytes = self.cache_mib << 20;
         cfg
@@ -140,8 +161,10 @@ fn mib(bytes: u64) -> String {
 /// `Ok(false)` is a completed check that found problems.
 async fn run(cli: Cli) -> Result<bool> {
     match cli.command {
-        Command::Serve { store, listen, token, web_dir, cors_origin } => {
-            let options = trk_server::Options { listen, token, web_dir, cors_origin, ..trk_server::Options::default() };
+        Command::Serve { store, listen, token, web_dir, cors_origin, perfetto_url } => {
+            let perfetto = perfetto_url.trim_end_matches('/').to_owned();
+            let options =
+                trk_server::Options { listen, token, web_dir, cors_origin, perfetto, ..trk_server::Options::default() };
             trk_server::serve(store.config(), options).await?;
         }
         Command::Query(q) => return query::run(q).await,
@@ -191,21 +214,25 @@ async fn run(cli: Cli) -> Result<bool> {
 async fn check_store(args: &StoreArgs, rounds: usize) -> Result<bool> {
     let cfg = args.config();
     let mut ok = true;
-    if cfg.data.join("store.json").exists() {
-        let store = Store::open(StoreConfig { read_only: true, ..cfg.clone() }).await?;
+    // A cluster lives in its database and bucket, wherever this runs.
+    let place = if cfg.mode == Mode::Cluster { "the cluster".into() } else { cfg.data.display().to_string() };
+    let store = match Store::open(StoreConfig { read_only: true, ..cfg.clone() }).await {
+        Err(trk_core::Error::NotFound(_)) => None,
+        opened => Some(opened?),
+    };
+    if let Some(store) = store {
         let r = check::integrity(&store).await?;
         r.problems.iter().for_each(|p| say!("DAMAGED {p}"));
         ok = r.problems.is_empty();
         say!(
-            "{}: {} segments, {:.1} M rows, {}: {}",
-            cfg.data.display(),
+            "{place}: {} segments, {:.1} M rows, {}: {}",
             r.segments,
             r.rows as f64 / 1e6,
             mib(r.bytes),
             if ok { "every row, index and tile verified".into() } else { format!("{} damaged", r.problems.len()) }
         );
     } else {
-        say!("{} holds no store yet; checking the engine only", cfg.data.display());
+        say!("{place} holds no store yet; checking the engine only");
     }
     if rounds > 0 {
         let compared = check::scratch(&cfg, rounds).await?;

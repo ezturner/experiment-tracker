@@ -5,7 +5,7 @@ use super::names;
 /// Steps of the public run; other lengths scale every landmark.
 pub const FULL: i64 = 393_216;
 /// Shorter runs cannot hold the planted anomalies apart.
-pub const MIN_STEPS: i64 = 32_768;
+pub const MIN_STEPS: i64 = 4_096;
 pub const RANKS: i32 = 64;
 /// The rank whose memory went bad.
 pub const OUTLIER: i32 = 7;
@@ -282,7 +282,9 @@ impl Character {
                 };
                 let common = 0.008 * wander(0x6d66_7501, full / 11_000.0) + 0.004 * wander(0x6d66_7502, full / 2_300.0);
                 let spread = m.noise * (0.6 + 0.4 * wander(0x6d66_7503, full / 17_000.0));
-                coarse(m.base * (1.0 + common - depth) * jitter(spread))
+                // Rank 7 overheats in the last stretch before the rewind, and the others wait for it.
+                let heat = drift.powi(6) * if rank == OUTLIER { 0.27 } else { 0.11 };
+                coarse(m.base * (1.0 + common - depth) * (1.0 - heat) * jitter(spread))
             }
             Shape::Drops => {
                 let (burst, host) = disturbance(0x6d6f_6500, full);
@@ -359,7 +361,7 @@ mod tests {
     fn landmarks_match_the_public_run_and_keep_their_order() {
         let t = Timeline::new(FULL);
         assert_eq!((t.rewind, t.fork, t.crash), (352_321, 390_250, 356_481));
-        for steps in [MIN_STEPS, 65_536, 131_072, FULL] {
+        for steps in [MIN_STEPS, 32_768, 65_536, 131_072, FULL] {
             let t = Timeline::new(steps);
             assert!(
                 t.placement < t.drift

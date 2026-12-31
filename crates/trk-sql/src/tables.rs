@@ -13,18 +13,20 @@ use std::{
 use trk_core::{
     Clock, Error, MetricId, MetricKind, Result, RunId,
     api::{DEAD_BELOW, MAX_FIND, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
+    rollout::Rollout,
 };
 use trk_store::Store;
 
 /// Tables of the project, then those of one run.
-pub const NAMES: [&str; 4] = ["runs", "anomalies", "routing", "metrics"];
+pub const NAMES: [&str; 5] = ["runs", "anomalies", "routing", "metrics", "rollouts"];
 
 pub struct Loaded {
     pub tables: Vec<(&'static str, RecordBatch)>,
     pub snapshot: Option<i64>,
 }
 
-/// Run, snapshot, lineage epoch and table.
+/// Run, snapshot, lineage epoch and table. Rollouts do not follow snapshots, so theirs is the state
+/// of the files instead.
 type Key = (RunId, i64, i64, &'static str);
 
 /// Tables of runs, kept per snapshot. `runs` itself changes all the time and is built each time.
@@ -86,13 +88,18 @@ impl Tables {
         let Some(d) = detail else { return Ok(out) };
         out.snapshot = Some(d.snapshot);
         for name in NAMES[1..].iter().copied().filter(|n| wanted.contains(*n)) {
-            let key = (d.run.id, d.snapshot, d.lineage_epoch, name);
+            let version = match name {
+                "rollouts" => store.rollout_version(d.run.id).await?,
+                _ => d.snapshot,
+            };
+            let key = (d.run.id, version, d.lineage_epoch, name);
             let batch = match self.0.get(&key) {
                 Some(b) => b,
                 None => {
                     let b = match name {
                         "anomalies" => anomalies(store, &d).await?,
                         "routing" => routing(store, &d).await?,
+                        "rollouts" => rollouts(store, &d).await?,
                         _ => metrics(&d)?,
                     };
                     self.0.insert(key, b.clone());
@@ -237,6 +244,25 @@ async fn routing(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
         ("ratio_to_layer_mean", floats(rows.clone().map(ratio))),
         ("share_pct", floats(rows.clone().map(share))),
         ("is_dead", Arc::new(BooleanArray::from_iter(rows.map(|i| Some(ratio(i).is_some_and(|r| r < DEAD_BELOW)))))),
+    ])
+}
+
+/// Every logged episode, without its transcript.
+async fn rollouts(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
+    let all = store.rollout_index(d.run.id).await?;
+    let text = |f: fn(&Rollout) -> &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(all.iter().map(|(_, r)| f(r))))
+    };
+    table(vec![
+        ("step", longs(all.iter().map(|(step, _)| Some(*step)))),
+        ("episode_id", longs(all.iter().map(|(_, r)| Some(r.episode_id)))),
+        ("prompt_hash", text(|r| &r.prompt_hash)),
+        ("env_id", text(|r| &r.env_id)),
+        ("reward", floats(all.iter().map(|(_, r)| Some(r.reward)))),
+        ("kl_mean", floats(all.iter().map(|(_, r)| r.kl_mean))),
+        ("tokens", longs(all.iter().map(|(_, r)| Some(r.tokens)))),
+        ("status", text(|r| r.status.unwrap_or_default().as_str())),
+        ("verifier", text(|r| &r.verifier)),
     ])
 }
 

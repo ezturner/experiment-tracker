@@ -3,7 +3,7 @@
 use crate::{
     AttemptRecord, CheckpointInput, Clock, Error, Event, GlobalAttemptId, HistoryParent, MetricId, MetricKind,
     MetricSpec, PieceV4, Result, RunRecordV4, RunState, SchemaOrPlacementSpec, Summary, ViewMode, Watermarks,
-    WriterRecord, fold::GroupKind, ingest::MetricRef, schema::PrecisionMode,
+    WriterRecord, fold::GroupKind, ingest::MetricRef, rollout::RolloutInfo, schema::PrecisionMode, trace::TraceInfo,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
@@ -435,6 +435,25 @@ pub struct RunDetail {
     pub groups: Vec<GroupInfo>,
     pub schemas: Vec<SchemaInfo>,
     pub events: Vec<Event>,
+    /// Steps with a profile and with rollouts, ascending, its ancestors' included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traces: Vec<TraceInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollouts: Vec<RolloutInfo>,
+}
+
+/// Steps of one run that have a file of some kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSteps {
+    pub run: String,
+    pub steps: Vec<i64>,
+}
+
+/// `GET /v1/projects/{project}/tables`: which runs logged profiles and rollouts, latest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableList {
+    pub traces: Vec<RunSteps>,
+    pub rollouts: Vec<RunSteps>,
 }
 
 /// Most rows a SQL query returns.

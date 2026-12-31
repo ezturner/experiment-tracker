@@ -1,10 +1,11 @@
-//! Mode 2 catalog: PostgreSQL 17.
+//! The catalog in PostgreSQL 17, for Modes 2 and 3.
 //!
-//! Every commit is one transaction of bulk upserts, fenced by an instance epoch: when a second
-//! `trk` opens the same database, the first one's next commit fails instead of interleaving.
+//! Every commit is one transaction of bulk upserts. In Mode 2 an instance epoch fences it: when a
+//! second `trk` opens the same database, the first one's next commit fails instead of interleaving.
+//! In Mode 3 many nodes write, and [`crate::cluster`] orders and fences them.
 
-use super::{Journal, Lease, LineageRef, Op, RunHead, State};
-use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart};
+use super::{Journal, Lease, LineageRef, Op, RunHead, State, Turn};
+use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile, TableKind};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
@@ -25,10 +26,10 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("schema.sql"))];
+const MIGRATIONS: [(i32, &str); 2] = [(1, include_str!("schema.sql")), (2, include_str!("schema2.sql"))];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
-fn db(e: sqlx::Error) -> Error {
+pub(crate) fn db(e: sqlx::Error) -> Error {
     tracing::error!("postgres: {e}");
     match &e {
         sqlx::Error::Database(d) if d.is_unique_violation() => Error::Conflict("the record already exists".into()),
@@ -50,6 +51,13 @@ pub struct Opened {
 
 /// Connects, migrates and loads the catalog. `schema` selects a namespace; tests use their own.
 pub async fn load(url: &str, schema: Option<&str>, migrate: bool) -> Result<Opened> {
+    let pool = connect(url, schema, migrate).await?;
+    let store_id = sqlx::query_scalar("SELECT store_id FROM trk_instance").fetch_one(&pool).await.map_err(db)?;
+    let state = read_state(&mut *pool.acquire().await.map_err(db)?).await?;
+    Ok(Opened { state, pool, store_id })
+}
+
+pub(crate) async fn connect(url: &str, schema: Option<&str>, migrate: bool) -> Result<PgPool> {
     let mut options = PgConnectOptions::from_str(url)
         .map_err(|_| Error::invalid("the database URL is not a valid postgres:// URL"))?;
     if let Some(schema) = schema {
@@ -100,9 +108,7 @@ pub async fn load(url: &str, schema: Option<&str>, migrate: bool) -> Result<Open
         }
         tx.commit().await.map_err(db)?;
     }
-    let store_id = sqlx::query_scalar("SELECT store_id FROM trk_instance").fetch_one(&pool).await.map_err(db)?;
-    let state = read_state(&pool).await?;
-    Ok(Opened { state, pool, store_id })
+    Ok(pool)
 }
 
 impl PgJournal {
@@ -119,7 +125,7 @@ impl PgJournal {
 
 #[async_trait]
 impl Journal for PgJournal {
-    async fn commit(&self, ops: Arc<Vec<Op>>) -> Result<()> {
+    async fn commit(&self, _: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let current: i64 =
             sqlx::query_scalar("SELECT epoch FROM trk_instance FOR SHARE").fetch_one(&mut *tx).await.map_err(db)?;
@@ -204,10 +210,13 @@ macro_rules! pick {
 }
 
 /// Everything that refers to a run, before the run itself. `$1` is the list of runs.
-const PURGE: [&str; 11] = [
+const PURGE: [&str; 14] = [
     "DELETE FROM trk_receipts WHERE attempt_id IN (SELECT attempt_id FROM trk_attempts WHERE run_id = ANY($1))",
     "DELETE FROM trk_receipt_marks WHERE run_id = ANY($1)",
-    "DELETE FROM trk_run_leases WHERE run_key = ANY($1)",
+    "DELETE FROM trk_run_leases WHERE run_id = ANY($1)",
+    "DELETE FROM trk_wal WHERE run_id = ANY($1)",
+    "DELETE FROM trk_live WHERE run_id = ANY($1)",
+    "DELETE FROM trk_tables WHERE run_id = ANY($1)",
     "DELETE FROM trk_lineage_refs WHERE parent_run_id = ANY($1) OR child_run_id = ANY($1)",
     "DELETE FROM trk_parts WHERE run_id = ANY($1)",
     "DELETE FROM trk_events WHERE run_id = ANY($1)",
@@ -218,7 +227,7 @@ const PURGE: [&str; 11] = [
     "DELETE FROM trk_runs WHERE run_id = ANY($1)",
 ];
 
-async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
+pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
     for op in ops {
         if let Op::Purge { runs } = op {
             let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
@@ -375,32 +384,53 @@ async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "run_id": "bigint" => |b| b.run.0,
         "min_retained_seq": "bigint" => |b| b.min_retained_seq,
     });
-    upsert!(tx, latest(pick!(ops, Lease), |l| l.run), "trk_run_leases", "run_key", {
-        "run_key": "bigint" => |l| l.run.0,
+    upsert!(tx, latest(pick!(ops, Lease), |l| l.run), "trk_run_leases", "run_id", {
+        "run_id": "bigint" => |l| l.run.0,
         "owner_id": "text" => |l| l.owner.as_str(),
-        "epoch": "bigint" => |l| l.epoch,
-        "lease_until": "bigint" => |l| l.until_ms,
+        "lease_epoch": "bigint" => |l| l.epoch,
+        "expires_at_ms": "bigint" => |l| l.until_ms,
     });
+    upsert!(tx, latest(pick!(ops, Table), |t| t.path.clone()), "trk_tables", "path", {
+        "path": "text" => |t| t.path.as_str(),
+        "run_id": "bigint" => |t| t.run.0,
+        "kind": "text" => |t| t.kind.as_str(),
+        "step": "bigint" => |t| t.step,
+        "row_count": "bigint" => |t| t.rows,
+        "bytes": "bigint" => |t| t.bytes,
+        "facts": "jsonb" => |t| json(&t.facts),
+        "created_at": "bigint" => |t| t.created_at,
+        "retired_at": "bigint" => |t| t.retired_at,
+    });
+    if let Some(next) = pick!(ops, Next).next_back() {
+        sqlx::query("UPDATE trk_instance SET next_ids = $1::jsonb")
+            .bind(json(next))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
     Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ read
 
-fn col<'r, T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>>(r: &'r PgRow, name: &str) -> Result<T> {
+pub(crate) fn col<'r, T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>>(
+    r: &'r PgRow,
+    name: &str,
+) -> Result<T> {
     r.try_get(name).map_err(db)
 }
 fn doc<T: DeserializeOwned + Send + Unpin + 'static>(r: &PgRow, name: &str) -> Result<T> {
     col::<Jsonb<T>>(r, name).map(|j| j.0)
 }
 
-async fn each(pool: &PgPool, sql: &str, mut f: impl FnMut(&PgRow) -> Result<()>) -> Result<()> {
-    let rows = sqlx::query(sql).fetch_all(pool).await.map_err(db)?;
+async fn each(conn: &mut PgConnection, sql: &str, mut f: impl FnMut(&PgRow) -> Result<()>) -> Result<()> {
+    let rows = sqlx::query(sql).fetch_all(conn).await.map_err(db)?;
     rows.iter().try_for_each(&mut f)
 }
 
-async fn read_state(pool: &PgPool) -> Result<State> {
+pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
     let mut s = State::default();
-    each(pool, "SELECT * FROM trk_projects ORDER BY project_id", |r| {
+    each(conn, "SELECT * FROM trk_projects ORDER BY project_id", |r| {
         s.apply(Op::Project(ProjectRecord {
             id: ProjectId(col(r, "project_id")?),
             org: col(r, "org_id")?,
@@ -410,7 +440,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_metrics ORDER BY metric_id", |r| {
+    each(conn, "SELECT * FROM trk_metrics ORDER BY metric_id", |r| {
         s.apply(Op::Metric(MetricDef {
             id: MetricId(col(r, "metric_id")?),
             project: ProjectId(col(r, "project_id")?),
@@ -419,7 +449,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_runs ORDER BY run_id", |r| {
+    each(conn, "SELECT * FROM trk_runs ORDER BY run_id", |r| {
         let state: String = col(r, "state")?;
         let parent = (
             col::<Option<i64>>(r, "history_parent_id")?,
@@ -462,7 +492,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_heads", |r| {
+    each(conn, "SELECT * FROM trk_heads", |r| {
         let head = RunHead {
             head: col(r, "head")?,
             covered_rev: col(r, "covered_rev")?,
@@ -472,7 +502,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_attempts ORDER BY attempt_id", |r| {
+    each(conn, "SELECT * FROM trk_attempts ORDER BY attempt_id", |r| {
         s.apply(Op::Attempt(AttemptRecord {
             id: GlobalAttemptId(col(r, "attempt_id")?),
             run: RunId(col(r, "run_id")?),
@@ -489,7 +519,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_writers ORDER BY writer_id", |r| {
+    each(conn, "SELECT * FROM trk_writers ORDER BY writer_id", |r| {
         s.apply(Op::Writer(WriterRecord {
             id: WriterId(col(r, "writer_id")?),
             run: RunId(col(r, "run_id")?),
@@ -509,7 +539,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_schemas ORDER BY run_id, schema_id", |r| {
+    each(conn, "SELECT * FROM trk_schemas ORDER BY run_id, schema_id", |r| {
         s.apply(Op::Schema {
             run: RunId(col(r, "run_id")?),
             id: col::<i32>(r, "schema_id")? as u32,
@@ -518,7 +548,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_events ORDER BY event_id", |r| {
+    each(conn, "SELECT * FROM trk_events ORDER BY event_id", |r| {
         let event = Event {
             id: col(r, "event_id")?,
             attempt: col::<Option<i32>>(r, "attempt_id")?.map(GlobalAttemptId),
@@ -531,7 +561,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_lineage_refs", |r| {
+    each(conn, "SELECT * FROM trk_lineage_refs", |r| {
         s.apply(Op::LineageRef(LineageRef {
             parent: RunId(col(r, "parent_run_id")?),
             child: RunId(col(r, "child_run_id")?),
@@ -540,7 +570,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_parts", |r| {
+    each(conn, "SELECT * FROM trk_parts", |r| {
         let steps = col::<Option<i64>>(r, "step_lo")?.zip(col::<Option<i64>>(r, "step_hi")?);
         s.apply(Op::Part(SegmentPart {
             path: col(r, "path")?,
@@ -566,7 +596,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
     })
     .await?;
     let mut blocks: HashMap<(i32, i32), ReceiptBlock> = HashMap::new();
-    each(pool, "SELECT * FROM trk_receipt_marks", |r| {
+    each(conn, "SELECT * FROM trk_receipt_marks", |r| {
         let (attempt, writer) = (col(r, "attempt_id")?, col(r, "writer_id")?);
         let block = ReceiptBlock {
             run: RunId(col(r, "run_id")?),
@@ -579,7 +609,7 @@ async fn read_state(pool: &PgPool) -> Result<State> {
         Ok(())
     })
     .await?;
-    each(pool, "SELECT * FROM trk_receipts ORDER BY attempt_id, writer_id, seq", |r| {
+    each(conn, "SELECT * FROM trk_receipts ORDER BY attempt_id, writer_id, seq", |r| {
         let digest: &[u8] = col(r, "digest")?;
         let entry = ReceiptEntry {
             seq: col(r, "seq")?,
@@ -593,13 +623,34 @@ async fn read_state(pool: &PgPool) -> Result<State> {
     })
     .await?;
     blocks.into_values().for_each(|b| s.apply(Op::Receipts(b)));
-    each(pool, "SELECT * FROM trk_run_leases", |r| {
+    each(conn, "SELECT * FROM trk_run_leases", |r| {
         s.apply(Op::Lease(Lease {
-            run: RunId(col(r, "run_key")?),
+            run: RunId(col(r, "run_id")?),
             owner: col(r, "owner_id")?,
-            epoch: col(r, "epoch")?,
-            until_ms: col(r, "lease_until")?,
+            epoch: col(r, "lease_epoch")?,
+            until_ms: col(r, "expires_at_ms")?,
         }));
+        Ok(())
+    })
+    .await?;
+    each(conn, "SELECT * FROM trk_tables", |r| {
+        let kind: &str = col(r, "kind")?;
+        s.apply(Op::Table(TableFile {
+            path: col(r, "path")?,
+            run: RunId(col(r, "run_id")?),
+            kind: TableKind::parse(kind).ok_or_else(|| Error::Corrupt(format!("table kind '{kind}'")))?,
+            step: col(r, "step")?,
+            rows: col(r, "row_count")?,
+            bytes: col(r, "bytes")?,
+            facts: doc(r, "facts")?,
+            created_at: col(r, "created_at")?,
+            retired_at: col(r, "retired_at")?,
+        }));
+        Ok(())
+    })
+    .await?;
+    each(conn, "SELECT next_ids FROM trk_instance WHERE next_ids IS NOT NULL", |r| {
+        s.apply(Op::Next(doc(r, "next_ids")?));
         Ok(())
     })
     .await?;

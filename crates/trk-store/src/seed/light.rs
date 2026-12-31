@@ -46,9 +46,9 @@ pub struct Small {
     pub part: Option<SegmentPart>,
 }
 
-struct Source {
-    specs: Vec<SeriesSpec>,
-    rows: Vec<Rows>,
+pub(super) struct Source {
+    pub specs: Vec<SeriesSpec>,
+    pub rows: Vec<Rows>,
 }
 
 impl SeriesSource for Source {

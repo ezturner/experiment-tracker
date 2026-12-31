@@ -361,7 +361,11 @@ pub async fn scratch(cfg: &StoreConfig, rounds: usize) -> Result<usize> {
             let store = Store::open(own.clone()).await?;
             let n = conformance(&store, seed, rounds).await?;
             store.close().await?;
-            match integrity(&store).await?.problems.first() {
+            let checked = integrity(&store).await?;
+            if cfg.mode == crate::Mode::Cluster {
+                store.wipe().await?;
+            }
+            match checked.problems.first() {
                 None => Ok(n),
                 Some(p) => Err(Error::Corrupt(p.clone())),
             }
@@ -369,7 +373,7 @@ pub async fn scratch(cfg: &StoreConfig, rounds: usize) -> Result<usize> {
         .await;
         // Clean up after a failure too, but report the failure.
         let _ = std::fs::remove_dir_all(&own.data);
-        if cfg.mode == crate::Mode::Local {
+        if cfg.mode != crate::Mode::File {
             crate::catalog::pg::drop_schema(&cfg.database_url, &name).await?;
         }
         compared += result?;

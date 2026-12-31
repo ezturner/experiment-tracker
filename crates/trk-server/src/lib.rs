@@ -30,6 +30,8 @@ pub use error::ApiError;
 
 /// Largest request body: 2^20 samples fit with room to spare.
 pub const MAX_BODY: usize = 16 << 20;
+/// Largest profile or batch of rollouts: a step of some hundred thousand spans, as JSON.
+pub const MAX_UPLOAD: usize = 128 << 20;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -41,7 +43,12 @@ pub struct Options {
     pub cors_origin: Vec<String>,
     /// Memory for finished query results.
     pub result_cache_bytes: u64,
+    /// Origin of the Perfetto that opens profiles: the public one, or one of your own.
+    pub perfetto: String,
 }
+
+/// The public Perfetto.
+pub const PERFETTO: &str = "https://ui.perfetto.dev";
 
 impl Default for Options {
     fn default() -> Self {
@@ -51,6 +58,7 @@ impl Default for Options {
             web_dir: None,
             cors_origin: vec![],
             result_cache_bytes: 128 << 20,
+            perfetto: PERFETTO.into(),
         }
     }
 }
@@ -98,8 +106,11 @@ pub fn app(store: Arc<Store>, options: Options) -> Router {
 /// Isolated pages get a 5 µs clock from the browser instead of a 100 µs one. The UI measures itself.
 async fn isolate(mut response: axum::response::Response) -> axum::response::Response {
     let h = response.headers_mut();
-    h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
-    h.insert("cross-origin-embedder-policy", HeaderValue::from_static("require-corp"));
+    // The page that shows Perfetto cannot be isolated: a frame of another origin would not load.
+    if !h.contains_key("cross-origin-opener-policy") {
+        h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+        h.insert("cross-origin-embedder-policy", HeaderValue::from_static("require-corp"));
+    }
     response
 }
 
@@ -156,6 +167,9 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
     }
     if options.token.as_deref().is_some_and(|t| t.trim().len() < 16) {
         return Err(Error::invalid("the token must have at least 16 characters"));
+    }
+    if !routes::is_origin(&options.perfetto) {
+        return Err(Error::Invalid(format!("'{}' is not an origin such as https://ui.perfetto.dev", options.perfetto)));
     }
     if let Some(dir) = options.web_dir.as_ref().filter(|d| !d.join("index.html").is_file()) {
         return Err(Error::Invalid(format!("{} has no index.html", dir.display())));

@@ -216,91 +216,114 @@ struct Committer {
 }
 
 /// What one job turned into while its group was assembled.
-enum Outcome {
+pub(crate) enum Outcome {
     Write(i64),
     /// Already accepted, here or earlier in this group. Acknowledged after the sync either way.
     Duplicate(i64),
     Refused(Error),
 }
 
+/// Takes a job and as many more as are already waiting, up to what one commit should hold.
+pub(crate) fn group(first: Job, mut more: impl FnMut() -> Option<Job>) -> Vec<Job> {
+    let size = |j: &Job| if let Body::Batch { frame, .. } = &j.body { frame.len() } else { 0 };
+    let mut bytes = size(&first);
+    let mut group = vec![first];
+    while group.len() < MAX_BATCHES && bytes < MAX_BYTES {
+        let Some(job) = more() else { break };
+        bytes += size(&job);
+        group.push(job);
+    }
+    group
+}
+
+/// Gives each new batch the next revision of its run and spots the ones that were sent before.
+pub(crate) fn assign(group: &[Job]) -> Vec<Outcome> {
+    let mut heads: FxHashMap<RunId, i64> = FxHashMap::default();
+    let mut fresh: FxHashMap<(RunId, i32, i32, i64), (i64, [u8; 32])> = FxHashMap::default();
+    let mut outcomes = Vec::with_capacity(group.len());
+    for job in group {
+        let run = job.hot.run;
+        let mut next = || {
+            let head = heads.entry(run).or_insert_with(|| job.hot.head());
+            *head += 1;
+            *head
+        };
+        outcomes.push(match &job.body {
+            Body::Batch { digest, decoded, .. } => {
+                let k = &decoded.key;
+                let known = fresh.get(&(run, k.attempt, k.writer, k.seq)).copied();
+                match known.map(Ok).or_else(|| job.hot.receipt(k.attempt, k.writer, k.seq).transpose()) {
+                    Some(Ok((rev, d))) if d == *digest => Outcome::Duplicate(rev),
+                    Some(Ok(_)) => Outcome::Refused(Error::Conflict(format!(
+                        "seq {} was already used by this writer for different data",
+                        k.seq
+                    ))),
+                    Some(Err(e)) => Outcome::Refused(e),
+                    None => {
+                        let rev = next();
+                        fresh.insert((run, k.attempt, k.writer, k.seq), (rev, *digest));
+                        Outcome::Write(rev)
+                    }
+                }
+            }
+            Body::Bump => Outcome::Write(next()),
+        });
+    }
+    outcomes
+}
+
+/// Publishes what was written and answers everybody. `written` is the fate of a run's batches.
+pub(crate) fn settle(
+    group: Vec<Job>,
+    outcomes: Vec<Outcome>,
+    counters: &Counters,
+    now: i64,
+    written: impl Fn(RunId) -> Result<()>,
+) {
+    for (job, outcome) in group.into_iter().zip(outcomes) {
+        let result = match (outcome, written(job.hot.run)) {
+            (Outcome::Refused(e), _) | (_, Err(e)) => Err(e),
+            (Outcome::Duplicate(rev), Ok(())) => Ok(job.hot.receipt_for(rev, true)),
+            (Outcome::Write(rev), Ok(())) => {
+                if let Body::Batch { digest, decoded, .. } = &job.body {
+                    counters.batches.fetch_add(1, Relaxed);
+                    counters.points.fetch_add(decoded.scalars.len() as u64, Relaxed);
+                    let p = Published { digest: *digest, revision: rev, received_ms: now };
+                    counters.live_bytes.fetch_add(job.hot.publish(p, decoded), Relaxed);
+                } else {
+                    job.hot.publish_bump(rev);
+                }
+                Ok(job.hot.receipt_for(rev, false))
+            }
+        };
+        // The caller may have gone away; the batch is durable regardless.
+        let _ = job.reply.send(result);
+    }
+}
+
 impl Committer {
     fn run(&mut self, jobs: &mpsc::Receiver<Job>) {
         while let Ok(first) = jobs.recv() {
-            let size = |j: &Job| if let Body::Batch { frame, .. } = &j.body { frame.len() } else { 0 };
-            let mut bytes = size(&first);
-            let mut group = vec![first];
-            while group.len() < MAX_BATCHES && bytes < MAX_BYTES {
-                let Ok(job) = jobs.try_recv() else { break };
-                bytes += size(&job);
-                group.push(job);
-            }
-            self.commit(group);
+            self.commit(group(first, || jobs.try_recv().ok()));
         }
     }
 
     fn commit(&mut self, group: Vec<Job>) {
         let now = now_ms();
+        let outcomes = assign(&group);
         let mut heads: FxHashMap<RunId, i64> = FxHashMap::default();
-        let mut fresh: FxHashMap<(RunId, i32, i32, i64), (i64, [u8; 32])> = FxHashMap::default();
         let mut buf = Vec::with_capacity(4096);
-        let mut outcomes = Vec::with_capacity(group.len());
-        for job in &group {
-            let run = job.hot.run;
-            let outcome = match &job.body {
-                Body::Batch { digest, decoded, .. } => {
-                    let k = &decoded.key;
-                    let known = fresh.get(&(run, k.attempt, k.writer, k.seq)).copied();
-                    match known.map(Ok).or_else(|| job.hot.receipt(k.attempt, k.writer, k.seq).transpose()) {
-                        Some(Ok((rev, d))) if d == *digest => Outcome::Duplicate(rev),
-                        Some(Ok(_)) => Outcome::Refused(Error::Conflict(format!(
-                            "seq {} was already used by this writer for different data",
-                            k.seq
-                        ))),
-                        Some(Err(e)) => Outcome::Refused(e),
-                        None => Outcome::Write(0),
-                    }
-                }
-                Body::Bump => Outcome::Write(0),
-            };
-            outcomes.push(match outcome {
-                Outcome::Write(_) => {
-                    let head = heads.entry(run).or_insert_with(|| job.hot.head());
-                    *head += 1;
-                    let frame = match &job.body {
-                        Body::Batch { digest, frame, decoded } => {
-                            let k = &decoded.key;
-                            fresh.insert((run, k.attempt, k.writer, k.seq), (*head, *digest));
-                            Some(&frame[..])
-                        }
-                        Body::Bump => None,
-                    };
-                    push(&mut buf, run, *head, now, frame);
-                    Outcome::Write(*head)
-                }
-                other => other,
-            });
+        for (job, outcome) in group.iter().zip(&outcomes) {
+            if let Outcome::Write(rev) = outcome {
+                heads.insert(job.hot.run, *rev);
+                let frame = if let Body::Batch { frame, .. } = &job.body { Some(&frame[..]) } else { None };
+                push(&mut buf, job.hot.run, *rev, now, frame);
+            }
         }
         let written = if buf.is_empty() { Ok(()) } else { self.write(&buf, &heads) };
-        for (job, outcome) in group.into_iter().zip(outcomes) {
-            let result = match (outcome, &written) {
-                (Outcome::Refused(e), _) => Err(e),
-                (_, Err(e)) => Err(Error::Unavailable(e.to_string())),
-                (Outcome::Duplicate(rev), Ok(())) => Ok(job.hot.receipt_for(rev, true)),
-                (Outcome::Write(rev), Ok(())) => {
-                    if let Body::Batch { digest, decoded, .. } = &job.body {
-                        self.counters.batches.fetch_add(1, Relaxed);
-                        self.counters.points.fetch_add(decoded.scalars.len() as u64, Relaxed);
-                        let p = Published { digest: *digest, revision: rev, received_ms: now };
-                        self.counters.live_bytes.fetch_add(job.hot.publish(p, decoded), Relaxed);
-                    } else {
-                        job.hot.publish_bump(rev);
-                    }
-                    Ok(job.hot.receipt_for(rev, false))
-                }
-            };
-            // The caller may have gone away; the batch is durable regardless.
-            let _ = job.reply.send(result);
-        }
+        settle(group, outcomes, &self.counters, now, |_| {
+            written.as_ref().map(drop).map_err(|e| Error::Unavailable(e.to_string()))
+        });
     }
 
     fn write(&mut self, buf: &[u8], heads: &FxHashMap<RunId, i64>) -> Result<()> {

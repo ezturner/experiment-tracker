@@ -13,8 +13,10 @@ pub mod ingest;
 pub mod ipc;
 pub mod model;
 pub mod redact;
+pub mod rollout;
 pub mod schema;
 pub mod table;
+pub mod trace;
 
 pub use batch::{BatchV4, Counts, FixedCountsBatch, FixedCountsSeries, Receipt, ScalarColumns, ScalarView, Watermarks};
 pub use error::{Error, Result};

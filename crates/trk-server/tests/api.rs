@@ -658,3 +658,135 @@ async fn serves_the_web_ui_next_to_the_api() {
     assert_eq!(r.body, "<p>trk</p>");
     api.server.stop().await.unwrap();
 }
+
+both_modes!(profiles_and_rollouts_go_in_and_come_out, env, {
+    let api = env.serve(Options::default()).await;
+    api.register(1, &["loss"]).await;
+    let ms = 1_000_000;
+    let rank = |rank: i64| {
+        let comm = if rank == 1 { 30 } else { 10 };
+        json!({ "rank": rank, "node": "node-00", "temp_c": 60 + 23 * (rank == 1) as i64, "spans": [
+            { "name": "step_40", "category": "ckpt", "start_ns": 0, "dur_ns": (comm + 21) * ms },
+            { "name": "gemm", "start_ns": 0, "dur_ns": 20 * ms, "parent": 0, "track": "stream 7" },
+            { "name": "all_to_all", "category": "comm", "start_ns": 20 * ms, "dur_ns": comm * ms, "parent": 0, "track": "stream 13" }
+        ] })
+    };
+    let up = json!({ "step": 40, "ranks": (0..3).map(rank).collect::<Vec<_>>() });
+    // A profile may be larger than any other request.
+    let send = async |path: &str, size: usize| {
+        let mut body = up.to_string().into_bytes();
+        body.resize(size.max(body.len()), b' ');
+        let r = api.request(Method::POST, &format!("{RUN}/{path}")).header("content-type", "application/json");
+        api.send(r.body(body)).await
+    };
+    send("query", trk_server::MAX_BODY + 1).await.error(413, "TooLarge");
+    send("traces", trk_server::MAX_UPLOAD + 1).await.error(413, "TooLarge");
+    let made = send("traces", trk_server::MAX_BODY + 1).await.ok().json();
+    assert_eq!((&made["ranks"], &made["spans"], &made["run"]), (&3.into(), &9.into(), &"r1".into()));
+    let get = async |tail: &str| api.get(&format!("{RUN}{tail}")).await;
+
+    let list = get("/traces").await.ok();
+    assert_eq!(list.json()[0]["step"], 40);
+    let r = get("/traces/summary?step=40").await.ok();
+    assert!(r.number(headers::SERVER_US) >= 0);
+    let s = r.json();
+    assert_eq!((&s["p50_ms"], &s["p99_ms"], &s["straggler_rank"]), (&31.0.into(), &51.0.into(), &1.into()));
+    let slow = &s["ranks"][1];
+    for (name, want) in
+        [("compute_ms", 20.0), ("nccl_comm_ms", 30.0), ("h2d_ms", 0.0), ("ckpt_idle_ms", 1.0), ("total_ms", 51.0)]
+    {
+        assert_eq!(slow[name], want, "{name} in {slow}");
+    }
+    assert_eq!((&slow["label"], &slow["temp_c"], &slow["node"]), (&"gpu_01".into(), &83.0.into(), &"node-00".into()));
+
+    let f = get("/traces/flame?step=40&target=1&ref=median").await.ok().json();
+    let node = &f["nodes"][2];
+    for (name, want) in [
+        ("name", json!("all_to_all")),
+        ("category", json!("comm")),
+        ("parent_id", json!(0)),
+        ("id", json!(2)),
+        ("depth", json!(1)),
+        ("target_ms", json!(30.0)),
+        ("ref_ms", json!(10.0)),
+        ("delta_ms", json!(20.0)),
+        ("delta_pct", json!(200.0)),
+        ("start_frac", json!(20.0 / 51.0)),
+        ("width_frac", json!(30.0 / 51.0)),
+    ] {
+        assert_eq!(node[name], want, "{name} in {node}");
+    }
+    assert_eq!(
+        (&f["target"], &f["ref"], &f["top"][0]["name"]),
+        (&"gpu_01".into(), &"median".into(), &"all_to_all".into())
+    );
+    assert_eq!(get("/traces/flame?target=slowest&ref=gpu:0").await.ok().json()["delta_ms"], 20.0);
+
+    let r = get("/traces/perfetto?step=40&rank=1").await.ok();
+    assert_eq!(r.header("content-disposition"), "attachment; filename=\"r1-step40-gpu01.perfetto.json\"");
+    assert_eq!(r.header("content-type"), "application/json");
+    let events = r.json()["traceEvents"].as_array().unwrap().clone();
+    let spans: Vec<_> = events.iter().filter(|e| e["ph"] == "X").collect();
+    assert_eq!((spans.len(), &spans[2]["ts"], &spans[2]["dur"]), (3, &20_000.0.into(), &30_000.0.into()));
+
+    // The page that hands it on is the only one that is not isolated, and names the origin it trusts.
+    let page = api.get("/perfetto?project=demo&run=r1&step=40&rank=1").await.ok();
+    assert_eq!(page.header("cross-origin-opener-policy"), "unsafe-none");
+    assert!(page.header("content-security-policy").contains("frame-src https://ui.perfetto.dev;"));
+    assert!(String::from_utf8_lossy(&page.body).contains("const PERFETTO = \"https://ui.perfetto.dev\";"));
+    assert_eq!(get("/traces").await.header("cross-origin-opener-policy"), "same-origin");
+
+    for (tail, status) in [
+        ("/traces/summary?step=41", 404),
+        ("/traces/flame?target=9", 404),
+        ("/traces/flame?target=fastest", 400),
+        ("/traces/perfetto?rank=median", 400),
+        ("/traces/summary?step=x", 400),
+        ("/rollouts?status=odd", 400),
+    ] {
+        assert_eq!(get(tail).await.status, status, "{tail}");
+    }
+    let bad = json!({ "step": 41, "ranks": [{ "rank": 0, "spans": [] }] });
+    assert_eq!(api.post(&format!("{RUN}/traces"), bad).await.status, 400);
+
+    // A run without rollouts says so with an empty page.
+    let none = get("/rollouts").await.ok().json();
+    assert_eq!((&none["step"], &none["episodes"]), (&Value::Null, &json!([])));
+    let ep = |id: i64, reward: f64, text: &str| {
+        json!({ "episode_id": id, "prompt": "2+2?", "env_id": "math", "completion": text, "reward": reward, "tokens": 4,
+                "verifier": if reward > 0.0 { "ok" } else { "boxed_parse" }, "verifier_output": "exit" })
+    };
+    let good = json!({ "step": 10, "max_tokens": 64, "episodes": [ep(1, 1.0, "\\boxed{4}")] });
+    let loops = "wait let me check ".repeat(14);
+    let bad = json!({ "step": 20, "max_tokens": 64, "episodes": [ep(2, 0.0, "it is 4"), ep(3, 0.0, &loops)] });
+    for up in [good, bad] {
+        api.post(&format!("{RUN}/rollouts"), up).await.ok();
+    }
+    let page = get("/rollouts?step=20&status=fail").await.ok().json();
+    assert_eq!((&page["matched"], &page["total"]["fail"], &page["steps"]), (&2.into(), &2.into(), &json!([10, 20])));
+    let e = &page["episodes"][1];
+    assert_eq!((&e["repeats"][0]["count"], &e["prompt"], &e["status"]), (&14.into(), &"2+2?".into(), &"fail".into()));
+    let h = get("/rollouts/healthy?step=20&ep=2").await.ok().json();
+    assert_eq!(
+        (&h["matched_by"], &h["episode"]["episode_id"], &h["episode"]["step"]),
+        (&"prompt_hash".into(), &1.into(), &10.into())
+    );
+    let r = get("/rollouts/export.parquet?step=20&ids=3").await.ok();
+    assert_eq!(r.header("content-disposition"), "attachment; filename=\"r1-rollouts-step20-selection.parquet\"");
+    assert_eq!((&r.body[..4], &r.body[r.body.len() - 4..]), (&b"PAR1"[..], &b"PAR1"[..]));
+    let q =
+        json!({ "sql": "SELECT step, count(*) n FROM rollouts GROUP BY 1 ORDER BY 1", "project": "demo", "run": "r1" });
+    let rows = api.http.post(format!("{}/v1/query/sql", api.base)).header("accept", "application/json").json(&q);
+    let rows: Value = rows.send().await.unwrap().json().await.unwrap();
+    assert_eq!(rows["rows"], json!([{ "step": 10, "n": 1 }, { "step": 20, "n": 2 }]));
+
+    // The run says which steps have more to show, and the project which runs do.
+    let run = get("").await.ok().json();
+    assert_eq!((&run["traces"][0]["step"], &run["rollouts"][1]["fail"]), (&40.into(), &2.into()));
+    let list = api.get("/v1/projects/demo/tables").await.ok().json();
+    assert_eq!(
+        list,
+        json!({ "traces": [{ "run": "r1", "steps": [40] }], "rollouts": [{ "run": "r1", "steps": [10, 20] }] })
+    );
+    assert_eq!(api.get("/v1/projects/nope/tables").await.status, 404);
+});

@@ -17,6 +17,7 @@ arrow-schema.workspace = true
 bytemuck.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true
+serde_json.workspace = true
 web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -27,4 +28,4 @@ tracing-subscriber.workspace = true
 console_error_panic_hook = "0.1"
 js-sys = "0.3"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["console", "Document", "Element", "History", "HtmlCanvasElement", "Location", "Navigator", "Node", "Storage", "UrlSearchParams", "Window"] }
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "console", "Document", "Element", "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "Location", "Navigator", "Node", "Storage", "Url", "UrlSearchParams", "Window"] }

@@ -7,8 +7,10 @@ use crate::{
 use std::sync::{Arc, mpsc};
 use trk_core::{
     Error, Result,
-    api::{ErrorBody, Health, ProjectList, QueryKind, QueryRequest, RunDetail, SqlRequest, headers},
+    api::{ErrorBody, Health, ProjectList, QueryKind, QueryRequest, RunDetail, SqlRequest, TableList, headers},
     ipc,
+    rollout::{self, Healthy, RolloutPage, RolloutQuery},
+    trace::{self, Flame, Pick, TraceSummary},
 };
 use web_time::Instant;
 
@@ -39,6 +41,94 @@ pub enum Ask {
         snapshot: Option<i64>,
     },
     Sql(SqlRequest),
+    /// Which runs logged profiles or rollouts.
+    Tables {
+        project: String,
+    },
+    Of {
+        project: String,
+        run: String,
+        of: Of,
+    },
+}
+
+/// What a profile or the rollouts of one step can say.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Of {
+    Summary {
+        step: i64,
+    },
+    Flame {
+        step: i64,
+        target: Pick,
+        reference: Pick,
+    },
+    /// One rank's calls, as a file for Perfetto.
+    Perfetto {
+        step: i64,
+        rank: i32,
+    },
+    Rollouts(RolloutQuery),
+    /// The nearest earlier episode on the same prompt that passed.
+    Healthy {
+        step: i64,
+        episode: i64,
+    },
+    /// Rollouts as a Parquet file.
+    Export {
+        step: i64,
+        query: RolloutQuery,
+    },
+}
+
+impl Of {
+    /// Below the run's own address.
+    fn path(&self) -> String {
+        match self {
+            Self::Summary { step } => format!("traces/summary?step={step}"),
+            Self::Flame { step, target, reference } => {
+                format!("traces/flame?step={step}&target={target}&ref={reference}")
+            }
+            Self::Perfetto { step, rank } => format!("traces/perfetto?step={step}&rank={rank}"),
+            Self::Rollouts(q) => format!("rollouts?{}", pairs(q)),
+            Self::Healthy { step, episode } => format!("rollouts/healthy?step={step}&ep={episode}"),
+            Self::Export { step, query } => {
+                format!("rollouts/export.parquet?{}", pairs(&RolloutQuery { step: Some(*step), ..query.clone() }))
+            }
+        }
+    }
+}
+
+fn pairs(q: &RolloutQuery) -> String {
+    let number = |n: Option<i64>| n.map(|n| n.to_string());
+    let all = [
+        ("step", number(q.step)),
+        ("status", q.status.clone()),
+        ("q", q.q.clone()),
+        ("sort", q.sort.clone()),
+        ("ids", q.ids.clone()),
+        ("fields", q.fields.clone()),
+        ("limit", number(q.limit.map(|n| n as i64))),
+    ];
+    let set = all.into_iter().filter_map(|(k, v)| Some(format!("{k}={}", encode(&v?))));
+    set.collect::<Vec<_>>().join("&")
+}
+
+/// Something to save, or to hand to another tool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub name: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl File {
+    pub(crate) fn perfetto(run: &str, step: i64, rank: i32, bytes: Vec<u8>) -> Self {
+        Self { name: trace::file_name(run, step, rank), mime: "application/json", bytes }
+    }
+    pub(crate) fn parquet(run: &str, step: i64, q: &RolloutQuery, bytes: Vec<u8>) -> Self {
+        Self { name: rollout::file_name(run, step, q), mime: "application/vnd.apache.parquet", bytes }
+    }
 }
 
 /// The rows of a SQL query, as they came.
@@ -61,6 +151,12 @@ pub enum Answer {
     Hits(Vec<Hit>),
     Health(Box<Health>),
     Sql(Rows),
+    Tables(TableList),
+    Summary(Box<TraceSummary>),
+    Flame(Box<Flame>),
+    Rollouts(Box<RolloutPage>),
+    Healthy(Box<Healthy>),
+    File(File),
 }
 
 /// What came with an answer.
@@ -221,6 +317,10 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
             r.headers = headers();
             r
         }
+        Ask::Tables { project: p } => ehttp::Request::get(format!("{}/tables", project(p))),
+        Ask::Of { project: p, run, of } => {
+            ehttp::Request::get(format!("{}/runs/{}/{}", project(p), encode(run), of.path()))
+        }
     };
     if let Some(token) = token {
         r.headers.insert("Authorization", format!("Bearer {token}"));
@@ -297,6 +397,15 @@ fn parse(ask: &Ask, data: &[u8], meta: &Meta, total: Option<usize>) -> Result<An
         }
         Ask::Health { .. } => Answer::Health(json(data)?),
         Ask::Sql(_) => return Err(Error::invalid("decoded with its headers")),
+        Ask::Tables { .. } => Answer::Tables(json(data)?),
+        Ask::Of { run, of, .. } => match of {
+            Of::Summary { .. } => Answer::Summary(json(data)?),
+            Of::Flame { .. } => Answer::Flame(json(data)?),
+            Of::Rollouts(_) => Answer::Rollouts(json(data)?),
+            Of::Healthy { .. } => Answer::Healthy(json(data)?),
+            Of::Perfetto { step, rank } => Answer::File(File::perfetto(run, *step, *rank, data.to_vec())),
+            Of::Export { step, query } => Answer::File(File::parquet(run, *step, query, data.to_vec())),
+        },
     })
 }
 
@@ -343,6 +452,34 @@ mod tests {
         let r = request("http://h:1", None, &Ask::Sql(sql));
         assert_eq!((r.url.as_str(), r.method.as_str()), ("http://h:1/v1/query/sql", "POST"));
         assert_eq!(serde_json::from_slice::<SqlRequest>(&r.body).unwrap().sql, "SELECT 1");
+    }
+
+    #[test]
+    fn files_are_named_and_queries_leave_out_what_is_not_set() {
+        let of = |of| Ask::Of { project: "p".into(), run: "r 1".into(), of };
+        let q = RolloutQuery { status: Some("fail".into()), q: Some("a&b".into()), ..RolloutQuery::default() };
+        let r = request("", None, &of(Of::Export { step: 40, query: q.clone() }));
+        assert_eq!(r.url, "/v1/projects/p/runs/r%201/rollouts/export.parquet?step=40&status=fail&q=a%26b");
+        let flame = Of::Flame { step: 9, target: Pick::Rank(7), reference: Pick::Median };
+        assert_eq!(
+            request("", None, &of(flame)).url,
+            "/v1/projects/p/runs/r%201/traces/flame?step=9&target=7&ref=median"
+        );
+        let ask = of(Of::Perfetto { step: 9, rank: 7 });
+        let Ok(Answer::File(f)) = read(&ask, Ok(response(200, b"{}", &[]))).1 else { panic!() };
+        assert_eq!(
+            (f.name.as_str(), f.mime, &f.bytes[..]),
+            ("r 1-step9-gpu07.perfetto.json", "application/json", &b"{}"[..])
+        );
+        let Ok(Answer::Tables(t)) = read(
+            &Ask::Tables { project: "p".into() },
+            Ok(response(200, br#"{"traces":[],"rollouts":[{"run":"a","steps":[1]}]}"#, &[])),
+        )
+        .1
+        else {
+            panic!()
+        };
+        assert_eq!(t.rollouts[0].steps, [1]);
     }
 
     fn response(status: u16, body: &[u8], headers: &[(&str, &str)]) -> ehttp::Response {

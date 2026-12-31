@@ -10,10 +10,11 @@ use crate::{
 use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, Frame, Key, Panel, Rect, ScrollArea, Sense, Ui, pos2, vec2,
 };
-use trk_core::{CheckpointRole, RunState, api::RunDetail};
+use trk_core::{CheckpointRole, RunState, api::RunDetail, rollout::Status, trace::gpu};
 use trk_viz_scene::{
     anomaly, format, ledger,
     link::{BandMode, Kinds, Screen},
+    traces,
     tree::{self, Flags, Row},
 };
 
@@ -168,14 +169,77 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
     for m in marks {
         brush::event(ui, track, full, m.step, t.annotation_cyan);
     }
+    let logged = logged(d);
+    for l in &logged {
+        brush::event(ui, track, full, l.step, t.annotation_cyan);
+    }
     let id = ui.scope_id().with("scrubber");
     let (moved, reset) = brush::show(ui, t, id, track, full, [v.start, v.end]);
+    // On top of the brush, which still gets every drag.
+    for (i, l) in logged.iter().enumerate() {
+        let x = track.left() + full.fraction(l.step as f64) as f32 * track.width();
+        let near = Rect::from_center_size(pos2(x, track.center().y), vec2(9.0, track.height() + 6.0));
+        let hit = ui.interact(near.intersect(track.expand(6.0)), id.with(i), Sense::click());
+        if hit.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(l.tip.as_str()).clicked() {
+            l.open(cx);
+        }
+    }
     if let Some([a, b]) = moved.filter(|_| cx.scene.sweep_progress().is_none()) {
         cx.scene.zoom_to(trk_viz_scene::Viewport::new(a, b), d);
     }
     if reset {
         cx.scene.reset_zoom();
     }
+}
+
+/// A step with a profile or with episodes: a way from the curves to what is behind them.
+struct Logged {
+    step: i64,
+    rollouts: bool,
+    label: String,
+    /// Something stands out there.
+    odd: bool,
+    tip: String,
+}
+
+impl Logged {
+    fn open(&self, cx: &mut Cx<'_>) {
+        if self.rollouts {
+            // Where something failed, that is what one comes to see.
+            cx.scene.open_rollouts(self.step, self.odd.then_some(Status::Fail));
+        } else {
+            cx.scene.open_trace(self.step);
+        }
+    }
+}
+
+fn logged(d: &RunDetail) -> Vec<Logged> {
+    let traces = d.traces.iter().map(|i| {
+        let odd = traces::outlier(i.max_ms, i.p50_ms) != traces::Outlier::No;
+        let (step, rank) = (format::steps(i.step), gpu(i.straggler_rank));
+        Logged {
+            step: i.step,
+            rollouts: false,
+            label: format!("trace@{step}"),
+            odd,
+            tip: format!("profile of step {step}: {rank} {:+.1}% against the median · open (5)", traces::spread(i)),
+        }
+    });
+    let share = |n: usize, all: usize| 100.0 * n as f64 / all.max(1) as f64;
+    let best = d.rollouts.iter().map(|r| share(r.counts.pass, r.counts.all)).fold(0.0, f64::max);
+    let rollouts = d.rollouts.iter().map(|r| {
+        let c = r.counts;
+        let pass = share(c.pass, c.all);
+        let step = format::steps(r.step);
+        Logged {
+            step: r.step,
+            rollouts: true,
+            label: format!("rollouts@{step}"),
+            odd: pass < 0.8 * best,
+            tip: format!("{} episodes at step {step}: {pass:.1}% pass, {} truncated · open (6)", c.all, c.trunc),
+        }
+    });
+    traces.chain(rollouts).collect()
 }
 
 /// Returns where its own ledger hangs from: the left edge of `git:`.
@@ -230,6 +294,26 @@ fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: R
             }
         }
     }
+    // Of each kind the newest, and before it the newest that stands out.
+    let logged = logged(d);
+    for rollouts in [false, true] {
+        let mut of = logged.iter().filter(|l| l.rollouts == rollouts).rev();
+        let newest = of.next();
+        let odd = of.find(|l| l.odd).filter(|_| newest.is_some_and(|l| !l.odd));
+        for l in [odd, newest].into_iter().flatten() {
+            if !std::mem::take(&mut first) {
+                bar.separator(Side::Left);
+            }
+            let mut label = mono("┆ ", t.annotation_cyan).then(&l.label, font::mono(), t.annotation_cyan);
+            if l.odd {
+                label = label.then(" ▲", font::mono(), t.spike_amber);
+            }
+            let button = bar.button(Side::Left, ("logged", rollouts, l.step), label);
+            if button.is_some_and(|r| r.on_hover_text(l.tip.as_str()).clicked()) {
+                l.open(cx);
+            }
+        }
+    }
     let (_, spikes, nans) = anomaly::counts(cx.session.hits());
     let limit = spikes + nans >= anomaly::LIMIT;
     for (glyph, n, unit, kinds, color) in
@@ -249,7 +333,7 @@ fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: R
         if bar.button(Side::Left, unit, label).is_some_and(|r| r.on_hover_text("open the anomaly table").clicked()) {
             cx.scene.kinds = kinds;
             cx.scene.anomaly_filter.clear();
-            cx.scene.screen = Screen::Routing;
+            cx.scene.go(Screen::Routing);
         }
     }
     let mut anchor = r.left() + size::PAD;

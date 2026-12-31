@@ -1,4 +1,8 @@
-//! `RunStoreV4` for the single-node modes: shared rules in [`state`], persistence in a [`Journal`].
+//! `RunStoreV4` for every mode: shared rules in [`state`], persistence in a [`Journal`].
+//!
+//! With several nodes over one catalog, each keeps the whole of it in memory. A node waits for its
+//! turn, applies what the others committed since, and only then plans its own change. All of them
+//! thus go through the same states in the same order.
 
 pub mod file;
 pub mod pg;
@@ -7,17 +11,50 @@ pub mod state;
 use crate::traits::*;
 use async_trait::async_trait;
 use parking_lot::RwLock;
-pub use state::{LIVE_SAMPLE, Lease, LineageRef, Op, RunGraph, RunHead, State};
+pub use state::{LIVE_SAMPLE, Lease, LineageRef, Next, Op, RunGraph, RunHead, State};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, MetricDef, MetricSpec, ProjectId, ProjectRecord, Result, RunId,
     RunRecordV4, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec, api::RunsTableQuery,
 };
 
+/// What other nodes changed.
+pub enum Missed {
+    Nothing,
+    Ops(Vec<Op>),
+    /// Too much to list, so here is all of it.
+    Everything(Box<State>),
+}
+
+/// The right to commit next. Other nodes wait until this is committed or dropped.
+pub struct Turn {
+    pub tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub missed: Missed,
+}
+
 /// Commits a list of upserts atomically. Returning `Ok` means they survive a crash.
 #[async_trait]
 pub trait Journal: Send + Sync {
-    async fn commit(&self, ops: Arc<Vec<Op>>) -> Result<()>;
+    /// Waits for this node's turn to write. `None` when nobody else can.
+    async fn turn(&self) -> Result<Option<Turn>> {
+        Ok(None)
+    }
+    async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()>;
+    /// Whether other nodes write to the same catalog.
+    fn shared(&self) -> bool {
+        false
+    }
+    /// What other nodes committed since the last turn or the last call.
+    async fn missed(&self) -> Result<Missed> {
+        Ok(Missed::Nothing)
+    }
+    /// Takes or renews a lease where all nodes see it. `None` leaves it to the catalog in memory.
+    async fn lease(&self, _run: RunId, _owner: &str, _ttl: Duration) -> Result<Option<i64>> {
+        Ok(None)
+    }
+    async fn release(&self, _run: RunId, _owner: &str, _epoch: i64) -> Result<Option<()>> {
+        Ok(None)
+    }
     /// Called after each commit with the applied state; Mode 1 compacts its log here.
     async fn applied(&self, _state: &RwLock<State>) -> Result<()> {
         Ok(())
@@ -34,7 +71,7 @@ pub struct ReadOnly;
 
 #[async_trait]
 impl Journal for ReadOnly {
-    async fn commit(&self, _: Arc<Vec<Op>>) -> Result<()> {
+    async fn commit(&self, _: Option<Turn>, _: Arc<Vec<Op>>) -> Result<()> {
         Err(Error::Unsupported("the store is open read-only".into()))
     }
     async fn ping(&self) -> Result<()> {
@@ -45,6 +82,23 @@ impl Journal for ReadOnly {
 struct Inner {
     state: RwLock<State>,
     journal: Box<dyn Journal>,
+}
+
+impl Inner {
+    fn take(&self, missed: Missed) {
+        match missed {
+            Missed::Nothing => {}
+            Missed::Ops(ops) => {
+                let mut state = self.state.write();
+                ops.into_iter().for_each(|op| state.apply(op));
+            }
+            Missed::Everything(mut new) => {
+                let mut state = self.state.write();
+                new.succeed(&state);
+                *state = *new;
+            }
+        }
+    }
 }
 
 /// Write-through catalog. Reads come from memory; every write is durable before it is visible.
@@ -63,7 +117,18 @@ impl Catalog {
     /// away mid-commit, memory still ends up matching what the journal accepted.
     async fn write<T: Send + 'static>(&self, plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
         let guard = self.writer.clone().lock_owned().await;
-        let (out, ops) = plan(&mut self.inner.state.write())?;
+        let mut turn = self.inner.journal.turn().await?;
+        if let Some(t) = &mut turn {
+            self.inner.take(std::mem::replace(&mut t.missed, Missed::Nothing));
+        }
+        let (out, ops) = {
+            let mut state = self.inner.state.write();
+            let (out, mut ops) = plan(&mut state)?;
+            if turn.is_some() && !ops.is_empty() {
+                ops.push(Op::Next(state.next));
+            }
+            (out, ops)
+        };
         if ops.is_empty() {
             return Ok(out);
         }
@@ -71,7 +136,7 @@ impl Catalog {
         let task = tokio::spawn(async move {
             let _guard = guard;
             let ops = Arc::new(ops);
-            inner.journal.commit(ops.clone()).await?;
+            inner.journal.commit(turn, ops.clone()).await?;
             {
                 let mut state = inner.state.write();
                 Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
@@ -87,6 +152,17 @@ impl Catalog {
 
     fn read<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
         f(&self.inner.state.read())
+    }
+
+    /// Like [`Self::read`]. What this node does not know may have just been created by another, so
+    /// it asks before it says so.
+    async fn find<T>(&self, f: impl Fn(&State) -> Result<T>) -> Result<T> {
+        match self.read(&f) {
+            Err(Error::NotFound(_)) => {}
+            known => return known,
+        }
+        self.sync().await?;
+        self.read(f)
     }
 }
 
@@ -107,7 +183,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn get_project(&self, slug: &str) -> Result<ProjectRecord> {
-        self.read(|s| s.project(slug).cloned())
+        self.find(|s| s.project(slug).cloned()).await
     }
 
     async fn list_projects(&self) -> Result<Vec<(ProjectRecord, usize)>> {
@@ -119,11 +195,11 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)> {
-        self.read(|s| s.run_named(project, name).map(|r| (r.clone(), r.version)))
+        self.find(|s| s.run_named(project, name).map(|r| (r.clone(), r.version))).await
     }
 
     async fn get_run_by_id(&self, run: RunId) -> Result<RunRecordV4> {
-        self.read(|s| s.run(run).cloned())
+        self.find(|s| s.run(run).cloned()).await
     }
 
     async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<RunsPage> {
@@ -135,7 +211,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn graph(&self, run: RunId) -> Result<Arc<RunGraph>> {
-        self.read(|s| s.graph(run))
+        self.find(|s| s.graph(run)).await
     }
 
     async fn create_or_join_attempt(&self, run: RunId, new: &NewAttempt) -> Result<AttemptRecord> {
@@ -209,11 +285,18 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn acquire_or_renew_lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<i64> {
+        self.find(|s| s.run(run).map(drop)).await?;
+        if let Some(epoch) = self.inner.journal.lease(run, owner, ttl).await? {
+            return Ok(epoch);
+        }
         let now = self.inner.journal.now_ms().await?;
         self.write(|s| s.plan_lease(run, owner, ttl, now).map(|l| (l.epoch, vec![Op::Lease(l)]))).await
     }
 
     async fn release_lease(&self, run: RunId, owner: &str, epoch: i64) -> Result<()> {
+        if self.inner.journal.release(run, owner, epoch).await?.is_some() {
+            return Ok(());
+        }
         self.write(|s| Ok(((), s.plan_release(run, owner, epoch)?.map(Op::Lease).into_iter().collect()))).await
     }
 
@@ -241,6 +324,29 @@ impl RunStoreV4 for Catalog {
         self.inner.state.write().update_live(run, live)
     }
 
+    async fn put_table(&self, table: &TableFile) -> Result<()> {
+        self.write(|s| Ok(((), s.plan_table(table)?))).await
+    }
+
+    async fn tables(&self, run: RunId, kind: TableKind) -> Result<Vec<TableFile>> {
+        self.read(|s| s.tables(run, kind))
+    }
+
+    async fn all_tables(&self) -> Result<Vec<TableFile>> {
+        self.read(|s| Ok(s.all_tables()))
+    }
+
+    async fn sync(&self) -> Result<()> {
+        let _guard = self.writer.lock().await;
+        let missed = self.inner.journal.missed().await?;
+        self.inner.take(missed);
+        Ok(())
+    }
+
+    async fn manifest_version(&self, run: RunId) -> Result<u64> {
+        self.read(|s| s.manifest_version(run))
+    }
+
     async fn touch_samples(&self) {
         // Most stores hold none, and then nobody has to wait for the lock.
         let samples = self.inner.state.read().live_samples();
@@ -262,22 +368,27 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn reserve(&self, kind: IdKind, n: i32) -> Result<i64> {
-        let _guard = self.writer.lock().await;
-        let next = &mut self.inner.state.write().next;
-        let full = || Error::Unavailable("identifier space is exhausted".into());
-        let take = |at: &mut i32| {
-            let end = at.checked_add(n).ok_or_else(full)?;
-            Ok(i64::from(std::mem::replace(at, end)))
-        };
-        match kind {
-            IdKind::Run => {
-                let first = next.run;
-                next.run += i64::from(n);
-                Ok(first)
-            }
-            IdKind::Attempt => take(&mut next.attempt),
-            IdKind::Writer => take(&mut next.writer),
-        }
+        let shared = self.inner.journal.shared();
+        self.write(|s| {
+            let next = &mut s.next;
+            let full = || Error::Unavailable("identifier space is exhausted".into());
+            let take = |at: &mut i32| {
+                let end = at.checked_add(n).ok_or_else(full)?;
+                Ok::<_, Error>(i64::from(std::mem::replace(at, end)))
+            };
+            let first = match kind {
+                IdKind::Run => {
+                    let first = next.run;
+                    next.run += i64::from(n);
+                    first
+                }
+                IdKind::Attempt => take(&mut next.attempt)?,
+                IdKind::Writer => take(&mut next.writer)?,
+            };
+            // Alone, a node may forget ids it never used.
+            Ok((first, if shared { vec![Op::Next(*next)] } else { vec![] }))
+        })
+        .await
     }
 
     async fn import(&self, ops: Vec<Op>) -> Result<()> {

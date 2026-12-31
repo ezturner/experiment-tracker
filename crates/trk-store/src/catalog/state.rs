@@ -9,7 +9,7 @@ use crate::{
     summary::SummaryCache,
     traits::{
         CompactionSwap, LiveSummary, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
-        SegmentPart,
+        SegmentPart, TableFile, TableKind,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -78,6 +78,9 @@ pub enum Op {
     #[serde(with = "packed_receipts")]
     Receipts(ReceiptBlock),
     Lease(Lease),
+    Table(TableFile),
+    /// Ids below these are taken. Only a shared catalog records it.
+    Next(Next),
     /// The one op that is not an upsert: these runs and all that belongs to them are gone. It comes
     /// first in its commit, so that new runs may take their names.
     Purge {
@@ -174,6 +177,9 @@ struct RunEntry {
     receipts: HashMap<(GlobalAttemptId, WriterId), ReceiptBlock>,
     children: Vec<LineageRef>,
     lease: Option<Lease>,
+    tables: BTreeMap<String, TableFile>,
+    /// Value of [`State::changes`] when the manifest or an attempt last changed.
+    version: u64,
 }
 
 #[derive(Default)]
@@ -189,10 +195,11 @@ pub struct State {
     slugs: HashMap<String, ProjectId>,
     runs: HashMap<RunId, RunEntry>,
     pub next: Next,
+    changes: u64,
 }
 
-/// Next free ids. One process owns the store, so handing them out in memory is safe.
-#[derive(Clone, Copy, Debug)]
+/// Next free ids. Either one process owns the store, or nodes plan one at a time and record this.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Next {
     pub project: i64,
     pub run: i64,
@@ -223,6 +230,12 @@ impl State {
     // ---------------------------------------------------------------------------------- apply
 
     pub fn apply(&mut self, op: Op) {
+        if let Op::Attempt(AttemptRecord { run, .. }) | Op::Part(SegmentPart { run, .. }) | Op::Head { run, .. } = &op
+            && let Some(entry) = self.runs.get_mut(run)
+        {
+            self.changes += 1;
+            entry.version = self.changes;
+        }
         match op {
             Op::Project(p) => {
                 self.next.project = self.next.project.max(p.id.0 + 1);
@@ -328,6 +341,20 @@ impl State {
                     entry.lease = Some(l);
                 }
             }
+            Op::Table(t) => {
+                if let Some(entry) = self.runs.get_mut(&t.run) {
+                    entry.tables.insert(t.path.clone(), t);
+                }
+            }
+            Op::Next(n) => {
+                let next = &mut self.next;
+                next.project = next.project.max(n.project);
+                next.run = next.run.max(n.run);
+                next.attempt = next.attempt.max(n.attempt);
+                next.writer = next.writer.max(n.writer);
+                next.metric = next.metric.max(n.metric);
+                next.event = next.event.max(n.event);
+            }
             Op::Purge { runs } => {
                 let gone: HashSet<RunId> = runs.into_iter().collect();
                 for run in &gone {
@@ -366,8 +393,16 @@ impl State {
             ops.extend(r.receipts.values().cloned().map(Op::Receipts));
             ops.extend(r.children.iter().copied().map(Op::LineageRef));
             ops.extend(r.lease.clone().map(Op::Lease));
+            ops.extend(r.tables.values().cloned().map(Op::Table));
         }
         ops
+    }
+
+    /// Takes the place of `old`, whose versions must not come back with another meaning.
+    pub fn succeed(&mut self, old: &State) {
+        self.changes += old.changes;
+        self.runs.values_mut().for_each(|r| r.version += old.changes);
+        self.apply(Op::Next(old.next));
     }
 
     // ----------------------------------------------------------------------------------- read
@@ -424,6 +459,18 @@ impl State {
     }
     pub fn all_parts(&self) -> Vec<SegmentPart> {
         self.runs.values().flat_map(|r| r.parts.values().cloned()).collect()
+    }
+    pub fn manifest_version(&self, run: RunId) -> Result<u64> {
+        Ok(self.entry(run)?.version)
+    }
+    pub fn tables(&self, run: RunId, kind: TableKind) -> Result<Vec<TableFile>> {
+        let all = self.entry(run)?.tables.values();
+        let mut out: Vec<TableFile> = all.filter(|t| t.kind == kind && t.retired_at.is_none()).cloned().collect();
+        out.sort_by_key(|t| t.step);
+        Ok(out)
+    }
+    pub fn all_tables(&self) -> Vec<TableFile> {
+        self.runs.values().flat_map(|r| r.tables.values().cloned()).collect()
     }
     pub fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>> {
         Ok(self.entry(run)?.receipts.values().cloned().collect())
@@ -786,6 +833,20 @@ impl State {
         let mut record = entry.record.clone();
         merge_live(&mut record, &seal.live);
         ops.push(Op::Run(Box::new(record)));
+        Ok(ops)
+    }
+
+    pub fn plan_table(&self, t: &TableFile) -> Result<Vec<Op>> {
+        check_step(t.step)?;
+        let entry = self.entry(t.run)?;
+        if entry.record.deleted_at.is_some() {
+            return Err(no_run(t.run));
+        }
+        let now = now_ms();
+        let same = |o: &&TableFile| o.kind == t.kind && o.step == t.step && o.retired_at.is_none();
+        let old = entry.tables.values().filter(same);
+        let mut ops: Vec<Op> = old.map(|o| Op::Table(TableFile { retired_at: Some(now), ..o.clone() })).collect();
+        ops.push(Op::Table(t.clone()));
         Ok(ops)
     }
 

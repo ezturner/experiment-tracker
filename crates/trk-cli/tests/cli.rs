@@ -69,14 +69,14 @@ impl Drop for Served {
 fn seed_check_and_gc() {
     let dir = tempfile::tempdir().unwrap();
     let seed = ["bench", "seed-marin", "--runs", "40", "--steps", "32768"];
-    assert!(stdout(&run(dir.path(), &seed)).contains("45 runs"));
+    assert!(stdout(&run(dir.path(), &seed)).contains("46 runs"));
     // Again: the sample is replaced, and nothing of the first one stays behind.
     let segments = || -> Vec<PathBuf> {
         let runs = std::fs::read_dir(dir.path().join("segments")).unwrap().map(|d| d.unwrap().path());
         runs.flat_map(|d| std::fs::read_dir(d).unwrap().map(|f| f.unwrap().path())).collect()
     };
     let first = segments();
-    assert!(stdout(&run(dir.path(), &seed)).contains("replaced the 45 runs"));
+    assert!(stdout(&run(dir.path(), &seed)).contains("replaced the 46 runs"));
     let second = segments();
     assert!(!second.is_empty() && first.iter().all(|f| !second.contains(f)), "old segments are deleted");
     let out = stdout(&run(dir.path(), &["store", "check", "--rounds", "14"]));
@@ -100,7 +100,6 @@ fn seed_check_and_gc() {
 #[test]
 fn mistakes_are_explained() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(failure(&run(dir.path(), &["serve", "--mode", "cluster"])).contains("cluster"));
     assert!(failure(&run(dir.path(), &["serve", "--listen", "0.0.0.0:0"])).contains("--token"));
     assert!(failure(&run(dir.path(), &["store", "gc", "--dry-run"])).contains("no store"));
     assert!(failure(&run(dir.path(), &["bench", "seed-marin", "--steps", "5"])).contains("--steps"));
@@ -110,6 +109,8 @@ fn mistakes_are_explained() {
     let text = failure(&o);
     assert!(text.contains("Postgres") || text.contains("database"), "{text}");
     assert!(!text.contains("hunter2"), "{text}");
+    let text = failure(&run(dir.path(), &["serve", "--mode", "cluster", "--database-url", nowhere]));
+    assert!(text.contains("Postgres") && !text.contains("hunter2"), "{text}");
 }
 
 #[tokio::test]
@@ -164,6 +165,11 @@ fn queries_from_the_shell() {
     assert_eq!(t, "kind\tvalue\nnan\tNaN\n");
     let t = stdout(&ask("SELECT count(*) AS n FROM routing", &["--format", "json", "--project", "east"]));
     assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!([{ "n": 18_432 }]));
+
+    let broken =
+        "SELECT status, count(*) AS n FROM rollouts WHERE step = 12400 GROUP BY status ORDER BY n DESC LIMIT 1";
+    let t = stdout(&run(dir.path(), &["query", broken, "--run", "prime-rl-grpo-32b", "--format", "tsv"]));
+    assert_eq!(t, "status\tn\nfail\t241\n");
 
     let e = failure(&ask("DROP TABLE runs", &[]));
     assert!(e.contains("read-only SQL engine rejects write statements"), "{e}");

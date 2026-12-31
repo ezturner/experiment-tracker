@@ -1,6 +1,10 @@
 //! The state a link carries: `?screen=run&run=marin-535b-hero&view=all&step=352068..352568&ranks=1`.
 
-use trk_core::api::{SQL_PRESETS, ViewName};
+use trk_core::{
+    api::{SQL_PRESETS, ViewName},
+    rollout::Status,
+    trace::Pick,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
@@ -9,6 +13,29 @@ pub enum Screen {
     Run,
     Routing,
     Compare,
+    Traces,
+    Rollouts,
+}
+
+impl Screen {
+    pub const ALL: [Self; 6] = [Self::Runs, Self::Run, Self::Routing, Self::Compare, Self::Traces, Self::Rollouts];
+    pub fn word(self) -> &'static str {
+        ["runs", "run", "routing", "compare", "traces", "rollouts"][self as usize]
+    }
+    pub fn name(self) -> &'static str {
+        ["Runs", "Run", "Routing", "Compare", "Traces", "Rollouts"][self as usize]
+    }
+    /// The key that opens it.
+    pub fn digit(self) -> usize {
+        self as usize + 1
+    }
+    fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|x| x.word() == s || x.digit().to_string() == s)
+    }
+    /// Screens about one run.
+    pub fn has_run(self) -> bool {
+        !matches!(self, Self::Runs | Self::Compare)
+    }
 }
 
 /// What lines up when runs are compared.
@@ -113,6 +140,16 @@ pub struct Link {
     pub all_keys: Option<bool>,
     pub delta: Option<bool>,
     pub config: Option<bool>,
+    /// Step of the profile on the fifth screen, the ranks compared there, and its coloring.
+    pub trace_step: Option<i64>,
+    pub target: Option<Pick>,
+    pub reference: Option<Pick>,
+    pub absolute: Option<bool>,
+    /// Step, episodes and comparison on the sixth.
+    pub step: Option<i64>,
+    pub status: Option<Status>,
+    pub episode: Option<i64>,
+    pub healthy: Option<bool>,
     /// Opens the run's integrity ledger.
     pub ledger: bool,
     /// Opens the SQL drawer, and runs this preset in it.
@@ -165,15 +202,7 @@ impl Link {
             let v = decode(raw);
             let text = || (!v.is_empty()).then(|| v.clone());
             match key {
-                "screen" => {
-                    l.screen = match v.as_str() {
-                        "runs" | "1" => Some(Screen::Runs),
-                        "run" | "2" => Some(Screen::Run),
-                        "routing" | "3" => Some(Screen::Routing),
-                        "compare" | "4" => Some(Screen::Compare),
-                        _ => None,
-                    }
-                }
+                "screen" => l.screen = Screen::parse(&v),
                 "project" => l.project = text(),
                 "run" => l.run = text(),
                 "view" => {
@@ -187,7 +216,21 @@ impl Link {
                 "step" => {
                     let range = v.split_once("..").and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?]));
                     l.steps = range.filter(|[a, b]: &[i64; 2]| *a >= 0 && a < b);
+                    l.step = v.parse().ok().filter(|s: &i64| *s >= 0);
                 }
+                "trace_step" => l.trace_step = v.parse().ok().filter(|s: &i64| *s >= 0),
+                // The median of all ranks is a reference, but nobody's profile.
+                "target" => l.target = Pick::parse(&v).ok().filter(|p| *p != Pick::Median),
+                "ref" => l.reference = Pick::parse(&v).ok(),
+                "mode" => {
+                    l.absolute = match v.as_str() {
+                        "abs" => Some(true),
+                        "diff" => Some(false),
+                        _ => None,
+                    }
+                }
+                "status" => l.status = Status::parse(&v),
+                "ep" => l.episode = v.trim_start_matches('#').parse().ok(),
                 "ranks" => l.band = flag(&v).map(|on| if on { BandMode::Ranks } else { BandMode::Bands }),
                 "band" => {
                     l.band = match v.as_str() {
@@ -234,6 +277,7 @@ impl Link {
                 "runs" => l.runs = raw.split(',').map(decode).filter(|r| !r.is_empty()).collect(),
                 "align" => l.align = Align::ALL.into_iter().find(|a| a.word() == v),
                 "diff" => {
+                    l.healthy = flag(&v);
                     l.all_keys = match v.as_str() {
                         "changed" => Some(false),
                         "all" => Some(true),
@@ -262,7 +306,7 @@ impl Link {
         };
         let on = |b: bool| if b { "1" } else { "0" };
         if let Some(s) = self.screen {
-            put("screen", ["runs", "run", "routing", "compare"][s as usize]);
+            put("screen", s.word());
         }
         for (k, v) in [("project", &self.project), ("run", &self.run)] {
             if let Some(v) = v {
@@ -274,6 +318,25 @@ impl Link {
         }
         if let Some([a, b]) = self.steps {
             put("step", &format!("{a}..{b}"));
+        }
+        for (k, v) in [("trace_step", self.trace_step), ("step", self.step), ("ep", self.episode)] {
+            if let Some(v) = v {
+                put(k, &v.to_string());
+            }
+        }
+        for (k, v) in [("target", self.target), ("ref", self.reference)] {
+            if let Some(v) = v {
+                put(k, &v.to_string());
+            }
+        }
+        if let Some(v) = self.absolute {
+            put("mode", if v { "abs" } else { "diff" });
+        }
+        if let Some(v) = self.status {
+            put("status", v.as_str());
+        }
+        if let Some(v) = self.healthy {
+            put("diff", on(v));
         }
         if let Some(b) = self.band {
             put("ranks", on(b == BandMode::Ranks));
@@ -375,6 +438,24 @@ mod tests {
     }
 
     #[test]
+    fn links_to_profiles_and_rollouts_parse() {
+        let l = Link::parse("?screen=traces&run=marin-535b-hero&trace_step=352318&target=7&ref=median");
+        assert_eq!((l.screen, l.trace_step), (Some(Screen::Traces), Some(352_318)));
+        assert_eq!((l.target, l.reference), (Some(Pick::Rank(7)), Some(Pick::Median)));
+        assert_eq!(Link::parse("target=gpu:12&ref=gpu:3").target, Some(Pick::Rank(12)));
+        // Nobody's profile.
+        assert_eq!(Link::parse("target=median").target, None);
+        let l = Link::parse("?screen=rollouts&run=prime-rl-grpo-32b&step=12400&status=fail&diff=1");
+        assert_eq!((l.screen, l.step, l.steps), (Some(Screen::Rollouts), Some(12_400), None));
+        assert_eq!((l.status, l.healthy, l.all_keys), (Some(Status::Fail), Some(true), None));
+        assert_eq!(Link::parse(&l.write()), l);
+        // The same words on the fourth screen mean something else.
+        let l = Link::parse("diff=all&step=1..9");
+        assert_eq!((l.healthy, l.all_keys, l.step, l.steps), (None, Some(true), None, Some([1, 9])));
+        assert!(Screen::ALL.into_iter().all(|s| Link::parse(&format!("screen={}", s.digit())).screen == Some(s)));
+    }
+
+    #[test]
     fn every_field_survives_a_round_trip() {
         let l = Link {
             screen: Some(Screen::Routing),
@@ -402,6 +483,14 @@ mod tests {
             all_keys: Some(true),
             delta: Some(false),
             config: Some(false),
+            trace_step: Some(352_318),
+            target: Some(Pick::Rank(7)),
+            reference: Some(Pick::Median),
+            absolute: Some(true),
+            step: None,
+            status: Some(Status::Fail),
+            episode: Some(1042),
+            healthy: None,
             ledger: true,
             sql: true,
             sql_preset: Some(2),

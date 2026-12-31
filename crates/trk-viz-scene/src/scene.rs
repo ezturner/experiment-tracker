@@ -6,10 +6,16 @@ use crate::{
     compare::Compare,
     link::{BandMode, Colormap, Compute, Kinds, Link, Screen, Theme},
     moe,
+    rollouts::{Rollouts, sort_word},
     timing::{Rolling, Sample, Sweep, SweepFrame, SweepResult},
+    traces::Traces,
     tree::Section,
 };
-use trk_core::api::{RunDetail, SQL_PRESETS, ViewName};
+use trk_core::{
+    api::{RunDetail, SQL_PRESETS, ViewName},
+    rollout::{self, Status},
+    trace::Pick,
+};
 use trk_viz_data::{Sort, series::Hit};
 
 /// Opened when a link names no run and the project has it.
@@ -62,6 +68,12 @@ pub struct Scene {
     // Screen 4
     pub compare: Compare,
 
+    // Screens 5 and 6
+    pub traces: Traces,
+    pub rollouts: Rollouts,
+    /// The run that was open before one of them needed another.
+    kept: Option<Box<Kept>>,
+
     /// Whether the run can be trusted, spelled out.
     pub ledger: bool,
     pub sql: Drawer,
@@ -82,6 +94,19 @@ pub struct Scene {
     /// Viewport of the sweep frame being drawn.
     swaying: Option<Viewport>,
     webgl: bool,
+}
+
+/// A run and what was shown of it, to go back to.
+#[derive(Debug)]
+struct Kept {
+    run: String,
+    zoom: Option<Viewport>,
+    group: Option<String>,
+    layer: Option<i32>,
+    writer: Option<i32>,
+    pinned_metric: Option<i32>,
+    window: Option<[i64; 2]>,
+    snap: Option<i64>,
 }
 
 /// The SQL drawer below any screen.
@@ -136,6 +161,9 @@ impl Default for Scene {
             anomaly_filter: String::new(),
             colormap: Colormap::Inferno,
             compare: Compare::default(),
+            traces: Traces::default(),
+            rollouts: Rollouts::default(),
+            kept: None,
             ledger: false,
             sql: Drawer::default(),
             compute: Compute::Gpu,
@@ -161,14 +189,15 @@ impl Scene {
             // A link to a run means that run, not the table.
             screen: link.screen.unwrap_or(match () {
                 _ if !link.runs.is_empty() => Screen::Compare,
+                _ if link.trace_step.is_some() => Screen::Traces,
+                _ if link.status.is_some() || link.episode.is_some() => Screen::Rollouts,
                 _ if link.run.is_some() || link.sweep => Screen::Run,
                 _ => Screen::Runs,
             }),
             project: link.project,
             run: link.run,
             theme: link.theme.unwrap_or_default(),
-            filter: link.filter.unwrap_or_default(),
-            sort: link.sort.map_or(d.sort, |s| Sort::parse(&s)),
+            sort: link.sort.as_ref().map_or(d.sort, |s| Sort::parse(s)),
             view: link.view.unwrap_or_default(),
             band: link.band.unwrap_or_default(),
             tree: link.tree.unwrap_or(true),
@@ -191,8 +220,29 @@ impl Scene {
                 config: link.config.unwrap_or(true),
                 ..Compare::default()
             },
+            traces: Traces {
+                step: link.trace_step,
+                target: link.target.unwrap_or(Pick::Slowest),
+                reference: link.reference.unwrap_or(Pick::Median),
+                absolute: link.absolute.unwrap_or(false),
+                ..Traces::default()
+            },
+            rollouts: Rollouts {
+                step: link.step,
+                status: link.status,
+                sort: link.sort.and_then(|s| rollout::Sort::parse(&s)).unwrap_or(d.rollouts.sort),
+                episode: link.episode,
+                diff: link.healthy.unwrap_or(false),
+                ..Rollouts::default()
+            },
             ..Self::default()
         };
+        // `q` searches whatever the screen lists.
+        *match s.screen {
+            Screen::Traces => &mut s.traces.filter,
+            Screen::Rollouts => &mut s.rollouts.filter,
+            _ => &mut s.filter,
+        } = link.filter.unwrap_or_default();
         for name in &link.runs {
             s.compare.add(name);
         }
@@ -215,10 +265,12 @@ impl Scene {
     pub fn link(&self) -> Link {
         let on_run = matches!(self.screen, Screen::Run | Screen::Routing);
         let run = |b: bool| on_run && b;
+        let (on_traces, on_rollouts) = (self.screen == Screen::Traces, self.screen == Screen::Rollouts);
+        let (t, r) = (&self.traces, &self.rollouts);
         let whole = |v: Viewport| [v.start.max(0.0).round() as i64, v.end.round() as i64];
         let on_compare = self.screen == Screen::Compare;
         let steps = match self.screen {
-            Screen::Runs => None,
+            Screen::Runs | Screen::Traces | Screen::Rollouts => None,
             Screen::Run => self.zoom.map(whole),
             Screen::Compare => self.compare.zoom.map(whole),
             Screen::Routing => self.window,
@@ -228,7 +280,7 @@ impl Scene {
         Link {
             screen: Some(self.screen),
             project: self.project.clone(),
-            run: self.run.clone().filter(|_| on_run),
+            run: self.run.clone().filter(|_| self.screen.has_run()),
             view: run(self.view != d.view).then_some(self.view),
             steps: steps.filter(|[a, b]| a < b),
             band: run(self.band != d.band).then_some(self.band),
@@ -245,8 +297,25 @@ impl Scene {
             sweep: false,
             hover_step: self.held.filter(|_| self.screen == Screen::Run || on_compare),
             snap: self.snap.filter(|_| !on_compare),
-            filter: text(&self.filter).filter(|_| self.screen == Screen::Runs),
-            sort: (self.screen == Screen::Runs && self.sort != d.sort).then(|| self.sort.text()),
+            filter: match self.screen {
+                Screen::Runs => text(&self.filter),
+                Screen::Traces => text(&t.filter),
+                Screen::Rollouts => text(&r.filter),
+                _ => None,
+            },
+            sort: match self.screen {
+                Screen::Runs if self.sort != d.sort => Some(self.sort.text()),
+                Screen::Rollouts if r.sort != d.rollouts.sort => Some(sort_word(r.sort)),
+                _ => None,
+            },
+            trace_step: t.step.filter(|_| on_traces),
+            target: (on_traces && t.target != Pick::Slowest).then_some(t.target),
+            reference: (on_traces && t.reference != Pick::Median).then_some(t.reference),
+            absolute: (on_traces && t.absolute).then_some(true),
+            step: r.step.filter(|_| on_rollouts),
+            status: r.status.filter(|_| on_rollouts),
+            episode: r.episode.filter(|_| on_rollouts),
+            healthy: (on_rollouts && r.diff).then_some(true),
             runs: if on_compare { self.compare.runs.clone() } else { vec![] },
             align: on_compare.then_some(self.compare.align),
             all_keys: (on_compare && self.compare.all_keys).then_some(true),
@@ -278,7 +347,70 @@ impl Scene {
         self.snap = None;
         self.ledger = false;
         self.anomaly_filter.clear();
+        self.kept = None;
+        self.traces = Traces { absolute: self.traces.absolute, table: self.traces.table, ..Traces::default() };
+        self.rollouts = Rollouts { status: self.rollouts.status, sort: self.rollouts.sort, ..Rollouts::default() };
         self.end_sweep();
+    }
+    /// Shows `name` on a screen the open run has nothing for. Leaving the screen brings that one back.
+    pub fn stand_in(&mut self, name: &str) {
+        let Some(run) = self.run.clone().filter(|r| r != name) else { return };
+        let kept = Kept {
+            run,
+            zoom: self.zoom,
+            group: self.group.clone(),
+            layer: self.layer,
+            writer: self.writer,
+            pinned_metric: self.pinned_metric,
+            window: self.window,
+            snap: self.snap,
+        };
+        // Picking another stand-in still leads back to the run it all began with.
+        let kept = self.kept.take().unwrap_or(Box::new(kept));
+        // A step or an episode that a link asked for is still wanted.
+        let (traces, rollouts) = (self.traces.clone(), self.rollouts.clone());
+        self.select_run(name);
+        (self.traces, self.rollouts) = (traces, rollouts);
+        self.kept = Some(kept);
+    }
+    /// The run the one on screen stands in for.
+    pub fn stands_in_for(&self) -> Option<&str> {
+        self.kept.as_ref().map(|k| k.run.as_str())
+    }
+    /// Stays with the run that stood in, here and on every other screen.
+    pub fn keep_stand_in(&mut self) {
+        self.kept = None;
+    }
+    /// Goes to a screen, with the run the user had chosen.
+    pub fn go(&mut self, screen: Screen) {
+        if screen != self.screen
+            && let Some(k) = self.kept.take()
+        {
+            self.select_run(&k.run);
+            self.zoom = k.zoom;
+            self.group = k.group;
+            self.layer = k.layer;
+            self.writer = k.writer;
+            self.pinned_metric = k.pinned_metric;
+            self.window = k.window;
+            self.snap = k.snap;
+        }
+        self.screen = screen;
+        self.ledger &= screen == Screen::Run;
+    }
+    /// From a marker on the step axis to the profile behind it.
+    pub fn open_trace(&mut self, step: i64) {
+        self.screen = Screen::Traces;
+        self.ledger = false;
+        self.traces.open(step);
+    }
+    /// From a step where the reward fell to the episodes that failed there.
+    pub fn open_rollouts(&mut self, step: i64, status: Option<Status>) {
+        self.screen = Screen::Rollouts;
+        self.ledger = false;
+        self.rollouts.open(step);
+        self.rollouts.filter_by(status);
+        self.rollouts.filter.clear();
     }
     pub fn open_run(&mut self, name: &str) {
         self.select_run(name);
@@ -333,8 +465,12 @@ impl Scene {
         }
     }
 
-    /// A click on a spike marker of a plot.
+    /// A click on a spike marker of a plot. One of an RL signal leads to the episodes behind it.
     pub fn open_spike(&mut self, h: &Hit, d: &RunDetail) {
+        let name = d.metrics.iter().find(|m| m.id.0 == h.metric).map_or("", |m| m.name.as_str());
+        if let Some(step) = Rollouts::behind(d, name, h.step) {
+            return self.open_rollouts(step, Some(Status::Fail));
+        }
         self.zoom_to(Viewport::around(h.step, MARKER_RADIUS), d);
         self.band = BandMode::Ranks;
         self.writer = Some(h.writer);
@@ -667,6 +803,78 @@ mod tests {
         s.ledger = true;
         s.open_run("y");
         assert!(!s.ledger);
+    }
+
+    #[test]
+    fn links_open_a_profile_and_a_comparison_of_episodes() {
+        use trk_core::trace::Pick;
+        let text = "screen=traces&run=marin-535b-hero&trace_step=352318&target=7&ref=median";
+        let s = Scene::open(Link::parse(text));
+        assert_eq!((s.screen, s.traces.step), (Screen::Traces, Some(352_318)));
+        assert_eq!((s.traces.target, s.traces.reference), (Pick::Rank(7), Pick::Median));
+        assert_eq!(Scene::open(s.link()).link(), s.link());
+        let text = "screen=rollouts&run=prime-rl-grpo-32b&step=12400&status=fail&diff=1";
+        let s = Scene::open(Link::parse(text));
+        assert_eq!(
+            (s.screen, s.rollouts.step, s.rollouts.status),
+            (Screen::Rollouts, Some(12_400), Some(Status::Fail))
+        );
+        assert!(s.rollouts.diff);
+        assert_eq!(Scene::open(s.link()).link(), s.link());
+    }
+
+    #[test]
+    fn a_run_that_stands_in_gives_way_on_every_other_screen() {
+        let d = run();
+        let mut s = Scene { screen: Screen::Run, run: Some("dense".into()), ..Scene::default() };
+        s.zoom_to(Viewport::around(352_318, 250), &d);
+        s.group = Some("g.N.x".into());
+        let home = s.link();
+        s.go(Screen::Rollouts);
+        s.stand_in("rl");
+        assert_eq!((s.run.as_deref(), s.stands_in_for()), (Some("rl"), Some("dense")));
+        assert!(!s.is_zoomed() && s.group.is_none());
+        // Another one from the list, and it still leads back to where it began.
+        s.stand_in("rl-2");
+        assert_eq!((s.run.as_deref(), s.stands_in_for()), (Some("rl-2"), Some("dense")));
+        s.go(Screen::Run);
+        assert_eq!((s.link(), s.stands_in_for()), (home, None));
+
+        s.go(Screen::Rollouts);
+        s.stand_in("rl");
+        s.keep_stand_in();
+        s.go(Screen::Run);
+        assert_eq!(s.run.as_deref(), Some("rl"));
+        // Choosing a run oneself is no standing in.
+        s.go(Screen::Rollouts);
+        s.stand_in("rl-2");
+        s.select_run("x");
+        s.go(Screen::Run);
+        assert_eq!(s.run.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_spike_of_the_reward_leads_to_the_episodes_behind_it() {
+        use trk_core::rollout::RolloutInfo;
+        let mut d = detail(&["train/loss", "train/reward"]);
+        d.rollouts = [100, 200].map(|step| RolloutInfo { step, ..RolloutInfo::default() }).to_vec();
+        d.run.last_step = Some(300);
+        d.watermarks.visible_step = Some(300);
+        let at =
+            |i: usize, step| Hit { metric: d.metrics[i].id.0, step, writer: 0, attempt: 1, value: 9.0, is_nan: false };
+        let mut s = Scene { screen: Screen::Run, run: Some("rl".into()), ..Scene::default() };
+        s.open_spike(&at(0, 190), &d);
+        assert_eq!(s.screen, Screen::Run);
+        s.open_spike(&at(1, 190), &d);
+        assert_eq!((s.screen, s.rollouts.step, s.rollouts.status), (Screen::Rollouts, Some(200), Some(Status::Fail)));
+        // A run that logged none has nothing to show.
+        d.rollouts.clear();
+        s.go(Screen::Run);
+        s.open_spike(
+            &Hit { metric: d.metrics[1].id.0, step: 190, writer: 0, attempt: 1, value: 9.0, is_nan: false },
+            &d,
+        );
+        assert_eq!(s.screen, Screen::Run);
     }
 
     #[test]

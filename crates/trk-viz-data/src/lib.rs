@@ -10,6 +10,6 @@ mod local;
 pub mod runs;
 pub mod series;
 
-pub use client::{Answer, Ask, Client, Failure, Meta, Reply, Rows};
+pub use client::{Answer, Ask, Client, Failure, File, Meta, Of, Reply, Rows, encode};
 pub use runs::{Filter, RunsTable, Sort};
 pub use series::{Bands, Hit, LayerGrid, Ranks, Routing};

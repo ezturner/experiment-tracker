@@ -16,7 +16,7 @@ use std::{
     ops::Range,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
-use trk_core::{Error, GlobalAttemptId, Result, RunId};
+use trk_core::{GlobalAttemptId, Result, RunId};
 
 /// Several segments of one attempt read as one. Inputs are ordered by age.
 struct Merge {
@@ -129,10 +129,7 @@ impl Engine {
     /// Merges each attempt's segments once there are `min_parts` of a kind. Below 3 it merges
     /// everything into a final archive.
     pub(super) async fn compact_run(&self, run: RunId, min_parts: usize) -> Result<usize> {
-        if self.wal.is_none() {
-            return Err(Error::Unsupported("the store is open read-only".into()));
-        }
-        let hot = self.hot(run).await?;
+        let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
         let mut pins = self.runs.fork_pins(run).await?;
         pins.sort_unstable();
@@ -178,7 +175,7 @@ impl Engine {
             let floor = if part.rows < before { covered } else { 0 };
             let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
             let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
-            self.runs.commit_compaction(run, &swap).await?;
+            self.lost(run, self.runs.commit_compaction(run, &swap).await)?;
             let mut s = hot.state.write();
             let mut list: Vec<Arc<Segment>> =
                 s.segments.iter().filter(|x| !swap.retire.contains(&x.part.path)).cloned().collect();
@@ -194,7 +191,7 @@ impl Engine {
 
     /// Segments per attempt and kind that a background pass would look at.
     pub fn needs_compaction(&self, min_parts: usize) -> Vec<RunId> {
-        let hot: Vec<_> = self.hot.read().values().cloned().collect();
+        let hot: Vec<_> = self.hot.read().values().filter(|h| self.mine(h.run)).cloned().collect();
         let mut out = vec![];
         for h in hot {
             let mut n: BTreeMap<(GlobalAttemptId, bool, i16), usize> = BTreeMap::new();

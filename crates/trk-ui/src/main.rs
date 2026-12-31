@@ -7,15 +7,19 @@ mod brush;
 mod chrome;
 mod compare;
 mod dock;
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
 mod gpu;
 mod ledger;
 mod paint;
 mod plot;
+mod rollouts;
 mod routing;
 mod run;
 mod runs;
 mod sql;
 mod theme;
+mod traces;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -45,7 +49,10 @@ fn main() -> eframe::Result {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::graphics;
-    use crate::app::{App, Launch};
+    use crate::{
+        app::{App, Launch},
+        files,
+    };
     use clap::Parser;
     use std::path::PathBuf;
     use trk_viz_data::Client;
@@ -64,7 +71,7 @@ mod native {
         /// Read a data directory directly, without any server.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
-        /// runs, run, routing or compare
+        /// runs, run, routing, compare, traces or rollouts
         #[arg(long)]
         screen: Option<String>,
         #[arg(long)]
@@ -106,6 +113,8 @@ mod native {
         };
         let quote = if dir.is_some() { "'" } else { "" };
         let gl = args.gl || link.webgl;
+        // A token must not end up in a browser's history, so a server that wants one gets no page opened.
+        let site = (dir.is_none() && token.is_none()).then(|| server.clone());
         let launch = Launch {
             direct: dir.is_some(),
             client: Box::new(move |ctx| {
@@ -119,6 +128,8 @@ mod native {
             link,
             copy: Box::new(move |l| format!("{base}{}{quote}", l.write())),
             visit: Box::new(|_| ()),
+            page: Box::new(move |path| site.as_ref().is_some_and(|s| files::browse(&format!("{s}{path}")))),
+            save: Box::new(files::save),
         };
         let options = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()

@@ -25,6 +25,15 @@ impl Spans {
         self.0.append(text.as_ref(), space, format);
         self
     }
+    pub fn append(mut self, other: Self) -> Self {
+        let base = self.0.text.len();
+        self.0.text += &other.0.text;
+        self.0.sections.extend(other.0.sections.into_iter().map(|mut s| {
+            s.byte_range = (s.byte_range.start + base)..(s.byte_range.end + base);
+            s
+        }));
+        self
+    }
     pub fn galley(self, painter: &Painter) -> std::sync::Arc<egui::Galley> {
         painter.layout_job(self.0)
     }

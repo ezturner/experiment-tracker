@@ -3,12 +3,16 @@
 //! `marin-535b-hero` continues `marin-535b-v2-parent` from step 390,250. The parent restarted three
 //! times, blew up on rank 7 and was rewound to step 352,321. `marin-535b-fork-lr2e4` leaves the hero
 //! run at that same step with a lower learning rate, and does better. Around them sit two more large
-//! runs and thousands of small ones to filter. All of it goes through the ordinary segment writer, so
+//! runs and thousands of small ones to filter, and `prime-rl-grpo-32b`, a post-training run whose
+//! policy broke. Profiles of the parent and the hero, and the RL run's rollouts, come along. All of it goes through the ordinary segment writer, so
 //! every step is stored, indexed and queryable the moment this returns. Same configuration, same
 //! data, apart from timestamps. Seeding again replaces the sample with one that is up to date.
 
+mod episodes;
 mod light;
 pub mod names;
+mod policy;
+mod profile;
 mod signal;
 
 use crate::{
@@ -24,7 +28,7 @@ use crate::{
     },
     now_ms,
     store::Store,
-    traits::{IdKind, PartKind, SegmentPart},
+    traits::{IdKind, PartKind, SegmentPart, TableFile, TableKind},
 };
 use bytes::Bytes;
 use rayon::prelude::*;
@@ -46,12 +50,13 @@ pub const PROJECT: &str = "east";
 pub const HERO: &str = "marin-535b-hero";
 pub const PARENT: &str = "marin-535b-v2-parent";
 pub const FORK: &str = "marin-535b-fork-lr2e4";
+pub const POLICY: &str = "prime-rl-grpo-32b";
 const STALE: &str = "marin-535b-moe-rebal";
 const ABLATION: &str = "marin-535b-ablation-41";
 
 #[derive(Clone, Copy, Debug)]
 pub struct SeedConfig {
-    /// Small filterable runs, besides the five large ones.
+    /// Small filterable runs, besides the six that have a name.
     pub runs: usize,
     /// Length of the hero run. Every landmark scales with it.
     pub steps: i64,
@@ -410,8 +415,10 @@ fn finish(last: i64, loss: f64, bpb: f64, grad: f64) -> Vec<Plant> {
 
 /// `n` isolated values, far enough apart that none hides another.
 fn scatter(metric: &'static str, n: i64, last: i64, stride: i64, value: impl Fn(i64) -> f64) -> Vec<Plant> {
-    let gap = (last - 4096) / n;
-    let at = |k: i64| (2048 + k * gap) / stride * stride;
+    // A short run leaves less room at its ends.
+    let margin = 2048.min(last / 4);
+    let gap = (last - 2 * margin) / n;
+    let at = |k: i64| (margin + k * gap) / stride * stride;
     let ranks = [7, 3, 5, 1];
     (0..n)
         .map(|k| Plant { metric, step: at(k), rank: ranks[k as usize % 4], value: f64::from(value(k) as f32) })
@@ -493,7 +500,8 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     }
     let project = store.runs.ensure_project("marin", PROJECT).await?.id;
     let old = store.runs.all_runs(project).await?;
-    let ours = |r: &RunRecordV4| [PARENT, HERO, FORK, STALE, ABLATION].contains(&r.name.as_str()) || light::owns(r);
+    let ours =
+        |r: &RunRecordV4| [PARENT, HERO, FORK, STALE, ABLATION, POLICY].contains(&r.name.as_str()) || light::owns(r);
     if let Some(r) = old.iter().find(|r| !ours(r)) {
         return Err(Error::Conflict(format!(
             "project '{PROJECT}' also holds '{}', which is not part of the sample; nothing was changed. Seed another \
@@ -505,14 +513,18 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let names = names::all();
     let mut specs: Vec<MetricSpec> = names.iter().map(MetricSpec::scalar).collect();
     specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
+    specs.extend(policy::METRICS.into_iter().map(MetricSpec::scalar));
     let ids: Vec<i32> = store.runs.intern_metrics(project, &specs).await?.iter().map(|m| m.id.0).collect();
     let routing = ids[names.len()];
+    let of_policy = std::array::from_fn(|i| ids[names.len() + LAYERS + i]);
     let metrics: Vec<Metric> = names.iter().zip(&ids).map(|(n, id)| Metric::new(*id, n)).collect();
 
     let (big_runs, attempts) = (5, 9);
-    let runs = store.runs.reserve(IdKind::Run, big_runs + cfg.runs as i32).await?;
-    let first_attempt = store.runs.reserve(IdKind::Attempt, attempts + cfg.runs as i32).await? as i32;
-    let first_writer = store.runs.reserve(IdKind::Writer, 5 * RANKS + cfg.runs as i32).await? as i32;
+    // The RL run takes the last id of each kind.
+    let small = cfg.runs as i32;
+    let runs = store.runs.reserve(IdKind::Run, big_runs + small + 1).await?;
+    let first_attempt = store.runs.reserve(IdKind::Attempt, attempts + small + 1).await? as i32;
+    let first_writer = store.runs.reserve(IdKind::Writer, 5 * RANKS + small + 1).await? as i32;
     let bigs = Arc::new(bigs(&cfg, runs, first_attempt, first_writer, routing, metrics, names));
 
     let io = store.engine().io().clone();
@@ -527,20 +539,44 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         now: now_ms(),
         count: cfg.runs,
     };
-    let (parts, small) = blocking(move || {
+    let policy = policy::Plan {
+        name: POLICY,
+        project,
+        run: RunId(runs + i64::from(big_runs + small)),
+        attempt: first_attempt + attempts + small,
+        writer: first_writer + 5 * RANKS + small,
+        metrics: of_policy,
+        now: now_ms(),
+    };
+    let (parts, small, policy, traces) = blocking(move || {
         let timed = |what: &'static str, from: Instant| tracing::debug!("{what} took {:.2?}", from.elapsed());
         let from = Instant::now();
-        let (big, small) = rayon::join(
-            || source.par_iter().map(|b| b.write(&*io).inspect(|_| timed(b.name, from))).collect::<Result<Vec<_>>>(),
-            || light.write(&*io).inspect(|_| timed("the small runs", from)),
+        let ((big, small), (policy, traces)) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        let write = |b: &Big| b.write(&*io).inspect(|_| timed(b.name, from));
+                        source.par_iter().map(write).collect::<Result<Vec<_>>>()
+                    },
+                    || light.write(&*io).inspect(|_| timed("the small runs", from)),
+                )
+            },
+            || {
+                rayon::join(
+                    || policy.write(&*io).inspect(|_| timed(POLICY, from)),
+                    || traces(&*io, &source).inspect(|_| timed("the profiles", from)),
+                )
+            },
         );
-        let (big, small) = (big?, small?);
+        let (big, small, policy, traces) = (big?, small?, policy?, traces?);
         let mut all: Vec<SegmentPart> = big.into_iter().flatten().collect();
         all.extend(small.iter().flat_map(|s| s.part.clone()));
+        all.push(policy.part.clone());
         let from = Instant::now();
         sync_parts(&*io, &all)?;
+        io.sync(&policy.tables.iter().chain(&traces).map(|t| t.path.as_str()).collect::<Vec<_>>())?;
         timed("syncing", from);
-        Ok((all, small))
+        Ok((all, small, policy, traces))
     })
     .await?;
 
@@ -549,12 +585,13 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         // Whatever was logged to the old runs leaves the WAL before they go.
         store.seal(run).await?;
     }
-    let files: Vec<String> =
+    let mut files: Vec<String> =
         store.runs.all_parts().await?.into_iter().filter(|p| known.contains(&p.run)).fold(vec![], |mut all, p| {
             all.push(p.path);
             all.extend(p.sidecar);
             all
         });
+    files.extend(store.runs.all_tables().await?.into_iter().filter(|t| known.contains(&t.run)).map(|t| t.path));
     let mut ops = vec![];
     if !old.is_empty() {
         ops.push(Op::Purge { runs: old.clone() });
@@ -564,8 +601,17 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         ops.extend(b.records(project, &bigs, now));
     }
     ops.extend(small.into_iter().flat_map(|s| s.records(now)));
-    let mut out =
-        Seeded { runs: big_runs as usize + cfg.runs, replaced: old.len(), segments: parts.len(), ..Seeded::default() };
+    let policy_run = policy.part.run;
+    let tables: Vec<TableFile> = policy.tables.iter().chain(&traces).cloned().collect();
+    ops.extend(policy.records());
+    // A file belongs to a run that is there already.
+    ops.extend(tables.into_iter().map(Op::Table));
+    let mut out = Seeded {
+        runs: big_runs as usize + cfg.runs + 1,
+        replaced: old.len(),
+        segments: parts.len(),
+        ..Seeded::default()
+    };
     for p in &parts {
         out.rows += p.rows as u64;
         out.bytes += (p.bytes + p.sidecar_bytes) as u64;
@@ -574,14 +620,58 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     // One commit, so that a crash leaves either the old sample or the new one.
     let from = Instant::now();
     store.runs.import(ops).await?;
-    store.engine().forget(&old, files).await?;
     tracing::debug!("the catalog took {:.2?}", from.elapsed());
     let from = Instant::now();
+    let forget = async {
+        // The new sample is in place whatever happens here.
+        match store.engine().forget(&old, files).await {
+            Ok(()) => tracing::debug!("deleting the old files took {:.2?}", from.elapsed()),
+            Err(e) => tracing::warn!("files of the old sample are left for `trk store gc`: {e}"),
+        }
+        Ok::<_, Error>(())
+    };
     // Counts and extremes come from the engine itself, never from the generator's intentions.
-    futures::future::try_join_all(bigs.iter().map(|b| store.recount(b.run))).await?;
-    tracing::debug!("recounting took {:.2?}", from.elapsed());
+    let recount = async {
+        let named = bigs.iter().map(|b| b.run).chain([policy_run]);
+        futures::future::try_join_all(named.map(|r| store.recount(r))).await?;
+        tracing::debug!("recounting took {:.2?}", from.elapsed());
+        Ok(())
+    };
+    tokio::try_join!(forget, recount)?;
     out.took = start.elapsed();
     Ok(out)
+}
+
+/// Writes one file beside the metric history; its manifest row goes into the same commit.
+fn table(
+    io: &dyn SegmentIo,
+    run: RunId,
+    kind: TableKind,
+    step: i64,
+    data: &[u8],
+    rows: i64,
+    facts: Json,
+) -> Result<TableFile> {
+    let path = crate::tables::table_path(run, kind, step);
+    io.put(&path, data)?;
+    let bytes = data.len() as i64;
+    Ok(TableFile { path, run, kind, step, rows, bytes, facts, created_at: now_ms(), retired_at: None })
+}
+
+/// The step before the rewind, when rank 7 held everyone up; the hero's last step, with all ranks in
+/// line again; and the branch, which profiled all 256 of its devices.
+fn traces(io: &dyn SegmentIo, bigs: &[Big]) -> Result<Vec<TableFile>> {
+    let wanted = [
+        (&bigs[0], bigs[0].character.time.rewind - 3, profile::Kind::Straggler),
+        (&bigs[1], bigs[1].character.last, profile::Kind::Balanced),
+        (&bigs[2], bigs[2].character.last, profile::Kind::Wide),
+    ];
+    let write = |(big, step, kind): (&Big, i64, profile::Kind)| {
+        let (data, rows, info) = crate::tables::encode_trace(&profile::capture(kind, step))?;
+        let facts = serde_json::to_value(info).map_err(|e| Error::Corrupt(e.to_string()))?;
+        table(io, big.run, TableKind::Trace, step, &data, rows, facts)
+    };
+    wanted.into_par_iter().map(write).collect()
 }
 
 fn bigs(

@@ -176,6 +176,10 @@ impl WireframeTheme {
     pub fn band_fill(&self, series: usize, wide: bool) -> Color32 {
         self.faded(self.series[series % 8], if wide { self.band_wide_alpha } else { self.band_fill_alpha })
     }
+    /// `share` of a color, for fills that must recede.
+    pub fn alpha(&self, c: Color32, share: f32) -> Color32 {
+        c.gamma_multiply(share)
+    }
     pub fn muted_rank(&self) -> Color32 {
         self.faded(self.ink_muted, self.muted_rank_alpha)
     }
@@ -240,19 +244,20 @@ impl WireframeTheme {
 /// Inter and JetBrains Mono, cut down to the characters the UI uses, plus two symbols neither has.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
-    let files: [(&str, &'static [u8]); 4] = [
+    let files: [(&str, &'static [u8]); 5] = [
         ("inter", include_bytes!("../fonts/Inter-Regular.ttf")),
         ("mono", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
         ("bold", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
         ("symbols", include_bytes!("../fonts/Symbols.ttf")),
+        ("dingbats", include_bytes!("../fonts/Dingbats.ttf")),
     ];
     for (name, bytes) in files {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     }
     for (family, order) in [
-        (FontFamily::Proportional, ["inter", "mono", "symbols"]),
-        (FontFamily::Monospace, ["mono", "inter", "symbols"]),
-        (FontFamily::Name("bold".into()), ["bold", "mono", "symbols"]),
+        (FontFamily::Proportional, ["inter", "mono", "symbols", "dingbats"]),
+        (FontFamily::Monospace, ["mono", "inter", "symbols", "dingbats"]),
+        (FontFamily::Name("bold".into()), ["bold", "mono", "symbols", "dingbats"]),
     ] {
         fonts.families.insert(family, order.map(String::from).to_vec());
     }

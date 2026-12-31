@@ -14,16 +14,17 @@ pub const PANELS: usize = 6;
 
 /// What a researcher checks first, in order. Each entry lists one signal's names across Marin,
 /// OLMo, prime-rl and TorchTitan; the first name a run has wins.
-const PRIORITY: [&[&str]; 18] = [
+const PRIORITY: [&[&str]; 19] = [
     &["train/loss", "loss", "loss/avg", "train/ce_loss", "train/cross_entropy_loss"],
-    &["reward", "reward/mean"],
+    &["train/reward", "reward", "reward/mean"],
     &["train/grad_norm", "grad_norm", "optim/grad_norm", "optim/total_grad_norm"],
     &["optim/learning_rate", "learning_rate", "lr", "optim/lr", "train/lr"],
     &["throughput/mfu", "mfu"],
     &["eval_dropless/bpb", "eval/bpb", "eval/mmlu", "eval/loss", "val/loss", "val/perplexity"],
     &["moe/drop_fraction"],
     &["train/z_loss", "z_loss"],
-    &["truncation"],
+    &["train/trunc_rate", "truncation"],
+    &["train/response_len", "response_len"],
     &["entropy"],
     &["throughput/tokens_per_sec_per_gpu", "throughput/tokens_per_second", "throughput/tokens_per_sec"],
     &["tokens_per_sec_total", "tokens_per_sec"],
@@ -32,7 +33,7 @@ const PRIORITY: [&[&str]; 18] = [
     &["wait_side"],
     &["memory/max_gib", "memory/peak_gib"],
     &["policy_loss"],
-    &["kl"],
+    &["train/kl", "kl"],
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,6 +360,8 @@ pub(crate) mod tests {
             metrics: names.iter().enumerate().map(|(i, n)| info(i, n)).collect(),
             schemas: vec![],
             events: vec![],
+            traces: vec![],
+            rollouts: vec![],
         }
     }
 

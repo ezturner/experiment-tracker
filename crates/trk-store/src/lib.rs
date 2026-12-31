@@ -13,6 +13,7 @@ pub mod log;
 pub mod seed;
 pub mod store;
 pub mod summary;
+pub(crate) mod tables;
 #[doc(hidden)]
 pub mod testing;
 pub mod traits;

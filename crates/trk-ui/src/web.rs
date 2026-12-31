@@ -8,7 +8,7 @@ use eframe::{
     egui::{Event, Key},
     wasm_bindgen::{JsCast as _, JsValue},
 };
-use trk_viz_data::Client;
+use trk_viz_data::{Client, File};
 use trk_viz_scene::Link;
 
 pub fn start() {
@@ -44,6 +44,7 @@ async fn run() -> Result<(), JsValue> {
 
     let gl = link.webgl || !has_webgpu(&window).await;
     let page = format!("{}{}", location.origin()?, location.pathname()?);
+    let site = base.clone();
     let kept: String = param("server").map(|s| format!("&server={s}")).unwrap_or_default();
     let launch = Launch {
         client: Box::new(move |ctx| Client::http(&base, token, move || ctx.request_repaint())),
@@ -58,6 +59,12 @@ async fn run() -> Result<(), JsValue> {
                 let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&format!("?{link}{kept}")));
             }
         }),
+        page: Box::new(move |path| {
+            let url = format!("{site}{path}");
+            // Nothing comes back when the browser blocks the tab.
+            web_sys::window().and_then(|w| w.open_with_url_and_target(&url, "_blank").ok()).flatten().is_some()
+        }),
+        save: Box::new(|f| save(f).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))),
     };
     let options = eframe::WebOptions {
         wgpu_options: graphics(gl),
@@ -77,6 +84,31 @@ async fn run() -> Result<(), JsValue> {
         s.remove();
     }
     Ok(())
+}
+
+/// Hands a file to the browser's downloads.
+fn save(f: &File) -> Result<String, JsValue> {
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(f.bytes.as_slice()));
+    let kind = web_sys::BlobPropertyBag::new();
+    kind.set_type(f.mime);
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &kind)?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+    let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
+    let link = document.create_element("a")?.dyn_into::<web_sys::HtmlAnchorElement>()?;
+    link.set_href(&url);
+    link.set_download(&f.name);
+    link.click();
+    // The download has its own hold on the data by now, but some browsers only take it a moment later.
+    wasm_bindgen_futures::spawn_local(async move {
+        let wait = js_sys::Promise::new(&mut |done, _| {
+            if let Some(w) = web_sys::window() {
+                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&done, 10_000);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(wait).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    Ok(format!("saved {}", f.name))
 }
 
 /// Whether asking for WebGPU would get a device. `navigator.gpu` can exist without any adapter.

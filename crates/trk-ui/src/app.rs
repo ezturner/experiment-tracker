@@ -3,12 +3,13 @@
 use crate::{
     chrome, compare,
     gpu::{self, Gpu},
-    routing, run, runs, sql,
+    rollouts, routing, run, runs, sql,
     theme::{self, WireframeTheme},
+    traces,
 };
-use eframe::egui::{self, Key, Modifiers, Ui};
+use eframe::egui::{self, Key, Modifiers, Pos2, Ui};
 use std::{collections::VecDeque, time::Duration};
-use trk_viz_data::Client;
+use trk_viz_data::{Client, File, series::median};
 use trk_viz_scene::{
     Link, Scene, Session,
     compare::MOST,
@@ -43,6 +44,21 @@ impl Cx<'_> {
     pub fn go(&mut self, screen: Screen) {
         self.local.go(self.scene, self.session, screen, self.time);
     }
+    /// Draws the open menu. Returns the item just picked.
+    pub fn menu(&mut self, ui: &Ui, at: Pos2, width: f32, items: &[(String, String)]) -> Option<usize> {
+        // At least `width`, and more if a name and its note would meet.
+        let advance = ui.ctx().fonts_mut(|f| f.glyph_width(&theme::font::mono(), '0'));
+        let longest = items.iter().map(|(a, b)| a.chars().count() + b.chars().count()).max().unwrap_or(0);
+        let width = width.max((longest as f32 * advance + 36.0).ceil());
+        let (picked, outside) = chrome::menu(ui, self.t, "menu", at, width, items);
+        if picked.is_some() || (outside && !self.local.menu_fresh) {
+            self.local.menu = None;
+        }
+        picked
+    }
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.local.toast = Some((text.into(), self.time + 3.0));
+    }
     pub fn open_palette(&mut self) {
         self.scene.palette = true;
         self.local.palette_text.clear();
@@ -58,7 +74,22 @@ pub struct Keys {
     pub up: bool,
     pub enter: bool,
     pub space: bool,
+    /// Nothing is being typed into, so letters are commands.
+    pub free: bool,
 }
+
+/// The lists that hang below a control of Screens 5 and 6. One is open at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Step,
+    Target,
+    Reference,
+    Sort,
+    /// Other runs with something to show.
+    Run,
+}
+
+type Save = Box<dyn Fn(&File) -> Result<String, String>>;
 
 /// State of widgets, which no link reproduces.
 pub struct Local {
@@ -86,6 +117,13 @@ pub struct Local {
     pub start_sweep: bool,
     /// Holds the checkpoint popover open.
     pub provenance: bool,
+    /// Which menu is open, and where.
+    pub menu: Option<(Menu, Pos2)>,
+    /// It opened in this frame: the click that did it is not one elsewhere.
+    menu_fresh: bool,
+    pub rollouts: rollouts::View,
+    /// What laying out Screen 5 or 6 took in recent frames: when, and microseconds.
+    layouts: VecDeque<(f64, f64)>,
     pub toast: Option<(String, f64)>,
     pub fps: Option<f64>,
     /// What the latest frames cost, whether or not a kernel ran in them.
@@ -94,14 +132,34 @@ pub struct Local {
     pub direct: bool,
     /// Turns a link into something that can be pasted elsewhere.
     pub link: Box<dyn Fn(&Link) -> String>,
+    /// Opens a page of the server in a browser. `false` where that cannot be done.
+    pub page: Box<dyn Fn(&str) -> bool>,
+    /// Puts a file where downloads go, and says where that was.
+    pub save: Save,
 }
 
 impl Local {
-    fn go(&mut self, scene: &mut Scene, session: &Session, screen: Screen, time: f64) {
-        scene.screen = screen;
-        if screen != Screen::Run {
-            scene.ledger = false;
+    /// Opens a menu, or closes it when it is the one already open.
+    pub fn open_menu(&mut self, menu: Menu, at: Pos2) {
+        self.menu = if self.menu.is_some_and(|m| m.0 == menu) { None } else { Some((menu, at)) };
+        self.menu_fresh = true;
+    }
+
+    /// Files how long a screen took to lay out in the frame at `time`.
+    pub fn laid_out(&mut self, start: Instant, time: f64) {
+        while self.layouts.len() == FRAMES || self.layouts.front().is_some_and(|l| time - l.0 > RECENT) {
+            self.layouts.pop_front();
         }
+        self.layouts.push_back((time, start.elapsed().as_secs_f64() * 1e6));
+    }
+    /// The median of the last two seconds, like the other times in the footer.
+    pub fn layout_us(&self) -> Option<f64> {
+        median(&mut self.layouts.iter().map(|l| l.1).collect::<Vec<_>>())
+    }
+
+    fn go(&mut self, scene: &mut Scene, session: &Session, screen: Screen, time: f64) {
+        scene.go(screen);
+        self.menu = None;
         self.add_run = None;
         self.brush = None;
         let Some(table) = session.runs().filter(|_| screen == Screen::Compare && scene.checked.len() >= 2) else {
@@ -139,6 +197,8 @@ pub struct Launch {
     pub copy: Box<dyn Fn(&Link) -> String>,
     /// Called with the link of each new view, for the browser's address bar.
     pub visit: Box<dyn Fn(&str)>,
+    pub page: Box<dyn Fn(&str) -> bool>,
+    pub save: Save,
 }
 
 pub struct App {
@@ -199,11 +259,17 @@ impl App {
                 palette_fresh: false,
                 start_sweep: false,
                 provenance: launch.provenance,
+                menu: None,
+                menu_fresh: false,
+                rollouts: rollouts::View::default(),
+                layouts: VecDeque::new(),
                 toast: None,
                 fps: None,
                 frames: VecDeque::new(),
                 direct: launch.direct,
                 link: launch.copy,
+                page: launch.page,
+                save: launch.save,
             },
             visit: launch.visit,
             visited: String::new(),
@@ -278,6 +344,7 @@ impl App {
             up: pressed(Modifiers::NONE, Key::ArrowUp),
             enter: pressed(Modifiers::NONE, Key::Enter),
             space: false,
+            free: false,
         };
         if pressed(Modifiers::NONE, Key::Escape) {
             self.escape();
@@ -285,17 +352,16 @@ impl App {
         if typing || palette || self.scene.palette {
             return keys;
         }
+        keys.free = true;
         keys.down |= pressed(Modifiers::NONE, Key::J);
         keys.up |= pressed(Modifiers::NONE, Key::K);
         let on_run = self.scene.screen == Screen::Run;
         // On plots, space is for panning.
         keys.space = self.scene.screen == Screen::Runs && pressed(Modifiers::NONE, Key::Space);
-        for (key, screen) in [
-            (Key::Num1, Screen::Runs),
-            (Key::Num2, Screen::Run),
-            (Key::Num3, Screen::Routing),
-            (Key::Num4, Screen::Compare),
-        ] {
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        // Over the episodes, the first digits filter by outcome.
+        let taken = if self.scene.screen == Screen::Rollouts { 3 } else { 0 };
+        for (key, screen) in digits.into_iter().zip(Screen::ALL).skip(taken) {
             if pressed(Modifiers::NONE, key) {
                 self.local.go(&mut self.scene, &self.session, screen, time);
             }
@@ -361,7 +427,7 @@ impl App {
         let (s, l) = (&mut self.scene, &mut self.local);
         if s.palette {
             s.palette = false;
-        } else if l.add_run.take().is_some() {
+        } else if l.menu.take().is_some() || l.add_run.take().is_some() {
         } else if l.state_menu {
             l.state_menu = false;
         } else if l.brush.take().is_some() {
@@ -382,6 +448,18 @@ impl App {
                 Screen::Run => s.tree_search.clear(),
                 Screen::Routing => s.anomaly_filter.clear(),
                 Screen::Compare => {}
+                Screen::Traces => {
+                    let x = &mut s.traces;
+                    if x.zoom.take().is_none() && x.pinned.take().is_none() {
+                        x.filter.clear();
+                    }
+                }
+                // The digits of the first screens do something else here, so this is a way out too.
+                Screen::Rollouts if s.rollouts.filter.is_empty() && !s.rollouts.diff => {
+                    s.go(Screen::Run);
+                }
+                Screen::Rollouts if s.rollouts.diff => s.rollouts.diff = false,
+                Screen::Rollouts => s.rollouts.filter.clear(),
             }
         }
     }
@@ -445,6 +523,15 @@ impl eframe::App for App {
             now_ms,
             time,
         };
+        for file in cx.session.take_files() {
+            let saved = file.map_err(|f| f.message).and_then(|f| (cx.local.save)(&f));
+            cx.toast(saved.unwrap_or_else(|e| format!("not saved: {e}")));
+        }
+        match cx.scene.screen {
+            Screen::Traces if cx.keys.free => traces::keys(&mut cx, &ctx),
+            Screen::Rollouts if cx.keys.free => rollouts::keys(&mut cx, &ctx),
+            _ => {}
+        }
         chrome::top_bar(&mut cx, ui);
         chrome::problem(&mut cx, ui);
         chrome::footer(&mut cx, ui);
@@ -456,7 +543,10 @@ impl eframe::App for App {
             Screen::Run => run::show(&mut cx, ui),
             Screen::Routing => routing::show(&mut cx, ui),
             Screen::Compare => compare::show(&mut cx, ui),
+            Screen::Traces => traces::show(&mut cx, ui),
+            Screen::Rollouts => rollouts::show(&mut cx, ui),
         }
+        cx.local.menu_fresh = false;
         if cx.scene.profiler {
             chrome::profiler(&mut cx, &ctx);
         }

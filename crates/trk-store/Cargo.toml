@@ -20,10 +20,14 @@ bytes.workspace = true
 futures.workspace = true
 libc.workspace = true
 moka.workspace = true
+object_store.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
 rayon.workspace = true
+# The version `object_store` uses, with the TLS it leaves to us.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustc-hash.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -32,4 +36,5 @@ tracing.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 tempfile.workspace = true

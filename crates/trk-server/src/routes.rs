@@ -1,17 +1,19 @@
 //! Handlers for everything but the queries themselves. They translate HTTP and nothing more.
 
 use crate::{
-    MAX_BODY, Shared,
+    MAX_BODY, MAX_UPLOAD, Shared,
     error::{ApiError, ApiResult},
     header, query,
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{FromRequest, FromRequestParts, Path, Query, Request, State, rejection::BytesRejection},
+    extract::{
+        DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State, rejection::BytesRejection,
+    },
     http::{
         HeaderMap, StatusCode,
-        header::{ACCEPT, CONTENT_TYPE, IF_MATCH},
+        header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, IF_MATCH},
         request::Parts,
     },
     response::{IntoResponse, Response},
@@ -22,7 +24,14 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use trk_core::{
     AttemptSpec, Error, Event, FixedCountsBatch, ProjectId, Receipt, RunId, SchemaOrPlacementSpec, Watermarks,
-    WriterId, WriterSpec, api::*, batch::ScalarView, frame::Key, ingest::JsonBatch, ipc,
+    WriterId, WriterSpec,
+    api::*,
+    batch::ScalarView,
+    frame::Key,
+    ingest::JsonBatch,
+    ipc,
+    rollout::{self, RolloutQuery, RolloutUpload},
+    trace::{self, Pick, TraceInfo, TraceUpload},
 };
 
 pub fn router() -> Router<Shared> {
@@ -34,6 +43,7 @@ pub fn router() -> Router<Shared> {
         .route("/v1/stats", get(stats))
         .route("/v1/projects", get(projects))
         .route("/v1/projects/{project}/metrics:intern", post(intern))
+        .route("/v1/projects/{project}/tables", get(table_list))
         .route("/v1/projects/{project}/runs", post(create_run))
         .route("/v1/projects/{project}/runs/columns", get(columns))
         .route(RUN, get(run_detail).patch(patch_run).delete(delete_run))
@@ -46,10 +56,17 @@ pub fn router() -> Router<Shared> {
         .route(&run("/seal"), post(seal))
         .route(&run("/query"), post(run_query))
         .route(&run("/health"), get(health))
+        .route(&run("/traces"), get(traces).post(add_trace))
+        .route(&run("/traces/summary"), get(trace_summary))
+        .route(&run("/traces/flame"), get(trace_flame))
+        .route(&run("/traces/perfetto"), get(trace_perfetto))
+        .route(&run("/rollouts"), get(rollouts).post(add_rollouts))
+        .route(&run("/rollouts/healthy"), get(healthy_rollout))
+        .route(&run("/rollouts/export.parquet"), get(export_rollouts))
+        .route("/perfetto", get(perfetto_page))
         .route("/v1/query/sql", post(sql))
         // Specified, but not part of this release.
         .route(&run("/stream"), any(later))
-        .route(&run("/traces/{trace}/query"), any(later))
         .route(&run("/tables/{table}/query"), any(later))
         .route("/v1/projects/{project}/blobs/{*rest}", any(later))
         .route("/v1/projects/{project}/artifacts", any(later))
@@ -74,17 +91,27 @@ async fn later() -> ApiError {
 
 /// A request body as JSON. Demands the content type, because a web page elsewhere can send any
 /// other one to localhost without asking first.
-struct Body<T>(T);
+struct Body<T, const MAX: usize = MAX_BODY>(T);
 
-impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+/// What [`Body`] is for whole files.
+type Upload<T> = Body<T, MAX_UPLOAD>;
+
+impl<T: DeserializeOwned + Send + 'static, S: Send + Sync, const MAX: usize> FromRequest<S> for Body<T, MAX> {
     type Rejection = ApiError;
-    async fn from_request(req: Request, state: &S) -> ApiResult<Self> {
+    async fn from_request(mut req: Request, state: &S) -> ApiResult<Self> {
         let kind = content_type(req.headers());
         if kind != "application/json" {
             let message = format!("expected content type application/json, not '{kind}'");
             return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
         }
-        parse(&body(Bytes::from_request(req, state).await)?).map(Self)
+        DefaultBodyLimit::max(MAX).apply(&mut req);
+        let data = body(Bytes::from_request(req, state).await, MAX)?;
+        if data.len() <= MAX_BODY {
+            return parse(&data).map(Self);
+        }
+        // Long enough to hold up everybody else.
+        let parsed = tokio::task::spawn_blocking(move || parse(&data)).await;
+        parsed.map_err(|e| Error::Unavailable(format!("request body: {e}")))?.map(Self)
     }
 }
 
@@ -93,10 +120,10 @@ fn content_type(headers: &HeaderMap) -> String {
     value.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
-fn body(b: Result<Bytes, BytesRejection>) -> ApiResult<Bytes> {
+fn body(b: Result<Bytes, BytesRejection>, max: usize) -> ApiResult<Bytes> {
     b.map_err(|e| match e.status() {
         StatusCode::PAYLOAD_TOO_LARGE => {
-            ApiError::Request(StatusCode::PAYLOAD_TOO_LARGE, format!("a body holds at most {} MiB", MAX_BODY >> 20))
+            ApiError::Request(StatusCode::PAYLOAD_TOO_LARGE, format!("a body holds at most {} MiB", max >> 20))
         }
         status => ApiError::Request(status, e.body_text()),
     })
@@ -298,7 +325,7 @@ async fn batches(
     headers: HeaderMap,
     data: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<Receipt>> {
-    let data = body(data)?;
+    let data = body(data, MAX_BODY)?;
     let waited = tokio::time::timeout(Duration::from_secs(10), app.ingest.acquire()).await;
     let _slot = waited.map_err(|_| Error::Busy("too many batches are waiting".into()))?;
     let (project, run) = find(&app, &path).await?;
@@ -398,6 +425,178 @@ async fn health(State(app): State<Shared>, Named(path): RunPath, Params(at): Par
     headers.insert(headers::SNAPSHOT, header(h.snapshot));
     headers.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
     Ok(response)
+}
+
+// ------------------------------------------------------------------------- profiles and rollouts
+
+/// JSON with the headers every query has.
+fn timed(app: &Shared, body: impl serde::Serialize, rows: usize, start: Instant) -> Response {
+    let mut response = Json(body).into_response();
+    let h = response.headers_mut();
+    h.insert(headers::ROWS, header(rows));
+    h.insert(headers::INSTANCE, header(&app.instance));
+    h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    response
+}
+
+/// A file for the browser to save. Run names may hold anything, so only safe characters stay.
+fn download(app: &Shared, name: &str, kind: &'static str, body: Vec<u8>, start: Instant) -> Response {
+    let safe = |c: char| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' };
+    let name: String = name.chars().map(safe).collect();
+    let mut response = ([(CONTENT_TYPE, kind)], body).into_response();
+    let h = response.headers_mut();
+    h.insert(CONTENT_DISPOSITION, header(format!("attachment; filename=\"{name}\"")));
+    h.insert(headers::INSTANCE, header(&app.instance));
+    h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    response
+}
+
+async fn table_list(State(app): State<Shared>, Named(project): Named<String>) -> ApiResult<Response> {
+    let start = Instant::now();
+    let list = app.store.table_list(app.store.project(&project).await?.id).await?;
+    let rows = list.traces.len() + list.rollouts.len();
+    Ok(timed(&app, list, rows, start))
+}
+
+#[derive(Deserialize)]
+struct TraceQuery {
+    /// The newest profile, when missing.
+    step: Option<i64>,
+    target: Option<String>,
+    r#ref: Option<String>,
+    rank: Option<String>,
+}
+
+impl TraceQuery {
+    fn pick(value: &Option<String>, or: Pick) -> ApiResult<Pick> {
+        Ok(value.as_deref().map(Pick::parse).transpose()?.unwrap_or(or))
+    }
+}
+
+async fn traces(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let all = app.store.traces(run).await?;
+    let rows = all.len();
+    Ok(timed(&app, all, rows, start))
+}
+
+async fn add_trace(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Body(up): Upload<TraceUpload>,
+) -> ApiResult<Json<TraceInfo>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.put_trace(run, up).await?))
+}
+
+async fn trace_summary(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<TraceQuery>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let s = app.store.trace_summary(run, q.step).await?;
+    let rows = s.ranks.len();
+    Ok(timed(&app, s, rows, start))
+}
+
+async fn trace_flame(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<TraceQuery>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let (target, reference) = (TraceQuery::pick(&q.target, Pick::Slowest)?, TraceQuery::pick(&q.r#ref, Pick::Median)?);
+    let f = app.store.trace_flame(run, q.step, target, reference).await?;
+    let rows = f.nodes.len();
+    Ok(timed(&app, f, rows, start))
+}
+
+/// The calls of one rank as Chrome Trace Event JSON.
+async fn trace_perfetto(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<TraceQuery>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let (name, step, rank) = app.store.rank_trace(run, q.step, TraceQuery::pick(&q.rank, Pick::Slowest)?).await?;
+    let body = trace::perfetto(&name, step, &rank);
+    Ok(download(&app, &trace::file_name(&path.1, step, rank.rank), "application/json", body, start))
+}
+
+/// `scheme://host[:port]`. It goes into a page as it is, so nothing else may.
+pub fn is_origin(s: &str) -> bool {
+    let host = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://"));
+    host.is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)))
+}
+
+/// A page that fetches one rank's calls and hands them to Perfetto, all inside the browser.
+async fn perfetto_page(State(app): State<Shared>) -> Response {
+    let origin = &app.options.perfetto;
+    let policy = format!(
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
+         frame-src {origin}; base-uri 'none'; form-action 'none'"
+    );
+    let page = include_str!("perfetto.html").replace("{{PERFETTO}}", origin);
+    let mut response = ([(CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response();
+    let h = response.headers_mut();
+    h.insert("content-security-policy", header(policy));
+    h.insert("cross-origin-opener-policy", header("unsafe-none"));
+    response
+}
+
+async fn rollouts(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<RolloutQuery>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let page = app.store.rollouts(run, &q).await?;
+    let rows = page.episodes.len();
+    Ok(timed(&app, page, rows, start))
+}
+
+async fn add_rollouts(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Body(up): Upload<RolloutUpload>,
+) -> ApiResult<Json<Value>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(json!({ "step": up.step, "episodes": app.store.put_rollouts(run, up).await? })))
+}
+
+#[derive(Deserialize)]
+struct EpisodeKey {
+    step: i64,
+    ep: i64,
+}
+
+async fn healthy_rollout(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<EpisodeKey>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let found = app.store.healthy_rollout(run, q.step, q.ep).await?;
+    Ok(timed(&app, found, 1, start))
+}
+
+async fn export_rollouts(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<RolloutQuery>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let (step, body) = app.store.export_rollouts(run, &q).await?;
+    let name = rollout::file_name(&path.1, step, &q);
+    Ok(download(&app, &name, "application/vnd.apache.parquet", body, start))
 }
 
 /// Read-only SQL. Arrow by default, JSON for whoever asks for it.

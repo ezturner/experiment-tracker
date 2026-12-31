@@ -1,0 +1,395 @@
+//! Several nodes over one PostgreSQL and one bucket: who may write, and what the others see.
+//!
+//! Needs both services (`docker compose --profile cluster up -d`). Without them the tests are skipped,
+//! unless `TRK_REQUIRE_CLUSTER=1`.
+
+use arrow_array::cast::AsArray;
+use std::{sync::Arc, time::Duration};
+use trk_core::{
+    AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricSpec, ProjectId, RunId,
+    ScalarColumns, SchemaOrPlacementSpec, WriterSpec, api::*, frame::Key, ingest::MetricRef,
+};
+use trk_store::{Mode, SealCommit, SegmentPart, Store, StoreConfig, cluster::FENCED, seed, testing::PgSchema};
+
+struct Cluster {
+    pg: PgSchema,
+    dir: tempfile::TempDir,
+}
+
+impl Cluster {
+    async fn new(name: &str) -> Option<Self> {
+        Some(Self { pg: PgSchema::cluster(name).await?, dir: tempfile::tempdir().unwrap() })
+    }
+    fn config(&self) -> StoreConfig {
+        // Only an explicit wait lets a lease run out here.
+        StoreConfig { lease_ttl: Duration::from_secs(30), ..self.pg.node(self.dir.path()) }
+    }
+    async fn node(&self) -> Arc<Store> {
+        Store::open(self.config()).await.unwrap()
+    }
+    /// A node whose leases run out quickly, as after a crash or a long pause.
+    async fn frail_node(&self) -> Arc<Store> {
+        Store::open(StoreConfig { lease_ttl: Duration::from_millis(150), ..self.config() }).await.unwrap()
+    }
+    async fn close(self) {
+        self.pg.close_cluster(self.dir.path()).await;
+    }
+}
+
+const EXPIRED: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+struct Target {
+    project: ProjectId,
+    run: RunId,
+    key: Key,
+    loss: i32,
+}
+
+async fn target(store: &Arc<Store>, name: &str) -> Target {
+    let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+    let loss = store.runs.intern_metrics(project, &[MetricSpec::scalar("loss")]).await.unwrap()[0].id.0;
+    let new = CreateRun { name: name.into(), ..CreateRun::default() };
+    let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+    let attempt = store.create_attempt(run, AttemptSpec::default()).await.unwrap().attempt_id;
+    let writer = store.runs.register_writer(run, &WriterSpec { label: "r0".into(), ..WriterSpec::default() }).await;
+    Target { project, run, key: Key { attempt, writer: writer.unwrap().id.0, seq: 0 }, loss }
+}
+
+/// Ten steps per `seq`, each worth `value`.
+async fn log(store: &Store, t: Target, seq: i64, value: f64) -> trk_core::Result<trk_core::Receipt> {
+    let mut c = ScalarColumns::default();
+    (0..10).for_each(|i| c.push(t.loss, Some(seq * 10 + i), None, None, value));
+    store.append_columns(t.project, t.run, Key { seq, ..t.key }, c, FixedCountsBatch::default()).await
+}
+
+async fn values(store: &Store, t: Target) -> Vec<f64> {
+    let q = QueryRequest { metrics: vec![MetricRef::Id(t.loss)], ..QueryRequest::new(QueryKind::Scan) };
+    let b = store.query(t.run, &q).await.unwrap().1.batch;
+    b.column_by_name("value").unwrap().as_primitive::<arrow_array::types::Float64Type>().values().to_vec()
+}
+
+fn tens(all: &[f64]) -> Vec<f64> {
+    all.iter().flat_map(|v| [*v; 10]).collect()
+}
+
+/// The promise of the fencing token: node A had epoch 1, node B took over with epoch 2, and nothing A
+/// still tries to commit gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_epoch_commits_nothing() {
+    let Some(c) = Cluster::new("fencing").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let t = target(&a, "contested").await;
+    // The lease that logging takes would be the first; start from a run nobody has written.
+    let run =
+        RunId(a.create_run(t.project, CreateRun { name: "raw".into(), ..CreateRun::default() }).await.unwrap().run_id);
+    b.runs.sync().await.unwrap();
+
+    let short = Duration::from_millis(100);
+    let first = Duration::from_secs(2);
+    assert_eq!(a.runs.acquire_or_renew_lease(run, "node-a", first).await.unwrap(), 1);
+    assert_eq!(a.runs.acquire_or_renew_lease(run, "node-a", first).await.unwrap(), 1, "renewing keeps the epoch");
+    let taken = b.runs.acquire_or_renew_lease(run, "node-b", short).await;
+    assert!(matches!(taken, Err(Error::Conflict(_))), "a lease that is still good cannot be taken: {taken:?}");
+    let part = |name: &str| SegmentPart {
+        path: format!("segments/{run}/{name}"),
+        run,
+        attempt: GlobalAttemptId(1),
+        rows: 1,
+        ..SegmentPart::default()
+    };
+    let seal = |name: &str| SealCommit { run, covered_rev: 1, parts: vec![part(name)], ..SealCommit::default() };
+    a.runs.commit_seal(&seal("a1")).await.unwrap();
+
+    tokio::time::sleep(first + EXPIRED).await;
+    // Expired, but nobody took it: the run is still A's.
+    a.runs.commit_seal(&seal("a2")).await.unwrap();
+    assert_eq!(b.runs.acquire_or_renew_lease(run, "node-b", Duration::from_secs(30)).await.unwrap(), 2);
+
+    let fenced = |r: trk_core::Result<()>| matches!(r, Err(Error::Conflict(m)) if m == FENCED);
+    assert!(fenced(a.runs.commit_seal(&seal("stale")).await));
+    let swap =
+        trk_store::CompactionSwap { add: vec![part("merged")], retire: vec![part("a1").path], snapshot_floor: 0 };
+    assert!(fenced(a.runs.commit_compaction(run, &swap).await));
+    b.runs.commit_seal(&seal("b1")).await.unwrap();
+    // Both nodes, and one that starts now, agree on what was committed.
+    a.runs.sync().await.unwrap();
+    for store in [&a, &b, &c.node().await] {
+        let names: Vec<_> = store.runs.list_parts(run).await.unwrap().into_iter().map(|p| p.path).collect();
+        assert_eq!(names, ["a1", "a2", "b1"].map(|n| part(n).path));
+    }
+    // A clean hand-over needs no waiting and still counts up.
+    b.runs.release_lease(run, "node-b", 2).await.unwrap();
+    assert_eq!(a.runs.acquire_or_renew_lease(run, "node-a", short).await.unwrap(), 3);
+    assert!(fenced(b.runs.commit_seal(&seal("late")).await));
+    drop((a, b));
+    c.close().await;
+}
+
+/// The same through the front door: a node is paused past its lease, another continues the run, and
+/// the first one wakes up with batches in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_node_loses_its_run_without_harm() {
+    let Some(c) = Cluster::new("takeover").await else { return };
+    let (a, b) = (c.frail_node().await, c.node().await);
+    let t = target(&a, "moving").await;
+    log(&a, t, 1, 1.0).await.unwrap();
+    // While A's lease is good, B reads what is not sealed yet but may not write.
+    assert_eq!(values(&b, t).await, tens(&[1.0]));
+    log(&a, t, 2, 2.0).await.unwrap();
+    let refused = log(&b, t, 3, 3.0).await;
+    if !matches!(refused, Err(Error::Unavailable(_))) {
+        // On a loaded machine the lease may have run out by now. Then B has taken over already.
+        refused.unwrap();
+    }
+    tokio::time::sleep(EXPIRED).await;
+    log(&b, t, 3, 3.0).await.unwrap();
+    assert_eq!(values(&b, t).await, tens(&[1.0, 2.0, 3.0]), "B starts from everything A acknowledged");
+
+    // A does not know yet. Its batch is refused as retryable, and its seal commits nothing.
+    let late = log(&a, t, 4, 4.0).await;
+    assert!(matches!(&late, Err(Error::Unavailable(m)) if m.contains("another node")), "{late:?}");
+    assert!(a.seal(t.run).await.is_err());
+    assert_eq!(a.runs.list_parts(t.run).await.unwrap().len(), 0);
+    // It keeps serving reads, B's batch included.
+    assert_eq!(values(&a, t).await, tens(&[1.0, 2.0, 3.0]));
+
+    // A retry that already went through under A is recognized by B.
+    assert!(log(&b, t, 2, 2.0).await.unwrap().duplicate);
+    b.seal(t.run).await.unwrap();
+    log(&b, t, 5, 5.0).await.unwrap();
+    tokio::time::sleep(EXPIRED).await;
+    assert_eq!(values(&a, t).await, tens(&[1.0, 2.0, 3.0, 5.0]), "sealed by B, tail still in the log");
+    // B leaves properly, so A can go on at once.
+    b.close().await.unwrap();
+    log(&a, t, 6, 6.0).await.unwrap();
+    assert_eq!(values(&a, t).await, tens(&[1.0, 2.0, 3.0, 5.0, 6.0]));
+    a.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
+
+/// The seal of a node that was overtaken while it uploaded: the objects exist, the manifest never
+/// mentions them, and `gc` finds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overtaken_seal_leaves_only_orphans() {
+    let Some(c) = Cluster::new("orphans").await else { return };
+    let (a, b) = (c.frail_node().await, c.node().await);
+    let t = target(&a, "sealing").await;
+    log(&a, t, 1, 1.0).await.unwrap();
+    tokio::time::sleep(EXPIRED).await;
+    let epoch = b.runs.acquire_or_renew_lease(t.run, "elsewhere", Duration::from_secs(30)).await.unwrap();
+    assert_eq!(epoch, 2);
+    let sealed = a.seal(t.run).await;
+    assert!(matches!(&sealed, Err(Error::Conflict(m)) if m == FENCED), "{sealed:?}");
+    let garbage = a.garbage(Duration::ZERO).await.unwrap();
+    assert!(!garbage.orphans.is_empty() && garbage.live_bytes == 0, "{garbage:?}");
+    assert_eq!(values(&a, t).await, tens(&[1.0]), "the batch is still in the log");
+    drop((a, b));
+    c.close().await;
+}
+
+/// Everything a dashboard asks, from a node that has only the bucket and the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_node_answers_from_byte_ranges() {
+    let Some(c) = Cluster::new("ranges").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let local =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let writer = c.node().await;
+    const LAYERS: usize = 6;
+    let mut runs = vec![];
+    for store in [&local, &writer] {
+        let t = target(store, "wide").await;
+        let mut specs: Vec<MetricSpec> = (0..LAYERS).map(|l| MetricSpec::scalar(format!("blocks.{l}.norm"))).collect();
+        specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
+        let ids: Vec<i32> =
+            store.runs.intern_metrics(t.project, &specs).await.unwrap().iter().map(|m| m.id.0).collect();
+        let schema = store.runs.register_schema(t.run, &SchemaOrPlacementSpec::Routing { experts: 32 }).await.unwrap();
+        for part in 0..4i64 {
+            let mut c = ScalarColumns::default();
+            let steps = part * 5_000..(part + 1) * 5_000;
+            for m in [t.loss].iter().chain(&ids[..LAYERS]) {
+                for s in steps.clone() {
+                    // One spike, and a NaN in the last segment.
+                    let v = match (s, *m == t.loss) {
+                        (12_345, true) => 50.0,
+                        (17_000, true) => f64::NAN,
+                        _ => 2.0 + ((s * 31 + i64::from(*m)) % 97) as f64 / 500.0,
+                    };
+                    c.push(*m, Some(s), None, None, v);
+                }
+            }
+            let series = ids[LAYERS..].iter().map(|m| {
+                let at: Vec<i64> = steps.clone().step_by(500).collect();
+                let counts = at.iter().flat_map(|s| (0..32u32).map(move |e| (*s as u32) + e * *m as u32)).collect();
+                FixedCountsSeries {
+                    metric: *m,
+                    schema_id: schema,
+                    placement_id: 0,
+                    width: 32,
+                    times_ms: at.iter().map(|s| Some(*s)).map(|t| t.unwrap_or(trk_core::NULL)).collect(),
+                    steps: at,
+                    counts: Counts::U32(counts),
+                }
+            });
+            let counts = FixedCountsBatch { series: series.collect() };
+            store.append_columns(t.project, t.run, Key { seq: part + 1, ..t.key }, c, counts).await.unwrap();
+            store.seal(t.run).await.unwrap();
+        }
+        runs.push((t, ids));
+    }
+    writer.close().await.unwrap();
+    drop(writer);
+
+    let reader = c.node().await;
+    let (t, ids) = &runs[1];
+    assert_eq!(runs[0].1, *ids, "both stores gave the same ids, so the answers compare as they are");
+    let metric = |ids: &[i32]| ids.iter().map(|m| MetricRef::Id(*m)).collect::<Vec<_>>();
+    let kinds = [
+        (QueryKind::Bands, metric(&[t.loss])),
+        (QueryKind::Chart, metric(&ids[..2])),
+        (QueryKind::Heatmap, metric(&ids[..LAYERS])),
+        (QueryKind::RoutingSum, metric(&ids[LAYERS..])),
+        (QueryKind::Find, metric(&[t.loss])),
+        (QueryKind::Summary, metric(&ids[..LAYERS])),
+        (QueryKind::Scan, metric(&[t.loss])),
+    ];
+    for (kind, metrics) in kinds {
+        let mut q = QueryRequest { metrics, max_buckets: 300, ..QueryRequest::new(kind) };
+        if kind == QueryKind::Find {
+            q.test = Some(Test::Anomaly(Spike::default()));
+        }
+        let before = reader.metrics.stats();
+        let want = local.query(runs[0].0.run, &q).await.unwrap().1;
+        let got = reader.query(t.run, &q).await.unwrap().1;
+        assert_eq!((got.path, got.width), (want.path, want.width), "{kind:?}");
+        // NaN never equals itself; the printed form does.
+        let text = |b| format!("{:?}", arrow_array::RecordBatch::columns(b));
+        let (got_rows, rows) = (got.batch.num_rows(), want.batch.num_rows());
+        assert_eq!(got_rows, rows, "{kind:?}");
+        // Times differ between the stores: each received its batches when it did.
+        let skip = |b: &arrow_array::RecordBatch| {
+            let keep: Vec<usize> =
+                (0..b.num_columns()).filter(|i| !b.schema().field(*i).name().contains("time")).collect();
+            b.project(&keep).unwrap()
+        };
+        assert_eq!(text(&skip(&got.batch)), text(&skip(&want.batch)), "{kind:?}");
+        let after = reader.metrics.stats();
+        let whole = reader
+            .runs
+            .list_parts(t.run)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| (p.bytes + p.sidecar_bytes) as u64)
+            .sum::<u64>();
+        let read = after.range_bytes - before.range_bytes;
+        eprintln!(
+            "{kind:?}: {} requests, {} KiB of {} KiB",
+            after.range_reads - before.range_reads,
+            read >> 10,
+            whole >> 10
+        );
+    }
+    let stats = reader.metrics.stats();
+    assert!(stats.range_reads > 0 && stats.tile_cache_bytes > 0, "{stats:?}");
+    // The second time, tiles come from memory.
+    let q = QueryRequest { metrics: metric(&[t.loss]), max_buckets: 300, ..QueryRequest::new(QueryKind::Bands) };
+    reader.query(t.run, &q).await.unwrap();
+    assert_eq!(reader.metrics.stats().range_reads, stats.range_reads);
+    drop(reader);
+    c.close().await;
+}
+
+/// A short sample project, seeded into both kinds of store, reads the same from S3 as from local files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sample_project_reads_the_same_from_s3() {
+    let Some(c) = Cluster::new("sample").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let local =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let remote = c.node().await;
+    let cfg = seed::SeedConfig { runs: 200, steps: 4096 };
+    let (a, b) = tokio::join!(seed::marin(&local, cfg), seed::marin(&remote, cfg));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!((a.runs, a.rows, a.segments), (b.runs, b.rows, b.segments));
+    remote.close().await.unwrap();
+    drop(remote);
+    let remote = c.node().await;
+    let name = |n: &str| MetricRef::Name(n.into());
+    let counts = |l: usize| name(&format!("moe/layer_{l}/expert_counts"));
+    let asks = [
+        QueryRequest {
+            metrics: vec![name("train/loss"), name("train/grad_norm")],
+            ..QueryRequest::new(QueryKind::Bands)
+        },
+        QueryRequest {
+            groups: vec!["grad/norm/stacked_blocks.N.attn.w_o".into()],
+            ..QueryRequest::new(QueryKind::Heatmap)
+        },
+        QueryRequest { metrics: (0..48).map(counts).collect(), ..QueryRequest::new(QueryKind::RoutingSum) },
+        QueryRequest {
+            test: Some(Test::Anomaly(Spike::default())),
+            limit: Some(1000),
+            ..QueryRequest::new(QueryKind::Find)
+        },
+    ];
+    for run in [seed::HERO, seed::PARENT, seed::FORK] {
+        for q in &asks {
+            let mut got = vec![];
+            for store in [&local, &remote] {
+                let id = store.run(seed::PROJECT, run).await.unwrap().id;
+                let a = store.query(id, q).await.unwrap().1;
+                let b = a.batch;
+                let keep: Vec<usize> =
+                    (0..b.num_columns()).filter(|i| !b.schema().field(*i).name().contains("time")).collect();
+                assert!(b.num_rows() > 0, "{run} {:?}", q.kind);
+                got.push(format!("{:?} {} {:?}", a.path, a.width, b.project(&keep).unwrap().columns()));
+            }
+            assert_eq!(got[0], got[1], "{run} {:?}", q.kind);
+        }
+    }
+    assert!(trk_store::check::integrity(&remote).await.unwrap().problems.is_empty());
+    // Seeding again replaces the objects too.
+    let objects = remote.engine().io().list("segments").unwrap().len();
+    seed::marin(&remote, cfg).await.unwrap();
+    assert_eq!(remote.engine().io().list("segments").unwrap().len(), objects);
+    drop(remote);
+    c.close().await;
+}
+
+/// Projects, runs, attempts and metrics created through different nodes at once never collide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_share_one_catalog() {
+    let Some(c) = Cluster::new("catalog").await else { return };
+    let nodes = [c.node().await, c.node().await, c.node().await];
+    let jobs: Vec<_> = (0..24)
+        .map(|i| {
+            let store = nodes[i % 3].clone();
+            tokio::spawn(async move { target(&store, &format!("run-{i}")).await })
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for j in jobs {
+        let t = j.await.unwrap();
+        assert!(seen.insert(t.run) && seen.insert(RunId(-i64::from(t.key.writer))));
+        assert_eq!((t.project, t.loss), (ProjectId(1), 1), "one project, one metric");
+    }
+    for n in &nodes {
+        n.runs.sync().await.unwrap();
+        assert_eq!(n.runs.all_runs(ProjectId(1)).await.unwrap().len(), 24);
+    }
+    // One name, asked for everywhere at once, is one run.
+    let ids = futures::future::join_all(
+        nodes.iter().map(|n| n.create_run(ProjectId(1), CreateRun { name: "same".into(), ..CreateRun::default() })),
+    )
+    .await;
+    let ids: Vec<_> = ids.into_iter().map(|r| r.unwrap()).collect();
+    assert!(ids.iter().all(|r| r.run_id == ids[0].run_id) && ids.iter().filter(|r| r.created).count() == 1);
+    // A node that slept through more than the log keeps reads the tables instead.
+    let late = c.node().await;
+    assert_eq!(late.runs.all_runs(ProjectId(1)).await.unwrap().len(), 25);
+    drop((nodes, late));
+    c.close().await;
+}

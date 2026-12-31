@@ -6,7 +6,7 @@
 //! catalog-000003.log      one frame per commit since
 //! ```
 
-use super::{Journal, Op, State};
+use super::{Journal, Op, State, Turn};
 use crate::{io_err, log};
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -117,7 +117,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 #[async_trait]
 impl Journal for FileJournal {
-    async fn commit(&self, ops: Arc<Vec<Op>>) -> Result<()> {
+    async fn commit(&self, _: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
         let log = self.log.clone();
         blocking(move || {
             let frame = encode(&ops)?;

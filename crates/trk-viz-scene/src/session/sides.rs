@@ -11,7 +11,7 @@ use crate::{
 use std::sync::Arc;
 use trk_core::{
     RunState,
-    api::{QueryKind, QueryRequest, RunDetail, Spike, Test},
+    api::{QueryKind, RunDetail, Spike, Test},
 };
 use trk_viz_data::{
     Answer, Ask, Failure, Meta,
@@ -205,6 +205,19 @@ impl Session {
             let snapshot = Some(v.runs[i].snapshot);
             let run = v.runs[i].run.name.clone();
             let base = Key { project: project.clone(), run, snapshot, metrics, ..Key::default() };
+            let side = &mut self.sides.all[i];
+            if side.hits.due(&base, Pace::Now, now, wake) {
+                self.seq += 1;
+                side.hits.send(self.seq, base.clone(), now);
+                // Only of the metrics on screen: a scan of all thousands takes half a second when cold.
+                let mut q = self.query(QueryKind::Find, &base);
+                q.test = Some(Test::Anomaly(Spike::default()));
+                q.limit = Some(anomaly::LIMIT);
+                self.send(
+                    Part::Hits,
+                    Ask::Query { project: project.clone(), run: base.run.clone(), query: Box::new(q) },
+                );
+            }
             let mut asks = vec![(Part::Whole, base.clone(), Pace::Now)];
             if let Some(range) = near {
                 asks.push((Part::Near, Key { range: Some(range), ..base.clone() }, Pace::Now));
@@ -258,18 +271,6 @@ impl Session {
             side.polled = now;
             side.run.send(self.seq, key.clone(), now);
             self.send(Part::Run, Ask::Run { project: key.project, run: key.run });
-        }
-        let side = &mut self.sides.all[i];
-        let Some(snapshot) = side.run.value().map(|d| d.snapshot) else { return };
-        let (project, run) = (project.into(), side.name.clone());
-        let key = Key { project, run, snapshot: Some(snapshot), ..Key::default() };
-        if side.hits.due(&key, Pace::Now, now, wake) {
-            self.seq += 1;
-            side.hits.send(self.seq, key.clone(), now);
-            let mut q = QueryRequest { snapshot: key.snapshot, ..QueryRequest::new(QueryKind::Find) };
-            q.test = Some(Test::Anomaly(Spike::default()));
-            q.limit = Some(anomaly::LIMIT);
-            self.send(Part::Hits, Ask::Query { project: key.project, run: key.run, query: Box::new(q) });
         }
     }
 

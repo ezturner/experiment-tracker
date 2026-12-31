@@ -17,6 +17,11 @@ target/release/trk serve --mode file
 docker compose up -d --wait
 target/release/trk bench seed-marin
 target/release/trk serve
+
+# A cluster keeps the data in S3 as well, so that several nodes can serve it.
+docker compose --profile cluster up -d --wait
+target/release/trk bench seed-marin --mode cluster --runs 200 --steps 4096
+target/release/trk serve --mode cluster
 ```
 
 The server listens on `http://127.0.0.1:8080` and stores data in `./data/<mode>`. `trk serve --help`
@@ -25,7 +30,9 @@ lists the flags; each also has a `TRK_...` variable. Listening on anything but l
 
 `seed-marin` writes project `east`: `marin-535b-hero` at step 393,216 with 3,806 metrics, the parent it
 forked from with its rewind, `marin-535b-fork-lr2e4`, which left the hero at step 390,250 with a lower learning
-rate and went on to 396,000, two more relatives, and 10,000 small sweep runs. `--runs` and `--steps` make
+rate and went on to 396,000, two more relatives, 10,000 small sweep runs, and `prime-rl-grpo-32b`, a reinforcement
+learning run whose reward collapses. The hero has traces of 64 GPUs at steps 352,318 and 393,216, the other one has
+rollouts at steps 11,200, 11,800 and 12,400. `--runs` and `--steps` make
 it smaller. Run it again to replace the sample; it refuses if `east` holds any run of your own. The sample
 has fourteen live runs, the hero among them. Nothing writes to them, so whatever has the store open keeps their
 heartbeats fresh, in memory only.
@@ -53,7 +60,7 @@ trk query health --mode file --run marin-535b-hero    # exits with 1 if the run 
 ```
 
 The same goes to a server as `POST /v1/query/sql` with `{"sql": …, "project": …, "run": …, "snapshot": …}`; the
-answer is an Arrow file, or JSON for `accept: application/json`. There are four tables:
+answer is an Arrow file, or JSON for `accept: application/json`. There are five tables:
 
 | Table | One row for each | Columns |
 | --- | --- | --- |
@@ -61,6 +68,7 @@ answer is an Arrow file, or JSON for `accept: application/json`. There are four 
 | `anomalies` | spike or NaN of the run | `kind`, `step`, `attempt`, `metric`, `writer`, `value`, `is_nan` |
 | `routing` | layer and expert of the run | `layer`, `expert`, `tokens`, `ratio_to_layer_mean`, `share_pct`, `is_dead` |
 | `metrics` | metric of the run | `name`, `kind`, `samples`, `nan_count`, `first_step`, `last_step` |
+| `rollouts` | episode of the run | `step`, `episode_id`, `prompt_hash`, `env_id`, `reward`, `kl_mean`, `tokens`, `status`, `verifier` |
 
 All of them are read at one snapshot, the run's newest unless you name another. Only a single `SELECT` or `WITH`
 runs. Anything that writes, sets or reads files is refused with 403. An answer has at most 10,000 rows, and a query
@@ -68,8 +76,9 @@ that takes too long or too much memory is stopped. `trk query` does not need the
 
 ## Look at runs
 
-One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has four screens: all runs, one
-run, expert routing with a table of every spike and NaN, and a comparison of up to five runs.
+One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has six screens: all runs, one
+run, expert routing with a table of every spike and NaN, a comparison of up to five runs, the traces of a step on
+every GPU, and the rollouts of a reinforcement learning run.
 
 ```sh
 # Desktop. --dir reads a data directory without any server; no other trk process may have it open.
@@ -86,9 +95,11 @@ The browser's address always holds the current view, and the desktop app takes t
 
 | Part | Values |
 | --- | --- |
-| `screen`, `project`, `run` | `runs`, `run`, `routing` or `compare`; a project; a run |
+| `screen`, `project`, `run` | `runs`, `run`, `routing`, `compare`, `traces` or `rollouts`; a project; a run |
 | `view` | `lineage` (default), `exec`, or `all` for abandoned attempts too |
-| `step` | `352068..352568` |
+| `step` | `352068..352568`; one step for `rollouts` |
+| `trace_step`, `target`, `ref`, `mode` | the step of a trace; a rank such as `7`; a rank or `median`; `diff` or `abs` |
+| `status`, `ep`, `diff` | on `rollouts`: `all`, `pass`, `fail` or `trunc`; an episode; `1` compares it with a healthy one |
 | `ranks`, `heatmap`, `tree`, `profiler` | `1` or `0` |
 | `group`, `layer`, `map` | the heatmap's layer group, its layer, and `inferno`, `viridis` or `logratio` |
 | `runs`, `align` | what to compare, baseline first, as in `runs=a,b`; `step`, `fork` or `tokens` |
@@ -102,7 +113,7 @@ The browser's address always holds the current view, and the desktop app takes t
 | `snap` | a pinned snapshot, so every number stays the same |
 | `theme`, `compute`, `renderer` | `dark` or `light`; `gpu` or `cpu`; `webgl2` to try the fallback |
 
-`?` shows the keys of a screen. The main ones are `1` `2` `3` `4` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
+`?` shows the keys of a screen. The main ones are `1` to `6` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
 the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on the GPU or the CPU, `Shift+P` for
 the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
 
@@ -110,6 +121,17 @@ To compare runs, check them in the table and press `4`. Runs that share history 
 `Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. `div@` marks where B
 leaves A for good: two stretches in a row whose means are more than two standard deviations of A's noise apart. It is
 worked out from a fixed window around the fork, so it does not move with the zoom.
+
+**Traces** (`5`) puts every GPU's step side by side, then shows where the time of one of them went compared with the
+median, or with another GPU: click for the first, `Shift`+click for the second. Only what differs has a color. `p`
+opens the raw trace in [Perfetto](https://ui.perfetto.dev), through a page of this server; the trace goes from your
+server to your browser and nowhere else. `--perfetto-url` names another copy of Perfetto. The desktop app opens the
+same page, or saves the JSON when it reads a directory or the server wants a token.
+
+**Rollouts** (`6`) lists the episodes of a training step with their prompt, completion and verifier output as plain
+text. `d` compares an episode with the nearest earlier one that passed on the same prompt. `[` and `]` change the step,
+`0` to `3` filter by outcome (so use `Ctrl+K` or a click for the first three screens there), `x` marks episodes and
+`e` saves them as Parquet. A run without rollouts shows those of the newest run that has some, and says so.
 
 A filter is a list of terms that must all hold: `lr<=3e-4 loss<2.2 state:run sweep`. States are `run`, `fin`,
 `fail`, `crash`, `pre`, `kill` and `stale` (running, but silent for 30 s). A bare word matches part of a name.
@@ -133,6 +155,23 @@ env -u WAYLAND_DISPLAY -u DISPLAY timeout -k 1 14 gamescope --backend headless -
 
 </details>
 
+## Traces and rollouts over HTTP
+
+A training script sends them as JSON, up to 128 MiB at a time. All of this is below `/v1/projects/{project}/runs/{run}`:
+
+| Request | Answer |
+| --- | --- |
+| `POST /traces` | stores `{"step", "ranks": [{"rank", "node", "spans": [{"name", "category", "start_ns", "dur_ns", "parent"}]}]}` |
+| `GET /traces/summary?step=` | compute, NCCL, H2D and idle time of every rank, p50, p99, the slowest |
+| `GET /traces/flame?step=&target=7&ref=median` | the call tree with both times, and the spans that lost most |
+| `GET /traces/perfetto?step=&rank=7` | Chrome Trace Event JSON |
+| `POST /rollouts` | stores `{"step", "max_tokens", "episodes": [{"episode_id", "prompt", "completion", "reward", …}]}` |
+| `GET /rollouts?step=&status=fail` | episodes with their texts, KL per token and repetitions; `fields=meta` leaves those out |
+| `GET /rollouts/healthy?step=&ep=` | the nearest earlier episode that passed on the same prompt |
+| `GET /rollouts/export.parquet?step=` | the same episodes as a Parquet file |
+
+Without `step`, the newest is used. `GET /tables` of a project lists which runs have either. Sending a step again replaces it.
+
 ## Client compatibility
 
 The [compatibility layer](spec/compatibility.md) accepts scalar logs from existing training scripts.
@@ -152,14 +191,31 @@ The [compatibility layer](spec/compatibility.md) accepts scalar logs from existi
 | `trk-viz-scene` | What the UI shows, without drawing it: state, links, live updates, scales, the A/B sweep |
 | `trk-ui` | The desktop app and the web page |
 
-`--mode cluster` is wired through the same traits and refuses to start: its backends come later. The
-compose file already has its S3 server, behind `docker compose --profile cluster up`.
+## Run a cluster
+
+`--mode cluster` keeps sealed Parquet segments and pyramids in S3 and everything else in Postgres, so a node has no
+state of its own. Reads fetch only the byte ranges they need and keep decoded tiles in memory (`--cache-mib`).
+
+| Setting | Default |
+| --- | --- |
+| `TRK_S3_ENDPOINT` or `--s3-endpoint` | `http://127.0.0.1:9000` |
+| `TRK_S3_BUCKET` or `--s3-bucket` | `trk`, created if missing |
+| `TRK_S3_ACCESS_KEY`, `TRK_S3_SECRET_KEY` | those of the compose file |
+| `TRK_DATABASE_SCHEMA` or `--database-schema` | `trk_cluster` |
+
+One node at a time writes a run. It holds a lease in `trk_run_leases`; taking the lease over raises its epoch, and every
+commit checks the epoch in the same transaction. A node that was paused and lost its lease gets
+`fenced: stale lease epoch` and changes nothing. What it had already acknowledged is in Postgres, where the next owner
+finds it.
+
+Limits: a node that does not own a run answers writes with 503 and `Retry-After` instead of passing them on, so send
+one run's writes to one node. Finished runs are compacted by the node that wrote them, not by others.
 
 ## Test
 
 ```sh
-cargo test --release                                        # both modes; needs the compose Postgres
-TRK_REQUIRE_PG=1 cargo test --release                       # fail instead of skipping without Postgres
+cargo test --release                                        # tests what is running: file, Postgres, S3
+TRK_REQUIRE_PG=1 TRK_REQUIRE_CLUSTER=1 cargo test --release # fail instead of skipping without the servers
 TRK_SEEDS=100..140 cargo test --release --test conformance  # other random histories
 ```
 
@@ -167,4 +223,4 @@ TRK_SEEDS=100..140 cargo test --release --test conformance  # other random histo
 [rust-gpu](https://github.com/Rust-GPU/rust-gpu): `cd shaders/build-shaders && cargo run --release --bin
 trk-build-shaders`, with `TRK_RUSTGPU_SO` naming its `librustc_codegen_spirv.so`.
 
-Each Postgres test uses a schema of its own and drops it afterwards.
+Each test that needs Postgres or S3 uses a schema and a prefix of its own and removes them afterwards.

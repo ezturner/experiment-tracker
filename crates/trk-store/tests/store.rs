@@ -1,30 +1,45 @@
-//! Scenarios with answers worked out by hand, each in both storage modes.
+//! Scenarios with answers worked out by hand, each in every storage mode.
 
 use arrow_array::{Array, cast::AsArray, types::*};
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use trk_core::{
     AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricSpec, NULL, ProjectId,
     RunId, ScalarColumns, SchemaOrPlacementSpec, WriterSpec,
     api::*,
     frame::{self, Key},
     ingest::MetricRef,
+    rollout::{Rollout, RolloutQuery, RolloutUpload, Status, StatusCounts},
+    trace::{Category, Pick, RankTrace, Span, TraceUpload},
 };
-use trk_store::{Answer, Mode, Store, StoreConfig, testing::PgSchema};
+use trk_store::{Answer, Mode, Store, StoreConfig, engine::segment::Segment, testing::PgSchema};
 
 struct Env {
     dir: tempfile::TempDir,
     pg: Option<PgSchema>,
+    mode: Mode,
 }
 
 impl Env {
     fn config(&self) -> StoreConfig {
-        let mode = if self.pg.is_some() { Mode::Local } else { Mode::File };
-        let mut cfg = StoreConfig { background: false, ..StoreConfig::new(mode, self.dir.path()) };
+        let mut cfg = StoreConfig { background: false, ..StoreConfig::new(self.mode, self.dir.path()) };
         if let Some(pg) = &self.pg {
             cfg.database_url = pg.url.clone();
             cfg.database_schema = Some(pg.schema.clone());
         }
+        // Long enough for any step of a scenario, short enough to wait for after a crash.
+        cfg.lease_ttl = Duration::from_millis(400);
         cfg
+    }
+    /// Opens the store again after the last process died without a word. In a cluster its leases
+    /// have to run out first.
+    async fn reopen(&self) -> Arc<Store> {
+        if self.mode == Mode::Cluster {
+            tokio::time::sleep(self.config().lease_ttl + Duration::from_millis(50)).await;
+        }
+        self.open().await
     }
     async fn open(&self) -> Arc<Store> {
         Store::open(self.config()).await.unwrap()
@@ -35,8 +50,8 @@ impl Env {
     }
 }
 
-/// Runs a scenario in file mode and, with Postgres at hand, in local mode.
-macro_rules! both_modes {
+/// Runs a scenario in file mode, with Postgres at hand in local mode, and with S3 in cluster mode.
+macro_rules! every_mode {
     ($name:ident, $env:ident, $body:block) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
@@ -44,10 +59,15 @@ macro_rules! both_modes {
                 $body
                 $env
             }
-            scenario(Env { dir: tempfile::tempdir().unwrap(), pg: None }).await;
+            let dir = || tempfile::tempdir().unwrap();
+            scenario(Env { dir: dir(), pg: None, mode: Mode::File }).await;
             if let Some(pg) = PgSchema::new(stringify!($name)).await {
-                let env = scenario(Env { dir: tempfile::tempdir().unwrap(), pg: Some(pg) }).await;
+                let env = scenario(Env { dir: dir(), pg: Some(pg), mode: Mode::Local }).await;
                 env.pg.unwrap().close().await;
+            }
+            if let Some(pg) = PgSchema::cluster(stringify!($name)).await {
+                let env = scenario(Env { dir: dir(), pg: Some(pg), mode: Mode::Cluster }).await;
+                env.pg.unwrap().close_cluster(env.dir.path()).await;
             }
         }
     };
@@ -148,7 +168,7 @@ fn line(range: std::ops::Range<i64>, value: f64) -> Vec<(i64, f64)> {
     range.map(|s| (s, value)).collect()
 }
 
-both_modes!(acknowledged_batches_survive_a_crash, env, {
+every_mode!(acknowledged_batches_survive_a_crash, env, {
     let before = {
         let lab = Lab::new(env.open().await, 2).await;
         lab.log(lab.key(0, 1), line(0..500, 1.0)).await.unwrap();
@@ -160,11 +180,12 @@ both_modes!(acknowledged_batches_survive_a_crash, env, {
     };
     assert_eq!(before.len(), 1300);
     // The crash tore a write that was never acknowledged.
-    let mut wal = std::fs::OpenOptions::new().append(true).open(env.wal()).unwrap();
-    std::io::Write::write_all(&mut wal, &[0x5a; 777]).unwrap();
-    drop(wal);
+    if env.mode != Mode::Cluster {
+        let mut wal = std::fs::OpenOptions::new().append(true).open(env.wal()).unwrap();
+        std::io::Write::write_all(&mut wal, &[0x5a; 777]).unwrap();
+    }
 
-    let store = env.open().await;
+    let store = env.reopen().await;
     let run = store.run("lab", "base").await.unwrap().id;
     let project = store.project("lab").await.unwrap().id;
     let graph = store.runs.graph(run).await.unwrap();
@@ -187,12 +208,12 @@ both_modes!(acknowledged_batches_survive_a_crash, env, {
     // And new writes continue after the torn tail.
     lab.log(lab.key(0, 3), line(800..900, 4.0)).await.unwrap();
     drop(lab);
-    let store = env.open().await;
+    let store = env.reopen().await;
     let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
     assert_eq!(store.query(run, &q).await.unwrap().1.batch.num_rows(), 1400);
 });
 
-both_modes!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
+every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let first = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
     assert_eq!(lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap(), first);
@@ -212,7 +233,7 @@ both_modes!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     }
 });
 
-both_modes!(late_corrections_win_before_any_filter, env, {
+every_mode!(late_corrections_win_before_any_filter, env, {
     let lab = Lab::new(env.open().await, 1).await;
     // Enough rows that the segment carries tiles.
     let bad = |s: i64| match s {
@@ -253,7 +274,7 @@ both_modes!(late_corrections_win_before_any_filter, env, {
     assert!(matches!(lab.store.query(lab.run, &q).await, Err(Error::SnapshotExpired { .. })));
 });
 
-both_modes!(forks_and_rewinds_meet_exactly_at_the_boundary, env, {
+every_mode!(forks_and_rewinds_meet_exactly_at_the_boundary, env, {
     let mut lab = Lab::new(env.open().await, 1).await;
     let (a1, w) = (lab.attempt, lab.ranks[0]);
     lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
@@ -304,7 +325,7 @@ both_modes!(forks_and_rewinds_meet_exactly_at_the_boundary, env, {
     assert!(matches!(lab.store.runs.soft_delete_run(lab.run, false).await, Err(Error::Conflict(_))));
 });
 
-both_modes!(routing_totals_follow_experts_across_a_placement_change, env, {
+every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     let lab = Lab::new(env.open().await, 2).await;
     let runs = &lab.store.runs;
     let metric = runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe/0/counts")]).await.unwrap()[0].id.0;
@@ -357,7 +378,39 @@ both_modes!(routing_totals_follow_experts_across_a_placement_change, env, {
     }
 });
 
-both_modes!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
+every_mode!(opening_a_segment_never_waits_for_itself, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    // Several row groups, which are decoded in parallel.
+    for part in 0..3i64 {
+        let rows = (part * 150_000..(part + 1) * 150_000).map(|s| (s, (s * 7919 % 997) as f64 / 3.0));
+        lab.log(lab.key(0, part + 1), rows).await.unwrap();
+    }
+    lab.store.seal(lab.run).await.unwrap();
+    let part = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0);
+    let io = lab.store.engine().io().clone();
+    // Without its pyramid, opening the segment computes it again.
+    io.remove(part.sidecar.as_slice()).unwrap();
+    let (done, opened) = std::sync::mpsc::channel();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    for delay in 0..12 {
+        let segment = Arc::new(Segment::new(part.clone(), io.clone()));
+        let open = || {
+            let (segment, done) = (segment.clone(), done.clone());
+            move || done.send(segment.open().map(|o| o.index.rows())).unwrap()
+        };
+        // The first worker opens the segment. The other one is free a little later and may help. If the
+        // first then waits for it, it must not begin the last task: that needs the lock it holds.
+        pool.spawn(open());
+        pool.spawn(move || std::thread::sleep(Duration::from_millis(3 * delay)));
+        pool.spawn(open());
+        for _ in 0..2 {
+            let rows = opened.recv_timeout(Duration::from_secs(30)).expect("a segment being opened is stuck");
+            assert_eq!(rows.unwrap(), part.rows as u64);
+        }
+    }
+});
+
+every_mode!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
     let lab = Lab::new(env.open().await, 2).await;
     for rank in 0..2 {
         lab.log(lab.key(rank, 1), (0..50_000).map(|s| (s, (s % 977) as f64 + rank as f64))).await.unwrap();
@@ -366,23 +419,26 @@ both_modes!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
     let bands = |lab: &Lab| QueryRequest { max_buckets: 200, ..lab.request(QueryKind::Bands) };
     let want = lab.ask(lab.run, bands(&lab)).await;
     let part = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0);
-    let side = env.dir.path().join("objects").join(part.sidecar.clone().unwrap());
-    let side = if side.exists() { side } else { env.dir.path().join(part.sidecar.unwrap()) };
+    let side = part.sidecar.unwrap();
     let (mut lab, run) = (lab, 0);
     for damage in ["missing", "torn", "flipped"] {
-        let good = std::fs::read(&side).unwrap_or_default();
+        let io = lab.store.engine().io().clone();
+        let good = io
+            .size(&side)
+            .and_then(|n| io.get_ranges(&side, std::slice::from_ref(&(0..n))))
+            .map_or(vec![], |b| b[0].to_vec());
         match damage {
-            "missing" => std::fs::remove_file(&side).unwrap(),
-            "torn" => std::fs::write(&side, &good[..good.len() / 2]).unwrap(),
+            "missing" => io.remove(std::slice::from_ref(&side)).unwrap(),
+            "torn" => io.put(&side, &good[..good.len() / 2]).unwrap(),
             _ => {
                 let mut bad = good.clone();
                 let at = bad.len() - 40;
                 bad[at] ^= 0xff;
-                std::fs::write(&side, bad).unwrap();
+                io.put(&side, &bad).unwrap();
             }
         }
         let Lab { store, .. } = lab;
-        drop(store);
+        drop((store, io));
         lab = Lab {
             store: env.open().await,
             project: ProjectId(1),
@@ -394,12 +450,12 @@ both_modes!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
         let got = lab.ask(lab.run, bands(&lab)).await;
         assert_eq!(got.batch, want.batch, "{damage} {run}");
         if !good.is_empty() {
-            std::fs::write(&side, good).unwrap();
+            lab.store.engine().io().put(&side, &good).unwrap();
         }
     }
 });
 
-both_modes!(deleting_an_attempt_hides_it_everywhere, env, {
+every_mode!(deleting_an_attempt_hides_it_everywhere, env, {
     let mut lab = Lab::new(env.open().await, 1).await;
     lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
     let first = lab.attempt;
@@ -422,7 +478,7 @@ both_modes!(deleting_an_attempt_hides_it_everywhere, env, {
     assert!(!garbage.retired.is_empty());
 });
 
-both_modes!(readers_and_sealing_run_alongside_64_writers, env, {
+every_mode!(readers_and_sealing_run_alongside_64_writers, env, {
     let lab = Arc::new(Lab::new(env.open().await, 64).await);
     let writing: Vec<_> = (0..64)
         .map(|rank| {
@@ -451,11 +507,13 @@ both_modes!(readers_and_sealing_run_alongside_64_writers, env, {
     assert_eq!((stats.batches, stats.points), (1280, 64_000));
 });
 
-both_modes!(a_read_only_store_neither_locks_nor_writes, env, {
+every_mode!(a_read_only_store_neither_locks_nor_writes, env, {
     let lab = Lab::new(env.open().await, 1).await;
     lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
     lab.store.seal(lab.run).await.unwrap();
-    assert!(matches!(Store::open(env.config()).await, Err(Error::Conflict(_) | Error::Busy(_))));
+    if env.mode != Mode::Cluster {
+        assert!(matches!(Store::open(env.config()).await, Err(Error::Conflict(_) | Error::Busy(_))));
+    }
     let ro = Store::open(StoreConfig { read_only: true, ..env.config() }).await.unwrap();
     assert_eq!(ro.query(lab.run, &lab.request(QueryKind::Scan)).await.unwrap().1.batch.num_rows(), 100);
     assert!(ro.runs.ensure_project("local", "other").await.is_err());
@@ -469,7 +527,7 @@ both_modes!(a_read_only_store_neither_locks_nor_writes, env, {
     assert!(Store::open(StoreConfig { mode: other, ..env.config() }).await.is_err());
 });
 
-both_modes!(ten_thousand_runs_filter_and_sort_from_memory, env, {
+every_mode!(ten_thousand_runs_filter_and_sort_from_memory, env, {
     use trk_core::{RunRecordV4, RunState, SummaryValues};
     use trk_store::catalog::Op;
     let store = env.open().await;
@@ -517,8 +575,182 @@ both_modes!(ten_thousand_runs_filter_and_sort_from_memory, env, {
     assert!(took[10].as_millis() < if cfg!(debug_assertions) { 500 } else { 50 }, "{:?}", took[10]);
 });
 
-#[tokio::test]
-async fn cluster_mode_says_what_is_missing() {
-    let e = Store::open(StoreConfig::new(Mode::Cluster, Path::new("/nonexistent"))).await.err().unwrap();
-    assert_eq!(e.http_status(), 501);
+/// `ranks` profiles with one kernel call per layer; rank 2 is slow in the collective.
+fn profile(step: i64, ranks: i32, layers: i64) -> TraceUpload {
+    let rank = |rank: i32| {
+        let comm = if rank == 2 { 9_000 } else { 1_000 };
+        let each = 2_000 + comm;
+        let span = |name: String, category, start_ns, dur_ns, parent| Span {
+            track: if category == Category::Comm { "nccl" } else { "main" }.into(),
+            name,
+            category,
+            start_ns,
+            dur_ns,
+            parent,
+        };
+        let mut spans = vec![span("step".into(), Category::Ckpt, 0, layers * each + 500, None)];
+        for l in 0..layers {
+            let at = spans.len() as u32;
+            spans.push(span(format!("layer_{l}"), Category::Compute, l * each, each, Some(0)));
+            spans.push(span("gemm".into(), Category::Compute, l * each, 2_000, Some(at)));
+            spans.push(span("all_to_all".into(), Category::Comm, l * each + 2_000, comm, Some(at)));
+        }
+        RankTrace {
+            rank,
+            node: format!("n{}", rank / 2),
+            temp_c: (rank == 2).then_some(83.0),
+            spans,
+            ..RankTrace::default()
+        }
+    };
+    TraceUpload { step, ranks: (0..ranks).map(rank).collect() }
 }
+
+every_mode!(profiles_belong_to_a_step_and_are_inherited, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let child = lab.child("child", Some(("base", 100))).await;
+    let store = &lab.store;
+    assert!(store.traces(lab.run).await.unwrap().is_empty());
+    assert!(matches!(store.trace_summary(lab.run, None).await, Err(Error::NotFound(_))));
+    // Enough ranks for several row groups.
+    for (run, step, ranks, layers) in
+        [(lab.run, 50, 5, 9_000), (lab.run, 100, 3, 4), (lab.run, 150, 3, 4), (child, 180, 4, 4)]
+    {
+        let info = store.put_trace(run, profile(step, ranks, layers)).await.unwrap();
+        assert_eq!(
+            (info.ranks, info.spans, info.straggler_rank),
+            (i64::from(ranks), i64::from(ranks) * (1 + 3 * layers), 2)
+        );
+    }
+    let steps =
+        async |run| store.traces(run).await.unwrap().iter().map(|t| (t.step, t.run.clone())).collect::<Vec<_>>();
+    let of = |step, run: &str| (step, run.to_owned());
+    assert_eq!(steps(lab.run).await, [of(50, "base"), of(100, "base"), of(150, "base")]);
+    // The child left at step 100, so it never saw step 150.
+    assert_eq!(steps(child).await, [of(50, "base"), of(100, "base"), of(180, "child")]);
+    let s = store.trace_summary(child, None).await.unwrap();
+    assert_eq!((s.step, s.run.as_str(), s.ranks.len(), s.straggler_rank), (180, "child", 4, 2));
+    let s = store.trace_summary(child, Some(50)).await.unwrap();
+    assert_eq!((s.run.as_str(), s.ranks[2].facts.temp_c, s.ranks[2].facts.node.as_str()), ("base", Some(83.0), "n1"));
+    assert_eq!(s.ranks[2].total_ms - s.p50_ms, 9_000.0 * 8_000.0 / 1e6);
+    let f = store.trace_flame(child, Some(50), Pick::Slowest, Pick::Median).await.unwrap();
+    assert_eq!((f.target.as_str(), f.top[0].name.as_str(), f.delta_ms), ("gpu_02", "all_to_all", 72.0));
+
+    // What comes back is what went in, from any part of the file.
+    let sent = profile(50, 5, 9_000);
+    for r in [0, 2, 4] {
+        let (run, step, got) = store.rank_trace(child, Some(50), Pick::Rank(r)).await.unwrap();
+        assert_eq!((run.as_str(), step), ("base", 50));
+        assert!(got == sent.ranks[r as usize], "rank {r} differs");
+    }
+    assert!(matches!(store.rank_trace(child, Some(50), Pick::Rank(5)).await, Err(Error::NotFound(_))));
+    let e = store.trace_summary(child, Some(150)).await.unwrap_err().to_string();
+    assert!(e.contains("the newest are at 180, 100, 50"), "{e}");
+
+    // A second upload takes the place of the first, now and after a restart.
+    store.put_trace(lab.run, profile(100, 7, 4)).await.unwrap();
+    assert_eq!(store.trace_summary(child, Some(100)).await.unwrap().ranks.len(), 7);
+    let garbage = store.garbage(Duration::ZERO).await.unwrap();
+    assert_eq!((garbage.retired.len(), garbage.orphans.len()), (1, 0));
+    assert!(garbage.retired[0].path.starts_with("tables/"));
+    lab.store.close().await.unwrap();
+    drop(lab);
+    let store = env.reopen().await;
+    assert_eq!(store.trace_summary(child, Some(100)).await.unwrap().ranks.len(), 7);
+    assert_eq!(store.traces(child).await.unwrap().len(), 3);
+});
+
+every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let (store, run) = (&lab.store, lab.run);
+    let ep = |id, prompt: &str, env: &str, reward, tokens| Rollout {
+        episode_id: id,
+        prompt: prompt.into(),
+        env_id: env.into(),
+        reward,
+        tokens,
+        completion: format!("<think>\nEpisode {id} thinks.\n</think>\nThe answer is \\boxed{{{id}}}."),
+        verifier: if reward > 0.0 { "ok" } else { "wrong_ans" }.into(),
+        ..Rollout::default()
+    };
+    let loopy = Rollout {
+        completion: "again and again and ".repeat(8),
+        token_at: (0..40).map(|i| i * 4).collect(),
+        token_kl: vec![0.5; 40],
+        verifier: "repeat_loop".into(),
+        ..ep(9, "B", "math", 0.0, 64)
+    };
+    let up = |step, episodes| RolloutUpload { step, max_tokens: Some(64), episodes };
+    assert_eq!(store.rollouts(run, &RolloutQuery::default()).await.unwrap().steps, [] as [i64; 0]);
+    store.put_rollouts(run, up(10, vec![ep(1, "A", "math", 1.0, 9), ep(2, "C", "math", 0.0, 9)])).await.unwrap();
+    store.put_rollouts(run, up(20, vec![ep(3, "B", "math", 0.0, 9), ep(4, "D", "code", 1.0, 12)])).await.unwrap();
+    let last =
+        vec![ep(8, "A", "math", 0.0, 30), loopy.clone(), ep(7, "E", "math", 1.0, 20), ep(6, "F", "logic", 0.0, 5)];
+    assert_eq!(store.put_rollouts(run, up(30, last)).await.unwrap(), 4);
+
+    let page = async |q: RolloutQuery| store.rollouts(run, &q).await.unwrap();
+    let ids = |p: &trk_core::rollout::RolloutPage| p.episodes.iter().map(|e| e.rollout.episode_id).collect::<Vec<_>>();
+    let all = page(RolloutQuery::default()).await;
+    assert_eq!((all.step, &all.steps[..], all.max_tokens), (Some(30), &[10, 20, 30][..], Some(64)));
+    assert_eq!(all.total, StatusCounts { all: 4, pass: 1, fail: 2, trunc: 1 });
+    assert_eq!((ids(&all), all.reward_mean, all.kl_mean), (vec![6, 7, 8, 9], 0.25, Some(0.5)));
+    // Transcripts, tokens and all.
+    let e = &all.episodes[3];
+    assert_eq!(
+        (&e.rollout.completion, &e.rollout.token_kl, &e.rollout.token_at),
+        (&loopy.completion, &loopy.token_kl, &loopy.token_at)
+    );
+    assert_eq!((e.repeats.len(), e.rollout.status), (1, Some(Status::Trunc)));
+    let q = |f: &dyn Fn(&mut RolloutQuery)| {
+        let mut q = RolloutQuery::default();
+        f(&mut q);
+        q
+    };
+    let fail = page(q(&|q| (q.status, q.sort) = (Some("fail".into()), Some("len_desc".into())))).await;
+    assert_eq!((ids(&fail), fail.matched, fail.counts), (vec![8, 6], 2, all.total));
+    let outline = page(q(&|q| (q.fields, q.sort) = (Some("meta".into()), Some("reward_desc".into())))).await;
+    assert_eq!(ids(&outline), [7, 6, 8, 9]);
+    assert!(outline.episodes.iter().all(|e| e.rollout.completion.is_empty() && !e.rollout.verifier.is_empty()));
+    let found = page(q(&|q| (q.q, q.limit) = (Some("EPISODE 7 ".into()), Some(1)))).await;
+    assert_eq!((ids(&found), found.counts.all, found.total.all), (vec![7], 1, 4));
+    assert_eq!(ids(&page(q(&|q| (q.step, q.ids) = (Some(20), Some("4".into())))).await), [4]);
+    assert!(store.rollouts(run, &q(&|q| q.step = Some(25))).await.unwrap_err().to_string().contains("30, 20, 10"));
+
+    // The same prompt two steps back beats another prompt one step back.
+    let h = store.healthy_rollout(run, 30, 8).await.unwrap();
+    assert_eq!((h.matched_by.as_str(), h.episode.step, h.episode.rollout.episode_id), ("prompt_hash", 10, 1));
+    assert!(h.episode.rollout.completion.contains("Episode 1 thinks"));
+    // B never passed, but another math problem did.
+    let h = store.healthy_rollout(run, 30, 9).await.unwrap();
+    assert_eq!((h.matched_by.as_str(), h.episode.step), ("env_id", 10));
+    assert!(matches!(store.healthy_rollout(run, 30, 6).await, Err(Error::NotFound(_))));
+    assert!(matches!(store.healthy_rollout(run, 30, 1).await, Err(Error::NotFound(_))));
+
+    let (step, file) = store.export_rollouts(run, &q(&|q| q.status = Some("fail".into()))).await.unwrap();
+    let file = bytes::Bytes::from(file);
+    let rows: Vec<_> = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .map(|b| b.unwrap())
+        .collect();
+    let b = &rows[0];
+    let text = |n: &str| {
+        b.column_by_name(n).unwrap().as_string::<i32>().iter().flatten().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!((step, b.num_rows(), text("env_id")), (30, 2, vec!["logic".to_owned(), "math".into()]));
+    assert!(text("completion")[1].contains("Episode 8"));
+    let id = b.column_by_name("episode_id").unwrap().as_primitive::<Int64Type>().values().to_vec();
+    assert_eq!(id, [6, 8]);
+
+    let version = store.rollout_version(run).await.unwrap();
+    store.put_rollouts(run, up(20, vec![ep(5, "B", "math", 1.0, 9)])).await.unwrap();
+    assert_ne!(store.rollout_version(run).await.unwrap(), version);
+    assert_eq!(store.healthy_rollout(run, 30, 9).await.unwrap().episode.rollout.episode_id, 5);
+    lab.store.close().await.unwrap();
+    drop(lab);
+    let store = env.reopen().await;
+    let index: Vec<(i64, i64)> =
+        store.rollout_index(run).await.unwrap().iter().map(|r| (r.0, r.1.episode_id)).collect();
+    assert_eq!(index, [(10, 1), (10, 2), (20, 5), (30, 6), (30, 7), (30, 8), (30, 9)]);
+});

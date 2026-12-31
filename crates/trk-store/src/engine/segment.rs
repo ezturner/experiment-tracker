@@ -135,12 +135,24 @@ fn coalesce(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     out
 }
 
+/// Runs parallel work on threads of its own, for a caller that holds a lock.
+fn apart<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    let pool = rayon::ThreadPoolBuilder::new().thread_name(|_| "trk-rebuild".into()).build();
+    let pool = pool.map_err(|e| Error::Unavailable(format!("no threads to rebuild a pyramid: {e}")))?;
+    // Entering a pool from a worker of another one would take up work as well. A plain thread sleeps.
+    let done = std::thread::scope(|s| s.spawn(|| pool.install(work)).join());
+    done.unwrap_or_else(|_| Err(Error::Corrupt("rebuilding a pyramid failed".into())))
+}
+
 impl Segment {
     pub fn new(part: SegmentPart, io: Arc<dyn SegmentIo>) -> Self {
         Self { path: part.path.as_str().into(), part, io, opened: Mutex::new(None) }
     }
 
     /// Footer, page index and series index, loaded once.
+    ///
+    /// Nothing below may join rayon tasks while the lock is held. A worker that waits for a join
+    /// takes up other work, and if that opens the same segment, it waits for itself.
     pub fn open(&self) -> Result<Arc<Opened>> {
         let mut slot = self.opened.lock();
         if let Some(o) = &*slot {
@@ -168,7 +180,7 @@ impl Segment {
                 if let Some(Err(e)) = other {
                     tracing::warn!("rebuilding the pyramid of {}: {e}", self.path);
                 }
-                let (index, tiles) = self.rebuild(&meta, size)?;
+                let (index, tiles) = apart(|| self.rebuild(&meta, size))?;
                 (index, Body::Memory(tiles))
             }
         };
@@ -384,7 +396,7 @@ impl Opened {
     }
 }
 
-pub(super) fn load_meta(io: &dyn SegmentIo, path: &str, hint: u64) -> Result<(u64, ArrowReaderMetadata)> {
+pub(crate) fn load_meta(io: &dyn SegmentIo, path: &str, hint: u64) -> Result<(u64, ArrowReaderMetadata)> {
     let size = io.size(path)?;
     if hint > 0 && size != hint {
         return Err(Error::Corrupt(format!("{path} is {size} bytes, the manifest says {hint}")));
@@ -410,7 +422,7 @@ fn io_err_corrupt(path: &str, e: impl std::fmt::Display) -> Error {
 }
 
 /// Reads sorted, disjoint row ranges. Each row group is fetched and decoded on its own thread.
-pub(super) fn read_rows(
+pub(crate) fn read_rows(
     io: &dyn SegmentIo,
     path: &str,
     meta: &ArrowReaderMetadata,
@@ -450,6 +462,10 @@ pub(super) fn read_rows(
                 continue;
             };
             let l = index.page_locations();
+            // A dictionary, which every page of its column needs, comes before the first of them.
+            if let Some(first) = l.first().map(|p| p.offset as u64).filter(|first| *first > at) {
+                bytes.push(at..first);
+            }
             let mut w = 0;
             for i in 0..l.len() {
                 let from = l[i].first_row_index as usize;

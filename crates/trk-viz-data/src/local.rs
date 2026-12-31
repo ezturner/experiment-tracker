@@ -1,6 +1,6 @@
 //! Reads a data directory in-process, so the desktop app needs no server.
 
-use crate::client::{Answer, Ask, Meta, Rows, columns, decode};
+use crate::client::{Answer, Ask, File, Meta, Of, Rows, columns, decode};
 use std::{
     path::Path,
     sync::Arc,
@@ -9,6 +9,8 @@ use std::{
 use trk_core::{
     Error, Result,
     api::{ProjectInfo, ProjectList, RunsTableQuery},
+    rollout::RolloutQuery,
+    trace::{self, Pick},
 };
 use trk_sql::Sql;
 use trk_store::{Mode, Store, StoreConfig};
@@ -127,6 +129,32 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
             let meta = took(Meta { snapshot: a.snapshot, path: "sql".into(), bytes, ..Meta::default() });
             Ok((meta, Answer::Sql(Rows { batch: a.batch, truncated: a.truncated })))
         }
+        Ask::Tables { project } => {
+            let list = store.table_list(store.project(&project).await?.id).await?;
+            Ok((took(Meta::default()), Answer::Tables(list)))
+        }
+        Ask::Of { project, run, of } => {
+            let id = store.run(&project, &run).await?.id;
+            let answer = match of {
+                Of::Summary { step } => Answer::Summary(Box::new(store.trace_summary(id, Some(step)).await?)),
+                Of::Flame { step, target, reference } => {
+                    Answer::Flame(Box::new(store.trace_flame(id, Some(step), target, reference).await?))
+                }
+                Of::Perfetto { step, rank } => {
+                    let (name, step, t) = store.rank_trace(id, Some(step), Pick::Rank(rank)).await?;
+                    Answer::File(File::perfetto(&run, step, rank, trace::perfetto(&name, step, &t)))
+                }
+                Of::Rollouts(q) => Answer::Rollouts(Box::new(store.rollouts(id, &q).await?)),
+                Of::Healthy { step, episode } => {
+                    Answer::Healthy(Box::new(store.healthy_rollout(id, step, episode).await?))
+                }
+                Of::Export { step, query } => {
+                    let q = RolloutQuery { step: Some(step), ..query.clone() };
+                    Answer::File(File::parquet(&run, step, &query, store.export_rollouts(id, &q).await?.1))
+                }
+            };
+            Ok((took(Meta::default()), answer))
+        }
     }
 }
 
@@ -171,7 +199,7 @@ mod tests {
         let (_, a) = get(Ask::Runs { project: project.clone(), more: vec!["mfu".into()] });
         let Ok(Answer::Runs(t)) = a else { panic!("{a:?}") };
         let hero = t.find("marin-535b-hero").unwrap();
-        assert_eq!((t.len(), t.total, t.spikes[hero], t.nans[hero]), (25, 25, 3, 14));
+        assert_eq!((t.len(), t.total, t.spikes[hero], t.nans[hero]), (26, 26, 3, 14));
         assert!(t.number("loss_lst", hero).is_some() && t.number("mfu", hero).is_some());
         assert_eq!(t.parent[hero], t.id[t.find("marin-535b-v2-parent").unwrap()]);
 

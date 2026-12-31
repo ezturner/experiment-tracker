@@ -44,6 +44,15 @@ async fn file_mode_matches_the_reference() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The same answers from byte ranges in S3 as from local files, live, sealed, compacted and reopened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cluster_mode_matches_the_reference() {
+    let Some(pg) = PgSchema::cluster("conformance").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    suite(pg.node(dir.path()), 12).await;
+    pg.close_cluster(dir.path()).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn postgres_mode_matches_the_reference() {
     let Some(pg) = PgSchema::new("conformance").await else { return };

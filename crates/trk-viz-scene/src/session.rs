@@ -4,6 +4,7 @@
 //! it wants. What it holds stays on screen until something better arrives, so panning, zooming and
 //! switching views never blank a plot.
 
+mod files;
 mod sides;
 pub use sides::Versus;
 
@@ -62,6 +63,8 @@ pub enum Part {
     Sql,
     /// One of the runs being compared.
     Side(sides::Part),
+    /// Profiles and rollouts.
+    File(files::Part),
 }
 
 pub type Tag = (Part, u64);
@@ -244,6 +247,7 @@ pub struct Session {
     health: Slot<Health>,
     sql: Slot<Rows>,
     sides: sides::Sides,
+    files: files::Files,
     /// `(sequence number, key of the bands it extends)`
     delta: Option<(u64, Key)>,
     /// Newest snapshot seen, and the one the slower parts follow.
@@ -280,6 +284,7 @@ impl Session {
             health: Slot::default(),
             sql: Slot::default(),
             sides: sides::Sides::default(),
+            files: files::Files::default(),
             delta: None,
             head: None,
             followed: None,
@@ -326,10 +331,14 @@ impl Session {
             // A sweep measures drawing; nothing may arrive in the middle of it.
             if scene.sweep_progress().is_none() {
                 self.follow(scene, &d, now, &mut wake);
-                self.ask_plots(scene, &d, now, &mut wake);
+                // Screens 5 and 6 show no curves, and what they do show should not wait for any.
+                if !matches!(scene.screen, Screen::Traces | Screen::Rollouts) {
+                    self.ask_plots(scene, &d, now, &mut wake);
+                }
                 self.ask_health(scene, now, &mut wake);
             }
         }
+        self.ask_files(scene, now, &mut wake);
         self.ask_sql(scene, now);
         wake
     }
@@ -382,6 +391,7 @@ impl Session {
         self.routing = Slot::default();
         self.epochs = Slot::default();
         self.health = Slot::default();
+        self.files.forget_run();
         self.delta = None;
         self.head = None;
         self.followed = None;
@@ -408,6 +418,10 @@ impl Session {
                 self.sides.receive(part, seq, meta, r.answer, now);
                 continue;
             }
+            if let Part::File(part) = part {
+                self.files.receive(part, seq, meta, r.answer, now);
+                continue;
+            }
             macro_rules! file {
                 ($slot:ident, $kind:ident $(, $open:tt)?) => {{
                     let answer = r.answer.map(|a| match a {
@@ -431,7 +445,7 @@ impl Session {
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
                 Part::Sql => file!(sql, Sql),
-                Part::Delta | Part::Side(_) => false,
+                Part::Delta | Part::Side(_) | Part::File(_) => false,
             };
             if part == Part::Run
                 && filed
@@ -653,7 +667,7 @@ impl Session {
                 );
             }
         }
-        if scene.screen != Screen::Runs
+        if matches!(scene.screen, Screen::Run | Screen::Routing)
             && let Some((group, first)) = counts_group(d)
         {
             want!(epochs, Epochs, RoutingSum, Key { metrics: vec![first], ..base.clone() }, Pace::Now);
@@ -680,6 +694,7 @@ impl Session {
         self.epochs.failed = None;
         self.health.failed = None;
         self.sides.retry();
+        self.files.retry();
     }
 
     /// Fetches the run again, as after resuming from a pinned snapshot.
@@ -706,7 +721,8 @@ impl Session {
             of(&self.routing),
             of(&self.epochs),
         ];
-        let (failure, at) = all.into_iter().flatten().next().or_else(|| self.sides.failure())?;
+        let (failure, at) =
+            all.into_iter().flatten().next().or_else(|| self.sides.failure()).or_else(|| self.files.failure())?;
         let retry_in = failure.is_temporary().then(|| (at + RETRY - now).max(0.0));
         Some(Problem { failure: failure.clone(), retry_in })
     }
@@ -730,6 +746,7 @@ impl Session {
             || sent(&self.health)
             || sent(&self.sql)
             || self.sides.is_loading()
+            || self.files.is_loading()
     }
 
     pub fn projects(&self) -> Option<&ProjectList> {
@@ -1027,7 +1044,7 @@ mod tests {
         drive(&mut s, &mut scene, start, |s, _| s.detail().is_some());
         assert_eq!((scene.screen, scene.project.as_deref()), (Screen::Runs, Some("east")));
         assert_eq!(scene.run.as_deref(), Some(FAVORITE_RUN));
-        assert_eq!(s.runs().unwrap().len(), 55);
+        assert_eq!(s.runs().unwrap().len(), 56);
         // A column the table does not have yet is fetched because the filter names it.
         scene.filter = "mfu > 0".into();
         drive(&mut s, &mut scene, start, |s, _| {

@@ -4,7 +4,7 @@
 use crate::{
     blocking,
     catalog::{Catalog, ReadOnly, file, pg},
-    cluster,
+    cluster::{self, Node, ObjectIo, S3Config},
     engine::{Engine, EngineOptions, io::LocalIo, io::SegmentIo},
     io_err,
     lineage::{Lineage, Link},
@@ -49,7 +49,7 @@ pub enum Mode {
     /// Catalog in PostgreSQL 17.
     #[default]
     Local,
-    /// Sharded Postgres and object storage. Only the hooks exist so far.
+    /// Many nodes over PostgreSQL and S3.
     Cluster,
 }
 
@@ -71,6 +71,10 @@ pub struct StoreConfig {
     /// Postgres schema to live in; tests give each store its own.
     pub database_schema: Option<String>,
     pub engine: EngineOptions,
+    /// Bucket of a cluster; the other modes ignore it.
+    pub s3: S3Config,
+    /// How long a cluster waits for a silent node before another may write its runs.
+    pub lease_ttl: Duration,
     /// Inspect without taking the lock or changing anything.
     pub read_only: bool,
     /// Seal, compact and refresh the runs table in the background.
@@ -85,11 +89,16 @@ impl StoreConfig {
             database_url: crate::DEFAULT_DATABASE_URL.into(),
             database_schema: None,
             engine: EngineOptions::default(),
+            s3: S3Config::from_env(),
+            lease_ttl: cluster::LEASE_TTL,
             read_only: false,
             background: true,
         }
     }
 }
+
+/// Object that shows a bucket and a database belong together.
+const MARKER: &str = "store.json";
 
 /// `store.json`: ties a data directory to the catalog that describes it.
 #[derive(Serialize, Deserialize)]
@@ -109,9 +118,12 @@ pub struct Store {
     folds: Mutex<HashMap<RunId, (blake3::Hash, Arc<Vec<Group>>)>>,
     contents: moka::sync::Cache<ContentsKey, Arc<Contents>>,
     pub(crate) healths: moka::sync::Cache<ContentsKey, Arc<Health>>,
+    pub(crate) tables: crate::tables::TableCache,
     /// How often a run's metrics had to be listed because [`Self::contents`] did not hold them.
     pub listed: AtomicU64,
-    background: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    node: Option<Arc<Node>>,
+    read_only: bool,
     _lock: Option<File>,
 }
 
@@ -166,7 +178,7 @@ fn new_store_id(data: &Path) -> String {
 impl Store {
     pub async fn open(cfg: StoreConfig) -> Result<Arc<Self>> {
         if cfg.mode == Mode::Cluster {
-            return Err(cluster::unavailable());
+            return Self::join(cfg).await;
         }
         let data = cfg.data.clone();
         if cfg.read_only && !data.join("store.json").exists() {
@@ -232,10 +244,74 @@ impl Store {
             log::replace(&data.join("store.json"), &text)?;
         }
         let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
-        let engine = Engine::open(runs.clone(), io, data.join("wal"), cfg.engine, cfg.read_only).await?;
+        let engine = Engine::open(runs.clone(), io, data.join("wal"), cfg.engine.clone(), cfg.read_only).await?;
+        Ok(Self::start(cfg, runs, engine, None, guard))
+    }
+
+    /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
+    /// can start empty and needs no lock.
+    async fn join(cfg: StoreConfig) -> Result<Arc<Self>> {
+        if let Some(i) = identity(&cfg.data)?
+            && i.mode != Mode::Cluster
+        {
+            let have = i.mode.as_str();
+            return Err(Error::Conflict(format!(
+                "{} holds a --mode {have} store, not --mode cluster; pass another --data",
+                cfg.data.display()
+            )));
+        }
+        std::fs::create_dir_all(&cfg.data).map_err(io_err("create data directory"))?;
+        let schema = cfg.database_schema.as_deref().unwrap_or(cluster::DEFAULT_SCHEMA);
+        let pool = pg::connect(&cfg.database_url, Some(schema), !cfg.read_only).await?;
+        let new = (!cfg.read_only).then(|| new_store_id(&cfg.data));
+        let id = cluster::store_id(&pool, new.as_deref()).await?;
+        let node = Arc::new(Node::new(pool.clone(), cfg.lease_ttl));
+        let (journal, state) = cluster::Shared::load(node.clone(), cfg.read_only).await?;
+        let holds_segments = !state.all_parts().is_empty();
+        let (s3, scratch, prefix) = (cfg.s3.clone(), cfg.data.join("staging"), id.clone());
+        let cache = cfg.engine.tile_cache_bytes / 2;
+        let io = blocking(move || {
+            let io = ObjectIo::open(&s3, &prefix, &scratch, cache)?;
+            if !io.exists(MARKER)? {
+                // Better to say so now than to fail on every chart later.
+                if holds_segments {
+                    return Err(Error::Conflict(format!(
+                        "the database describes a cluster whose objects are not in bucket '{}'; point TRK_S3_ENDPOINT \
+                         and TRK_S3_BUCKET at them, or start over with an empty database",
+                        s3.bucket
+                    )));
+                }
+                io.put(MARKER, prefix.as_bytes())?;
+            }
+            Ok(io)
+        })
+        .await?;
+        if !cfg.read_only {
+            // So that no other mode mistakes the directory for one of its own.
+            let text = serde_json::to_vec(&Identity { store_id: id, mode: Mode::Cluster }).unwrap_or_default();
+            log::replace(&cfg.data.join("store.json"), &text)?;
+        }
+        let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
+        let engine = Engine::join(runs.clone(), Arc::new(io), node.clone(), cfg.engine.clone(), cfg.read_only);
+        let listen = cfg.background || cfg.read_only;
+        let store = Self::start(cfg, runs, engine, Some(node), None);
+        if listen {
+            let runs = Arc::downgrade(&store.runs);
+            store.background.lock().push(tokio::spawn(cluster::listen(runs, pool)));
+        }
+        Ok(store)
+    }
+
+    fn start(
+        cfg: StoreConfig,
+        runs: Arc<dyn RunStoreV4>,
+        engine: Arc<Engine>,
+        node: Option<Arc<Node>>,
+        guard: Option<File>,
+    ) -> Arc<Self> {
         let store = Arc::new(Self {
             mode: cfg.mode,
-            data,
+            data: cfg.data,
             runs,
             metrics: engine.clone(),
             engine,
@@ -246,14 +322,28 @@ impl Store {
                 .weigher(|_, c: &Arc<Contents>| c.metrics.len() as u32 + 1)
                 .build(),
             healths: moka::sync::Cache::new(1024),
+            tables: crate::tables::cache(),
             listed: AtomicU64::new(0),
             background: Mutex::default(),
+            node,
+            read_only: cfg.read_only,
             _lock: guard,
         });
         if cfg.background && !cfg.read_only {
-            *store.background.lock() = Some(tokio::spawn(maintain(Arc::downgrade(&store), store.engine.clone())));
+            let ttl = cfg.lease_ttl;
+            let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.clone(), ttl));
+            store.background.lock().push(task);
         }
-        Ok(store)
+        store
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// This process as a member of a cluster.
+    pub fn node(&self) -> Option<&Arc<Node>> {
+        self.node.as_ref()
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
@@ -262,8 +352,8 @@ impl Store {
 
     /// Seals every live tail, so the next start has nothing to replay.
     pub async fn close(&self) -> Result<()> {
-        let task = self.background.lock().take();
-        if let Some(task) = task {
+        let tasks = std::mem::take(&mut *self.background.lock());
+        for task in tasks {
             task.abort();
             // An aborted task still holds the engine until it next yields.
             let _ = task.await;
@@ -271,7 +361,7 @@ impl Store {
         for run in self.engine.unsealed() {
             self.seal(run).await?;
         }
-        Ok(())
+        self.engine.leave().await
     }
 
     // ----------------------------------------------------------------------------------- runs
@@ -373,7 +463,7 @@ impl Store {
 
     /// Seals and merges an ended run without making the caller wait.
     fn archive(self: &Arc<Self>, run: RunId) {
-        if self.background.lock().is_some() {
+        if !self.background.lock().is_empty() {
             let store = self.clone();
             tokio::spawn(async move {
                 let done = async {
@@ -729,6 +819,8 @@ impl Store {
             groups,
             schemas,
             events,
+            traces: self.traces(run).await?,
+            rollouts: self.rollout_steps(run).await?,
         })
     }
 
@@ -787,7 +879,7 @@ impl Store {
     /// Keeps a file that belongs to a run, such as its console log. A later upload replaces it.
     /// Text is scrubbed of credentials first.
     pub async fn save_file(&self, run: RunId, name: &str, data: Bytes) -> Result<()> {
-        if self._lock.is_none() {
+        if self.read_only {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
         let safe = |part: &str| {
@@ -799,6 +891,14 @@ impl Store {
             return Err(Error::Invalid("the file name is not a plain relative path".into()));
         }
         self.runs.get_run_by_id(run).await?;
+        if self.mode == Mode::Cluster {
+            let (io, path) = (self.engine.io().clone(), format!("files/{run}/{name}"));
+            return blocking(move || {
+                let clean = std::str::from_utf8(&data).ok().map(trk_core::redact::document);
+                io.put(&path, clean.as_ref().map_or(&data[..], |t| t.as_bytes()))
+            })
+            .await;
+        }
         let path = self.data.join("files").join(run.to_string()).join(name);
         static UPLOADS: AtomicU64 = AtomicU64::new(0);
         let tmp =
@@ -815,12 +915,24 @@ impl Store {
         .await
     }
 
+    /// Deletes every object of the store. For scratch stores; the catalog goes separately.
+    #[doc(hidden)]
+    pub async fn wipe(&self) -> Result<()> {
+        let io = self.engine.io().clone();
+        blocking(move || {
+            let all: Vec<String> = io.list("")?.into_iter().map(|f| f.0).collect();
+            io.remove(&all)
+        })
+        .await
+    }
+
     /// Files under the data directory that no manifest row needs any more.
     pub async fn garbage(&self, grace: Duration) -> Result<Garbage> {
         let parts = self.runs.all_parts().await?;
         let io = self.engine.io().clone();
         let cutoff = now_ms() - grace.as_millis() as i64;
-        let files = blocking(move || io.list("segments")).await?;
+        let files = blocking(move || Ok([io.list("segments")?, io.list("tables")?].concat())).await?;
+        let tables = self.runs.all_tables().await?;
         let mut known: HashMap<&str, Option<i64>> = HashMap::new();
         for p in &parts {
             known.insert(&p.path, p.retired_at);
@@ -828,6 +940,7 @@ impl Store {
                 known.insert(s, p.retired_at);
             }
         }
+        known.extend(tables.iter().map(|t| (t.path.as_str(), t.retired_at)));
         let mut out = Garbage::default();
         for (path, bytes, modified) in files {
             let item = GarbageFile { path: path.clone(), bytes };
@@ -891,17 +1004,26 @@ pub fn concat(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
 }
 
 /// Seals due runs, merges small segments and keeps the runs table current.
-async fn maintain(store: Weak<Store>, engine: Arc<Engine>) {
+async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     // Well inside the 30 s after which a run counts as silent.
     let mut samples = tokio::time::interval(Duration::from_secs(5));
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Two renewals may fail before a lease runs out.
+    let mut leases = tokio::time::interval(ttl / 3);
+    leases.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = samples.tick() => {
                 engine.runs().touch_samples().await;
+                continue;
+            }
+            _ = leases.tick() => {
+                if let Err(e) = engine.renew().await {
+                    tracing::warn!("could not renew leases: {e}");
+                }
                 continue;
             }
             () = engine.pressure.notified() => {}
