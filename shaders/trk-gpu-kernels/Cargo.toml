@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "trk-gpu-kernels"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["dylib", "rlib"]
+
+[dependencies]
+spirv-std = { path = "../../../rust-gpu/crates/spirv-std" }

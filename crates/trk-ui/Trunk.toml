@@ -1,0 +1,17 @@
+[build]
+target = "index.html"
+dist = "dist"
+# A rebuilt bundle never mixes with a cached one.
+filehash = true
+
+[watch]
+watch = ["src", "index.html", "../trk-viz-data/src", "../trk-viz-scene/src", "../trk-shaders/src"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8081
+# Isolated pages get a 5 µs clock instead of a 100 µs one, which the timings need.
+headers = { "Cross-Origin-Opener-Policy" = "same-origin", "Cross-Origin-Embedder-Policy" = "require-corp" }
+
+[[proxy]]
+backend = "http://127.0.0.1:8080/v1"

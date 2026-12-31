@@ -1,0 +1,15 @@
+//! Everything the UI needs from the outside: a client for `trk serve` or a data directory, typed
+//! columns decoded from Arrow, and filtering and sorting of the runs table on the client.
+//!
+//! Compiles for native targets and `wasm32-unknown-unknown`.
+
+pub mod client;
+mod columns;
+#[cfg(not(target_arch = "wasm32"))]
+mod local;
+pub mod runs;
+pub mod series;
+
+pub use client::{Answer, Ask, Client, Failure, Meta, Reply};
+pub use runs::{Filter, RunsTable, Sort};
+pub use series::{Bands, Hit, LayerGrid, Ranks, Routing};

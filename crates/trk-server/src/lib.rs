@@ -90,7 +90,15 @@ pub fn app(store: Arc<Store>, options: Options) -> Router {
         }
         None => all.fallback(routes::not_found),
     };
-    all.layer(middleware::from_fn_with_state(state, guard::check)).layer(cors)
+    all.layer(middleware::from_fn_with_state(state, guard::check)).layer(cors).layer(middleware::map_response(isolate))
+}
+
+/// Isolated pages get a 5 µs clock from the browser instead of a 100 µs one. The UI measures itself.
+async fn isolate(mut response: axum::response::Response) -> axum::response::Response {
+    let h = response.headers_mut();
+    h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+    h.insert("cross-origin-embedder-policy", HeaderValue::from_static("require-corp"));
+    response
 }
 
 fn cors(options: &Options) -> CorsLayer {

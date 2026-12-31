@@ -510,6 +510,7 @@ async fn serves_the_web_ui_next_to_the_api() {
     assert_eq!(api.get("/").await.ok().body, "<p>trk</p>");
     let wasm = api.get("/app.wasm").await.ok();
     assert_eq!(wasm.header("content-type"), "application/wasm");
+    assert_eq!(wasm.header("cross-origin-embedder-policy"), "require-corp", "the page gets a fine clock");
     assert_eq!(api.get("/east/runs/marin-535b-hero").await.ok().body, "<p>trk</p>", "the page routes itself");
     api.get("/v1/typo").await.error(404, "NotFound");
     let r = api.get("/../../etc/passwd").await;

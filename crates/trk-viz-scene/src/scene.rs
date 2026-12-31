@@ -1,0 +1,601 @@
+//! What is on screen, and what every key and click does to it.
+
+use crate::{
+    anomaly::{self, Row},
+    axis::Viewport,
+    link::{BandMode, Colormap, Compute, Kinds, Link, Screen, Theme},
+    moe,
+    timing::{Rolling, Sample, Sweep, SweepFrame, SweepResult},
+    tree::Section,
+};
+use trk_core::api::{RunDetail, ViewName};
+use trk_viz_data::{Sort, series::Hit};
+
+/// Opened when a link names no run and the project has it.
+pub const FAVORITE_RUN: &str = "marin-535b-hero";
+/// Steps shown on either side of an anomaly.
+pub const JUMP_RADIUS: i64 = 250;
+/// Steps shown on either side of a clicked spike marker or rewind.
+pub const MARKER_RADIUS: i64 = 200;
+
+#[derive(Debug)]
+pub struct Scene {
+    pub screen: Screen,
+    pub project: Option<String>,
+    pub run: Option<String>,
+    pub theme: Theme,
+
+    // Screen 1
+    pub filter: String,
+    pub sort: Sort,
+    pub checked: Vec<i64>,
+
+    // Screen 2
+    pub view: ViewName,
+    pub band: BandMode,
+    /// `None` shows the whole run and follows it as it grows.
+    zoom: Option<Viewport>,
+    /// Step under the pointer, on whichever plot it is.
+    pub cursor: Option<f64>,
+    pub tree: bool,
+    pub tree_search: String,
+    pub sections: Vec<Section>,
+    pub heatmap: bool,
+    /// Layer group in the heatmap. `None` until the run's anomalies pick one.
+    pub group: Option<String>,
+    pub layer: Option<i32>,
+    /// Writer that leads the outliers.
+    pub writer: Option<i32>,
+    /// Metric that takes the last overview panel.
+    pub pinned_metric: Option<i32>,
+
+    // Screen 3
+    /// Steps the routing matrix sums. `None` until the run's length is known.
+    pub window: Option<[i64; 2]>,
+    pub kinds: Kinds,
+    pub anomaly_filter: String,
+    pub colormap: Colormap,
+
+    pub compute: Compute,
+    /// Whether this device can run compute shaders at all.
+    pub gpu_available: bool,
+    pub profiler: bool,
+    pub palette: bool,
+    pub help: bool,
+    /// Pinned snapshot; `None` follows the run.
+    pub snap: Option<i64>,
+
+    pub gpu_times: Rolling,
+    pub cpu_times: Rolling,
+    sweep: Option<Sweep>,
+    pub swept: Option<SweepResult>,
+    /// Viewport of the sweep frame being drawn.
+    swaying: Option<Viewport>,
+    webgl: bool,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Runs,
+            project: None,
+            run: None,
+            theme: Theme::Dark,
+            filter: String::new(),
+            sort: Sort::default(),
+            checked: vec![],
+            view: ViewName::Lineage,
+            band: BandMode::Bands,
+            zoom: None,
+            cursor: None,
+            tree: true,
+            tree_search: String::new(),
+            sections: vec![Section::Overview, Section::Layers],
+            heatmap: true,
+            group: None,
+            layer: None,
+            writer: None,
+            pinned_metric: None,
+            window: None,
+            kinds: Kinds::All,
+            anomaly_filter: String::new(),
+            colormap: Colormap::Inferno,
+            compute: Compute::Gpu,
+            gpu_available: true,
+            profiler: false,
+            palette: false,
+            help: false,
+            snap: None,
+            gpu_times: Rolling::default(),
+            cpu_times: Rolling::default(),
+            sweep: None,
+            swept: None,
+            swaying: None,
+            webgl: false,
+        }
+    }
+}
+
+impl Scene {
+    pub fn open(link: Link) -> Self {
+        let d = Self::default();
+        let mut s = Self {
+            // A link to a run means that run, not the table.
+            screen: link.screen.unwrap_or(if link.run.is_some() { Screen::Run } else { Screen::Runs }),
+            project: link.project,
+            run: link.run,
+            theme: link.theme.unwrap_or_default(),
+            filter: link.filter.unwrap_or_default(),
+            sort: link.sort.map_or(d.sort, |s| Sort::parse(&s)),
+            view: link.view.unwrap_or_default(),
+            band: link.band.unwrap_or_default(),
+            tree: link.tree.unwrap_or(true),
+            heatmap: link.heatmap.unwrap_or(true),
+            group: link.group,
+            layer: link.layer,
+            kinds: link.kinds.unwrap_or_default(),
+            colormap: link.colormap.unwrap_or_default(),
+            compute: link.compute.unwrap_or_default(),
+            profiler: link.profiler,
+            snap: link.snap,
+            webgl: link.webgl,
+            ..Self::default()
+        };
+        if let Some([a, b]) = link.steps {
+            match s.screen {
+                Screen::Routing => s.window = Some([a, b]),
+                _ => s.zoom = Some(Viewport::new(a as f64, b as f64)),
+            }
+        }
+        s
+    }
+
+    /// A link that reproduces this view.
+    pub fn link(&self) -> Link {
+        let on_run = self.screen != Screen::Runs;
+        let run = |b: bool| on_run && b;
+        let steps = match self.screen {
+            Screen::Runs => None,
+            Screen::Run => self.zoom.map(|v| [v.start.max(0.0).round() as i64, v.end.round() as i64]),
+            Screen::Routing => self.window,
+        };
+        let text = |s: &String| (!s.is_empty()).then(|| s.clone());
+        let d = Self::default();
+        Link {
+            screen: Some(self.screen),
+            project: self.project.clone(),
+            run: self.run.clone().filter(|_| on_run),
+            view: run(self.view != d.view).then_some(self.view),
+            steps: steps.filter(|[a, b]| a < b),
+            band: run(self.band != d.band).then_some(self.band),
+            heatmap: run(!self.heatmap).then_some(false),
+            tree: run(!self.tree).then_some(false),
+            group: self.group.clone().filter(|_| self.screen == Screen::Run),
+            layer: self.layer.filter(|_| self.screen == Screen::Run),
+            kinds: run(self.kinds != d.kinds).then_some(self.kinds),
+            colormap: run(self.colormap != d.colormap).then_some(self.colormap),
+            compute: (self.chosen_compute() == Compute::Cpu).then_some(Compute::Cpu),
+            theme: (self.theme == Theme::Light).then_some(Theme::Light),
+            profiler: self.profiler,
+            snap: self.snap,
+            filter: text(&self.filter).filter(|_| !on_run),
+            sort: (!on_run && self.sort != d.sort).then(|| self.sort.text()),
+            webgl: self.webgl,
+        }
+    }
+
+    // ------------------------------------------------------------------------------- navigation
+
+    /// Forgets everything that only made sense for the previous run.
+    pub fn select_run(&mut self, name: &str) {
+        if self.run.as_deref() == Some(name) {
+            return;
+        }
+        self.run = Some(name.to_owned());
+        self.zoom = None;
+        self.cursor = None;
+        self.group = None;
+        self.layer = None;
+        self.writer = None;
+        self.pinned_metric = None;
+        self.window = None;
+        self.snap = None;
+        self.anomaly_filter.clear();
+        self.end_sweep();
+    }
+    pub fn open_run(&mut self, name: &str) {
+        self.select_run(name);
+        self.screen = Screen::Run;
+    }
+    pub fn open_anomalies(&mut self, name: &str, kinds: Kinds) {
+        self.select_run(name);
+        self.kinds = kinds;
+        self.anomaly_filter.clear();
+        self.screen = Screen::Routing;
+    }
+
+    pub fn cycle_view(&mut self) {
+        self.view = match self.view {
+            ViewName::Lineage => ViewName::Execution,
+            ViewName::Execution => ViewName::AllAttempts,
+            ViewName::AllAttempts => ViewName::Lineage,
+        };
+    }
+    pub fn toggle_band(&mut self) {
+        self.band = if self.band == BandMode::Bands { BandMode::Ranks } else { BandMode::Bands };
+        self.writer = None;
+    }
+    pub fn toggle_theme(&mut self) {
+        self.theme = if self.theme == Theme::Dark { Theme::Light } else { Theme::Dark };
+    }
+
+    /// From a row of the anomaly table to the steps, rank, attempt and layer behind it.
+    pub fn jump(&mut self, row: &Row, d: &RunDetail) {
+        self.screen = Screen::Run;
+        if row.rewound {
+            self.view = ViewName::AllAttempts;
+        } else if self.view == ViewName::Execution
+            && d.attempts.last().is_some_and(|a| a.record.id.0 != row.hit.attempt)
+        {
+            // The current attempt does not hold this step.
+            self.view = ViewName::Lineage;
+        }
+        // After the view is settled, which decides the steps there are.
+        self.zoom_to(Viewport::around(row.hit.step, JUMP_RADIUS), d);
+        self.band = BandMode::Ranks;
+        self.writer = Some(row.hit.writer);
+        if let Some((group, layer)) = anomaly::layer_of(d, row.hit.metric) {
+            self.group = Some(group);
+            self.layer = Some(layer);
+            self.heatmap = true;
+        }
+        // A metric without a panel of its own gets one, or the jump would show nothing of it.
+        if !crate::panels::overview(d, None).iter().any(|p| p.metric == row.hit.metric) {
+            self.pinned_metric = Some(row.hit.metric);
+        }
+    }
+
+    /// A click on a spike marker of a plot.
+    pub fn open_spike(&mut self, h: &Hit, d: &RunDetail) {
+        self.zoom_to(Viewport::around(h.step, MARKER_RADIUS), d);
+        self.band = BandMode::Ranks;
+        self.writer = Some(h.writer);
+    }
+
+    /// A click on a rewind marker.
+    pub fn open_rewind(&mut self, step: i64, d: &RunDetail) {
+        self.view = ViewName::AllAttempts;
+        self.zoom_to(Viewport::around(step, MARKER_RADIUS), d);
+    }
+
+    /// Puts one layer of the open group into the last overview panel, or takes it out again.
+    pub fn pin_layer(&mut self, d: &RunDetail) {
+        let (Some(group), Some(layer)) = (&self.group, self.layer) else { return };
+        let g = d.groups.iter().find(|g| g.key == *group);
+        let at =
+            g.and_then(|g| g.axes.iter().position(|a| a.first() == Some(&i64::from(layer))).map(|i| g.metrics[i].0));
+        self.pinned_metric = if self.pinned_metric == at { None } else { at };
+    }
+
+    // ------------------------------------------------------------------------------- step axis
+
+    /// All steps the current view can show.
+    pub fn full(&self, d: &RunDetail) -> Viewport {
+        let last = last_step(d);
+        match (self.view, d.attempts.last()) {
+            (ViewName::Execution, Some(a)) => {
+                let [first, end] = a.steps.unwrap_or([0, last]);
+                Viewport::new(first as f64, (end + 1) as f64)
+            }
+            _ => Viewport::full(last),
+        }
+    }
+    pub fn viewport(&self, d: &RunDetail) -> Viewport {
+        let full = self.full(d);
+        self.swaying.or(self.zoom.map(|v| v.clamp(full))).unwrap_or(full)
+    }
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom.is_some()
+    }
+    pub fn zoom_to(&mut self, v: Viewport, d: &RunDetail) {
+        let full = self.full(d);
+        let v = v.clamp(full);
+        // Zoomed all the way out means following the run again.
+        self.zoom = (v.span() < full.span() * 0.9999).then_some(v);
+    }
+    pub fn zoom_at(&mut self, step: f64, factor: f64, d: &RunDetail) {
+        self.zoom_to(self.viewport(d).zoom(step, factor, self.full(d)), d);
+    }
+    pub fn pan(&mut self, steps: f64, d: &RunDetail) {
+        self.zoom_to(self.viewport(d).pan(steps, self.full(d)), d);
+    }
+    pub fn reset_zoom(&mut self) {
+        self.zoom = None;
+    }
+    pub fn window(&self, d: &RunDetail) -> [i64; 2] {
+        self.window.unwrap_or_else(|| moe::default_window(last_step(d)))
+    }
+    pub fn set_window(&mut self, a: f64, b: f64, d: &RunDetail) {
+        let end = last_step(d) + 1;
+        let (a, b) = (a.min(b).round() as i64, a.max(b).round() as i64);
+        let a = a.clamp(0, end - 1);
+        self.window = Some([a, b.clamp(a + 1, end)]);
+    }
+
+    // --------------------------------------------------------------------------------- compute
+
+    /// The path that really runs, which is the CPU's wherever compute shaders are missing.
+    pub fn compute(&self) -> Compute {
+        if self.gpu_available { self.compute } else { Compute::Cpu }
+    }
+    fn chosen_compute(&self) -> Compute {
+        self.sweep.as_ref().map_or(self.compute, |s| s.home().1)
+    }
+    pub fn toggle_compute(&mut self) {
+        if self.gpu_available && self.sweep.is_none() {
+            self.compute = if self.compute == Compute::Gpu { Compute::Cpu } else { Compute::Gpu };
+        }
+    }
+
+    /// Without compute shaders there is nothing to compare with.
+    pub fn can_sweep(&self) -> bool {
+        self.gpu_available && self.sweep.is_none() && self.screen == Screen::Run
+    }
+    pub fn start_sweep(&mut self, d: &RunDetail) {
+        if self.can_sweep() {
+            self.swept = None;
+            self.sweep = Some(Sweep::new(self.viewport(d), self.compute));
+        }
+    }
+    pub fn sweep_progress(&self) -> Option<(usize, usize)> {
+        self.sweep.as_ref().map(Sweep::progress)
+    }
+    /// Called once per frame before drawing. While it returns a frame, every kernel must run.
+    pub fn sweep_frame(&mut self, frame: u64) -> Option<SweepFrame> {
+        let next = self.sweep.as_mut()?.next(frame);
+        match next {
+            Some(f) => {
+                self.compute = f.compute;
+                self.swaying = Some(f.viewport);
+            }
+            None => self.end_sweep(),
+        }
+        next
+    }
+    fn end_sweep(&mut self) {
+        self.swaying = None;
+        if let Some(s) = self.sweep.take() {
+            self.compute = s.home().1;
+            let (done, all) = s.progress();
+            if done == all {
+                self.swept = Some(s.result());
+            }
+        }
+    }
+
+    /// Files the cost of a frame that ran kernels.
+    pub fn record(&mut self, frame: u64, compute: Compute, s: Sample) {
+        self.times(compute).push(frame, s);
+        if let Some(sweep) = &mut self.sweep {
+            sweep.record(frame, s);
+        }
+    }
+    /// Completes a recorded frame once its GPU time or total is known.
+    pub fn amend(&mut self, frame: u64, compute: Compute, f: impl Fn(&mut Sample)) {
+        self.times(compute).amend(frame, &f);
+        if let Some(sweep) = &mut self.sweep {
+            sweep.amend(frame, &f);
+        }
+    }
+    fn times(&mut self, compute: Compute) -> &mut Rolling {
+        match compute {
+            Compute::Gpu => &mut self.gpu_times,
+            Compute::Cpu => &mut self.cpu_times,
+        }
+    }
+}
+
+/// Newest step that can be drawn. The run's own record trails it by a moment while it is live.
+pub fn last_step(d: &RunDetail) -> i64 {
+    d.watermarks.visible_step.or(d.run.last_step).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::detail;
+
+    fn run() -> RunDetail {
+        let mut names: Vec<String> = [
+            "train/loss",
+            "train/grad_norm",
+            "optim/learning_rate",
+            "throughput/mfu",
+            "eval_dropless/bpb",
+            "moe/drop_fraction",
+        ]
+        .map(String::from)
+        .to_vec();
+        names.extend((0..48).map(|l| format!("grad/norm/stacked_blocks.{l}.attn.w_o")));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut d = detail(&names);
+        d.run.last_step = Some(393_216);
+        d.watermarks.visible_step = Some(393_216);
+        for (id, steps, abandoned) in [(4, [340_992, 356_480], Some(352_321)), (6, [390_251, 393_216], None)] {
+            let v = serde_json::json!({
+                "id": id, "run": 1, "number": id, "created_rev": 1, "started_at": 0, "run_name": "x",
+                "inherited": false, "steps": steps, "abandoned_from": abandoned
+            });
+            d.attempts.push(serde_json::from_value(v).unwrap());
+        }
+        d
+    }
+    fn row(metric: i32, step: i64, attempt: i32, rewound: bool) -> Row {
+        let hit = Hit { metric, step, writer: 72, attempt, value: f64::NAN, is_nan: true };
+        Row { hit, metric: String::new(), writer: "r07/gpu3".into(), attempt, rewound }
+    }
+
+    #[test]
+    fn a_jump_shows_the_step_rank_attempt_and_layer() {
+        let d = run();
+        let mut s = Scene { screen: Screen::Routing, heatmap: false, ..Scene::default() };
+        s.jump(&row(7 + 31, 352_320, 4, true), &d);
+        let v = s.viewport(&d);
+        assert_eq!((s.screen, v.start, v.end), (Screen::Run, 352_070.0, 352_570.0));
+        assert_eq!((s.view, s.band, s.writer), (ViewName::AllAttempts, BandMode::Ranks, Some(72)));
+        assert_eq!((s.group.as_deref(), s.layer), (Some("grad/norm/stacked_blocks.N.attn.w_o"), Some(31)));
+        assert!(s.heatmap);
+        assert_eq!(s.pinned_metric, Some(38), "the layer gets a panel");
+
+        // Without a rewind the view stays, except that a hidden attempt has to be shown.
+        for (view, want) in [
+            (ViewName::Lineage, ViewName::Lineage),
+            (ViewName::AllAttempts, ViewName::AllAttempts),
+            (ViewName::Execution, ViewName::Lineage),
+        ] {
+            let mut s = Scene { view, ..Scene::default() };
+            s.jump(&row(1, 100, 2, false), &d);
+            assert_eq!(s.view, want);
+            assert_eq!((s.viewport(&d).start, s.viewport(&d).end), (0.0, 350.0), "clipped at zero");
+            assert_eq!((s.group, s.pinned_metric), (None, None), "loss has a panel and no layers");
+        }
+    }
+
+    #[test]
+    fn markers_zoom_and_rewinds_show_every_attempt() {
+        let d = run();
+        let mut s = Scene::default();
+        s.open_spike(&row(1, 352_315, 4, true).hit, &d);
+        assert_eq!((s.viewport(&d).span(), s.band, s.view), (400.0, BandMode::Ranks, ViewName::Lineage));
+        s.open_rewind(352_321, &d);
+        let v = s.viewport(&d);
+        assert_eq!((s.view, v.start, v.end), (ViewName::AllAttempts, 352_121.0, 352_521.0));
+        s.reset_zoom();
+        assert_eq!(s.viewport(&d), Viewport::full(393_216));
+    }
+
+    #[test]
+    fn zooming_out_all_the_way_follows_the_run_again() {
+        let mut d = run();
+        let mut s = Scene::default();
+        s.zoom_at(352_318.0, 0.5, &d);
+        assert!(s.is_zoomed());
+        let before = s.viewport(&d);
+        d.watermarks.visible_step = Some(400_000);
+        assert_eq!(s.viewport(&d), before, "new steps do not move a zoomed view");
+        for _ in 0..9 {
+            s.zoom_at(1.0, 1.2, &d);
+        }
+        assert!(!s.is_zoomed());
+        assert_eq!(s.viewport(&d).end, 400_001.0);
+        // One attempt only.
+        s.view = ViewName::Execution;
+        assert_eq!((s.viewport(&d).start, s.viewport(&d).end), (390_251.0, 393_217.0));
+        s.pan(-1e9, &d);
+        assert_eq!(s.viewport(&d).start, 390_251.0);
+    }
+
+    #[test]
+    fn keys_cycle_and_toggle() {
+        let mut s = Scene::default();
+        let mut seen = vec![s.view];
+        for _ in 0..3 {
+            s.cycle_view();
+            seen.push(s.view);
+        }
+        assert_eq!(seen, [ViewName::Lineage, ViewName::Execution, ViewName::AllAttempts, ViewName::Lineage]);
+        s.writer = Some(7);
+        s.toggle_band();
+        assert_eq!((s.band, s.writer), (BandMode::Ranks, None));
+        s.toggle_compute();
+        assert_eq!(s.compute(), Compute::Cpu);
+        s.toggle_compute();
+        s.gpu_available = false;
+        s.toggle_compute();
+        assert_eq!((s.compute, s.compute()), (Compute::Gpu, Compute::Cpu), "no GPU label without a GPU");
+        assert!(!s.can_sweep());
+    }
+
+    #[test]
+    fn layers_pin_and_unpin() {
+        let d = run();
+        let mut s =
+            Scene { group: Some("grad/norm/stacked_blocks.N.attn.w_o".into()), layer: Some(31), ..Scene::default() };
+        s.pin_layer(&d);
+        assert_eq!(s.pinned_metric, Some(38));
+        s.layer = Some(3);
+        s.pin_layer(&d);
+        assert_eq!(s.pinned_metric, Some(10));
+        s.pin_layer(&d);
+        assert_eq!(s.pinned_metric, None);
+    }
+
+    #[test]
+    fn links_reproduce_the_view_and_another_run_starts_fresh() {
+        let d = run();
+        let mut s = Scene::open(Link::parse(
+            "screen=run&run=marin-535b-hero&view=all&compute=cpu&theme=light&profiler=1&ranks=1",
+        ));
+        s.zoom_to(Viewport::around(352_318, 250), &d);
+        s.group = Some("g.N.x".into());
+        let copy = Scene::open(Link::parse(&s.link().write()));
+        assert_eq!(copy.link(), s.link());
+        assert_eq!(copy.viewport(&d), s.viewport(&d));
+        assert!(copy.profiler && copy.compute == Compute::Cpu && copy.theme == Theme::Light);
+
+        assert_eq!(Scene::open(Link::parse("run=x")).screen, Screen::Run);
+        assert_eq!(Scene::open(Link::default()).screen, Screen::Runs);
+        let r = Scene::open(Link::parse("screen=routing&run=x&step=10..20"));
+        assert_eq!((r.window, r.is_zoomed()), (Some([10, 20]), false));
+
+        s.open_anomalies("other", Kinds::Nans);
+        assert!(!s.is_zoomed() && s.group.is_none() && s.writer.is_none());
+        assert_eq!((s.screen, s.kinds, s.theme), (Screen::Routing, Kinds::Nans, Theme::Light));
+        s.zoom_to(Viewport::around(100, 50), &d);
+        s.open_run("other");
+        assert!(s.is_zoomed(), "the same run keeps its zoom");
+    }
+
+    #[test]
+    fn a_sweep_restores_the_view_and_reports() {
+        let d = run();
+        let mut s = Scene { screen: Screen::Run, compute: Compute::Cpu, ..Scene::default() };
+        s.zoom_to(Viewport::around(352_318, 5_000), &d);
+        let home = s.viewport(&d);
+        s.start_sweep(&d);
+        let link = s.link();
+        let mut frames = 0;
+        for frame in 0.. {
+            let Some(f) = s.sweep_frame(frame) else { break };
+            assert_eq!((s.compute(), s.viewport(&d)), (f.compute, f.viewport));
+            assert_eq!(s.link(), link, "the address does not flicker");
+            let us = if f.compute == Compute::Gpu { 10.0 } else { 90.0 };
+            s.record(frame, f.compute, Sample { compute_us: Some(us), ..Sample::default() });
+            s.toggle_compute();
+            frames += 1;
+        }
+        assert_eq!((frames, s.compute, s.viewport(&d)), (220, Compute::Cpu, home));
+        let r = s.swept.unwrap();
+        assert_eq!((r.gpu.frames, r.cpu.frames, r.compute_speedup()), (100, 100, Some(9.0)));
+        assert_eq!(s.gpu_times.stats().compute_us.unwrap().p50, 10.0);
+
+        // Leaving the run aborts a sweep without a result.
+        s.start_sweep(&d);
+        s.sweep_frame(1000);
+        s.open_run("other");
+        assert!(s.swept.is_none() && s.sweep_progress().is_none() && s.compute == Compute::Cpu);
+    }
+
+    #[test]
+    fn the_brush_keeps_a_window_inside_the_run() {
+        let d = run();
+        let mut s = Scene::default();
+        assert_eq!(s.window(&d), [380_000, 393_217]);
+        s.set_window(900.4, 100.6, &d);
+        assert_eq!(s.window(&d), [101, 900]);
+        s.set_window(-50.0, 1e9, &d);
+        assert_eq!(s.window(&d), [0, 393_217]);
+        s.set_window(1e9, 1e9, &d);
+        assert_eq!(s.window(&d), [393_216, 393_217]);
+    }
+}

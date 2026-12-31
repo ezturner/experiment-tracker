@@ -38,6 +38,61 @@ trk store check          # rereads every segment, then compares all queries with
 trk store gc --dry-run   # lists files nothing refers to
 ```
 
+## Look at runs
+
+One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has three screens: all runs, one
+run, and expert routing with a table of every spike and NaN.
+
+```sh
+# Desktop. --dir reads a data directory without any server; no other trk process may have it open.
+cargo build --release -p trk-ui
+target/release/trk-ui --server http://127.0.0.1:8080
+target/release/trk-ui --dir data/file --screen run --run marin-535b-hero
+
+# Web: build once with trunk and the wasm32-unknown-unknown target, then let trk serve it.
+(cd crates/trk-ui && trunk build --release)
+target/release/trk serve --mode file --web-dir crates/trk-ui/dist
+```
+
+The browser's address always holds the current view, and the desktop app takes the same text after `--link`:
+
+| Part | Values |
+| --- | --- |
+| `screen`, `project`, `run` | `runs`, `run` or `routing`; a project; a run |
+| `view` | `lineage` (default), `exec`, or `all` for abandoned attempts too |
+| `step` | `352068..352568` |
+| `ranks`, `heatmap`, `tree`, `profiler` | `1` or `0` |
+| `group`, `layer`, `map` | the heatmap's layer group, its layer, and `inferno`, `viridis` or `logratio` |
+| `kind` | `all`, `spike` or `nan` in the jump table |
+| `q`, `sort` | the runs filter, and a column as in `loss:asc` |
+| `snap` | a pinned snapshot, so every number stays the same |
+| `theme`, `compute`, `renderer` | `dark` or `light`; `gpu` or `cpu`; `webgl2` to try the fallback |
+
+`?` shows the keys. The main ones are `1` `2` `3` for the screens, `/` to filter, `v` for the view, `b` for
+the five ranks that stray furthest, `h` for the heatmap, `g` to compute on the GPU or the CPU, `Shift+P` for
+the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
+
+A filter is a list of terms that must all hold: `lr<=3e-4 loss<2.2 state:run sweep`. States are `run`, `fin`,
+`fail`, `crash`, `pre`, `kill` and `stale` (running, but silent for 30 s). A bare word matches part of a name.
+
+The curves and the heatmaps are computed by the shaders in [`shaders/`](shaders), written in Rust. Where
+there is no WebGPU, the same kernels run on the CPU and the page says so. While a run is live its curves
+follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
+at the latest after five minutes.
+
+<details><summary>Screenshots without a display</summary>
+
+Headless Chromium cannot show WebGPU canvases on NVIDIA cards: they stay blank. An off-screen gamescope can:
+
+```sh
+env -u WAYLAND_DISPLAY -u DISPLAY timeout -k 1 14 gamescope --backend headless -W 1440 -H 900 -- sh -c '
+  chromium --kiosk --no-first-run --user-data-dir="$(mktemp -d)" --ozone-platform=x11 \
+    --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --ignore-gpu-blocklist "$0" &
+  sleep 7; gamescopectl screenshot "$1"; sleep 1; kill $!' 'http://127.0.0.1:8080/?screen=run' "$PWD/run.png"
+```
+
+</details>
+
 ## Client compatibility
 
 The [compatibility layer](spec/compatibility.md) accepts scalar logs from existing training scripts.
@@ -51,6 +106,10 @@ The [compatibility layer](spec/compatibility.md) accepts scalar logs from existi
 | `trk-compat` | Client protocol translation for scalar logging |
 | `trk-server` | The `/v1` API, access control, the result cache and static files |
 | `trk-cli` | The `trk` binary |
+| `trk-shaders` | The compute and render shaders as WGSL, and the same kernels on the CPU |
+| `trk-viz-data` | What the UI reads: the API or a data directory, decoded; filter and sort for the table of runs |
+| `trk-viz-scene` | What the UI shows, without drawing it: state, links, live updates, scales, the A/B sweep |
+| `trk-ui` | The desktop app and the web page |
 
 `--mode cluster` is wired through the same traits and refuses to start: its backends come later. The
 compose file already has its S3 server, behind `docker compose --profile cluster up`.
@@ -62,5 +121,9 @@ cargo test --release                                        # both modes; needs 
 TRK_REQUIRE_PG=1 cargo test --release                       # fail instead of skipping without Postgres
 TRK_SEEDS=100..140 cargo test --release --test conformance  # other random histories
 ```
+
+`crates/trk-shaders/generated` is checked in. Building it again needs a local
+[rust-gpu](https://github.com/Rust-GPU/rust-gpu): `cd shaders/build-shaders && cargo run --release --bin
+trk-build-shaders`, with `TRK_RUSTGPU_SO` naming its `librustc_codegen_spirv.so`.
 
 Each Postgres test uses a schema of its own and drops it afterwards.

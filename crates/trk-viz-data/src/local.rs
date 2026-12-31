@@ -1,0 +1,172 @@
+//! Reads a data directory in-process, so the desktop app needs no server.
+
+use crate::client::{Answer, Ask, Meta, columns, decode};
+use std::{path::Path, sync::Arc, time::Instant};
+use trk_core::{
+    Error, Result,
+    api::{ProjectInfo, ProjectList, RunsTableQuery},
+};
+use trk_store::{Mode, Store, StoreConfig};
+
+pub struct Local {
+    runtime: tokio::runtime::Runtime,
+    store: Arc<Store>,
+}
+
+/// `store.json` says which catalog describes the directory.
+fn mode(dir: &Path) -> Result<Mode> {
+    let path = dir.join("store.json");
+    let text = std::fs::read(&path).map_err(|e| {
+        Error::NotFound(format!("{} is not a trk data directory: {}: {e}", dir.display(), path.display()))
+    })?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&text).map_err(|_| Error::Corrupt("store.json is unreadable".into()))?;
+    match v["mode"].as_str() {
+        Some("file") => Ok(Mode::File),
+        Some("local") => Ok(Mode::Local),
+        other => Err(Error::Invalid(format!("cannot open a directory in mode {other:?}"))),
+    }
+}
+
+impl Local {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let mut config = StoreConfig { read_only: true, background: false, ..StoreConfig::new(mode(dir)?, dir) };
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            config.database_url = url;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("trk-local")
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Unavailable(format!("cannot start background threads: {e}")))?;
+        let store = runtime.block_on(Store::open(config))?;
+        Ok(Self { runtime, store })
+    }
+
+    pub fn ask(&self, ask: Ask, done: impl FnOnce(Result<(Meta, Answer)>) + Send + 'static) {
+        let store = self.store.clone();
+        self.runtime.spawn(async move { done(answer(&store, ask).await) });
+    }
+}
+
+async fn answer(store: &Store, ask: Ask) -> Result<(Meta, Answer)> {
+    let start = Instant::now();
+    let took = |meta: Meta| Meta { server_us: Some(start.elapsed().as_micros() as u64), ..meta };
+    match ask {
+        Ask::Projects => {
+            let projects = store.runs.list_projects().await?.into_iter().map(|(p, runs)| ProjectInfo {
+                id: p.id.0,
+                org: p.org,
+                slug: p.slug,
+                runs,
+                created_at: p.created_at,
+            });
+            let projects = projects.collect();
+            let mode = store.mode.as_str().to_owned();
+            Ok((took(Meta::default()), Answer::Projects(ProjectList { mode, projects })))
+        }
+        Ask::Runs { project, more } => {
+            let project = store.project(&project).await?.id;
+            let query = RunsTableQuery {
+                sort: Some("run_id:asc".into()),
+                limit: Some(usize::MAX),
+                cols: Some(columns(&more).join(",")),
+                ..RunsTableQuery::default()
+            };
+            let page = store.runs.query_runs_columns(project, &query).await?;
+            let meta = took(Meta { bytes: page.batch.get_array_memory_size(), ..Meta::default() });
+            Ok((meta, Answer::Runs(Box::new(crate::RunsTable::decode(&page.batch, page.total)?))))
+        }
+        Ask::Run { project, run } => {
+            let id = store.run(&project, &run).await?.id;
+            let detail = store.run_detail(id).await?;
+            Ok((took(Meta { snapshot: Some(detail.snapshot), ..Meta::default() }), Answer::Run(Box::new(detail))))
+        }
+        Ask::Query { project, run, query } => {
+            let id = store.run(&project, &run).await?.id;
+            query.check()?;
+            let (resolved, a) = store.query(id, &query).await?;
+            let meta = took(Meta {
+                snapshot: Some(resolved.scope.snapshot),
+                lineage_epoch: Some(resolved.lineage_epoch),
+                truncate_from: resolved.truncate_from,
+                width: a.width,
+                path: a.path.as_str().to_owned(),
+                bytes: a.batch.get_array_memory_size(),
+                ..Meta::default()
+            });
+            let answer = decode(query.kind, &a.batch, &meta, &a.metadata)?;
+            Ok((meta, answer))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Ask, Client};
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_directory_that_is_not_a_store_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Client::<()>::open(dir.path(), || ()).err().unwrap();
+        assert!(e.to_string().contains("not a trk data directory"), "{e}");
+    }
+
+    #[test]
+    fn a_seeded_directory_answers_every_question_the_ui_asks() {
+        use crate::Answer;
+        use trk_core::api::{QueryKind, QueryRequest, Test, ViewName};
+        use trk_store::{Mode, Store, StoreConfig, seed};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.unwrap();
+            seed::marin(&store, seed::SeedConfig { runs: 20, steps: 32_768 }).await.unwrap();
+            store.close().await.unwrap();
+        });
+        let (woke, wake) = mpsc::channel();
+        let woke = std::sync::Mutex::new(woke);
+        let c = Client::open(dir.path(), move || woke.lock().unwrap().send(()).unwrap()).unwrap();
+        let get = |ask: Ask| {
+            c.ask(7, ask);
+            wake.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            let r = c.replies().next().unwrap();
+            assert_eq!(r.tag, 7);
+            (r.meta, r.answer)
+        };
+        let project = "east".to_owned();
+        let (_, a) = get(Ask::Projects);
+        assert!(matches!(a, Ok(Answer::Projects(p)) if p.mode == "file" && p.projects[0].slug == "east"));
+        let (_, a) = get(Ask::Runs { project: project.clone(), more: vec!["mfu".into()] });
+        let Ok(Answer::Runs(t)) = a else { panic!("{a:?}") };
+        let hero = t.find("marin-535b-hero").unwrap();
+        assert_eq!((t.len(), t.total, t.spikes[hero], t.nans[hero]), (25, 25, 3, 14));
+        assert!(t.number("loss_lst", hero).is_some() && t.number("mfu", hero).is_some());
+        assert_eq!(t.parent[hero], t.id[t.find("marin-535b-v2-parent").unwrap()]);
+
+        let run = "marin-535b-hero".to_owned();
+        let (meta, a) = get(Ask::Run { project: project.clone(), run: run.clone() });
+        let Ok(Answer::Run(d)) = a else { panic!("{a:?}") };
+        assert_eq!((meta.snapshot, d.groups.len()), (Some(d.snapshot), 258));
+        let query = |q: QueryRequest| Ask::Query { project: project.clone(), run: run.clone(), query: Box::new(q) };
+        let loss = vec![trk_core::ingest::MetricRef::Name("train/loss".into())];
+        let (meta, a) = get(query(QueryRequest { metrics: loss.clone(), ..QueryRequest::new(QueryKind::Bands) }));
+        assert!(matches!(a, Ok(Answer::Bands(b)) if b.width == 64 && b.series.len() == 1), "{meta:?}");
+        assert!(meta.server_us.is_some() && meta.bytes > 0);
+        let (_, a) = get(query(QueryRequest { metrics: loss, max_buckets: 64, ..QueryRequest::new(QueryKind::Chart) }));
+        assert!(matches!(a, Ok(Answer::Ranks(r)) if r.lines.len() == 64));
+        let groups = vec!["grad/norm/stacked_blocks.N.attn.w_o".to_owned()];
+        let (_, a) = get(query(QueryRequest { groups, ..QueryRequest::new(QueryKind::Heatmap) }));
+        assert!(matches!(a, Ok(Answer::Grid(g)) if g.layers.len() == 48));
+        let groups = vec!["moe/layer_N/expert_counts".to_owned()];
+        let (_, a) = get(query(QueryRequest { groups, ..QueryRequest::new(QueryKind::RoutingSum) }));
+        assert!(matches!(a, Ok(Answer::Routing(r)) if (r.layers.len(), r.experts, r.placements.len()) == (48, 384, 3)));
+        let test = Some(Test::Anomaly(trk_core::api::Spike::default()));
+        let (_, a) = get(query(QueryRequest { test, view: ViewName::Lineage, ..QueryRequest::new(QueryKind::Find) }));
+        assert!(matches!(a, Ok(Answer::Hits(h)) if h.len() == 17));
+        let (_, a) = get(Ask::Run { project, run: "nope".into() });
+        assert_eq!(a.unwrap_err().status, 404);
+    }
+}

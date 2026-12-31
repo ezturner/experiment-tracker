@@ -1,0 +1,450 @@
+//! Screen 1: every run of the project, filtered and sorted as you type.
+
+use crate::{
+    app::Cx,
+    chrome,
+    paint::{self, Bar, Side, Spans, place},
+    theme::{WireframeTheme, font, size},
+};
+use eframe::egui::{self, Align2, CursorIcon, Frame, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui_extras::{Column, TableBuilder};
+use std::sync::Arc;
+use trk_core::{NULL, RunState};
+use trk_viz_data::{Filter, RunsTable};
+use trk_viz_scene::{format, link::Kinds, scene::FAVORITE_RUN};
+use web_time::Instant;
+
+/// The rows on screen, and what they were computed from.
+#[derive(Default)]
+pub struct RunsView {
+    order_key: Option<(u64, String)>,
+    order: Vec<u32>,
+    shown_key: Option<(String, Vec<i64>, i64)>,
+    pub shown: Arc<Vec<u32>>,
+    /// Time the last filter or sort took: what a keystroke or a click on a column costs.
+    pub filter_us: f64,
+    error: Option<String>,
+}
+
+impl RunsView {
+    fn update(&mut self, table: &RunsTable, version: u64, cx: &Cx<'_>) {
+        let start = Instant::now();
+        let order_key = (version, cx.scene.sort.text());
+        if self.order_key.as_ref() != Some(&order_key) {
+            match table.order(&cx.scene.sort) {
+                Ok(o) => self.order = o,
+                Err(e) => {
+                    self.order = (0..table.len() as u32).collect();
+                    self.error = Some(e.to_string());
+                }
+            }
+            self.order_key = Some(order_key);
+            self.shown_key = None;
+        }
+        // Runs turn stale by the clock alone.
+        let clock = if cx.scene.filter.contains("stale") { cx.now_ms / 1000 } else { 0 };
+        let only = if cx.local.only_checked { cx.scene.checked.clone() } else { vec![] };
+        let key = (cx.scene.filter.clone(), only, clock);
+        if self.shown_key.as_ref() == Some(&key) {
+            return;
+        }
+        let result = Filter::parse(&cx.scene.filter).and_then(|f| table.filter(&f, &self.order, cx.now_ms));
+        let took = start.elapsed().as_secs_f64() * 1e6;
+        match result {
+            Ok(mut rows) => {
+                if !key.1.is_empty() {
+                    rows.retain(|r| key.1.contains(&table.id[*r as usize]));
+                }
+                // The favorite leads whatever the order, as long as it matches.
+                if let Some(i) = rows.iter().position(|r| table.name(*r as usize) == FAVORITE_RUN) {
+                    rows[..=i].rotate_right(1);
+                }
+                (self.shown, self.filter_us, self.error) = (Arc::new(rows), took, None);
+            }
+            // Half-typed filters keep the last good rows.
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        self.shown_key = Some(key);
+    }
+}
+
+pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
+    let t = cx.t;
+    let table = cx.session.runs().cloned();
+    if let Some(table) = &table {
+        let mut view = std::mem::take(&mut cx.local.runs);
+        view.update(table, cx.session.runs_version(), cx);
+        cx.local.runs = view;
+    }
+    egui::CentralPanel::default().frame(Frame::new().fill(t.bg_canvas)).show(ui, |ui| {
+        let all = ui.max_rect();
+        let bar = Rect::from_min_size(all.min, vec2(all.width(), size::TOOLBAR));
+        ui.painter().rect_filled(bar, 0.0, t.bg_panel);
+        paint::hline(ui.painter(), all.left()..=all.right(), bar.bottom() - 1.0, t.hairline);
+        toolbar(cx, ui, table.as_deref(), bar);
+        let body = Rect::from_min_max(pos2(all.left(), bar.bottom()), all.max);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        match table {
+            Some(table) => rows(cx, &mut inner, &table, body),
+            None => {
+                let line =
+                    Rect::from_min_size(body.min + vec2(size::PAD, size::TABLE_HEADER), vec2(body.width(), 22.0));
+                let note =
+                    if cx.session.is_loading() { "fetching snap=head…" } else { "no project on this server yet" };
+                place(inner.painter(), line, Align2::LEFT_CENTER, Spans::new(note, font::mono(), t.ink_muted));
+            }
+        }
+    });
+}
+
+fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) {
+    let t = cx.t;
+    let mut bar = Bar::new(ui, t, rect);
+    bar.text(Side::Left, Spans::new("[/]", font::mono(), t.ink_muted));
+    bar.gap(Side::Left, 6.0);
+    let focus = std::mem::take(&mut cx.local.focus_filter);
+    let id = egui::Id::unique("runs filter");
+    let hint = "lr <= 3e-4 loss < 2.2 state:run";
+    if bar.input(Side::Left, id, 360.0, &mut cx.scene.filter, hint, focus).is_some_and(|r| r.changed()) {
+        cx.local.runs_row = None;
+    }
+    bar.gap(Side::Left, 8.0);
+
+    // Right to left: compare, then what the filter did.
+    let checked = cx.scene.checked.len();
+    let on = checked >= 2;
+    let ink = if cx.local.only_checked {
+        t.ink_primary
+    } else if on {
+        t.ink_secondary
+    } else {
+        t.ink_muted
+    };
+    let compare = bar.button(Side::Right, "compare", Spans::new(format!("[Compare ({checked})]"), font::ui(), ink));
+    if let Some(r) = compare {
+        let r = r.on_hover_text(if on { "show only the checked runs" } else { "check two runs to compare them" });
+        if r.clicked() && on {
+            cx.local.only_checked = !cx.local.only_checked;
+        }
+    }
+    if !on {
+        cx.local.only_checked = false;
+    }
+
+    let Some(table) = table else { return };
+    let view = &cx.local.runs;
+    if let Some(e) = &view.error {
+        let fetching = cx.session.is_loading() && e.contains("unknown column");
+        let (text, ink) = if fetching { ("fetching column…", t.ink_muted) } else { (e.as_str(), t.nan_vermilion) };
+        bar.text(Side::Left, Spans::new(text, font::mono(), ink));
+    } else {
+        let digits = format::steps(table.total as i64).len();
+        let shown = format::steps(view.shown.len() as i64);
+        let text = format!("{shown:>digits$} / {} runs", format::steps(table.total as i64));
+        let spans = Spans::new(text, font::mono(), t.ink_secondary);
+        let spans = spans.then(
+            if view.filter_us < 5.0 { " (<0.01 ms)".into() } else { format!(" ({:.2} ms)", view.filter_us / 1e3) },
+            font::mono(),
+            t.ink_muted,
+        );
+        bar.text(Side::Left, spans);
+    }
+    bar.gap(Side::Left, 8.0);
+    let current = cx.scene.filter.split_whitespace().find_map(|w| w.strip_prefix("state:")).unwrap_or("All").to_owned();
+    let states = Spans::new(format!("[State: {current} ▾]"), font::ui(), t.ink_secondary);
+    let states = bar.button(Side::Left, "states", states);
+    if !cx.scene.filter.is_empty() {
+        let reset = bar.button(Side::Left, "reset", Spans::new("[Reset (Esc)]", font::ui(), t.ink_primary));
+        if reset.is_some_and(|r| r.clicked()) {
+            cx.scene.filter.clear();
+        }
+    }
+    let Some(button) = states else { return };
+    if button.clicked() {
+        cx.local.state_menu = !cx.local.state_menu;
+    }
+    if cx.local.state_menu {
+        let counts = table.states();
+        let mut items = vec![(String::new(), "All".to_owned(), table.len())];
+        items.extend(
+            [
+                ("run", RunState::Running),
+                ("fin", RunState::Finished),
+                ("fail", RunState::Failed),
+                ("crash", RunState::Crashed),
+                ("pre", RunState::Preempted),
+            ]
+            .map(|(word, s)| (format!("state:{word}"), word.to_owned(), counts.get(s.as_str()).copied().unwrap_or(0))),
+        );
+        let stale = (0..table.len()).filter(|r| table.is_stale(*r, cx.now_ms)).count();
+        items.push(("state:stale".into(), "stale".into(), stale));
+        let labels: Vec<_> = items.iter().map(|(_, l, n)| (l.clone(), format::steps(*n as i64))).collect();
+        let (picked, close) = chrome::menu(ui, t, "state menu", button.rect.left_bottom(), 140.0, &labels);
+        if let Some(i) = picked {
+            let mut words: Vec<&str> =
+                cx.scene.filter.split_whitespace().filter(|w| !w.starts_with("state:")).collect();
+            if !items[i].0.is_empty() {
+                words.push(&items[i].0);
+            }
+            cx.scene.filter = words.join(" ");
+        }
+        if picked.is_some() || (close && !button.clicked()) {
+            cx.local.state_menu = false;
+        }
+    }
+}
+
+/// `(sort key, title, provenance, width)`
+const COLUMNS: [(&str, &str, &str, f32); 7] = [
+    ("state", "STATE", "", 78.0),
+    ("step", "STEP", "", 86.0),
+    ("loss_lst", "LOSS", "(lst)", 92.0),
+    ("bpb_ckpt", "BPB", "(ckpt)", 94.0),
+    ("grad_max", "GRAD", "(max)", 94.0),
+    ("lr", "LR", "(sum)", 82.0),
+    ("spike_count", "ANOMALIES", "", 104.0),
+];
+
+fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
+    let t = cx.t;
+    let shown = cx.local.runs.shown.clone();
+    if !shown.is_empty() {
+        let last = shown.len() - 1;
+        let moved = match (cx.keys.down, cx.keys.up) {
+            (true, _) => Some(cx.local.runs_row.map_or(0, |i| (i + 1).min(last))),
+            (_, true) => Some(cx.local.runs_row.map_or(0, |i| i.saturating_sub(1))),
+            _ => None,
+        };
+        cx.local.runs_row = moved.or(cx.local.runs_row).map(|i| i.min(last));
+        cx.local.scroll_to = moved;
+    }
+    let highlighted = cx.local.runs_row.and_then(|i| shown.get(i)).map(|r| *r as usize);
+    if cx.keys.enter
+        && let Some(r) = highlighted.or(shown.first().map(|r| *r as usize))
+    {
+        cx.scene.open_run(table.name(r));
+        return;
+    }
+    if cx.keys.space
+        && let Some(r) = highlighted
+    {
+        toggle(&mut cx.scene.checked, table.id[r]);
+    }
+
+    let mut builder = TableBuilder::new(ui)
+        .striped(true)
+        .sense(Sense::click())
+        .auto_shrink(false)
+        .column(Column::exact(26.0))
+        .column(Column::remainder().at_least(200.0).clip(true));
+    for (.., width) in COLUMNS {
+        builder = builder.column(Column::exact(width));
+    }
+    if let Some(i) = cx.local.scroll_to.take() {
+        builder = builder.scroll_to_row(i, None);
+    }
+    let pinned = shown.first().is_some_and(|r| table.name(*r as usize) == FAVORITE_RUN);
+    let mut pin = None;
+    builder
+        .header(size::TABLE_HEADER, |mut row| {
+            row.col(|ui| {
+                place(ui.painter(), ui.max_rect(), Align2::CENTER_CENTER, Spans::new("[ ]", font::tick(), t.ink_muted));
+                paint::hline(ui.painter(), body.left()..=body.right(), ui.max_rect().bottom() - 1.0, t.hairline);
+            });
+            row.col(|ui| title(cx, ui, ("name", "RUN", ""), false));
+            for (i, (key, name, source, _)) in COLUMNS.into_iter().enumerate() {
+                row.col(|ui| title(cx, ui, (key, name, source), i > 0));
+            }
+        })
+        .body(|b| {
+            b.rows(size::TABLE_ROW, shown.len(), |mut row| {
+                let i = row.index();
+                let r = shown[i] as usize;
+                row.set_selected(cx.local.runs_row == Some(i));
+                let check = row.col(|ui| checkbox(ui, t, cx.scene.checked.contains(&table.id[r])));
+                if check.1.clicked() {
+                    toggle(&mut cx.scene.checked, table.id[r]);
+                }
+                let mut open = row.col(|ui| name(ui, t, table, r)).1.clicked();
+                open |= row.col(|ui| state(ui, t, table, r, cx.now_ms)).1.clicked();
+                open |= row.col(|ui| step(ui, t, table, r)).1.clicked();
+                for (key, _, _, _) in &COLUMNS[2..6] {
+                    open |= row.col(|ui| number(ui, t, table, key, r)).1.clicked();
+                }
+                let (cell, response) = row.col(|ui| anomalies(ui, t, table, r));
+                if response.clicked() {
+                    // Two slots: spikes on the left, NaNs on the right.
+                    let nan = response.interact_pointer_pos().is_some_and(|p| p.x > cell.right() - 46.0);
+                    cx.scene.open_anomalies(table.name(r), if nan { Kinds::Nans } else { Kinds::Spikes });
+                } else if open {
+                    cx.local.runs_row = Some(i);
+                    cx.scene.open_run(table.name(r));
+                }
+                let whole = row.response();
+                if pinned && i == 0 {
+                    pin = Some(whole.rect);
+                }
+                if whole.hovered() {
+                    cx.local.pointing = true;
+                }
+            });
+        });
+    if let Some(r) = pin {
+        // The pinned run is set apart by a line, not by a color.
+        let below = Rect::from_min_max(pos2(body.left(), body.top() + size::TABLE_HEADER), body.max);
+        let all = ui.painter().with_clip_rect(below);
+        paint::hline(&all, body.left()..=body.right(), r.bottom() - 1.0, t.hairline_strong);
+    }
+    if std::mem::take(&mut cx.local.pointing) {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if shown.is_empty() {
+        let line = Rect::from_min_size(body.min + vec2(size::PAD, size::TABLE_HEADER), vec2(body.width() - 12.0, 22.0));
+        let mut bar = Bar::new(ui, t, line);
+        if table.is_empty() {
+            let command = "trk bench seed-marin";
+            bar.text(
+                Side::Left,
+                Spans::new(format!("No runs found. Seed Marin sample: {command}"), font::mono(), t.ink_secondary),
+            );
+            bar.gap(Side::Left, 8.0);
+            if bar
+                .button(Side::Left, "copy seed", Spans::new("[Copy]", font::ui(), t.ink_primary))
+                .is_some_and(|r| r.clicked())
+            {
+                bar.ui.ctx().copy_text(command.into());
+            }
+        } else {
+            let text = format!("0 / {} runs match filter.", format::steps(table.total as i64));
+            bar.text(Side::Left, Spans::new(text, font::mono(), t.ink_secondary));
+            bar.gap(Side::Left, 8.0);
+            let reset =
+                bar.button(Side::Left, "reset empty", Spans::new("[Reset Filter (Esc)]", font::ui(), t.ink_primary));
+            if reset.is_some_and(|r| r.clicked()) {
+                cx.scene.filter.clear();
+                cx.local.only_checked = false;
+            }
+        }
+    }
+}
+
+fn toggle(checked: &mut Vec<i64>, id: i64) {
+    match checked.iter().position(|c| *c == id) {
+        Some(i) => drop(checked.remove(i)),
+        None => checked.push(id),
+    }
+}
+
+fn title(cx: &mut Cx<'_>, ui: &mut Ui, (key, name, source): (&str, &str, &str), right: bool) {
+    let t = cx.t;
+    let r = ui.max_rect();
+    let response = ui.interact(r, ui.scope_id().with("sort"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let sorted = cx.scene.sort.column == key;
+    let ink = if sorted || response.hovered() { t.ink_primary } else { t.ink_secondary };
+    let mut spans = Spans::new(name, font::small(), ink);
+    if !source.is_empty() {
+        spans = spans.then(format!(" {source}"), font::tick(), t.ink_muted);
+    }
+    if sorted {
+        spans = spans.then(if cx.scene.sort.descending { " ▾" } else { " ▴" }, font::tick(), t.ink_primary);
+    }
+    place(ui.painter(), inner(r), if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, spans);
+    paint::hline(ui.painter(), r.left()..=r.right(), r.bottom() - 1.0, t.hairline);
+    if response.clicked() {
+        cx.scene.sort.click(key);
+    }
+}
+
+fn inner(r: Rect) -> Rect {
+    r.shrink2(vec2(size::PAD, 0.0))
+}
+
+fn checkbox(ui: &mut Ui, t: &WireframeTheme, on: bool) {
+    let b = Rect::from_center_size(paint::snap(ui.painter(), ui.max_rect().center()), vec2(11.0, 11.0));
+    ui.painter().rect_stroke(
+        b,
+        0.0,
+        Stroke::new(1.0, if on { t.ink_primary } else { t.hairline_strong }),
+        StrokeKind::Inside,
+    );
+    if on {
+        ui.painter().rect_filled(b.shrink(3.0), 0.0, t.ink_primary);
+    }
+}
+
+fn name(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize) {
+    let rect = inner(ui.max_rect());
+    // Aligned with or without the arrow.
+    if table.parent[r] != NULL {
+        place(ui.painter(), rect, Align2::LEFT_CENTER, Spans::new("↳", font::ui(), t.annotation_cyan));
+    }
+    let left = Rect::from_min_max(rect.min + vec2(14.0, 0.0), rect.max);
+    let width =
+        place(ui.painter(), left, Align2::LEFT_CENTER, Spans::new(table.name(r), font::mono(), t.ink_primary)).width();
+    let about = [table.text("group", r), table.text("tags", r)];
+    let about = about.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let from = left.left() + (width + 16.0).max(300.0);
+    if from < rect.right() - 40.0 {
+        let at = Rect::from_min_max(pos2(from, rect.top()), rect.max);
+        place(ui.painter(), at, Align2::LEFT_CENTER, Spans::new(about, font::small(), t.ink_muted));
+    }
+}
+
+fn state(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize, now_ms: i64) {
+    let rect = inner(ui.max_rect());
+    let p = ui.painter();
+    let (glyph, word, color) = match table.state[r] {
+        RunState::Running if table.is_stale(r, now_ms) => ("", "stale", t.spike_amber),
+        RunState::Running => ("●", "run", t.healthy_green),
+        RunState::Created => ("○", "new", t.ink_muted),
+        RunState::Finished => ("○", "fin", t.ink_muted),
+        RunState::Failed => ("×", "fail", t.nan_vermilion),
+        RunState::Crashed => ("×", "crash", t.nan_vermilion),
+        RunState::Killed => ("×", "kill", t.ink_muted),
+        RunState::Preempted => ("‖", "pre", t.spike_amber),
+    };
+    let mark = Rect::from_min_size(rect.min, vec2(10.0, rect.height()));
+    if glyph.is_empty() {
+        paint::half_disc(p, mark.center(), 3.5, color);
+    } else {
+        place(p, mark, Align2::CENTER_CENTER, Spans::new(glyph, font::mono(), color));
+    }
+    let text = Rect::from_min_max(pos2(mark.right() + 4.0, rect.top()), rect.max);
+    place(p, text, Align2::LEFT_CENTER, Spans::new(word, font::mono(), color));
+}
+
+fn step(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize) {
+    let s = table.step[r];
+    let (text, ink) = if s == NULL { ("—".into(), t.ink_muted) } else { (format::steps(s), t.ink_primary) };
+    place(ui.painter(), inner(ui.max_rect()), Align2::RIGHT_CENTER, Spans::new(text, font::mono(), ink));
+}
+
+fn number(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, key: &str, r: usize) {
+    let (text, ink) = match table.number(key, r) {
+        None => ("—".into(), t.ink_muted),
+        Some(v) if v.is_nan() => ("NaN".into(), t.nan_vermilion),
+        Some(v) if key == "lr" => (format::scientific(v, 2), t.ink_primary),
+        // The largest gradient of a run with a spike is that spike.
+        Some(v) if key == "grad_max" => {
+            (format::fixed(v, 3), if table.spikes[r] > 0 { t.spike_amber } else { t.ink_primary })
+        }
+        Some(v) => (format::fixed(v, 4), t.ink_primary),
+    };
+    place(ui.painter(), inner(ui.max_rect()), Align2::RIGHT_CENTER, Spans::new(text, font::mono(), ink));
+}
+
+fn anomalies(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize) {
+    let rect = inner(ui.max_rect());
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| ui.max_rect().contains(*p));
+    let slot = |right: f32, glyph: &str, n: i32, color| {
+        let at = Rect::from_min_max(pos2(right - 40.0, rect.top()), pos2(right, rect.bottom()));
+        let ink = if n > 0 { color } else { t.ink_muted };
+        let drawn = place(ui.painter(), at, Align2::RIGHT_CENTER, Spans::new(format!("{glyph}{n}"), font::mono(), ink));
+        if hover.is_some_and(|p: Pos2| at.expand2(vec2(3.0, 0.0)).contains(p)) {
+            paint::hline(ui.painter(), drawn.left()..=drawn.right(), drawn.bottom() - 1.0, ink);
+        }
+    };
+    slot(rect.right() - 44.0, "▲", table.spikes[r], t.spike_amber);
+    slot(rect.right(), "⚠", table.nans[r], t.nan_vermilion);
+}

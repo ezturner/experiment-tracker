@@ -74,6 +74,15 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     assert!((count[214] as f64 / mean - 4.81).abs() < 0.05, "{}", count[214] as f64 / mean);
     let epochs = &a.metadata.iter().find(|(k, _)| k == "placement_epochs").unwrap().1;
     assert_eq!(epochs, &format!("[[{0},2],[{0},3],[{1},3]]", parent.id, hero.id));
+    // The spans say where each epoch starts: at the top, at a restart, and at the fork.
+    let spans = &a.metadata.iter().find(|(k, _)| k == "placement_spans").unwrap().1;
+    let spans: Vec<(i64, i64, u32)> = serde_json::from_str(spans).unwrap();
+    assert_eq!(
+        spans.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(),
+        [(parent.id.0, 2), (parent.id.0, 3), (hero.id.0, 3)]
+    );
+    let fork = detail.parent.as_ref().unwrap().link.fork_step;
+    assert!(spans[0].0 == 0 && spans[0].0 < spans[1].0 && spans[1].0 < fork && spans[2].0 > fork, "{spans:?}");
 
     // Small runs carry the numbers a query over their own data gives.
     let q = RunsTableQuery { limit: Some(100_000), cols: Some("train/loss:lst".into()), ..RunsTableQuery::default() };

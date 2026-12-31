@@ -4,14 +4,22 @@
 //! `config.a.b` for configuration, and the fixed names in [`FIXED`]. Short aliases (`loss`, `lr`,
 //! `bpb`, ...) resolve to the first matching column the project has.
 
-use crate::traits::{LiveSummary, RunsPage};
+use crate::{
+    now_ms,
+    traits::{LiveSummary, RunsPage},
+};
 use arrow_array::{ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, builder::StringBuilder};
 use arrow_schema::{Field, Schema};
 use rustc_hash::FxHashMap;
 use std::{collections::HashMap, sync::Arc};
-use trk_core::{Error, Result, RunId, RunRecordV4, RunState, SummaryValues, api::RunsTableQuery, float, schema};
+use trk_core::{
+    Error, Result, RunId, RunRecordV4, RunState, SummaryValues,
+    api::RunsTableQuery,
+    filter::{self, Cmp, StateTest, Term, contains},
+    schema,
+};
 
-pub const FIXED: [&str; 10] = [
+pub const FIXED: [&str; 12] = [
     "run_id",
     "name",
     "state",
@@ -22,6 +30,8 @@ pub const FIXED: [&str; 10] = [
     "updated_at",
     "created_at",
     "group",
+    "tags",
+    "parent",
 ];
 /// Returned when a request names no columns.
 pub const DEFAULT_COLS: &str = "last_visible_ms,updated_at,group,loss_lst,bpb_ckpt,grad_max,lr";
@@ -108,6 +118,10 @@ pub struct SummaryCache {
     name: Vec<Arc<str>>,
     state: Vec<RunState>,
     group: Vec<Option<Arc<str>>>,
+    /// Separated by spaces.
+    tags: Vec<Option<Arc<str>>>,
+    /// The run this one was forked from.
+    parent: Vec<i64>,
     step: Vec<i64>,
     spikes: Vec<i32>,
     nans: Vec<i32>,
@@ -141,7 +155,8 @@ impl SummaryCache {
             self.name.push(r.name.as_str().into());
             self.state.push(r.state);
             self.group.push(None);
-            for v in [&mut self.step, &mut self.seen, &mut self.updated, &mut self.created] {
+            self.tags.push(None);
+            for v in [&mut self.parent, &mut self.step, &mut self.seen, &mut self.updated, &mut self.created] {
                 v.push(trk_core::NULL);
             }
             self.spikes.push(0);
@@ -154,6 +169,8 @@ impl SummaryCache {
             self.count += 1;
         }
         self.group[i] = r.group.as_deref().map(Into::into);
+        self.tags[i] = (!r.tags.is_empty()).then(|| r.tags.join(" ").into());
+        self.parent[i] = r.history_parent.map_or(trk_core::NULL, |p| p.parent_run.0);
         self.created[i] = r.created_at;
         self.fixed(i, r);
 
@@ -230,6 +247,8 @@ impl SummaryCache {
                 "nan_count" => Column::I32(&self.nans),
                 "name" => Column::Name(&self.name),
                 "group" => Column::Group(&self.group),
+                "tags" => Column::Group(&self.tags),
+                "parent" => Column::I64(&self.parent),
                 "state" => Column::State(&self.state),
                 _ => {
                     return self.numbers.get(name).map(Column::Num).or_else(|| self.texts.get(name).map(Column::Text));
@@ -257,7 +276,7 @@ impl SummaryCache {
             Some(c) => c.parse::<usize>().map_err(|_| Error::invalid("bad cursor"))?,
         };
         let mut rows: Vec<u32> = (0..self.id.len() as u32).filter(|r| self.live[*r as usize]).collect();
-        for term in parse_filter(&q.filter)? {
+        for term in filter::parse(&q.filter)? {
             self.retain(&mut rows, &term)?;
         }
         let matched = rows.len();
@@ -350,7 +369,11 @@ impl SummaryCache {
         let Term::Compare { column: name, op, value } = term else {
             let Term::Word(word) = term else { return Ok(()) };
             let word = word.to_lowercase();
-            rows.retain(|r| contains(&self.name[*r as usize], &word));
+            rows.retain(|r| {
+                let r = *r as usize;
+                let also = [&self.group[r], &self.tags[r]];
+                contains(&self.name[r], &word) || also.into_iter().flatten().any(|t| contains(t, &word))
+            });
             return Ok(());
         };
         let Some(column) = self.column(name) else {
@@ -361,19 +384,15 @@ impl SummaryCache {
             return Err(Error::Invalid(format!("unknown column '{name}' in filter")));
         };
         if let Column::State(states) = column {
-            // `state:run`, `state:fin` and the full names all work.
-            let hit = |s: RunState| s.as_str().starts_with(&value.to_lowercase());
-            if !RunState::ALL.into_iter().any(hit) {
-                return Err(Error::Invalid(format!("unknown state '{value}'")));
-            }
+            let (test, now) = (StateTest::parse(value)?, now_ms());
+            let hit = |r: u32| test.holds(states[r as usize], not_null(self.seen[r as usize]), now);
             match op {
-                Cmp::Has | Cmp::Eq => rows.retain(|r| hit(states[*r as usize])),
-                Cmp::Ne => rows.retain(|r| !hit(states[*r as usize])),
+                Cmp::Has | Cmp::Eq => rows.retain(|r| hit(*r)),
+                Cmp::Ne => rows.retain(|r| !hit(*r)),
                 _ => return Err(Error::invalid("state supports ':', '=' and '!='")),
             }
         } else if let Some(number) = column.number() {
-            let want: f64 = float::parse_name(value)
-                .or_else(|| value.replace('_', "").parse().ok())
+            let want = filter::number(value)
                 .ok_or_else(|| Error::Invalid(format!("'{name}' is numeric but '{value}' is not a number")))?;
             // A missing value satisfies nothing, not even `!=`. NaN satisfies only `= NaN`.
             rows.retain(|r| {
@@ -403,16 +422,6 @@ impl SummaryCache {
             });
         }
         Ok(())
-    }
-}
-
-/// Case-insensitive substring test; `word` is already lowercase.
-fn contains(text: &str, word: &str) -> bool {
-    if text.is_ascii() && word.is_ascii() {
-        let (t, w) = (text.as_bytes(), word.as_bytes());
-        w.is_empty() || t.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w))
-    } else {
-        text.to_lowercase().contains(word)
     }
 }
 
@@ -465,126 +474,12 @@ impl<'a> Column<'a> {
     }
 }
 
-// ----------------------------------------------------------------------------------------- filter
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Cmp {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
-    /// `:` — substring for text, prefix for states, equality for numbers.
-    Has,
-}
-
-#[derive(Debug, PartialEq)]
-enum Term {
-    Compare {
-        column: String,
-        op: Cmp,
-        value: String,
-    },
-    /// Matches run names.
-    Word(String),
-}
-
-#[derive(Debug, PartialEq)]
-enum Token {
-    Word(String),
-    Op(Cmp),
-}
-
-/// Splits on spaces and comparison operators. Quotes protect both.
-fn tokens(s: &str) -> Result<Vec<Token>> {
-    let mut out = vec![];
-    let mut chars = s.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        match c {
-            c if c.is_whitespace() => {
-                chars.next();
-            }
-            '<' | '>' | '=' | '!' => {
-                chars.next();
-                let eq = chars.next_if_eq(&'=').is_some();
-                out.push(Token::Op(match (c, eq) {
-                    ('<', false) => Cmp::Lt,
-                    ('<', true) => Cmp::Le,
-                    ('>', false) => Cmp::Gt,
-                    ('>', true) => Cmp::Ge,
-                    ('=', _) => Cmp::Eq,
-                    ('!', true) => Cmp::Ne,
-                    _ => return Err(Error::invalid("'!' must be followed by '='")),
-                }));
-            }
-            '"' => {
-                chars.next();
-                let mut word = String::new();
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some(c) => word.push(c),
-                        None => return Err(Error::invalid("unclosed quote in filter")),
-                    }
-                }
-                out.push(Token::Word(word));
-            }
-            _ => {
-                let mut word = String::new();
-                while let Some(c) = chars.next_if(|c| !c.is_whitespace() && !"<>=!\"".contains(*c)) {
-                    word.push(c);
-                }
-                // `state:run` compares, while `train/loss:max` names a column.
-                match word.split_once(':') {
-                    Some((column, value))
-                        if !column.is_empty()
-                            && !(SummaryValues::RULES.contains(&value)
-                                && matches!(
-                                    chars.clone().find(|c| !c.is_whitespace()),
-                                    Some('<' | '>' | '=' | '!')
-                                )) =>
-                    {
-                        out.push(Token::Word(column.into()));
-                        out.push(Token::Op(Cmp::Has));
-                        if !value.is_empty() {
-                            out.push(Token::Word(value.into()));
-                        }
-                    }
-                    _ => out.push(Token::Word(word)),
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn parse_filter(s: &str) -> Result<Vec<Term>> {
-    let mut out = vec![];
-    let mut it = tokens(s)?.into_iter().peekable();
-    while let Some(t) = it.next() {
-        let Token::Word(word) = t else { return Err(Error::invalid("filter has an operator without a column")) };
-        match it.peek() {
-            Some(Token::Op(op)) => {
-                let op = *op;
-                it.next();
-                let Some(Token::Word(value)) = it.next() else {
-                    return Err(Error::Invalid(format!("'{word}' is compared to nothing")));
-                };
-                out.push(Term::Compare { column: word, op, value });
-            }
-            _ if word.eq_ignore_ascii_case("and") => {}
-            _ => out.push(Term::Word(word)),
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::{Array, cast::AsArray, types::Float64Type};
     use serde_json::json;
+    use trk_core::HistoryParent;
 
     fn cache() -> SummaryCache {
         let mut c = SummaryCache::default();
@@ -597,6 +492,13 @@ mod tests {
                 config: json!({ "lr": lr, "optim": { "name": opt } }),
                 summary: [("train/loss".to_owned(), lst(loss))].into(),
                 updated_at: id,
+                tags: if id == 4 { vec!["x".into(), "tag-4".into()] } else { vec![] },
+                history_parent: (id == 4).then_some(HistoryParent {
+                    parent_run: RunId(1),
+                    fork_step: 9,
+                    pinned_snapshot: 1,
+                }),
+                last_visible_ms: (id == 4).then_some(1),
                 ..RunRecordV4::default()
             }
         };
@@ -620,6 +522,9 @@ mod tests {
         assert_eq!(ids(&c, "lr<=3e-4 AND loss<2", "run_id:asc"), [4]);
         assert_eq!(ids(&c, "state:run", "run_id:asc"), [1, 4]);
         assert_eq!(ids(&c, "moe", "run_id:asc"), [1, 3]);
+        assert_eq!(ids(&c, "state:stale", "run_id:asc"), [4]);
+        assert_eq!(ids(&c, "tag-4", "run_id:asc"), [4]);
+        assert_eq!(ids(&c, "tags:tag parent >= 0", "run_id:asc"), [4]);
         assert_eq!(ids(&c, "optim.name:MUON", "run_id:asc"), [2]);
         assert_eq!(ids(&c, "config.optim.name=\"adamw\" state!=running", "run_id:asc"), [3]);
         assert_eq!(ids(&c, "train/loss:lst >= 2", "run_id:asc"), [1]);

@@ -1,0 +1,325 @@
+//! Asks a server, or a data directory on native, and delivers decoded answers in the background.
+
+use crate::{
+    runs::{COLUMNS, RunsTable},
+    series::{Bands, Hit, LayerGrid, Ranks, Routing},
+};
+use std::sync::{Arc, mpsc};
+use trk_core::{
+    Error, Result,
+    api::{ErrorBody, ProjectList, QueryKind, QueryRequest, RunDetail, headers},
+    ipc,
+};
+use web_time::Instant;
+
+/// Large enough for the biggest page the server gives.
+const ALL_RUNS: usize = 200_000;
+
+#[derive(Clone, Debug)]
+pub enum Ask {
+    Projects,
+    /// `more` names columns besides [`COLUMNS`].
+    Runs {
+        project: String,
+        more: Vec<String>,
+    },
+    Run {
+        project: String,
+        run: String,
+    },
+    Query {
+        project: String,
+        run: String,
+        query: Box<QueryRequest>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Answer {
+    Projects(ProjectList),
+    Runs(Box<RunsTable>),
+    Run(Box<RunDetail>),
+    Bands(Bands),
+    Ranks(Ranks),
+    Grid(LayerGrid),
+    Routing(Routing),
+    Hits(Vec<Hit>),
+}
+
+/// What came with an answer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meta {
+    pub snapshot: Option<i64>,
+    pub lineage_epoch: Option<i64>,
+    pub truncate_from: Option<i64>,
+    /// Steps per bucket.
+    pub width: i64,
+    pub path: String,
+    /// Time the server spent, as it reports it.
+    pub server_us: Option<u64>,
+    /// Size of the answer on the wire.
+    pub bytes: usize,
+    /// From asking to having the decoded answer.
+    pub total_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// HTTP status, or 0 when no answer arrived at all.
+    pub status: u16,
+    pub message: String,
+}
+
+impl Failure {
+    /// Trying again may help.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self.status, 0 | 429 | 502..=504)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn of(e: &Error) -> Self {
+        let status = match e {
+            Error::NotFound(_) => 404,
+            Error::Invalid(_) => 400,
+            Error::Conflict(_) => 409,
+            Error::Busy(_) => 429,
+            Error::Unavailable(_) => 503,
+            _ => 500,
+        };
+        Self { status, message: e.to_string() }
+    }
+    /// `503 Unavailable`, or `offline` when there is no status.
+    pub fn title(&self) -> String {
+        match self.status {
+            0 => "server unreachable".into(),
+            400 => "400 Bad Request".into(),
+            401 => "401 Unauthorized".into(),
+            404 => "404 Not Found".into(),
+            429 => "429 Busy".into(),
+            503 => "503 Unavailable".into(),
+            s => s.to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Reply<T> {
+    pub tag: T,
+    pub meta: Meta,
+    pub answer: std::result::Result<Answer, Failure>,
+}
+
+enum Source {
+    Http {
+        /// Without a trailing slash; empty on the web, where the page and the API share an origin.
+        base: String,
+        token: Option<String>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Local(crate::local::Local),
+}
+
+pub struct Client<T> {
+    source: Source,
+    send: mpsc::Sender<Reply<T>>,
+    replies: mpsc::Receiver<Reply<T>>,
+    /// Called after each reply lands, so an idle window repaints.
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl<T: Send + 'static> Client<T> {
+    pub fn http(base: &str, token: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::new(Source::Http { base: base.trim_end_matches('/').to_owned(), token }, wake)
+    }
+
+    /// Opens a data directory without a server, read-only and without locking it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open(dir: &std::path::Path, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        Ok(Self::new(Source::Local(crate::local::Local::open(dir)?), wake))
+    }
+
+    fn new(source: Source, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (send, replies) = mpsc::channel();
+        Self { source, send, replies, wake: Arc::new(wake) }
+    }
+
+    /// Everything that arrived since the last call.
+    pub fn replies(&self) -> impl Iterator<Item = Reply<T>> + '_ {
+        self.replies.try_iter()
+    }
+
+    pub fn ask(&self, tag: T, ask: Ask) {
+        let start = Instant::now();
+        let (send, wake) = (self.send.clone(), self.wake.clone());
+        let deliver = move |mut meta: Meta, answer| {
+            meta.total_ms = start.elapsed().as_secs_f64() * 1e3;
+            // Nobody listens once the window is gone.
+            let _ = send.send(Reply { tag, meta, answer });
+            wake();
+        };
+        match &self.source {
+            Source::Http { base, token } => {
+                let request = request(base, token.as_deref(), &ask);
+                // On native this closure runs on ehttp's thread, which keeps decoding off the UI's.
+                ehttp::fetch(request, move |response| {
+                    let (meta, answer) = read(&ask, response);
+                    deliver(meta, answer);
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Local(local) => local.ask(ask, move |r| match r {
+                Ok((meta, answer)) => deliver(meta, Ok(answer)),
+                Err(e) => deliver(Meta::default(), Err(Failure::of(&e))),
+            }),
+        }
+    }
+}
+
+fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
+    let project = |p: &str| format!("{base}/v1/projects/{}", encode(p));
+    let mut r = match ask {
+        Ask::Projects => ehttp::Request::get(format!("{base}/v1/projects")),
+        Ask::Runs { project: p, more } => {
+            let cols = columns(more).iter().map(|c| encode(c)).collect::<Vec<_>>().join(",");
+            ehttp::Request::get(format!("{}/runs/columns?sort=run_id:asc&limit={ALL_RUNS}&cols={cols}", project(p)))
+        }
+        Ask::Run { project: p, run } => ehttp::Request::get(format!("{}/runs/{}", project(p), encode(run))),
+        Ask::Query { project: p, run, query } => {
+            let body = serde_json::to_vec(query).unwrap_or_default();
+            let mut r = ehttp::Request::post(format!("{}/runs/{}/query", project(p), encode(run)), body);
+            r.headers = ehttp::Headers::new(&[("Content-Type", "application/json"), ("Accept", ipc::FILE_TYPE)]);
+            r
+        }
+    };
+    if let Some(token) = token {
+        r.headers.insert("Authorization", format!("Bearer {token}"));
+    }
+    r
+}
+
+pub(crate) fn columns(more: &[String]) -> Vec<&str> {
+    let mut all: Vec<&str> = COLUMNS.to_vec();
+    all.extend(more.iter().map(String::as_str).filter(|c| !COLUMNS.contains(c)));
+    all
+}
+
+/// Percent-encodes everything outside RFC 3986's unreserved set.
+pub fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, std::result::Result<Answer, Failure>) {
+    let r = match response {
+        Ok(r) => r,
+        Err(message) => return (Meta::default(), Err(Failure { status: 0, message: message.to_string() })),
+    };
+    let number = |h: &str| r.headers.get(h).and_then(|v| v.trim().parse::<i64>().ok());
+    let meta = Meta {
+        snapshot: number(headers::SNAPSHOT),
+        lineage_epoch: number(headers::LINEAGE_EPOCH),
+        truncate_from: number(headers::TRUNCATE_FROM),
+        width: number(headers::WIDTH).unwrap_or(1),
+        path: r.headers.get(headers::PATH).unwrap_or_default().to_owned(),
+        server_us: number(headers::SERVER_US).map(|v| v.max(0) as u64),
+        bytes: r.bytes.len(),
+        total_ms: 0.0,
+    };
+    if !r.ok {
+        let message = match serde_json::from_slice::<ErrorBody>(&r.bytes) {
+            Ok(e) => e.message,
+            Err(_) => r.status_text.clone(),
+        };
+        return (meta, Err(Failure { status: r.status, message }));
+    }
+    let total = number(headers::TOTAL).map(|v| v.max(0) as usize);
+    let answer = parse(ask, &r.bytes, &meta, total).map_err(|e| Failure { status: r.status, message: e.to_string() });
+    (meta, answer)
+}
+
+fn json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
+    serde_json::from_slice(data).map_err(|e| Error::Corrupt(format!("unreadable answer: {e}")))
+}
+
+fn parse(ask: &Ask, data: &[u8], meta: &Meta, total: Option<usize>) -> Result<Answer> {
+    Ok(match ask {
+        Ask::Projects => Answer::Projects(json(data)?),
+        Ask::Run { .. } => Answer::Run(json(data)?),
+        Ask::Runs { .. } => {
+            let (batch, _) = ipc::read_file(data)?;
+            Answer::Runs(Box::new(RunsTable::decode(&batch, total.unwrap_or(batch.num_rows()))?))
+        }
+        Ask::Query { query, .. } => {
+            let (batch, metadata) = ipc::read_file(data)?;
+            decode(query.kind, &batch, meta, &metadata)?
+        }
+    })
+}
+
+pub(crate) fn decode(
+    kind: QueryKind,
+    batch: &arrow_array::RecordBatch,
+    meta: &Meta,
+    metadata: &[(String, String)],
+) -> Result<Answer> {
+    Ok(match kind {
+        QueryKind::Bands => Answer::Bands(Bands::decode(batch, meta)?),
+        QueryKind::Chart => Answer::Ranks(Ranks::decode(batch, meta)?),
+        QueryKind::Heatmap => Answer::Grid(LayerGrid::decode(batch, meta)?),
+        QueryKind::RoutingSum => Answer::Routing(Routing::decode(batch, metadata)?),
+        QueryKind::Find => Answer::Hits(Hit::decode(batch)?),
+        QueryKind::Scan | QueryKind::Summary => return Err(Error::invalid("the UI does not use this kind of query")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trk_core::api::ViewName;
+
+    #[test]
+    fn urls_are_encoded_and_carry_the_token() {
+        let runs = Ask::Runs { project: "a b".into(), more: vec!["train/loss:max".into(), "lr".into()] };
+        let r = request("http://h:1", Some("s3cret"), &runs);
+        assert!(r.url.starts_with("http://h:1/v1/projects/a%20b/runs/columns?sort=run_id:asc&limit=200000&cols="));
+        assert!(r.url.ends_with(",lr,train%2Floss%3Amax"), "{}", r.url);
+        assert_eq!(r.headers.get("authorization"), Some("Bearer s3cret"));
+        assert_eq!(encode("é/%"), "%C3%A9%2F%25");
+        assert!(request("", None, &Ask::Projects).headers.get("authorization").is_none());
+
+        let query = Box::new(QueryRequest { view: ViewName::AllAttempts, ..QueryRequest::new(QueryKind::Bands) });
+        let r = request("", None, &Ask::Query { project: "p".into(), run: "r/1".into(), query });
+        assert_eq!(r.url, "/v1/projects/p/runs/r%2F1/query");
+        assert_eq!(serde_json::from_slice::<QueryRequest>(&r.body).unwrap().view, ViewName::AllAttempts);
+    }
+
+    fn response(status: u16, body: &[u8], headers: &[(&str, &str)]) -> ehttp::Response {
+        ehttp::Response {
+            url: String::new(),
+            ok: status < 300,
+            status,
+            status_text: "Status".into(),
+            headers: ehttp::Headers::new(headers),
+            bytes: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn failures_keep_the_servers_words() {
+        let e = response(404, br#"{"error":"not_found","message":"run 'x' not found"}"#, &[]);
+        let failure = read(&Ask::Projects, Ok(e)).1.unwrap_err();
+        assert_eq!((failure.title().as_str(), failure.message.as_str()), ("404 Not Found", "run 'x' not found"));
+        assert!(!failure.is_temporary());
+        assert!(read(&Ask::Projects, Ok(response(503, b"", &[]))).1.unwrap_err().is_temporary());
+        assert!(read(&Ask::Projects, Ok(response(200, b"garbage", &[]))).1.is_err());
+        let query = Box::new(QueryRequest::new(QueryKind::Find));
+        let query = Ask::Query { project: "p".into(), run: "r".into(), query };
+        let (meta, answer) = read(&query, Ok(response(200, b"ARROW?", &[("x-trk-server-us", "42")])));
+        assert!(answer.is_err() && meta.server_us == Some(42));
+    }
+}

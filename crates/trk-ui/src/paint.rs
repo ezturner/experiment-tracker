@@ -1,0 +1,300 @@
+//! Small pieces of the wireframe: hairlines, mixed-style text, and one-row bars that never wrap.
+
+use crate::theme::{WireframeTheme, font};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    Vec2, pos2,
+    text::{LayoutJob, TextFormat},
+    vec2,
+};
+
+/// One line of text in several fonts and colors.
+#[derive(Clone, Default)]
+pub struct Spans(LayoutJob);
+
+impl Spans {
+    pub fn new(text: impl AsRef<str>, font: FontId, color: Color32) -> Self {
+        Self::default().then(text, font, color)
+    }
+    pub fn then(self, text: impl AsRef<str>, font: FontId, color: Color32) -> Self {
+        self.after(0.0, text, font, color)
+    }
+    /// Like `then`, with space before it.
+    pub fn after(mut self, space: f32, text: impl AsRef<str>, font: FontId, color: Color32) -> Self {
+        let format = TextFormat { font_id: font, color, valign: Align::Center, ..TextFormat::default() };
+        self.0.append(text.as_ref(), space, format);
+        self
+    }
+    pub fn galley(self, painter: &Painter) -> std::sync::Arc<egui::Galley> {
+        painter.layout_job(self.0)
+    }
+    /// Cut off with an ellipsis at `width`.
+    pub fn clipped(mut self, painter: &Painter, width: f32) -> std::sync::Arc<egui::Galley> {
+        self.0.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+        painter.layout_job(self.0)
+    }
+}
+
+/// Draws `spans` against `anchor` of `rect` and returns where they went.
+pub fn place(painter: &Painter, rect: Rect, anchor: Align2, spans: Spans) -> Rect {
+    let galley = spans.clipped(painter, rect.width());
+    let at = anchor.align_size_within_rect(galley.size(), rect);
+    // On whole pixels, so digits stay crisp.
+    let at = Rect::from_min_size(snap(painter, at.min), at.size());
+    painter.galley(at.min, galley, Color32::PLACEHOLDER);
+    at
+}
+
+pub fn snap(painter: &Painter, p: Pos2) -> Pos2 {
+    let ppp = painter.pixels_per_point();
+    pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp)
+}
+
+/// A rectangle on whole pixels.
+pub fn snap_rect(painter: &Painter, r: Rect) -> Rect {
+    Rect::from_min_max(snap(painter, r.min), snap(painter, r.max))
+}
+
+/// Exactly one physical pixel at 100 % scale, starting at `y`.
+pub fn hline(painter: &Painter, x: std::ops::RangeInclusive<f32>, y: f32, color: Color32) {
+    let y = snap(painter, pos2(0.0, y)).y;
+    painter.rect_filled(Rect::from_min_max(pos2(*x.start(), y), pos2(*x.end(), y + thick(painter))), 0.0, color);
+}
+pub fn vline(painter: &Painter, x: f32, y: std::ops::RangeInclusive<f32>, color: Color32) {
+    let x = snap(painter, pos2(x, 0.0)).x;
+    painter.rect_filled(Rect::from_min_max(pos2(x, *y.start()), pos2(x + thick(painter), *y.end())), 0.0, color);
+}
+/// One point, rounded to whole pixels.
+fn thick(painter: &Painter) -> f32 {
+    painter.pixels_per_point().round().max(1.0) / painter.pixels_per_point()
+}
+
+/// A dashed or dotted vertical line, one pixel wide.
+pub fn vdash(painter: &Painter, x: f32, y: std::ops::RangeInclusive<f32>, dash: f32, gap: f32, color: Color32) {
+    let mut at = snap(painter, pos2(0.0, *y.start())).y;
+    while at < *y.end() {
+        vline(painter, x, at..=(at + dash).min(*y.end()), color);
+        at += dash + gap;
+    }
+}
+
+pub fn triangle(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let (w, h) = (size * 0.62, size * 0.5);
+    let points = vec![center + vec2(0.0, -h), center + vec2(w, h), center + vec2(-w, h)];
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+pub fn cross(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size / 2.0;
+    for d in [vec2(r, r), vec2(r, -r)] {
+        painter.line_segment([center - d, center + d], Stroke::new(1.25, color));
+    }
+}
+
+/// A ring with its left half filled. Neither bundled font has the character.
+pub fn half_disc(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let arc = (0..=12).map(|i| {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 12.0;
+        center + radius * vec2(a.cos(), a.sin())
+    });
+    painter.add(Shape::convex_polygon(arc.collect(), color, Stroke::NONE));
+    painter.circle_stroke(center, radius, Stroke::new(1.0, color));
+}
+
+/// The dark theme's glyph: a crescent, for the same reason.
+pub fn moon(painter: &Painter, center: Pos2, radius: f32, color: Color32, background: Color32) {
+    painter.circle_filled(center, radius, color);
+    painter.circle_filled(center + vec2(radius * 0.55, -radius * 0.35), radius * 0.85, background);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// A bar filled from both ends. What no longer fits is left out instead of wrapping or overlapping.
+pub struct Bar<'a> {
+    pub ui: &'a mut Ui,
+    pub t: &'static WireframeTheme,
+    pub rect: Rect,
+    left: f32,
+    right: f32,
+    /// Separators waiting for something to separate.
+    pending: [bool; 2],
+}
+
+impl<'a> Bar<'a> {
+    pub fn new(ui: &'a mut Ui, t: &'static WireframeTheme, rect: Rect) -> Self {
+        let pad = crate::theme::size::PAD;
+        Self { ui, t, rect, left: rect.left() + pad, right: rect.right() - pad, pending: [false; 2] }
+    }
+
+    pub fn room(&self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+    /// How much of the bar the right side has used.
+    pub fn room_taken(&self) -> f32 {
+        self.rect.right() - crate::theme::size::PAD - self.right
+    }
+    /// Reserves `width` at one end.
+    pub fn take(&mut self, side: Side, width: f32) -> Option<Rect> {
+        let line = self.pending[side as usize];
+        if width + if line { 9.0 } else { 0.0 } > self.room() + 0.5 {
+            return None;
+        }
+        self.pending[side as usize] = false;
+        if line && let Some(r) = self.take(side, 9.0) {
+            let inset = (r.height() * 0.22).round();
+            vline(self.ui.painter(), r.center().x, r.top() + inset..=r.bottom() - inset, self.t.hairline_strong);
+        }
+        let x = match side {
+            Side::Left => {
+                self.left += width;
+                self.left - width
+            }
+            Side::Right => {
+                self.right -= width;
+                self.right
+            }
+        };
+        Some(Rect::from_min_size(pos2(x, self.rect.top()), vec2(width, self.rect.height())))
+    }
+    pub fn gap(&mut self, side: Side, width: f32) {
+        self.take(side, width);
+    }
+    /// `│` with 8 points around it, before the next thing on this side, if there is room for one.
+    pub fn separator(&mut self, side: Side) {
+        self.pending[side as usize] = true;
+    }
+
+    pub fn text(&mut self, side: Side, spans: Spans) -> Option<Rect> {
+        let galley = spans.galley(self.ui.painter());
+        let r = self.take(side, galley.size().x)?;
+        self.draw(r, galley);
+        Some(r)
+    }
+    /// Text that keeps `width` whatever it says, so nothing beside it moves.
+    pub fn fixed(&mut self, side: Side, width: f32, anchor: Align2, spans: Spans) -> Option<Rect> {
+        let r = self.take(side, width)?;
+        place(self.ui.painter(), r, anchor, spans);
+        Some(r)
+    }
+    fn draw(&self, r: Rect, galley: std::sync::Arc<egui::Galley>) {
+        let y = r.center().y - galley.size().y / 2.0;
+        self.ui.painter().galley(snap(self.ui.painter(), pos2(r.left(), y)), galley, Color32::PLACEHOLDER);
+    }
+
+    /// Clickable text.
+    pub fn button(&mut self, side: Side, id: impl std::hash::Hash + std::fmt::Debug, spans: Spans) -> Option<Response> {
+        let galley = spans.galley(self.ui.painter());
+        let r = self.take(side, galley.size().x + 8.0)?;
+        let response = self.click(r, id);
+        self.draw(
+            Rect::from_min_size(r.min + vec2(4.0, 0.0), galley.size() + vec2(0.0, r.height() - galley.size().y)),
+            galley,
+        );
+        Some(response)
+    }
+    /// The hit area and hover fill of a button.
+    pub fn click(&mut self, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
+        let id = self.ui.scope_id().with(id);
+        let response = self.ui.interact(r, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let face = r.shrink2(vec2(0.0, 3.0));
+        if response.hovered() {
+            self.ui.painter().rect_filled(face, 2.0, self.t.bg_hover);
+        }
+        if response.has_focus() {
+            self.ui.painter().rect_stroke(face, 2.0, Stroke::new(1.0, self.t.accent_active), StrokeKind::Inside);
+        }
+        response
+    }
+
+    /// One choice out of a few. Returns the one just clicked.
+    pub fn segments<T: Copy + PartialEq>(
+        &mut self,
+        side: Side,
+        id: &str,
+        items: &[(T, Spans)],
+        active: impl Fn(T) -> bool,
+    ) -> Option<T> {
+        let galleys: Vec<_> = items.iter().map(|(_, s)| s.clone().galley(self.ui.painter())).collect();
+        let widths: Vec<f32> = galleys.iter().map(|g| g.size().x.ceil() + 12.0).collect();
+        let r = self.take(side, widths.iter().sum())?;
+        let frame = r.shrink2(vec2(0.0, 4.0));
+        let (mut x, mut clicked) = (r.left(), None);
+        for (i, ((value, _), (galley, width))) in items.iter().zip(galleys.into_iter().zip(widths)).enumerate() {
+            let cell = Rect::from_min_size(pos2(x, frame.top()), vec2(width, frame.height()));
+            let response = self.ui.interact(cell, self.ui.scope_id().with((id, i)), Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let painter = self.ui.painter();
+            if active(*value) {
+                painter.rect_filled(cell, 2.0, self.t.bg_selected);
+            } else if response.hovered() {
+                painter.rect_filled(cell, 2.0, self.t.bg_hover);
+            }
+            if i > 0 {
+                vline(painter, x, frame.top()..=frame.bottom(), self.t.hairline);
+            }
+            let at = cell.center() - galley.size() / 2.0;
+            painter.galley(snap(painter, at), galley, Color32::PLACEHOLDER);
+            if response.clicked() {
+                clicked = Some(*value);
+            }
+            x += width;
+        }
+        self.ui.painter().rect_stroke(frame, 2.0, Stroke::new(1.0, self.t.hairline), StrokeKind::Inside);
+        clicked
+    }
+
+    /// A one-line text field. `focus` puts the cursor into it.
+    pub fn input(
+        &mut self,
+        side: Side,
+        id: Id,
+        width: f32,
+        text: &mut String,
+        hint: &str,
+        focus: bool,
+    ) -> Option<Response> {
+        let r = self.take(side, width)?;
+        Some(input(self.ui, self.t, r.shrink2(vec2(0.0, 3.0)), id, text, hint, focus))
+    }
+}
+
+pub fn input(ui: &mut Ui, t: &WireframeTheme, r: Rect, id: Id, text: &mut String, hint: &str, focus: bool) -> Response {
+    let edit = egui::TextEdit::singleline(text)
+        .id(id)
+        .font(font::mono())
+        .text_color(t.ink_primary)
+        .frame(egui::Frame::NONE)
+        .align(Align2::LEFT_CENTER)
+        .hint_text(egui::RichText::new(hint).font(font::mono()).color(t.ink_muted))
+        .desired_width(r.width() - 12.0);
+    ui.painter().rect_filled(r, 2.0, t.bg_input);
+    let response = ui.put(r.shrink2(vec2(6.0, 0.0)), edit);
+    if focus {
+        response.request_focus();
+    }
+    let line = if response.has_focus() { t.accent_active } else { t.hairline };
+    ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, line), StrokeKind::Inside);
+    response
+}
+
+/// Lines in a flat box that follows the pointer or hangs below `at`.
+pub fn popover(ui: &Ui, t: &WireframeTheme, id: Id, at: Pos2, size: Vec2, content: impl FnOnce(&mut Ui, Rect)) {
+    let screen = ui.ctx().content_rect().shrink(4.0);
+    let x = at.x.min(screen.right() - size.x).max(screen.left());
+    let y = at.y.min(screen.bottom() - size.y).max(screen.top());
+    let r = Rect::from_min_size(pos2(x.round(), y.round()), size);
+    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(r.min).interactable(false).show(ui.ctx(), |ui| {
+        ui.allocate_rect(r, Sense::hover());
+        box_(ui.painter(), t, r);
+        content(ui, r.shrink2(vec2(8.0, 6.0)));
+    });
+}
+
+pub fn box_(painter: &Painter, t: &WireframeTheme, r: Rect) {
+    painter.rect_filled(r, 0.0, t.bg_panel);
+    painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.hairline_strong), StrokeKind::Inside);
+}

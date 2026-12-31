@@ -1,0 +1,393 @@
+//! The frame loop: input, data, measurements, then whichever screen is open.
+
+use crate::{
+    chrome,
+    gpu::{self, Gpu},
+    routing, run, runs,
+    theme::{self, WireframeTheme},
+};
+use eframe::egui::{self, Key, Modifiers, Ui};
+use std::{collections::VecDeque, time::Duration};
+use trk_viz_data::Client;
+use trk_viz_scene::{
+    Link, Scene, Session,
+    link::{Compute, Screen, Theme},
+    session::Tag,
+    timing::Sample,
+};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Frames the footer's time stands for.
+const FRAMES: usize = 120;
+
+/// Everything a screen may read and change while drawing one frame.
+pub struct Cx<'a> {
+    pub t: &'static WireframeTheme,
+    pub scene: &'a mut Scene,
+    pub session: &'a mut Session,
+    pub gpu: &'a Gpu,
+    pub local: &'a mut Local,
+    pub keys: Keys,
+    pub frame: u64,
+    /// Forces every kernel to run, this many times.
+    pub repeat: Option<u32>,
+    pub now_ms: i64,
+    /// Seconds since the start.
+    pub time: f64,
+}
+
+impl Cx<'_> {
+    pub fn open_palette(&mut self) {
+        self.scene.palette = true;
+        self.local.palette_text.clear();
+        self.local.palette_row = 0;
+        self.local.palette_fresh = true;
+    }
+}
+
+/// Keys for the list that has the attention.
+#[derive(Clone, Copy, Default)]
+pub struct Keys {
+    pub down: bool,
+    pub up: bool,
+    pub enter: bool,
+    pub space: bool,
+}
+
+/// State of widgets, which no link reproduces.
+pub struct Local {
+    pub runs: runs::RunsView,
+    pub runs_row: Option<usize>,
+    pub scroll_to: Option<usize>,
+    pub only_checked: bool,
+    pub state_menu: bool,
+    pub pointing: bool,
+    pub tree_row: Option<usize>,
+    pub tree_offset: f32,
+    pub anomaly_row: Option<usize>,
+    /// The next filter field drawn takes the keyboard.
+    pub focus_filter: bool,
+    /// Steps being brushed, from where the drag began.
+    pub brush: Option<[f64; 2]>,
+    pub palette_text: String,
+    pub palette_row: usize,
+    pub palette_fresh: bool,
+    pub start_sweep: bool,
+    /// Holds the checkpoint popover open.
+    pub provenance: bool,
+    pub toast: Option<(String, f64)>,
+    pub fps: Option<f64>,
+    /// What the latest frames cost, in milliseconds, whether or not a kernel ran in them.
+    pub frames: VecDeque<f64>,
+    /// Reading a data directory without a server.
+    pub direct: bool,
+    /// Turns a link into something that can be pasted elsewhere.
+    pub link: Box<dyn Fn(&Link) -> String>,
+}
+
+/// How the app was started.
+pub struct Launch {
+    pub client: Box<dyn FnOnce(egui::Context) -> Client<Tag>>,
+    pub link: Link,
+    pub direct: bool,
+    pub provenance: bool,
+    pub copy: Box<dyn Fn(&Link) -> String>,
+    /// Called with the link of each new view, for the browser's address bar.
+    pub visit: Box<dyn Fn(&str)>,
+}
+
+pub struct App {
+    scene: Scene,
+    session: Session,
+    gpu: Gpu,
+    local: Local,
+    visit: Box<dyn Fn(&str)>,
+    visited: String,
+    themed: Option<Theme>,
+    frame: u64,
+    start: Instant,
+    /// When the frame before this one began, and the smoothed time between frames.
+    last_frame: f64,
+    apart: Option<f64>,
+    /// GPU time per run of the kernels, in microseconds.
+    kernel_us: Option<f64>,
+    /// When kernels last ran without a usable GPU time.
+    unmeasured: Option<f64>,
+    waiting: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Result<Self, String> {
+        let state = cc.wgpu_render_state.as_ref().ok_or("no graphics device: neither WebGPU nor WebGL2 works here")?;
+        let gpu = gpu::install(state);
+        theme::install_fonts(&cc.egui_ctx);
+        // The browser's and the desktop's zoom are enough.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut scene = Scene::open(launch.link);
+        scene.gpu_available = gpu.compute;
+        Ok(Self {
+            session: Session::new((launch.client)(cc.egui_ctx.clone())),
+            scene,
+            gpu,
+            local: Local {
+                runs: runs::RunsView::default(),
+                runs_row: None,
+                scroll_to: None,
+                only_checked: false,
+                state_menu: false,
+                pointing: false,
+                tree_row: None,
+                tree_offset: 0.0,
+                anomaly_row: None,
+                focus_filter: false,
+                brush: None,
+                palette_text: String::new(),
+                palette_row: 0,
+                palette_fresh: false,
+                start_sweep: false,
+                provenance: launch.provenance,
+                toast: None,
+                fps: None,
+                frames: VecDeque::new(),
+                direct: launch.direct,
+                link: launch.copy,
+            },
+            visit: launch.visit,
+            visited: String::new(),
+            themed: None,
+            frame: 0,
+            start: Instant::now(),
+            last_frame: 0.0,
+            apart: None,
+            kernel_us: None,
+            unmeasured: None,
+            waiting: false,
+        })
+    }
+
+    /// Files what the previous frame cost, and any GPU times that have come back.
+    fn measure(&mut self, frame: &eframe::Frame, now: f64) {
+        let reading = self.gpu.meter.read();
+        let total_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1e3);
+        let extra = reading.repeats_us / 1e3;
+        let frame_ms = total_ms.map(|t| (t - extra).max(0.0));
+        if let Some(ms) = frame_ms {
+            if self.local.frames.len() == FRAMES {
+                self.local.frames.pop_front();
+            }
+            self.local.frames.push_back(ms);
+        }
+        if let Some((n, compute, sample)) = reading.frame {
+            self.scene.record(n, compute, Sample { frame_ms, ..sample });
+            if compute == Compute::Gpu {
+                self.unmeasured = Some(now);
+            }
+        }
+        for (n, us) in reading.gpu {
+            self.kernel_us = Some(us);
+            self.unmeasured = None;
+            self.scene.amend(n, Compute::Gpu, |s| s.compute_us = Some(us));
+        }
+        self.waiting = reading.waiting;
+
+        // Only frames that follow each other closely say anything about the rate.
+        let gap = now - self.last_frame;
+        self.last_frame = now;
+        if gap > 0.0 && gap < 0.1 {
+            let smooth = self.apart.map_or(gap, |a| a + (gap - a) * 0.1);
+            self.apart = Some(smooth);
+            self.local.fps = Some(1.0 / smooth);
+        }
+    }
+
+    /// How often each kernel has to run this frame for the GPU's clock to resolve it.
+    fn repeats(&self) -> u32 {
+        if !self.gpu.meter.is_coarse() {
+            return 1;
+        }
+        // About 4 ms: sixty ticks of the browsers' clock, and still within a frame.
+        self.kernel_us.map_or(16, |us| (4_000.0 / us.max(1.0)).clamp(1.0, 64.0) as u32)
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) -> Keys {
+        let typing = ctx.memory(|m| m.focused().is_some()) && ctx.egui_wants_keyboard_input();
+        let palette = self.scene.palette;
+        let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if pressed(Modifiers::COMMAND, Key::K) {
+            self.scene.palette = !palette;
+            self.local.palette_text.clear();
+            self.local.palette_row = 0;
+        }
+        let mut keys = Keys {
+            down: pressed(Modifiers::NONE, Key::ArrowDown),
+            up: pressed(Modifiers::NONE, Key::ArrowUp),
+            enter: pressed(Modifiers::NONE, Key::Enter),
+            space: false,
+        };
+        if pressed(Modifiers::NONE, Key::Escape) {
+            self.escape();
+        }
+        if typing || palette || self.scene.palette {
+            return keys;
+        }
+        keys.down |= pressed(Modifiers::NONE, Key::J);
+        keys.up |= pressed(Modifiers::NONE, Key::K);
+        let on_run = self.scene.screen == Screen::Run;
+        // On plots, space is for panning.
+        keys.space = self.scene.screen == Screen::Runs && pressed(Modifiers::NONE, Key::Space);
+        for (key, screen) in [(Key::Num1, Screen::Runs), (Key::Num2, Screen::Run), (Key::Num3, Screen::Routing)] {
+            if pressed(Modifiers::NONE, key) {
+                self.scene.screen = screen;
+            }
+        }
+        if pressed(Modifiers::NONE, Key::Slash) {
+            self.local.focus_filter = true;
+            if on_run {
+                self.scene.tree = true;
+            }
+        }
+        if pressed(Modifiers::SHIFT, Key::P) {
+            self.scene.profiler = !self.scene.profiler;
+        }
+        if pressed(Modifiers::SHIFT, Key::T) {
+            self.scene.toggle_theme();
+        }
+        if pressed(Modifiers::SHIFT, Key::Questionmark) || pressed(Modifiers::NONE, Key::Questionmark) {
+            self.scene.help = !self.scene.help;
+        }
+        if pressed(Modifiers::NONE, Key::G) {
+            self.scene.toggle_compute();
+        }
+        if self.scene.screen != Screen::Runs && pressed(Modifiers::NONE, Key::V) {
+            self.scene.cycle_view();
+        }
+        if on_run {
+            if pressed(Modifiers::NONE, Key::B) {
+                self.scene.toggle_band();
+            }
+            if pressed(Modifiers::NONE, Key::H) {
+                self.scene.heatmap = !self.scene.heatmap;
+            }
+            if pressed(Modifiers::NONE, Key::OpenBracket) {
+                self.scene.tree = !self.scene.tree;
+            }
+            if pressed(Modifiers::NONE, Key::Num0) {
+                self.scene.reset_zoom();
+            }
+        }
+        keys
+    }
+
+    /// Closes the topmost thing, or clears the open screen's filter.
+    fn escape(&mut self) {
+        let (s, l) = (&mut self.scene, &mut self.local);
+        if s.palette {
+            s.palette = false;
+        } else if l.state_menu {
+            l.state_menu = false;
+        } else if l.brush.take().is_some() {
+        } else if s.profiler {
+            s.profiler = false;
+        } else if s.help {
+            s.help = false;
+        } else {
+            match s.screen {
+                Screen::Runs => {
+                    s.filter.clear();
+                    l.only_checked = false;
+                }
+                Screen::Run => s.tree_search.clear(),
+                Screen::Routing => s.anomaly_filter.clear(),
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.frame += 1;
+        let time = self.start.elapsed().as_secs_f64();
+        self.measure(frame, time);
+        if self.themed != Some(self.scene.theme) {
+            WireframeTheme::of(self.scene.theme).apply(&ctx, self.scene.theme);
+            self.themed = Some(self.scene.theme);
+        }
+        let mut keys = self.keyboard(&ctx);
+        let wake = self.session.update(&mut self.scene, time);
+
+        if std::mem::take(&mut self.local.start_sweep)
+            && let Some(d) = self.session.detail().cloned()
+        {
+            self.scene.start_sweep(&d);
+        }
+        // A sweep whose last GPU times are still on their way waits for them.
+        let swept = self.scene.sweep_progress().is_some_and(|(done, all)| done == all);
+        let mut repeat = None;
+        if !(swept && self.waiting) && self.scene.sweep_frame(self.frame).is_some() {
+            repeat = Some(self.repeats());
+        } else if self.gpu.meter.is_coarse()
+            && self.gpu.compute
+            && self.scene.compute() == Compute::Gpu
+            && self.unmeasured.is_some_and(|at| time - at > 0.2)
+            && !self.waiting
+        {
+            // Once things have settled, one measured frame that repeats the work.
+            repeat = Some(self.repeats().max(16));
+            self.unmeasured = None;
+        }
+
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        self.gpu.meter.start(self.frame, self.scene.compute());
+        let palette = self.scene.palette;
+        let palette_keys = keys;
+        if palette {
+            keys = Keys::default();
+        }
+        let mut cx = Cx {
+            t: WireframeTheme::of(self.scene.theme),
+            scene: &mut self.scene,
+            session: &mut self.session,
+            gpu: &self.gpu,
+            local: &mut self.local,
+            keys,
+            frame: self.frame,
+            repeat,
+            now_ms,
+            time,
+        };
+        chrome::top_bar(&mut cx, ui);
+        chrome::problem(&mut cx, ui);
+        chrome::footer(&mut cx, ui);
+        match cx.scene.screen {
+            Screen::Runs => runs::show(&mut cx, ui),
+            Screen::Run => run::show(&mut cx, ui),
+            Screen::Routing => routing::show(&mut cx, ui),
+        }
+        if cx.scene.profiler {
+            chrome::profiler(&mut cx, &ctx);
+        }
+        if palette && cx.scene.palette {
+            cx.keys = palette_keys;
+            chrome::palette(&mut cx, &ctx);
+        }
+        chrome::toast(&mut cx, &ctx);
+
+        // One new step a second: often enough for ages and stale marks.
+        ctx.request_repaint_after(Duration::from_secs_f64(wake.clamp(0.001, 1.0)));
+        let sweeping = self.scene.sweep_progress().is_some();
+        if sweeping || self.waiting || self.local.start_sweep || self.unmeasured.is_some() || self.frame < 3 {
+            ctx.request_repaint();
+        }
+        let link = self.scene.link().write();
+        if link != self.visited && !sweeping && self.local.brush.is_none() && !ctx.input(|i| i.pointer.any_down()) {
+            (self.visit)(&link);
+            self.visited = link;
+        }
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        let [r, g, b, a] = WireframeTheme::of(self.scene.theme).bg_canvas.to_array().map(|v| f32::from(v) / 255.0);
+        [r, g, b, a]
+    }
+}

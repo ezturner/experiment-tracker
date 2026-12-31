@@ -1,0 +1,13 @@
+[package]
+name = "trk-shaders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in"] }

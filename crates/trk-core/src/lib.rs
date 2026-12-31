@@ -5,6 +5,7 @@ pub mod api;
 pub mod batch;
 pub mod bucket;
 mod error;
+pub mod filter;
 pub mod float;
 pub mod fold;
 pub mod frame;

@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "trk-build-shaders"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+spirv-builder = { path = "../../../rust-gpu/crates/spirv-builder", default-features = false }
+naga = { version = "31.0.1", features = ["spv-in", "wgsl-in", "wgsl-out"] }
+wgpu = "31.0.1"
+pollster = "0.4"
+bytemuck = { version = "1.25", features = ["derive"] }
+trk-shaders = { path = "../../crates/trk-shaders" }

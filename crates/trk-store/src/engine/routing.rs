@@ -16,6 +16,9 @@ use trk_core::{
 /// Totals by `(piece, placement)`, still in physical order.
 type Sums = FxHashMap<(usize, u32), Vec<u64>>;
 
+/// `(first step in the window, piece, placement)` of every stretch with one placement.
+type Spans = Vec<(i64, usize, u32)>;
+
 /// One source of one writer, clipped.
 struct Source {
     lo: i64,
@@ -55,15 +58,18 @@ impl Plan {
         }
         let mut layers = layers.to_vec();
         layers.sort_unstable_by_key(|l| (l.layer, l.metric));
-        let done: Vec<(Sums, i64)> = layers.par_iter().map(|l| self.layer_sum(l.metric.0)).collect::<Result<_>>()?;
+        let done: Vec<(Sums, Spans, i64)> =
+            layers.par_iter().map(|l| self.layer_sum(l.metric.0)).collect::<Result<_>>()?;
         let mut out = RoutingSum::default();
         let mut missing = vec![];
         let mut epochs: Vec<(i64, u32)> = vec![];
-        for (l, (sums, steps)) in layers.iter().zip(done) {
+        let mut spans: Vec<(i64, i64, u32)> = vec![];
+        for (l, (sums, placed, steps)) in layers.iter().zip(done) {
             if steps == 0 {
                 missing.push(l.layer);
                 continue;
             }
+            spans.extend(placed.into_iter().map(|(at, piece, id)| (at, self.pieces[piece].graph.run.0, id)));
             let mut total: Vec<u64> = vec![];
             for ((piece, placement), physical) in sums {
                 let graph = &self.pieces[piece].graph;
@@ -94,17 +100,21 @@ impl Plan {
         }
         epochs.sort_unstable();
         epochs.dedup();
+        spans.sort_unstable();
+        spans.dedup_by_key(|s| (s.1, s.2));
         let text = |v: serde_json::Value| v.to_string();
         let metadata = vec![
             ("missing_layers".to_owned(), text(serde_json::json!(missing))),
             ("placement_epochs".to_owned(), text(serde_json::json!(epochs))),
+            // `[first step, run, placement]` in step order: where the epoch boundaries lie.
+            ("placement_spans".to_owned(), text(serde_json::json!(spans))),
         ];
         let metrics: Vec<i32> = layers.iter().map(|l| l.metric.0).collect();
         let path = self.origin(&metrics, ReadPath::PyramidWriter);
         Ok(Answer { batch: out.into_batch()?, path, width: 1, metadata })
     }
 
-    fn layer_sum(&self, metric: i32) -> Result<(Sums, i64)> {
+    fn layer_sum(&self, metric: i32) -> Result<(Sums, Spans, i64)> {
         let mut by_writer: FxHashMap<(usize, i32), Vec<Source>> = FxHashMap::default();
         for (i, s) in self.counts.iter().enumerate() {
             let clip = self.clip(s.piece, Clock::Step);
@@ -139,6 +149,7 @@ impl Plan {
             }
         }
         let mut sums = Sums::default();
+        let mut spans = Spans::default();
         // A writer's steps, keyed so that a rank split over two pieces is one contributor each time.
         let mut steps: Vec<Vec<Steps>> = vec![];
         // Attempts shown side by side may repeat a step; the pieces of a stitched history never do.
@@ -154,12 +165,12 @@ impl Plan {
             for c in cuts.windows(2) {
                 let covering: Vec<&Source> = sources.iter().filter(|s| s.lo < c[1] && s.hi > c[0]).collect();
                 if !covering.is_empty() {
-                    self.region_sum(*piece, &covering, c[0], c[1], several, &mut sums, &mut own)?;
+                    self.region_sum(*piece, &covering, c[0], c[1], several, &mut sums, &mut spans, &mut own)?;
                 }
             }
             steps.push(own);
         }
-        Ok((sums, observed(steps, several)))
+        Ok((sums, spans, observed(steps, several)))
     }
 
     /// Adds every winning vector with a step in `lo..hi`.
@@ -172,13 +183,14 @@ impl Plan {
         hi: i64,
         several: bool,
         sums: &mut Sums,
+        spans: &mut Spans,
         steps: &mut Vec<Steps>,
     ) -> Result<()> {
         let snapshot = self.pieces[piece].piece.snapshot;
         if let [Source { from: From::Seg(seg, ordinal), .. }] = sources {
             let x = &self.counts[*seg].open.index.series[*ordinal as usize];
             if x.rev_max <= snapshot {
-                return self.prefix_sum(piece, *seg, *ordinal, x, lo, hi, several, sums, steps);
+                return self.prefix_sum(piece, *seg, *ordinal, x, lo, hi, several, sums, spans, steps);
             }
         }
         let mut rows = vec![];
@@ -190,13 +202,17 @@ impl Plan {
         }
         rows.retain(|r| r.rev <= snapshot);
         keep_winners(&mut rows);
-        self.add_rows(piece, &rows, sums)?;
+        self.add_rows(piece, &rows, sums, spans)?;
         steps.push(Steps::List(rows.iter().map(|r| r.at).collect()));
         Ok(())
     }
 
-    fn add_rows(&self, piece: usize, rows: &[CountRow], sums: &mut Sums) -> Result<()> {
+    fn add_rows(&self, piece: usize, rows: &[CountRow], sums: &mut Sums, spans: &mut Spans) -> Result<()> {
+        let mut last = None;
         for r in rows {
+            if last.replace(r.placement_id) != Some(r.placement_id) {
+                spans.push((r.at, piece, r.placement_id));
+            }
             let sum = sums.entry((piece, r.placement_id)).or_default();
             if sum.len() < r.width as usize {
                 sum.resize(r.width as usize, 0);
@@ -228,6 +244,7 @@ impl Plan {
         hi: i64,
         several: bool,
         sums: &mut Sums,
+        spans: &mut Spans,
         steps: &mut Vec<Steps>,
     ) -> Result<()> {
         let s = &self.counts[seg];
@@ -240,6 +257,7 @@ impl Plan {
             if from >= to {
                 continue;
             }
+            spans.push((from, piece, b.placement_id));
             // Block-aligned interior. The stretch's own ends need no alignment.
             let a = if from <= b.first { b.first } else { floor_to(from + b.block - 1, b.block) };
             let z = if to > b.last { b.last + 1 } else { floor_to(to, b.block) };
@@ -262,7 +280,7 @@ impl Plan {
         }
         let mut rows = if raw.is_empty() { vec![] } else { self.count_rows(seg, ordinal, &raw)? };
         keep_winners(&mut rows);
-        self.add_rows(piece, &rows, sums)?;
+        self.add_rows(piece, &rows, sums, spans)?;
         n += rows.len() as i64;
         steps.push(if x.stride > 0 {
             let at = |v: i64| (v - x.first + x.stride - 1).div_euclid(x.stride).max(0);

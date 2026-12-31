@@ -234,6 +234,7 @@ impl Adapter {
         }
         let attempt = self.attempt(&run).await?;
         let last_step = p.history.last().and_then(|l| l.step);
+        let sampled = !p.system.is_empty();
         let (history, system) = tokio::join!(
             self.append(&run, attempt, history_writer(), Clock::Step, p.history),
             self.append(&run, attempt, system_writer(), Clock::WallTime, p.system),
@@ -241,6 +242,10 @@ impl Adapter {
         history.and(system)?;
         let writer = self.store.runs.register_writer(run.id, &history_writer()).await?.id;
         self.store.runs.heartbeat(run.id, writer, last_step).await?;
+        if sampled {
+            let writer = self.store.runs.register_writer(run.id, &system_writer()).await?.id;
+            self.store.runs.heartbeat(run.id, writer, None).await?;
+        }
 
         let state = p.ended.map(|code| if code == 0 { RunState::Finished } else { RunState::Failed });
         // A repeated last request finds the run already ended.
