@@ -27,6 +27,14 @@ The server exposes the API on loopback. For the browser app, follow the
 [web build instructions](docs/guide.md#look-at-runs). The [user guide](docs/guide.md)
 also covers PostgreSQL, cluster storage, SQL, traces, rollouts and MCP.
 
+## Deploy the server
+
+Build the [server image](Dockerfile) with `docker build -t experiment-tracker:0.1.0 .`.
+The [deployment guide](docs/deployment.md) covers Docker, the [Helm chart](charts/experiment-tracker/)
+and [k3s profiles](deploy/k3s/). Start with a single volume, add a PostgreSQL
+catalog, or run multiple servers sharing PostgreSQL and S3-compatible storage.
+All three modes use Parquet for metrics and DataFusion for read-only SQL.
+
 ## Log your own metrics
 
 With the server still running, send ten points using the Python standard library.

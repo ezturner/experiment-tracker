@@ -1,0 +1,13 @@
+# Supply shared PostgreSQL and S3 settings in an existing Secret.
+mode: cluster
+replicaCount: 3
+router:
+  replicaCount: 2
+liveRingMiB: 1024
+cacheMiB: 512
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi

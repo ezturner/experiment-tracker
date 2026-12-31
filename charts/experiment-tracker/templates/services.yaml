@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ ternary "router" "server" (eq .Values.mode "cluster") }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-peers
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

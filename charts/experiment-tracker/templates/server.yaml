@@ -1,0 +1,102 @@
+{{- $cluster := eq .Values.mode "cluster" -}}
+{{- $keys := list "TRK_TOKEN" -}}
+{{- if ne .Values.mode "file" -}}
+  {{- $keys = append $keys "TRK_DATABASE_URL" -}}
+{{- end -}}
+{{- if $cluster -}}
+  {{- $keys = concat $keys (list "TRK_S3_ENDPOINT" "TRK_S3_BUCKET" "TRK_S3_REGION" "TRK_S3_ACCESS_KEY" "TRK_S3_SECRET_KEY") -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  serviceName: {{ .Release.Name }}-peers
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "trk.labels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "trk.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+    spec:
+      {{- include "trk.pod" . | nindent 6 }}
+      {{- if $cluster }}
+      {{- include "trk.spread" (dict "root" . "component" "server") | nindent 6 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: server
+          image: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "trk.security" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: TRK_MODE
+              value: {{ .Values.mode | quote }}
+            - name: TRK_LISTEN
+              value: "0.0.0.0:8080"
+            - name: TRK_DATA
+              value: /var/lib/trk
+            - name: TRK_LIVE_RING_MIB
+              value: {{ .Values.liveRingMiB | quote }}
+            - name: TRK_CACHE_MIB
+              value: {{ .Values.cacheMiB | quote }}
+            {{- if and (ne .Values.mode "file") .Values.databaseSchema }}
+            - name: TRK_DATABASE_SCHEMA
+              value: {{ .Values.databaseSchema | quote }}
+            {{- end }}
+            {{- range $keys }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret | quote }}
+                  key: {{ . }}
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /livez, port: http}
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/trk
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $cluster }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+  {{- if not $cluster }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}

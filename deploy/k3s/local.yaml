@@ -1,0 +1,13 @@
+# Single server, PostgreSQL catalog and a local volume for metrics.
+mode: local
+persistence:
+  storageClass: local-path
+  size: 50Gi
+liveRingMiB: 512
+cacheMiB: 256
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    memory: 4Gi

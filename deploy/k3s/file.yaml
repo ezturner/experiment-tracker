@@ -1,0 +1,5 @@
+# Single server, with the catalog and metrics on one local volume.
+mode: file
+persistence:
+  storageClass: local-path
+  size: 10Gi

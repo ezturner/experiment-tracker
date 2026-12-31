@@ -1,0 +1,38 @@
+# file and local require a single writer and a persistent volume.
+mode: file
+replicaCount: 1
+
+image:
+  repository: experiment-tracker
+  tag: ""  # Defaults to the chart's appVersion.
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# See docs/deployment.md for the required TRK_* keys in each mode.
+existingSecret: trk-credentials
+databaseSchema: ""
+
+persistence:
+  storageClass: ""  # Use the default StorageClass.
+  size: 10Gi
+
+liveRingMiB: 128
+cacheMiB: 64
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+# Cluster mode only. Every router hashes the same set of stable pod names.
+router:
+  image: haproxy:3.2-alpine
+  replicaCount: 2
+  clusterDomain: cluster.local
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: experiment-tracker
+description: Experiment Tracker HTTP server with per-run routing for clustered writers
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

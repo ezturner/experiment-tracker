@@ -1,0 +1,5 @@
+# Two servers sharing the lab's PostgreSQL and RustFS instances.
+mode: cluster
+replicaCount: 2
+router:
+  replicaCount: 1

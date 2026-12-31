@@ -8,6 +8,9 @@ and stop the server before seeding another store.
 
 ## Start
 
+For containers and Kubernetes, see the [deployment guide](deployment.md).
+The commands below run the server directly on your machine.
+
 ```sh
 cargo build --release
 

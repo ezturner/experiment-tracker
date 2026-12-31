@@ -1,0 +1,49 @@
+{{- if eq .Values.mode "cluster" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-router
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  replicas: {{ .Values.router.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "trk.labels" . | nindent 6 }}
+      app.kubernetes.io/component: router
+  template:
+    metadata:
+      labels:
+        {{- include "trk.labels" . | nindent 8 }}
+        app.kubernetes.io/component: router
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/haproxy.yaml") . | sha256sum }}
+    spec:
+      {{- include "trk.pod" . | nindent 6 }}
+      {{- include "trk.spread" (dict "root" . "component" "router") | nindent 6 }}
+      containers:
+        - name: router
+          image: {{ .Values.router.image | quote }}
+          securityContext:
+            {{- include "trk.security" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket: {port: http}
+          resources:
+            {{- toYaml .Values.router.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /usr/local/etc/haproxy
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-router
+{{- end }}

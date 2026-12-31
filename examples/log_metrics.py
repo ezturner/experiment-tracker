@@ -1,17 +1,21 @@
-"""Log a small experiment to a local tracker using only the standard library."""
+"""Log a small experiment to TRK_SERVER (default localhost) with an optional TRK_TOKEN."""
 
 import json
+import os
 import uuid
 from urllib.request import Request, urlopen
 
 
 def send(path, body, method="POST"):
+    server = os.getenv("TRK_SERVER", "http://127.0.0.1:8080").rstrip("/")
     request = Request(
-        "http://127.0.0.1:8080/v1/" + path,
+        f"{server}/v1/{path}",
         data=json.dumps(body).encode(),
         method=method,
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
+    if token := os.getenv("TRK_TOKEN"):
+        request.add_header("Authorization", f"Bearer {token}")
     with urlopen(request, timeout=10) as response:
         return json.load(response)
 

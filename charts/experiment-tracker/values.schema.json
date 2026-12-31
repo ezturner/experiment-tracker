@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["mode", "replicaCount", "existingSecret", "image", "router"],
+  "properties": {
+    "mode": { "enum": ["file", "local", "cluster"] },
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "existingSecret": { "type": "string", "minLength": 1 },
+    "image": {
+      "type": "object",
+      "required": ["repository", "pullPolicy"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "liveRingMiB": { "type": "integer", "minimum": 1 },
+    "cacheMiB": { "type": "integer", "minimum": 0 },
+    "router": {
+      "type": "object",
+      "required": ["image", "replicaCount", "clusterDomain"],
+      "properties": {
+        "image": { "type": "string", "minLength": 1 },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "clusterDomain": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$" }
+      }
+    }
+  },
+  "if": { "properties": { "mode": { "enum": ["file", "local"] } } },
+  "then": {
+    "required": ["persistence"],
+    "properties": {
+      "replicaCount": { "const": 1 },
+      "persistence": {
+        "type": "object",
+        "required": ["size"],
+        "properties": { "size": { "type": "string", "minLength": 1 } }
+      }
+    }
+  }
+}

@@ -1,0 +1,210 @@
+# Deploy the server
+
+Start with `file` for one machine. Choose `local` if you want a PostgreSQL catalog
+and have a fast persistent disk. Choose `cluster` when multiple servers need to
+share runs. A single run always has one writer node.
+
+| k3s profile | Tracker pods | Routers | Catalog and unsealed batches | Sealed metrics |
+| --- | ---: | ---: | --- | --- |
+| [file](../deploy/k3s/file.yaml) | 1 | 0 | Local files | Same volume |
+| [local](../deploy/k3s/local.yaml) | 1 | 0 | PostgreSQL 17 catalog and local write-ahead log | Local volume |
+| [cluster](../deploy/k3s/cluster.yaml) | 2 | 1 | PostgreSQL 17 | RustFS |
+| [external](../deploy/k3s/external.yaml) | 3 | 2 | Your PostgreSQL primary | Your S3-compatible bucket |
+
+The [storage engine](../spec/architecture.md#storage-and-ownership) writes Parquet
+segments and precomputes summaries at multiple resolutions for charts. Arrow IPC
+carries query results. DataFusion handles read-only SQL inside the server.
+ClickHouse appears in the storage research and has no role in deployment.
+
+## Docker
+
+From the repository root, build the API image with Docker BuildKit. It runs as
+UID and GID 10001. The desktop app, browser assets and optional adapter are
+separate from this build.
+
+```sh
+docker build -t experiment-tracker:0.1.0 .
+export TRK_TOKEN="$(openssl rand -hex 32)"
+docker run --rm --name tracker --stop-timeout 60 -d \
+  -p 127.0.0.1:8080:8080 -e TRK_TOKEN \
+  -v tracker-data:/var/lib/trk experiment-tracker:0.1.0
+curl -fsS http://127.0.0.1:8080/readyz
+TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
+docker stop tracker
+```
+
+The named volume survives the container. The image and chart default to `file`.
+The standalone CLI defaults to `local`. Set `TRK_MODE` and supply the variables
+[below](#storage-and-credentials) to use another mode. Use addresses reachable
+from inside the container. A bind mount at `/var/lib/trk` must be writable by
+UID 10001.
+
+## Prepare k3s
+
+The examples use Helm 3.19 and kubectl. If you have a cluster already,
+make the image available on each node and skip to [Start a lab](#start-a-lab)
+or [Storage and credentials](#storage-and-credentials).
+
+### Try k3s in Docker
+
+With [k3d](https://k3d.io/) installed, create a disposable two-node cluster.
+The commands keep its kubeconfig separate from your usual context.
+
+```sh
+k3d cluster create tracker-lab --agents 1 --api-port 127.0.0.1:16443 \
+  --k3s-arg '--disable=traefik,servicelb,metrics-server@server:0' \
+  --kubeconfig-update-default=false --kubeconfig-switch-context=false
+export KUBECONFIG="$(k3d kubeconfig write tracker-lab)"
+k3d image import -c tracker-lab experiment-tracker:0.1.0
+```
+
+### Use Linux hosts
+
+On a fresh single server, follow the [k3s quick start](https://docs.k3s.io/quick-start).
+The installer sets up a system service. For a local admin session, make a private
+copy of the [admin kubeconfig](https://docs.k3s.io/cluster-access).
+
+```sh
+curl -sfL https://get.k3s.io | sh -
+export KUBECONFIG="$(mktemp)"
+sudo cat /etc/rancher/k3s/k3s.yaml > "$KUBECONFIG"
+docker save experiment-tracker:0.1.0 | sudo k3s ctr images import -
+```
+
+For additional workers, set `K3S_URL=https://<server>:6443` and `K3S_TOKEN`
+in the installer's environment on each new host. Obtain the join token privately
+from `/var/lib/rancher/k3s/server/node-token`. Give each node a unique hostname.
+[Import the image](https://docs.k3s.io/add-ons/import-images) on each schedulable
+node or use a registry via `image.repository` and `image.tag`. For private images,
+set `imagePullSecrets` to a list of Kubernetes Secret references.
+
+For a redundant control plane, start with the
+[embedded etcd install](https://docs.k3s.io/datastore/ha-embedded). Initialize
+the first server with `--cluster-init` and join two more servers with `--server`
+and the shared token. That datastore belongs to Kubernetes. The tracker still
+needs its own PostgreSQL and object storage for cluster mode.
+
+## Start a lab
+
+The [lab installer](../deploy/k3s/lab.sh) uses Bash, OpenSSL, kubectl and Helm.
+Check the context and the `local-path` StorageClass. Run one profile at a time
+or run several in their separate namespaces.
+
+```sh
+kubectl config current-context
+kubectl get nodes
+kubectl get storageclass local-path
+
+deploy/k3s/lab.sh file       # trk-file
+deploy/k3s/lab.sh local      # trk-local, adds PostgreSQL
+deploy/k3s/lab.sh cluster    # trk-cluster, adds PostgreSQL and RustFS
+```
+
+Each lab gets its own generated Secret on first install. Rerun the same command
+to upgrade, repeating any Helm overrides. The script manages the backing
+services separately from the [tracker chart](../charts/experiment-tracker).
+The lab databases and object store each have one pod using
+[node-local storage](https://docs.k3s.io/storage/). Losing that node can take
+the lab offline. For resilient storage use the external profile.
+
+## Storage and credentials
+
+For an independent Helm install, create a Secret named `trk-credentials` in
+the release namespace or override `existingSecret`. Supply nonempty values for
+the following keys using your secret manager.
+
+| Applies to | Required keys |
+| --- | --- |
+| All modes | `TRK_TOKEN`, a random bearer token of at least 16 characters |
+| `local` and `cluster` | `TRK_DATABASE_URL`, a PostgreSQL connection URL for a writable primary |
+| `cluster` | `TRK_S3_ENDPOINT`, `TRK_S3_BUCKET`, `TRK_S3_REGION`, `TRK_S3_ACCESS_KEY`, `TRK_S3_SECRET_KEY` |
+
+Use a dedicated database or set `databaseSchema`. The server creates and migrates
+its tables on startup. Allow up to eight PostgreSQL connections per tracker pod
+and leave headroom for replacements and administration. Use an S3 endpoint
+with read-after-write consistency, list, read and write access. Pre-create
+the bucket or grant permission to create it. Use TLS for remote storage.
+
+For example, to install with external stores, place a protected `KEY=value`
+file outside the checkout, set `TRK_ENV_FILE` to its path and run the following.
+
+```sh
+kubectl create namespace experiments
+kubectl -n experiments create secret generic trk-credentials \
+  --from-env-file="$TRK_ENV_FILE"
+helm upgrade --install tracker charts/experiment-tracker \
+  -n experiments -f deploy/k3s/external.yaml --wait
+```
+
+Use the same Helm command with `file.yaml` or `local.yaml` for independent
+single-server installs. Override `persistence.storageClass` and `persistence.size`
+before installation to suit the cluster. After rotating credentials, restart
+the tracker pods with `kubectl -n experiments rollout restart statefulset/tracker`.
+
+## Verify a release
+
+Set `ns` to `trk-file`, `trk-local`, `trk-cluster` or `experiments`. Forward
+the client Service on loopback. Keep the command running.
+
+```sh
+ns=trk-cluster
+kubectl -n "$ns" get pods,pvc
+kubectl -n "$ns" port-forward svc/tracker 8080:8080
+```
+
+In another terminal using the same kubeconfig, verify readiness and write a
+small run. The example retries a batch and checks for exactly ten samples via SQL.
+
+```sh
+ns=trk-cluster
+curl -fsS http://127.0.0.1:8080/readyz
+curl -fsS http://127.0.0.1:8080/v1/stats
+TRK_TOKEN="$(kubectl -n "$ns" get secret trk-credentials -o jsonpath='{.data.TRK_TOKEN}' | base64 -d)" \
+  TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
+```
+
+The Service is cluster-internal. The bearer token grants access to all projects.
+Keep the endpoint private and terminate TLS at a trusted gateway for remote
+clients. `/livez`, `/readyz` and `/v1/stats` are open. Readiness checks the
+catalog. The write example also exercises the data path.
+
+## Scale and operate
+
+Use Helm to change the replica count so the router configuration rolls out
+with the new set of server names. For example, scale the cluster lab as follows.
+
+```sh
+deploy/k3s/lab.sh cluster --set replicaCount=3,router.replicaCount=2
+kubectl -n trk-cluster get pods -o wide
+```
+
+- **Writes.** Use the client Service, `tracker:8080`. HAProxy uses
+  [consistent hashing](https://docs.haproxy.org/3.2/configuration.html#4.2-balance)
+  on project and run for run-specific writes. Both routers make the same choice
+  given the same healthy pods. GET and SQL requests can use any healthy server.
+  The headless `tracker-peers` Service is for router discovery.
+- **Resizing.** Scale across independent runs. The chart rejects extra replicas
+  for `file` and `local`. Direct `kubectl scale` and autoscalers bypass the
+  routing update. During rollouts or failures a run can move while the prior
+  lease is still valid. Honor `503` and `Retry-After`, resending the original
+  writer, sequence number and batch. A silent owner's lease expires after
+  15 seconds. A healthy owner can keep an idle run for about a minute before
+  releasing it. See [cluster behavior](guide.md#run-a-cluster).
+- **Capacity.** Each replica holds the catalog and its own caches. Tune
+  `liveRingMiB` and `cacheMiB` with the pod memory limit, leaving space for
+  queries and compaction. Cluster pods use temporary disk for staging. Schedule
+  across multiple hosts and plan for a replica to be unavailable during upgrades.
+- **Recovery.** Treat a change of storage mode as a data migration. The profiles
+  create independent stores. Back up the volume for `file`, the catalog and
+  volume together for `local`, or the catalog and referenced objects together
+  for `cluster`. Helm uninstall leaves StatefulSet volume claims and lab
+  services in place. Deleting the lab namespace or its k3d cluster can erase
+  all its data.
+
+## Check deployment changes
+
+Run `python3 deploy/test_chart.py` with Helm and PyYAML installed to render all
+four profiles and check storage, router membership and replica limits without
+a cluster. For a live check, repeat the [verification](#verify-a-release)
+after changing the replica count. When you have finished with a disposable
+k3d lab, `k3d cluster delete tracker-lab` removes the cluster and its data.

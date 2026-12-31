@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates/*/Cargo.toml
+!crates/*/src/**
+!crates/*/tests/**
+!crates/trk-shaders/generated/**
+!compat/Cargo.toml
+!compat/src/**

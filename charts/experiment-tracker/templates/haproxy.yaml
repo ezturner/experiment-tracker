@@ -1,0 +1,43 @@
+{{- if eq .Values.mode "cluster" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-router
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+data:
+  haproxy.cfg: |
+    global
+        maxconn 2048
+
+    defaults
+        mode http
+        timeout connect 3s
+        timeout client 120s
+        timeout server 120s
+        timeout check 3s
+
+    resolvers kube
+        parse-resolv-conf
+        hold nx 2s
+        hold valid 5s
+
+    frontend api
+        bind :8080
+        default_backend trackers
+
+    backend trackers
+        # /v1/projects/<project>/runs/<run>/... has an empty first field.
+        # Keep writes for each run together across clients and HTTP connections.
+        # Missing keys (including GETs and SQL) fall back to round robin.
+        http-request set-var(txn.run) path,field(4,/,3),url_dec if { path_reg ^/v1/projects/[^/]+/runs/[^/]+ } !{ method GET HEAD OPTIONS }
+        balance hash var(txn.run)
+        hash-type consistent
+        option httpchk GET /readyz
+        http-check expect status 200
+        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none
+        {{- range $i := until (int .Values.replicaCount) }}
+        server trk-{{ $i }} {{ $.Release.Name }}-{{ $i }}.{{ $.Release.Name }}-peers.{{ $.Release.Namespace }}.svc.{{ $.Values.router.clusterDomain }}:8080 id {{ add1 $i }}
+        {{- end }}
+{{- end }}
