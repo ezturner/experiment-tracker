@@ -1,0 +1,104 @@
+{
+  "timestamp": "2026-12-31T18:18:48.716501+00:00",
+  "git": {
+    "branch": "research-expansion",
+    "commit": "5258a85"
+  },
+  "mode": "local",
+  "tag": "expansion-wave-2",
+  "endpoints": [
+    {
+      "name": "runs_columns_10k_all",
+      "bytes": 543434,
+      "rows": 10000,
+      "path": "cache",
+      "cold_client_ms": 7.397,
+      "cold_server_us": 5463,
+      "warm_client_p50_ms": 2.783,
+      "warm_client_p95_ms": 5.675,
+      "warm_server_p50_us": 2115,
+      "warm_server_p95_us": 4378
+    },
+    {
+      "name": "runs_columns_filtered_sorted",
+      "bytes": 95242,
+      "rows": 1767,
+      "path": "cache",
+      "cold_client_ms": 0.821,
+      "cold_server_us": 431,
+      "warm_client_p50_ms": 0.698,
+      "warm_client_p95_ms": 0.898,
+      "warm_server_p50_us": 393,
+      "warm_server_p95_us": 455
+    },
+    {
+      "name": "hero_bands_overview_6x",
+      "bytes": 61418,
+      "rows": 4046,
+      "path": "pyramid_band",
+      "cold_client_ms": 63.65,
+      "cold_server_us": 62611,
+      "warm_client_p50_ms": 0.439,
+      "warm_client_p95_ms": 7.374,
+      "warm_server_p50_us": 42,
+      "warm_server_p95_us": 114
+    },
+    {
+      "name": "hero_bands_all_attempts",
+      "bytes": 33698,
+      "rows": 1560,
+      "path": "pyramid_band",
+      "cold_client_ms": 1.088,
+      "cold_server_us": 791,
+      "warm_client_p50_ms": 0.369,
+      "warm_client_p95_ms": 0.48,
+      "warm_server_p50_us": 36,
+      "warm_server_p95_us": 187
+    },
+    {
+      "name": "hero_heatmap_48_layers",
+      "bytes": 141114,
+      "rows": 18480,
+      "path": "pyramid_writer",
+      "cold_client_ms": 10.682,
+      "cold_server_us": 10176,
+      "warm_client_p50_ms": 0.301,
+      "warm_client_p95_ms": 0.42,
+      "warm_server_p50_us": 30,
+      "warm_server_p95_us": 50
+    },
+    {
+      "name": "hero_routing_sum_48x384",
+      "bytes": 91906,
+      "rows": 18432,
+      "path": "pyramid_writer",
+      "cold_client_ms": 9.275,
+      "cold_server_us": 8941,
+      "warm_client_p50_ms": 0.43,
+      "warm_client_p95_ms": 0.571,
+      "warm_server_p50_us": 40,
+      "warm_server_p95_us": 59
+    },
+    {
+      "name": "hero_find_anomalies",
+      "bytes": 1938,
+      "rows": 17,
+      "path": "byte_range_exact",
+      "cold_client_ms": 398.688,
+      "cold_server_us": 397822,
+      "warm_client_p50_ms": 0.464,
+      "warm_client_p95_ms": 1.171,
+      "warm_server_p50_us": 67,
+      "warm_server_p95_us": 133
+    }
+  ],
+  "rust_gpu_verify": {
+    "exit_code": 0,
+    "lines": [
+      "GPU Adapter: NVIDIA GeForce RTX 5070 Ti (DiscreteGpu, Vulkan)",
+      "[PASS] decimate_buckets_cs (16,384 -> 1,024): max_err=0.00e0 | CPU=31.6us | GPU=37.9us",
+      "[PASS] band_vertex_gen_cs (1,024 buckets, smooth=5): max_err=1.19e-7 | CPU=7.7us | GPU=97.6us",
+      "[PASS] heatmap_quantize_cs (48x384=18,432 cells): max_rgba_diff=0/255 | CPU=398.0us | GPU=156.8us"
+    ]
+  }
+}
