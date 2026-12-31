@@ -4,7 +4,8 @@ use crate::{
     anomaly::{self, Row},
     axis::Viewport,
     compare::Compare,
-    link::{BandMode, Colormap, Compute, ComputePolicy, Kinds, Link, Screen, Theme},
+    evals::{EvalGroup, EvalSort, EvalsState, RunRef},
+    link::{Align, BandMode, Colormap, Compute, ComputePolicy, Kinds, Link, Screen, Theme},
     moe,
     rollouts::{Rollouts, sort_word},
     router::Decision,
@@ -75,6 +76,8 @@ pub struct Scene {
     // Screens 5 and 6
     pub traces: Traces,
     pub rollouts: Rollouts,
+    // Screen 7
+    pub evals: EvalsState,
     /// The run that was open before one of them needed another.
     kept: Option<Box<Kept>>,
 
@@ -173,6 +176,7 @@ impl Default for Scene {
             compare: Compare::default(),
             traces: Traces::default(),
             rollouts: Rollouts::default(),
+            evals: EvalsState::default(),
             kept: None,
             ledger: false,
             sql: Drawer::default(),
@@ -200,6 +204,7 @@ impl Scene {
         let mut s = Self {
             // A link to a run means that run, not the table.
             screen: link.screen.unwrap_or(match () {
+                _ if link.eval_mode.is_some() || link.bench.is_some() || link.base.is_some() => Screen::Evals,
                 _ if !link.runs.is_empty() => Screen::Compare,
                 _ if link.trace_step.is_some() => Screen::Traces,
                 _ if link.status.is_some() || link.episode.is_some() => Screen::Rollouts,
@@ -215,7 +220,7 @@ impl Scene {
             band: link.band.unwrap_or_default(),
             tree: link.tree.unwrap_or(true),
             heatmap: link.heatmap.unwrap_or(true),
-            group: link.group,
+            group: link.group.clone(),
             layer: link.layer,
             kinds: link.kinds.unwrap_or_default(),
             colormap: link.colormap.unwrap_or_default(),
@@ -243,13 +248,28 @@ impl Scene {
             rollouts: Rollouts {
                 step: link.step,
                 status: link.status,
-                sort: link.sort.and_then(|s| rollout::Sort::parse(&s)).unwrap_or(d.rollouts.sort),
+                sort: link.sort.as_deref().and_then(rollout::Sort::parse).unwrap_or(d.rollouts.sort),
                 episode: link.episode,
                 diff: link.healthy.unwrap_or(false),
                 ..Rollouts::default()
             },
+            evals: EvalsState {
+                runs: link.runs.iter().filter_map(|r| RunRef::parse(r)).take(crate::evals::MOST).collect(),
+                base: link.base.unwrap_or(0),
+                group: link.group.as_deref().and_then(EvalGroup::parse).unwrap_or_default(),
+                mode: link.eval_mode.unwrap_or_default(),
+                sort: link.sort.as_deref().and_then(EvalSort::parse).unwrap_or_default(),
+                selected: link.bench.clone(),
+                drawer: link.eval_drawer.unwrap_or(true),
+                align: match link.align {
+                    Some(Align::Step) => Align::Step,
+                    _ => Align::Fork,
+                },
+                ..EvalsState::default()
+            },
             ..Self::default()
         };
+        s.evals.normalize_base();
         // `q` searches whatever the screen lists.
         *match s.screen {
             Screen::Traces => &mut s.traces.filter,
@@ -289,8 +309,9 @@ impl Scene {
         let (t, r) = (&self.traces, &self.rollouts);
         let whole = |v: Viewport| [v.start.max(0.0).round() as i64, v.end.round() as i64];
         let on_compare = self.screen == Screen::Compare;
+        let on_evals = self.screen == Screen::Evals;
         let steps = match self.screen {
-            Screen::Runs | Screen::Traces | Screen::Rollouts => None,
+            Screen::Runs | Screen::Traces | Screen::Rollouts | Screen::Evals => None,
             Screen::Run => self.zoom.map(whole),
             Screen::Compare => self.compare.zoom.map(whole),
             Screen::Routing => self.window,
@@ -306,7 +327,11 @@ impl Scene {
             band: run(self.band != d.band).then_some(self.band),
             heatmap: run(!self.heatmap).then_some(false),
             tree: run(!self.tree).then_some(false),
-            group: self.group.clone().filter(|_| self.screen == Screen::Run),
+            group: match self.screen {
+                Screen::Run => self.group.clone(),
+                Screen::Evals if self.evals.group != EvalGroup::All => Some(self.evals.group.word().into()),
+                _ => None,
+            },
             layer: self.layer.filter(|_| self.screen == Screen::Run),
             kinds: run(self.kinds != d.kinds).then_some(self.kinds),
             colormap: run(self.colormap != d.colormap).then_some(self.colormap),
@@ -316,7 +341,7 @@ impl Scene {
             // Opening the link again should show the view, not measure it again.
             sweep: false,
             hover_step: self.held.filter(|_| self.screen == Screen::Run || on_compare),
-            snap: self.snap.filter(|_| !on_compare),
+            snap: self.snap.filter(|_| !on_compare && !on_evals),
             filter: match self.screen {
                 Screen::Runs => text(&self.filter),
                 Screen::Traces => text(&t.filter),
@@ -326,6 +351,7 @@ impl Scene {
             sort: match self.screen {
                 Screen::Runs if self.sort != d.sort => Some(self.sort.text()),
                 Screen::Rollouts if r.sort != d.rollouts.sort => Some(sort_word(r.sort)),
+                Screen::Evals if self.evals.sort != d.evals.sort => Some(self.evals.sort.word().into()),
                 _ => None,
             },
             fleet: self.fleet && self.screen == Screen::Runs,
@@ -337,8 +363,24 @@ impl Scene {
             status: r.status.filter(|_| on_rollouts),
             episode: r.episode.filter(|_| on_rollouts),
             healthy: (on_rollouts && r.diff).then_some(true),
-            runs: if on_compare { self.compare.runs.clone() } else { vec![] },
-            align: on_compare.then_some(self.compare.align),
+            eval_mode: (on_evals && self.evals.mode != d.evals.mode).then_some(self.evals.mode),
+            base: (on_evals && self.evals.base > 0).then_some(self.evals.base),
+            bench: if on_evals { self.evals.selected.clone() } else { None },
+            eval_drawer: (on_evals && !self.evals.drawer).then_some(false),
+            runs: if on_compare {
+                self.compare.runs.clone()
+            } else if on_evals {
+                self.evals.runs.iter().map(RunRef::format).collect()
+            } else {
+                vec![]
+            },
+            align: if on_compare {
+                Some(self.compare.align)
+            } else if on_evals && self.evals.align != d.evals.align {
+                Some(self.evals.align)
+            } else {
+                None
+            },
             all_keys: (on_compare && self.compare.all_keys).then_some(true),
             delta: (on_compare && !self.compare.delta).then_some(false),
             config: (on_compare && !self.compare.config).then_some(false),

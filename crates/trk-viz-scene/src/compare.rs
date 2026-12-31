@@ -310,11 +310,18 @@ pub fn goal(name: &str) -> Option<Goal> {
         "nan",
         "overflow",
     ];
-    const MORE: [&str; 11] = [
+    const MORE: [&str; 18] = [
         "mfu",
         "reward",
         "accuracy",
         "mmlu",
+        "arc",
+        "bbh",
+        "gsm8k",
+        "math_500",
+        "humaneval",
+        "mbpp",
+        "hellaswag",
         "tokens_per_sec",
         "tflops",
         "per_second",

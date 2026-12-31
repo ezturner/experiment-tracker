@@ -127,12 +127,25 @@ impl WireframeTheme {
 
     pub const DARK: Self = Self::from_palette(Palette::DARK);
     pub const LIGHT: Self = Self::from_palette(Palette::LIGHT);
+    /// Maximum alpha for eval matrix heatmap cells (`22%`), guaranteeing >= 7:1 WCAG AAA contrast.
+    pub const EVAL_TINT_MAX: f32 = 0.22;
 
     pub fn of(theme: Theme) -> &'static Self {
         match theme {
             Theme::Dark => &Self::DARK,
             Theme::Light => &Self::LIGHT,
         }
+    }
+
+    /// Subtle goal-aware cell tint for Screen 7 (`<= 22%` alpha), or `None` within the tie band.
+    pub fn eval_tint(&self, z_delta: f64) -> Option<Color32> {
+        if !z_delta.is_finite() || z_delta.abs() <= trk_viz_scene::evals::TIE_SIGMA {
+            return None;
+        }
+        let intensity = ((z_delta.abs() - trk_viz_scene::evals::TIE_SIGMA) / 5.0).clamp(0.0, 1.0) as f32;
+        let share = (0.06 + 0.16 * intensity).min(Self::EVAL_TINT_MAX);
+        let c = if z_delta > 0.0 { self.healthy_green } else { self.nan_vermilion };
+        Some(self.alpha(c, share))
     }
 
     /// `wide` for a band that takes most of its plot.
@@ -251,6 +264,24 @@ mod tests {
                     let got = contrast(rgba(t.ink_primary), rgba(fill));
                     assert!(got >= least, "{c:?} at {share}: {got:.2}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn eval_heatmap_cells_stay_readable_at_max_tint() {
+        let over = |c: Color32, bg: Color32| {
+            let mix =
+                |c: u8, bg: u8, a: u8| (f64::from(c) + f64::from(bg) * (1.0 - f64::from(a) / 255.0)).round() as u8;
+            Color32::from_rgb(mix(c.r(), bg.r(), c.a()), mix(c.g(), bg.g(), c.a()), mix(c.b(), bg.b(), c.a()))
+        };
+        for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
+            for z in [10.0, -10.0] {
+                let tint = t.eval_tint(z).unwrap();
+                assert!(f32::from(tint.a()) / 255.0 <= WireframeTheme::EVAL_TINT_MAX + 0.01);
+                let fill = over(tint, t.bg_canvas);
+                let got = contrast(rgba(t.ink_primary), rgba(fill));
+                assert!(got >= 7.0, "contrast {got:.2} below 7:1 for z={z} over {:?}", t.bg_canvas);
             }
         }
     }

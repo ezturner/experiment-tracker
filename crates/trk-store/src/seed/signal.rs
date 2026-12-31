@@ -63,6 +63,8 @@ pub enum Shape {
     LayerGrad(usize),
     /// Falls with training like the loss, for evals.
     Eval,
+    /// Rises smoothly with training toward `[0..100]`, for accuracy / pass@1 benchmarks.
+    EvalScore,
     Constant,
     Step,
     Seconds,
@@ -81,6 +83,8 @@ pub struct Metric {
     pub stride: i64,
     pub every_rank: bool,
     pub key: u64,
+    /// True when the lower-LR branch regresses on this benchmark instead of improving.
+    pub regress_on_fork: bool,
 }
 
 pub fn mix(x: u64) -> u64 {
@@ -152,7 +156,16 @@ impl Metric {
         let family = name.split(|c: char| c.is_ascii_digit()).next().unwrap_or(name).len() as u64;
         let tail = name.rsplit(['.', '/']).next().unwrap_or(name);
         let level = 0.4 + 2.4 * unit(family ^ tail.bytes().fold(7, |h, b| mix(h ^ u64::from(b))));
-        let mut m = Self { id, shape: Shape::Flat, base: level, noise: 0.06, stride: 128, every_rank: false, key };
+        let mut m = Self {
+            id,
+            shape: Shape::Flat,
+            base: level,
+            noise: 0.06,
+            stride: 128,
+            every_rank: false,
+            key,
+            regress_on_fork: false,
+        };
         let mut set = |shape, base, noise, stride, every_rank| {
             (m.shape, m.base, m.noise, m.stride, m.every_rank) = (shape, base, noise, stride, every_rank);
         };
@@ -176,9 +189,23 @@ impl Metric {
             "num_devices" => set(Shape::Constant, 256.0, 0.0, 4096, false),
             "num_hosts" => set(Shape::Constant, 64.0, 0.0, 4096, false),
             "eval_dropless/bpb" => set(Shape::Eval, 0.6142, 0.002, 2048, false),
+            "eval/core/mmlu_5shot" => set(Shape::EvalScore, 74.20, 0.0018, 2048, false),
+            "eval/core/arc_challenge" => set(Shape::EvalScore, 86.10, 0.0016, 2048, false),
+            "eval/core/bbh_cot" => set(Shape::EvalScore, 68.40, 0.0020, 2048, false),
+            "eval/core/hellaswag" => set(Shape::EvalScore, 84.60, 0.0015, 2048, false),
+            "eval/math/math_500" => set(Shape::EvalScore, 62.40, 0.0022, 2048, false),
+            "eval/math/gsm8k" => set(Shape::EvalScore, 83.90, 0.0018, 2048, false),
+            "eval/code/humaneval_plus" => {
+                set(Shape::EvalScore, 71.30, 0.0020, 2048, false);
+                m.regress_on_fork = true;
+            }
+            "eval/code/mbpp_plus" => set(Shape::EvalScore, 75.80, 0.0018, 2048, false),
             _ if name.starts_with("eval_dropless/") => {
                 let base = if name.ends_with("bpb") { 0.61 } else { 1.9 } * (0.8 + 0.5 * unit(key));
                 set(Shape::Eval, base, 0.003, 2048, false);
+                if name.contains("dolma_100_programing_languages") {
+                    m.regress_on_fork = true;
+                }
             }
             _ if name.starts_with("throughput/") && name.ends_with("mfu") => set(Shape::Flat, 0.48, 0.02, 128, false),
             _ if name.contains("_fraction") || name.contains("overflow_rate") => {
@@ -302,7 +329,28 @@ impl Character {
                 let spread = (6.0 * lost * (-distance / 9.0).exp()).exp();
                 coarse(level * grad_gain * own * spread * jitter(m.noise))
             }
-            Shape::Eval => coarse(m.base * loss(full) / loss(FULL as f64) * self.loss * loss_gain * jitter(m.noise)),
+            Shape::Eval => {
+                let eval_gain = if m.regress_on_fork { 2.0 - loss_gain } else { loss_gain };
+                coarse(m.base * loss(full) / loss(FULL as f64) * self.loss * eval_gain * jitter(m.noise))
+            }
+            Shape::EvalScore => {
+                let frac = (full / FULL as f64).clamp(0.0, 1.05);
+                let curve = 0.30 + 0.70 * frac.powf(0.28);
+                // After the fork: hero benefits modestly from 11-ckpt averaging; fork improves more
+                // except on planted regressions.
+                let post_fork = if step > t.fork {
+                    let since = (step - t.fork) as f64 * FULL as f64 / t.steps as f64;
+                    let way = 1.0 - (-since / SETTLE).exp();
+                    match branch {
+                        Some(_) if m.regress_on_fork => 1.0 - 0.036 * way,
+                        Some(_) => 1.0 + 0.024 * way,
+                        None => 1.0 + 0.009 * way,
+                    }
+                } else {
+                    1.0
+                };
+                coarse((m.base * curve * post_fork * jitter(m.noise)).clamp(0.0, 100.0))
+            }
             Shape::Constant => f64::from(m.base as f32),
             Shape::Step => f64::from((m.base * step as f64) as f32),
             Shape::Seconds => f64::from((m.base * self.start_s + self.step_s * step as f64) as f32),

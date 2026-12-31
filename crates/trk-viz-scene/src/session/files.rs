@@ -159,11 +159,7 @@ impl Session {
         false
     }
 
-    pub(super) fn ask_files(&mut self, scene: &mut Scene, now: f64, wake: &mut f64) {
-        if !matches!(scene.screen, Screen::Traces | Screen::Rollouts) {
-            return;
-        }
-        let Some(project) = scene.project.clone() else { return };
+    pub(super) fn ask_table_list(&mut self, project: &str, now: f64, wake: &mut f64) {
         if let Some(h) = &self.files.list.have
             && self.files.list.sent.is_none()
         {
@@ -174,12 +170,20 @@ impl Session {
                 *wake = wake.min(due - now);
             }
         }
-        let key = Key { project: project.clone(), refresh: self.files.round, ..Key::default() };
+        let key = Key { project: project.into(), refresh: self.files.round, ..Key::default() };
         if self.files.list.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
             self.files.list.send(seq, key, now);
-            self.client.ask((super::Part::File(Part::List), seq), Ask::Tables { project: project.clone() });
+            self.client.ask((super::Part::File(Part::List), seq), Ask::Tables { project: project.into() });
         }
+    }
+
+    pub(super) fn ask_files(&mut self, scene: &mut Scene, now: f64, wake: &mut f64) {
+        if !matches!(scene.screen, Screen::Traces | Screen::Rollouts) {
+            return;
+        }
+        let Some(project) = scene.project.clone() else { return };
+        self.ask_table_list(&project, now, wake);
         let Some(d) = self.detail().cloned() else { return };
         if !self.has_steps(scene, &d) {
             if scene.run.as_ref() != Some(&d.run.name) {

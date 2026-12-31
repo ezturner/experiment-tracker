@@ -7,6 +7,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
+const PARENT: &str = "marin-535b-v2-parent";
 const HERO: &str = "marin-535b-hero";
 const FORK: &str = "marin-535b-fork-lr2e4";
 /// Bytes an answer may take unless a call asks for more.
@@ -188,6 +189,22 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     let v = a.tool("query_sql", json!({ "run": HERO, "sql": sql, "snapshot": snapshot }));
     assert_eq!((&v["columns"], &v["rows"]), (&json!(["kind", "n"]), &json!([["nan", 14], ["spike", 3]])));
     assert_eq!(v["snapshot"], snapshot);
+
+    // Anti-cherry-picking checkpoint eval scorecard across all domains.
+    let v = a.tool("eval_matrix", json!({ "runs": [PARENT, HERO, FORK], "baseline": PARENT }));
+    assert_eq!(v["baseline"]["run"], PARENT);
+    assert!(v["evals"].as_u64().unwrap() >= 30, "{v}");
+    let compared = v["compared"].as_array().unwrap();
+    assert_eq!(compared.len(), 2);
+    let fork_sum = &compared[1]["summary"];
+    assert!(fork_sum["wins"].as_u64().unwrap() > fork_sum["losses"].as_u64().unwrap(), "{v}");
+    assert!(fork_sum["losses"].as_u64().unwrap() >= 2, "{v}");
+    assert_eq!(fork_sum["hash_drifts"], 1, "{v}");
+    assert_eq!(fork_sum["heldout_ok"], true, "{v}");
+    let regs = v["top_regressions"].as_array().unwrap();
+    assert!(regs.iter().any(|r| r[1] == "humaneval_plus" && r.get(5) == Some(&json!("drift"))), "{regs:?}");
+    let pinned_eval = a.tool("eval_matrix", json!({ "runs": [PARENT, FORK], "snapshot": v["snapshot"] }));
+    assert_eq!(pinned_eval["snapshot"], v["snapshot"]);
     a.end();
 }
 
@@ -236,6 +253,8 @@ fn sql_only_reads_and_long_answers_have_to_be_asked_for() {
     assert!(e["message"].as_str().unwrap().contains("there are project, run, kind"), "{e}");
     let e = a.mistake("compare_runs", json!({ "run_a": HERO, "run_b": HERO }));
     assert!(e["message"].as_str().unwrap().contains("same run"), "{e}");
+    let e = a.mistake("eval_matrix", json!({ "runs": [HERO] }));
+    assert!(e["message"].as_str().unwrap().contains("at least two"), "{e}");
     a.end();
 }
 
@@ -246,7 +265,7 @@ fn the_protocol_of_both_generations() {
     assert_eq!(a.ask("ping", json!({}))["result"], json!({}));
     let tools = a.ask("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 7, "{names:?}");
+    assert_eq!(names.len(), 8, "{names:?}");
     assert!(tools.as_array().unwrap().iter().all(|t| t["annotations"]["readOnlyHint"] == true));
     let code = |r: Value| r["error"]["code"].as_i64().unwrap_or_else(|| panic!("{r}"));
     assert_eq!(code(a.ask("resources/list", json!({}))), -32601);
