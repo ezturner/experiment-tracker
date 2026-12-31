@@ -20,7 +20,7 @@ The server and storage are Rust, the main website is React, and the native apps 
 | Responsive at sizes that lock up other tools | A [reference dashboard](architecture.md#reference-dashboard) that CI must keep fast |
 | Docker and k3s locally, a Helm chart for teams | One image for both ([running it](architecture.md#running-it)) |
 | Postgres or CockroachDB, whichever is faster | Postgres, for runs and users only ([why](storage.md#why-postgres-for-runs)) |
-| Two stores behind one data access layer | A SQL store and a metric store, each replaceable ([storage](storage.md)) |
+| Two stores behind one data access layer | A SQL store and a metric store, each replaceable ([data access layer](data-access.md)) |
 | Several languages using a Rust library | One Rust client core with thin bindings ([clients](clients.md)) |
 
 ## What I think
@@ -37,7 +37,7 @@ The server and storage are Rust, the main website is React, and the native apps 
 
 - **License:** MIT.
 - **Audience:** ML researchers, and teams like Prime Intellect and Marin, running their own server. No public hosting in v1.
-- **Storage:** two stores behind one data access layer. Runs and users go in SQLite locally or Postgres for teams. Metric history goes in our own files, the fastest option tested.
+- **Storage:** two main stores behind one [data access layer](data-access.md), so either can be swapped by changing a setting. Runs and users go in SQLite locally or Postgres for teams. Metric history goes in our own files, the fastest option tested.
 
 ## Still open
 
@@ -49,7 +49,8 @@ The server and storage are Rust, the main website is React, and the native apps 
 - [motivation.md](motivation.md): the problem, the evidence, and what we still don't know
 - [Client compatibility](compatibility.md) covers scalar logging and limits of the adapter.
 - [architecture.md](architecture.md): the Rust parts, speed targets, ways to run it
-- [storage.md](storage.md): the data access layer, the two stores, and why
+- [data-access.md](data-access.md): the data access layer, what every storage backend must agree on, and how to add one
+- [storage.md](storage.md): what is behind it, and why
 - [clients.md](clients.md): the Rust client core and language bindings
 - [frontends.md](frontends.md): React, Rune and the WASM test
 - [roadmap.md](roadmap.md): build order, how each step is proven, main risks

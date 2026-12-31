@@ -15,11 +15,11 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 | Crate | Job |
 | --- | --- |
 | `trk-core` | Data model and the log format |
-| `trk-store` | The [data access layer](storage.md): SQLite, Postgres, chart files and Parquet |
+| `trk-store` | The [data access layer](data-access.md), and the only crate that knows which storage is in use |
 | `trk-client` | What training code links to: log, sample hardware, upload |
 | `trk-compat` | Translate client logging requests at the HTTP boundary |
 | `trk-server` | Queries, live updates, accounts |
-| `trk-cli` | `serve`, `sync`, `query`, `import`, `run`, `bench` |
+| `trk-cli` | `serve`, `sync`, `query`, `import`, `run`, `bench`, `store` |
 | `trk-ui-rune` | Native app and the WASM test |
 | `web/` | React app, built into the binary |
 
@@ -34,7 +34,7 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 
 ## Storage
 
-There are two main stores behind one data access layer: a SQL database for runs and users, and a metric store for history. A small third store holds profiler traces. Each can be swapped without touching the rest of the code. [Storage](storage.md) has the interface, the rules and the benchmark results behind the choices.
+There are two main stores behind one data access layer: a SQL database for runs and users, and a metric store for history. A small third store holds profiler traces. Each can be swapped without touching the rest of the code. [Data access layer](data-access.md) has the interface and the rules, and [Storage](storage.md) has the benchmark results behind the choices.
 
 One server is the v1 limit. Postgres and S3 leave room for several later.
 
@@ -89,7 +89,7 @@ The test page had no axes, labels or hover, and the largest data set was a tenth
 | Team cluster | The Helm chart, with its team settings | Postgres, plus S3 or a volume |
 
 - **Disk only stays a first-class mode.** Not having to run a service is part of what the flight recorder's author liked.
-- **SQLite and Postgres pass the same tests** from the first release, so moving up is a setting and an import.
+- **SQLite and Postgres pass the same tests** from the first release, so moving up is one `trk store copy` and a [setting](data-access.md#choosing-a-backend).
 - **Postgres can be your own.** The chart can start one or use an existing server.
 
 ## Using it

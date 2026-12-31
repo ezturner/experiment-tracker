@@ -22,40 +22,14 @@ Two main stores sit behind one data access layer, the `trk-store` crate, plus a 
 
 Media and artifacts are ordinary deduplicated files on disk or in S3.
 
-## The interface
-
-A sketch, to show the level it works at:
-
-```rust
-trait MetricStore {
-    /// Returns once the batch is safe on disk.
-    fn append(&self, writer: WriterId, batch: &Batch) -> Result<()>;
-    /// Minimum, maximum, last and NaN count per bucket. Includes the newest steps.
-    fn chart(&self, series: &[SeriesId], steps: Range<u64>, buckets: u32) -> Result<Chart>;
-    /// Spikes, NaNs and threshold crossings.
-    fn find(&self, run: RunId, test: &Test) -> Result<Vec<Hit>>;
-    /// Exact values, for export and close zoom.
-    fn values(&self, series: SeriesId, steps: Range<u64>) -> Result<Values>;
-    /// Latest value of these metrics for every run, to filter and sort the runs table.
-    fn latest(&self, metrics: &[MetricId]) -> Result<Columns>;
-    fn delete_run(&self, run: RunId) -> Result<()>;
-}
-```
-
-`RunStore` is the same idea for runs: `create_run`, `add_event`, `find_runs(filter, sort, page)` and so on. `TraceStore` answers `timeline`, `flame_graph` and `compare`.
-
-## Rules that keep it fast
-
-1. **Ask for charts, not rows.** A layer that hands back rows forces every backend to work the slow way. The same Postgres took 1,184 ms for a dashboard from rows and 13 ms from precomputed chunks.
-2. **No transaction covers both stores.** A run is created in `RunStore` first. Metric files carry their run ID, so a startup check can find and repair anything left half-done by a crash. Deleting marks the run first and removes files afterwards.
-3. **Summaries stay out of SQL.** Marin's main project has 127,114 runs, and its largest runs carry 3,000 to 4,000 summary values. Filtering and sorting those took 514 ms as JSON in Postgres, 16 ms as one row per value (3.1 GB), and 2 ms as one file column per metric (0.3 GB).
-4. **Every backend passes the same tests,** for correctness and for [speed](architecture.md#speed-targets). One that misses isn't shipped.
-5. **Backends are added when someone needs one.** Version 1 has two for runs, one for metrics and one for traces.
+The [data access layer](data-access.md) page has the interface, the rules every backend must follow, and how to add or switch one. This page covers what is behind it and why.
 
 ## How the metric store works
 
 - **Incoming data** goes to an append-only log first, then the server confirms receipt.
 - **The newest steps** also stay in memory as precomputed charts. That is about 50 MB for 64,000 series. With 2.8 million live series (4,000 metrics from each of 704 GPUs) the test used 2.7 GB and still answered 50 charts in 0.5 ms.
+- **The latest value of each metric** is kept in one file column per metric, so the runs table can filter and sort on it. Marin's main project has 127,114 runs, and its largest carry 3,000 to 4,000 of these values. Filtering and sorting took 2 ms this way (0.3 GB), 16 ms in Postgres with one row per value (3.1 GB), and 514 ms in Postgres as JSON.
+- **Values are stored in 32 bits when nothing is lost,** and in 64 bits otherwise. The benchmarks used 32-bit values, so metrics that need 64 bits will take more space than the sizes on this page.
 - **Histograms** are stored as bucket counts and added together when zoomed out, then drawn as a heatmap. In Marin's largest run they hold over ten times as many numbers as the ordinary metrics.
 - **Hardware readings** are keyed by time, not step, and linked to steps when shown.
 - **Every 1,000 steps** a background job writes two sets of files, both sorted by metric:
@@ -95,6 +69,7 @@ While a run of 64 ranks × 1,000 metrics was being written:
 | 50 charts, writing flat out | 0.7 ms | 4.0–4.1 ms |
 | Fastest write speed, values per second | 31–56 million | 2.6–3.6 million |
 
+- **Precomputing matters more than the database.** It made the same Postgres about 90 times faster, which is why the data access layer asks for charts instead of rows.
 - **There is little left to gain.** Reading precomputed charts from files is close to copying memory, so a faster store wouldn't be noticeable. Drawing them takes longer.
 - **RocksDB** could be made faster by storing bigger blocks, but that means building the same log and chunks inside it.
 - **ClickHouse** is the likeliest second backend, for a team that wants SQL over all its metrics or outgrows one server.

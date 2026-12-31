@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+publish = false
+license = "MIT"
+name = "store-interface"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+async-trait = "0.1"
+futures = "0.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
