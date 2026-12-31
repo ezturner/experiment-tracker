@@ -1,6 +1,6 @@
 //! The state a link carries: `?screen=run&run=marin-535b-hero&view=all&step=352068..352568&ranks=1`.
 
-use trk_core::api::ViewName;
+use trk_core::api::{SQL_PRESETS, ViewName};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Screen {
@@ -8,6 +8,25 @@ pub enum Screen {
     Runs,
     Run,
     Routing,
+    Compare,
+}
+
+/// What lines up when runs are compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    Step,
+    /// Steps since the last one the runs have in common.
+    #[default]
+    Fork,
+    /// Tokens trained on, for runs whose steps differ in size.
+    Tokens,
+}
+
+impl Align {
+    pub const ALL: [Self; 3] = [Self::Step, Self::Fork, Self::Tokens];
+    pub fn word(self) -> &'static str {
+        ["step", "fork", "tokens"][self as usize]
+    }
 }
 
 /// Who fills the vertex buffers and textures.
@@ -87,6 +106,18 @@ pub struct Link {
     pub snap: Option<i64>,
     pub filter: Option<String>,
     pub sort: Option<String>,
+    /// Runs to compare, the baseline first.
+    pub runs: Vec<String>,
+    pub align: Option<Align>,
+    /// Shows every configuration key and not only the ones that differ.
+    pub all_keys: Option<bool>,
+    pub delta: Option<bool>,
+    pub config: Option<bool>,
+    /// Opens the run's integrity ledger.
+    pub ledger: bool,
+    /// Opens the SQL drawer, and runs this preset in it.
+    pub sql: bool,
+    pub sql_preset: Option<usize>,
     /// Force the WebGL2 renderer, to see the fallback in a browser that has WebGPU.
     pub webgl: bool,
 }
@@ -130,8 +161,8 @@ impl Link {
     pub fn parse(query: &str) -> Self {
         let mut l = Self::default();
         for pair in query.trim_start_matches('?').split('&').filter(|p| !p.is_empty()) {
-            let (key, v) = pair.split_once('=').unwrap_or((pair, ""));
-            let v = decode(v);
+            let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
+            let v = decode(raw);
             let text = || (!v.is_empty()).then(|| v.clone());
             match key {
                 "screen" => {
@@ -139,6 +170,7 @@ impl Link {
                         "runs" | "1" => Some(Screen::Runs),
                         "run" | "2" => Some(Screen::Run),
                         "routing" | "3" => Some(Screen::Routing),
+                        "compare" | "4" => Some(Screen::Compare),
                         _ => None,
                     }
                 }
@@ -198,6 +230,21 @@ impl Link {
                 "snap" => l.snap = v.parse().ok(),
                 "q" => l.filter = text(),
                 "sort" => l.sort = text(),
+                // Split first: a comma inside a name is written `%2C`.
+                "runs" => l.runs = raw.split(',').map(decode).filter(|r| !r.is_empty()).collect(),
+                "align" => l.align = Align::ALL.into_iter().find(|a| a.word() == v),
+                "diff" => {
+                    l.all_keys = match v.as_str() {
+                        "changed" => Some(false),
+                        "all" => Some(true),
+                        _ => None,
+                    }
+                }
+                "delta" => l.delta = flag(&v),
+                "config" => l.config = flag(&v),
+                "ledger" => l.ledger = flag(&v) == Some(true),
+                "sql" => l.sql = flag(&v) == Some(true),
+                "sql_preset" => l.sql_preset = v.parse().ok().filter(|i| *i < SQL_PRESETS.len()),
                 "renderer" => l.webgl = v == "webgl2",
                 _ => {}
             }
@@ -215,7 +262,7 @@ impl Link {
         };
         let on = |b: bool| if b { "1" } else { "0" };
         if let Some(s) = self.screen {
-            put("screen", ["runs", "run", "routing"][s as usize]);
+            put("screen", ["runs", "run", "routing", "compare"][s as usize]);
         }
         for (k, v) in [("project", &self.project), ("run", &self.run)] {
             if let Some(v) = v {
@@ -272,7 +319,31 @@ impl Link {
                 put(k, v);
             }
         }
+        if let Some(v) = self.align {
+            put("align", v.word());
+        }
+        if let Some(v) = self.all_keys {
+            put("diff", if v { "all" } else { "changed" });
+        }
+        for (k, v) in [("delta", self.delta), ("config", self.config)] {
+            if let Some(v) = v {
+                put(k, on(v));
+            }
+        }
+        for (k, v) in [("ledger", self.ledger), ("sql", self.sql)] {
+            if v {
+                put(k, "1");
+            }
+        }
+        if let Some(v) = self.sql_preset {
+            put("sql_preset", &v.to_string());
+        }
+        if !self.runs.is_empty() {
+            let names: Vec<String> = self.runs.iter().map(|r| trk_viz_data::client::encode(r)).collect();
+            out.push(format!("runs={}", names.join(",")));
+        }
         if self.webgl {
+            let mut put = |k: &str, v: &str| out.push(format!("{k}={v}"));
             put("renderer", "webgl2");
         }
         out.join("&")
@@ -326,6 +397,14 @@ mod tests {
             snap: Some(1428),
             filter: Some("lr <= 3e-4 loss < 2.2".into()),
             sort: Some("loss_lst:asc".into()),
+            runs: vec!["a,b".into(), "c d".into()],
+            align: Some(Align::Tokens),
+            all_keys: Some(true),
+            delta: Some(false),
+            config: Some(false),
+            ledger: true,
+            sql: true,
+            sql_preset: Some(2),
             webgl: true,
         };
         assert_eq!(Link::parse(&l.write()), l, "{}", l.write());
@@ -333,9 +412,20 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_is_a_link() {
+        let l =
+            Link::parse("screen=compare&runs=marin-535b-hero,marin-535b-fork-lr2e4&align=fork&diff=changed&delta=1");
+        assert_eq!((l.screen, l.align, l.all_keys), (Some(Screen::Compare), Some(Align::Fork), Some(false)));
+        assert_eq!((l.runs.len(), l.runs[1].as_str(), l.delta), (2, "marin-535b-fork-lr2e4", Some(true)));
+        assert!(l.write().contains("runs=marin-535b-hero,marin-535b-fork-lr2e4"));
+    }
+
+    #[test]
     fn nonsense_is_ignored() {
         assert_eq!(
-            Link::parse("?screen=9&view=x&step=5..1&step=a..b&layer=q&hover_step=-4&sweep=maybe&zoom=3&&=&%=1&run="),
+            Link::parse(
+                "?screen=9&view=x&step=5..1&step=a..b&layer=q&hover_step=-4&sweep=maybe&zoom=3&&=&%=1&run=&align=left&diff=x&runs=,&sql_preset=3"
+            ),
             Link::default()
         );
         assert_eq!(Link::parse("run=%zz%4").run.as_deref(), Some("%zz%4"));

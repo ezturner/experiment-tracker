@@ -1,0 +1,25 @@
+[package]
+name = "trk-sql"
+description = "Sandboxed read-only SQL over a trk store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+trk-core.workspace = true
+trk-store.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+moka.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

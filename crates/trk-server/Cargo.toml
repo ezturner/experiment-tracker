@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 trk-core.workspace = true
+trk-sql.workspace = true
 trk-store.workspace = true
 trk-compat.workspace = true
 arrow-array.workspace = true

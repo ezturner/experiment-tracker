@@ -1,0 +1,186 @@
+//! SQL over a seeded store: what the tables hold, and what a hostile query runs into.
+
+use arrow_array::RecordBatch;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use trk_core::{
+    Error,
+    api::{Health, SqlRequest},
+    table::{Cell, cell, is_plain, json},
+};
+use trk_sql::{Limits, PRESETS, Sql};
+use trk_store::{Mode, Store, StoreConfig, seed};
+
+const RUNS: usize = 120;
+
+async fn seeded(dir: &std::path::Path) -> Arc<Store> {
+    let store = Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) }).await.unwrap();
+    seed::marin(&store, seed::SeedConfig { runs: RUNS, steps: 32_768 }).await.unwrap();
+    store
+}
+
+fn ask(sql: &str) -> SqlRequest {
+    SqlRequest { sql: sql.into(), run: Some(seed::HERO.into()), ..SqlRequest::default() }
+}
+
+async fn table(sql: &Sql, q: &str) -> RecordBatch {
+    let b = sql.query(&ask(q)).await.unwrap_or_else(|e| panic!("{q}: {e}")).batch;
+    assert!(b.schema().fields().iter().all(|f| is_plain(f.data_type())), "{q}: {:?}", b.schema());
+    b
+}
+fn number(b: &RecordBatch, name: &str, row: usize) -> f64 {
+    cell(b.column_by_name(name).unwrap_or_else(|| panic!("no {name} in {:?}", b.schema())), row).number().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tables_say_what_the_ui_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let sql = Sql::new(store.clone());
+    let hero = store.run(seed::PROJECT, seed::HERO).await.unwrap();
+    let health: Health = store.health(hero.id, None).await.unwrap();
+
+    let b = table(&sql, "SELECT count(*) n, count(DISTINCT name) d, sum(nans) nans FROM runs").await;
+    assert_eq!((number(&b, "n", 0), number(&b, "d", 0)), ((RUNS + 5) as f64, (RUNS + 5) as f64));
+    let b = table(&sql, "SELECT * FROM runs WHERE name = 'marin-535b-fork-lr2e4'").await;
+    let row = &json(&b)[0];
+    assert_eq!((&row["forked_from"], &row["state"]), (&seed::HERO.into(), &"running".into()));
+    assert_eq!((&row["run_id"], &row["eval_bpb"], &row["run_group"]), (&row["name"], &row["bpb"], &row["group"]));
+    assert_eq!((row["lr"].as_f64(), row["spikes"].as_i64(), row["nans"].as_i64()), (Some(2e-4), Some(3), Some(14)));
+
+    // NaN is a value, and so not the same as a missing one.
+    let b = table(&sql, "SELECT kind, value, is_nan FROM anomalies ORDER BY kind, step").await;
+    assert_eq!(b.num_rows(), health.nans.count + health.spikes.count);
+    assert!(cell(b.column(1), 0).is_nan() && cell(b.column(0), 0) == Cell::Text("nan"));
+    let b = table(&sql, "SELECT attempt, count(*) n FROM anomalies WHERE is_nan GROUP BY 1 ORDER BY 1").await;
+    let attempts: Vec<i32> = (0..b.num_rows()).map(|i| number(&b, "attempt", i) as i32).collect();
+    assert_eq!(attempts, health.nans.attempts);
+
+    let b = table(&sql, "SELECT count(*) n, sum(tokens) t, sum(CAST(is_dead AS INT)) dead FROM routing").await;
+    assert_eq!((number(&b, "n", 0), number(&b, "dead", 0)), (48.0 * 384.0, 4.0));
+    let b = table(&sql, "SELECT avg(ratio_to_layer_mean) r, sum(share_pct) s FROM routing WHERE layer = 19").await;
+    assert!((number(&b, "r", 0) - 1.0).abs() < 1e-9 && (number(&b, "s", 0) - 100.0).abs() < 1e-9);
+
+    let b = table(&sql, "SELECT kind, count(*) n, max(last_step) last FROM metrics GROUP BY kind ORDER BY kind").await;
+    assert_eq!((number(&b, "n", 0), number(&b, "n", 1), number(&b, "last", 1)), (48.0, 3806.0, 32_768.0));
+
+    // The older snapshot of a run that has grown since stays readable.
+    let pinned = SqlRequest { snapshot: Some(hero.version.min(1)), ..ask("SELECT count(*) n FROM metrics") };
+    assert_eq!(sql.query(&pinned).await.unwrap().snapshot, Some(1));
+    let late = SqlRequest { snapshot: Some(1 << 40), ..ask("SELECT * FROM metrics") };
+    assert_eq!(sql.query(&late).await.unwrap_err().http_status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presets_run_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = Sql::new(seeded(dir.path()).await);
+    let [top, layers, anomalies] = PRESETS;
+    let b = table(&sql, top.sql).await;
+    assert_eq!(b.num_rows(), 50);
+    let bpb: Vec<f64> = (0..50).map(|i| number(&b, "eval_bpb", i)).collect();
+    assert!(bpb.is_sorted(), "{bpb:?}");
+    let b = table(&sql, layers.sql).await;
+    assert_eq!(b.num_rows(), 48);
+    assert_eq!(number(&b, "layer", 0), 19.0, "the planted hot expert");
+    assert!((number(&b, "max_over_mean", 0) - 4.8).abs() < 0.2);
+    let b = table(&sql, anomalies.sql).await;
+    let nans: f64 = (0..b.num_rows()).map(|i| number(&b, "nans", i)).sum();
+    assert_eq!(nans, 14.0);
+    let peak = b.column_by_name("peak_spike").unwrap();
+    let peaks = (0..b.num_rows()).map(|i| cell(peak, i));
+    assert!(peaks.clone().any(|c| c == Cell::Null), "a rank with NaNs only has no peak");
+    assert!(!peaks.clone().any(Cell::is_nan));
+    // For a run without counts or anomalies the answers are empty, with their columns.
+    let plain = SqlRequest { run: Some("lr-sweep-00000".into()), ..ask(layers.sql) };
+    let b = sql.query(&plain).await.unwrap().batch;
+    assert!(b.num_rows() == 0 && b.num_columns() > 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_can_be_written_or_read_from_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let sql = Sql::new(store.clone());
+    let out = dir.path().join("out.csv");
+    for q in [
+        "DROP TABLE runs".to_owned(),
+        "INSERT INTO runs SELECT * FROM runs".into(),
+        "UPDATE runs SET loss = 0".into(),
+        "DELETE FROM runs".into(),
+        "CREATE TABLE t AS SELECT 1".into(),
+        format!("COPY runs TO '{}'", out.display()),
+        format!("COPY (SELECT 1) TO '{}' STORED AS CSV", out.display()),
+        format!("CREATE EXTERNAL TABLE t STORED AS CSV LOCATION '{}'", dir.path().join("store.json").display()),
+        format!("SELECT * FROM '{}'", dir.path().join("store.json").display()),
+        "SELECT * FROM 'https://example.com/x.parquet'".into(),
+        "SELECT 1; DROP TABLE runs".into(),
+        "SET datafusion.execution.target_partitions = 64".into(),
+    ] {
+        let e = sql.query(&ask(&q)).await.unwrap_err();
+        assert!(matches!(e, Error::Forbidden(_)), "{q}: {e}");
+    }
+    assert!(!out.exists());
+    for (q, says) in [
+        ("SELECT * FROM secrets", "there are runs, anomalies, routing, metrics"),
+        ("SELECT * FROM information_schema.tables", "not found"),
+        ("SELECT nope FROM runs", "nope"),
+        ("SELECT name, group FROM runs", "double quotes"),
+        ("SELECT * FROM runs WHERE", "end of input"),
+        ("SELECT repeat('x', 2000000000)", "repeat"),
+        ("SELECT 1/0", "zero"),
+    ] {
+        let e = sql.query(&ask(q)).await.unwrap_err();
+        assert_eq!(e.http_status(), 400, "{q}: {e}");
+        assert!(e.to_string().to_lowercase().contains(says) && !e.to_string().contains('\n'), "{q}: {e}");
+    }
+    let e = sql.query(&SqlRequest { run: None, ..ask("SELECT * FROM anomalies") }).await.unwrap_err();
+    assert!(e.to_string().contains("name it"), "{e}");
+    let e = sql.query(&SqlRequest { run: Some("nope".into()), ..ask("SELECT 1") }).await.unwrap_err();
+    assert_eq!(e.http_status(), 404);
+    // And everything is as it was.
+    assert_eq!(number(&table(&sql, "SELECT count(*) n FROM runs").await, "n", 0), (RUNS + 5) as f64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runaway_query_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let limits = Limits { time: Duration::from_millis(700), memory: 8 << 20, slots: 2, ..Limits::default() };
+    let sql = Arc::new(Sql::with_limits(store, limits));
+
+    // More rows than the cap: the first 10,000 of 18,432, and a note that there were more.
+    let a = sql.query(&ask("SELECT * FROM routing")).await.unwrap();
+    assert_eq!((a.batch.num_rows(), a.truncated), (10_000, true));
+    let a = sql.query(&ask("SELECT * FROM routing LIMIT 10000")).await.unwrap();
+    assert_eq!((a.batch.num_rows(), a.truncated), (10_000, false));
+
+    for q in [
+        // Counts without end, with and without output on the way.
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t",
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n FROM t) SELECT n FROM t WHERE n > 1",
+        "SELECT count(*) FROM routing a, routing b, routing c WHERE a.tokens + b.tokens > c.tokens",
+        // Never finds a row to hand over.
+        "SELECT count(*) FROM routing a, routing b, routing c WHERE a.tokens + b.tokens + c.tokens < 0",
+        "SELECT a.tokens FROM routing a JOIN routing b ON a.layer < b.layer ORDER BY a.tokens * b.tokens",
+    ] {
+        let start = Instant::now();
+        let e = sql.query(&ask(q)).await.unwrap_err();
+        assert!(matches!(e, Error::TooLarge(_)), "{q}: {e}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{q}: ended after {:?}", start.elapsed());
+    }
+    // The longest chain the guard lets through overflows no stack.
+    let long = format!("SELECT {} AS n", vec!["1"; 500].join("+"));
+    let a = sql.query(&ask(&long)).await;
+    assert!(a.as_ref().is_err_and(|e| e.http_status() == 413) || number(&a.unwrap().batch, "n", 0) == 500.0);
+    // Both slots are free again.
+    let all = (0..6).map(|_| {
+        let sql = sql.clone();
+        tokio::spawn(async move { sql.query(&ask("SELECT count(*) FROM routing")).await.map(|a| a.batch.num_rows()) })
+    });
+    for one in all.collect::<Vec<_>>() {
+        assert_eq!(one.await.unwrap().unwrap(), 1);
+    }
+}

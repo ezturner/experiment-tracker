@@ -11,7 +11,7 @@ use axum::{
     extract::{FromRequest, FromRequestParts, Path, Query, Request, State, rejection::BytesRejection},
     http::{
         HeaderMap, StatusCode,
-        header::{CONTENT_TYPE, IF_MATCH},
+        header::{ACCEPT, CONTENT_TYPE, IF_MATCH},
         request::Parts,
     },
     response::{IntoResponse, Response},
@@ -45,6 +45,8 @@ pub fn router() -> Router<Shared> {
         .route(&run("/heartbeat"), post(heartbeat))
         .route(&run("/seal"), post(seal))
         .route(&run("/query"), post(run_query))
+        .route(&run("/health"), get(health))
+        .route("/v1/query/sql", post(sql))
         // Specified, but not part of this release.
         .route(&run("/stream"), any(later))
         .route(&run("/traces/{trace}/query"), any(later))
@@ -53,7 +55,6 @@ pub fn router() -> Router<Shared> {
         .route("/v1/projects/{project}/artifacts", any(later))
         .route("/v1/projects/{project}/artifacts/{*rest}", any(later))
         .route("/v1/blobs/{*rest}", any(later))
-        .route("/v1/query/sql", any(later))
         .route("/v1/mcp", any(later))
         .route("/v1/{*rest}", any(not_found))
         .method_not_allowed_fallback(wrong_method)
@@ -151,6 +152,7 @@ async fn stats(State(app): State<Shared>) -> Json<Value> {
         "engine": app.store.metrics.stats(),
         "queries": {
             "computed": load(&q.computed), "joined": load(&q.joined), "cached": load(&q.hits), "cache_bytes": q.cached_bytes(),
+            "listed": load(&app.store.listed),
         },
     }))
 }
@@ -372,6 +374,55 @@ async fn columns(
         h.insert(headers::NEXT_CURSOR, header(c));
     }
     h.insert(headers::PATH, header("cache"));
+    h.insert(headers::INSTANCE, header(&app.instance));
+    h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct At {
+    snapshot: Option<i64>,
+}
+
+/// [`Health`] with the verdict it amounts to right now.
+async fn health(State(app): State<Shared>, Named(path): RunPath, Params(at): Params<At>) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let h = app.store.health(run, at.snapshot).await?;
+    let (verdict, findings) = h.verdict(&app.store.runs.get_run_by_id(run).await?, trk_store::now_ms());
+    let mut body = serde_json::to_value(&h).map_err(|e| Error::Corrupt(e.to_string()))?;
+    body["verdict"] = json!(verdict);
+    body["findings"] = json!(findings);
+    let mut response = Json(body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(headers::SNAPSHOT, header(h.snapshot));
+    headers.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    Ok(response)
+}
+
+/// Read-only SQL. Arrow by default, JSON for whoever asks for it.
+async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlRequest>) -> ApiResult<Response> {
+    let start = Instant::now();
+    let compression = query::compression(&request)?;
+    let a = app.sql.query(&q).await?;
+    let accept = request.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
+        let rows = trk_core::table::json(&a.batch);
+        let columns: Vec<String> = a.batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+        Json(json!({ "columns": columns, "rows": rows, "snapshot": a.snapshot, "truncated": a.truncated }))
+            .into_response()
+    } else {
+        query::arrow(ipc::write_file(&a.batch, compression, &[])?)?
+    };
+    let h = response.headers_mut();
+    if let Some(s) = a.snapshot {
+        h.insert(headers::SNAPSHOT, header(s));
+    }
+    if a.truncated {
+        h.insert(headers::TRUNCATED, header(1));
+    }
+    h.insert(headers::ROWS, header(a.batch.num_rows()));
+    h.insert(headers::PATH, header("sql"));
     h.insert(headers::INSTANCE, header(&app.instance));
     h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
     Ok(response)

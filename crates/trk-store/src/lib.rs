@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod check;
 pub mod cluster;
 pub mod engine;
+mod health;
 pub mod lineage;
 pub mod log;
 pub mod seed;

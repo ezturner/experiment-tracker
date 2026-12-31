@@ -4,6 +4,9 @@
 //! it wants. What it holds stays on screen until something better arrives, so panning, zooming and
 //! switching views never blank a plot.
 
+mod sides;
+pub use sides::Versus;
+
 use crate::{
     anomaly,
     axis::Viewport,
@@ -17,11 +20,11 @@ use crate::{
 use std::sync::Arc;
 use trk_core::{
     MetricKind, RunState,
-    api::{ProjectList, QueryKind, QueryRequest, RunDetail, Spike, Test, ViewName},
+    api::{Health, ProjectList, QueryKind, QueryRequest, RunDetail, Spike, SqlRequest, Test, ViewName},
     ingest::MetricRef,
 };
 use trk_viz_data::{
-    Answer, Ask, Client, Failure, Meta, RunsTable,
+    Answer, Ask, Client, Failure, Meta, Rows, RunsTable,
     series::{Bands, Hit, LayerGrid, Ranks, Routing},
 };
 
@@ -55,6 +58,10 @@ pub enum Part {
     Routing,
     Epochs,
     Delta,
+    Health,
+    Sql,
+    /// One of the runs being compared.
+    Side(sides::Part),
 }
 
 pub type Tag = (Part, u64);
@@ -234,6 +241,9 @@ pub struct Session {
     hits: Slot<Vec<Hit>>,
     routing: Slot<Routing>,
     epochs: Slot<Routing>,
+    health: Slot<Health>,
+    sql: Slot<Rows>,
+    sides: sides::Sides,
     /// `(sequence number, key of the bands it extends)`
     delta: Option<(u64, Key)>,
     /// Newest snapshot seen, and the one the slower parts follow.
@@ -267,6 +277,9 @@ impl Session {
             hits: Slot::default(),
             routing: Slot::default(),
             epochs: Slot::default(),
+            health: Slot::default(),
+            sql: Slot::default(),
+            sides: sides::Sides::default(),
             delta: None,
             head: None,
             followed: None,
@@ -289,6 +302,11 @@ impl Session {
         self.receive(now);
         let mut wake = f64::INFINITY;
         self.ask_tables(scene, now, &mut wake);
+        if scene.screen == Screen::Compare {
+            self.ask_sides(scene, now, &mut wake);
+            self.ask_sql(scene, now);
+            return wake;
+        }
         // Another run's curves must never pass for this one's.
         let current = |k: &Key| Some(&k.run) == scene.run.as_ref() && Some(&k.project) == scene.project.as_ref();
         if self.run.have.as_ref().is_some_and(|h| !current(&h.key)) {
@@ -309,9 +327,48 @@ impl Session {
             if scene.sweep_progress().is_none() {
                 self.follow(scene, &d, now, &mut wake);
                 self.ask_plots(scene, &d, now, &mut wake);
+                self.ask_health(scene, now, &mut wake);
             }
         }
+        self.ask_sql(scene, now);
         wake
+    }
+
+    fn ask_health(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
+        let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
+        let snapshot = scene.snap.or(self.followed);
+        let key = Key { project: project.clone(), run: run.clone(), snapshot, ..Key::default() };
+        if scene.ledger && scene.screen == Screen::Run && self.health.due(&key, Pace::Now, now, wake) {
+            let seq = self.next();
+            self.health.send(seq, key, now);
+            self.client.ask((Part::Health, seq), Ask::Health { project, run, snapshot });
+        }
+    }
+
+    /// Runs the drawer's query once, against the run and snapshot on screen.
+    fn ask_sql(&mut self, scene: &mut Scene, now: f64) {
+        if !scene.sql.ask || scene.project.is_none() {
+            return;
+        }
+        let (run, snapshot) = match scene.screen {
+            Screen::Compare => {
+                let base = self.sides.base();
+                (scene.compare.runs.first().cloned(), base.map(|d| d.snapshot))
+            }
+            _ => (scene.run.clone(), self.snapshot(scene)),
+        };
+        // The snapshot arrives with the run a moment after the screen opens.
+        let missing = self.run.failed.is_some() || self.runs().is_some_and(|t| t.is_empty());
+        if (run.is_none() || snapshot.is_none()) && !missing {
+            return;
+        }
+        scene.sql.ask = false;
+        let request =
+            SqlRequest { sql: scene.sql.text.clone(), project: scene.project.clone(), run: run.clone(), snapshot };
+        let seq = self.next();
+        let key = Key { run: run.unwrap_or_default(), snapshot, more: vec![request.sql.clone()], ..Key::default() };
+        self.sql.send(seq, key, now);
+        self.client.ask((Part::Sql, seq), Ask::Sql(request));
     }
 
     fn forget_run(&mut self) {
@@ -324,6 +381,7 @@ impl Session {
         self.hits = Slot::default();
         self.routing = Slot::default();
         self.epochs = Slot::default();
+        self.health = Slot::default();
         self.delta = None;
         self.head = None;
         self.followed = None;
@@ -346,6 +404,10 @@ impl Session {
                 continue;
             }
             self.server_us = meta.server_us.or(self.server_us);
+            if let Part::Side(part) = part {
+                self.sides.receive(part, seq, meta, r.answer, now);
+                continue;
+            }
             macro_rules! file {
                 ($slot:ident, $kind:ident $(, $open:tt)?) => {{
                     let answer = r.answer.map(|a| match a {
@@ -367,7 +429,9 @@ impl Session {
                 Part::Hits => file!(hits, Hits),
                 Part::Routing => file!(routing, Routing),
                 Part::Epochs => file!(epochs, Routing),
-                Part::Delta => false,
+                Part::Health => file!(health, Health, *),
+                Part::Sql => file!(sql, Sql),
+                Part::Delta | Part::Side(_) => false,
             };
             if part == Part::Run
                 && filed
@@ -614,6 +678,8 @@ impl Session {
         self.hits.failed = None;
         self.routing.failed = None;
         self.epochs.failed = None;
+        self.health.failed = None;
+        self.sides.retry();
     }
 
     /// Fetches the run again, as after resuming from a pinned snapshot.
@@ -640,7 +706,7 @@ impl Session {
             of(&self.routing),
             of(&self.epochs),
         ];
-        let (failure, at) = all.into_iter().flatten().next()?;
+        let (failure, at) = all.into_iter().flatten().next().or_else(|| self.sides.failure())?;
         let retry_in = failure.is_temporary().then(|| (at + RETRY - now).max(0.0));
         Some(Problem { failure: failure.clone(), retry_in })
     }
@@ -661,6 +727,9 @@ impl Session {
             || sent(&self.ranks)
             || sent(&self.hits)
             || sent(&self.routing)
+            || sent(&self.health)
+            || sent(&self.sql)
+            || self.sides.is_loading()
     }
 
     pub fn projects(&self) -> Option<&ProjectList> {
@@ -699,6 +768,27 @@ impl Session {
     }
     pub fn hits_loaded(&self) -> bool {
         self.hits.have.is_some()
+    }
+    /// The checks of the run and snapshot on screen, or why there are none.
+    pub fn health(&self) -> Result<Option<&Arc<Health>>, &Failure> {
+        match &self.health.failed {
+            Some((_, f, _)) => Err(f),
+            None => Ok(self.health.value()),
+        }
+    }
+    /// The answer to the drawer's last query, or why there is none. `None` before the first one.
+    pub fn sql(&self) -> Option<Result<(&Arc<Rows>, &Meta), &Failure>> {
+        if let Some((_, f, _)) = &self.sql.failed {
+            return Some(Err(f));
+        }
+        self.sql.have.as_ref().map(|h| Ok((&h.value, &h.meta)))
+    }
+    pub fn sql_version(&self) -> u64 {
+        self.sql.version()
+    }
+    /// A query is on its way.
+    pub fn sql_running(&self) -> bool {
+        self.sql.sent.is_some()
     }
     /// Every anomaly in view, newest first.
     pub fn rows(&mut self) -> Arc<Vec<anomaly::Row>> {
@@ -895,7 +985,7 @@ mod tests {
     }
 
     /// One seeded directory for the tests below, which only read it.
-    fn seeded() -> &'static std::path::Path {
+    pub(super) fn seeded() -> &'static std::path::Path {
         static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
         let dir = DIR.get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
@@ -911,7 +1001,12 @@ mod tests {
     }
 
     /// Runs the session like a UI would until `done`.
-    fn drive(s: &mut Session, scene: &mut Scene, start: Instant, mut done: impl FnMut(&mut Session, &Scene) -> bool) {
+    pub(super) fn drive(
+        s: &mut Session,
+        scene: &mut Scene,
+        start: Instant,
+        mut done: impl FnMut(&mut Session, &Scene) -> bool,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             s.update(scene, start.elapsed().as_secs_f64());

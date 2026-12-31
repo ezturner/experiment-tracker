@@ -9,6 +9,9 @@ pub enum Error {
     Conflict(String),
     #[error("invalid: {0}")]
     Invalid(String),
+    /// Understood, but not allowed for anybody.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("too large: {0}")]
     TooLarge(String),
     #[error("snapshot {requested} has expired; the oldest readable snapshot is {floor}")]
@@ -36,6 +39,7 @@ impl Error {
             Self::NotFound(_) => "NotFound",
             Self::Conflict(_) => "Conflict",
             Self::Invalid(_) => "Invalid",
+            Self::Forbidden(_) => "Forbidden",
             Self::TooLarge(_) => "TooLarge",
             Self::SnapshotExpired { .. } => "SnapshotExpired",
             Self::Busy(_) => "Busy",
@@ -45,11 +49,28 @@ impl Error {
         }
     }
 
+    /// The message without the kind of error in front, for a place that already names it.
+    pub fn plain(message: &str) -> &str {
+        const KINDS: [&str; 9] = [
+            "not found: ",
+            "conflict: ",
+            "invalid: ",
+            "forbidden: ",
+            "too large: ",
+            "busy: ",
+            "unavailable: ",
+            "unsupported: ",
+            "corrupt: ",
+        ];
+        KINDS.iter().find_map(|k| message.strip_prefix(k)).unwrap_or(message)
+    }
+
     pub fn http_status(&self) -> u16 {
         match self {
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
             Self::Invalid(_) => 400,
+            Self::Forbidden(_) => 403,
             Self::TooLarge(_) => 413,
             Self::SnapshotExpired { .. } => 410,
             Self::Busy(_) => 429,

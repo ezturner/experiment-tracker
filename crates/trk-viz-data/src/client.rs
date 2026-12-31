@@ -7,7 +7,7 @@ use crate::{
 use std::sync::{Arc, mpsc};
 use trk_core::{
     Error, Result,
-    api::{ErrorBody, ProjectList, QueryKind, QueryRequest, RunDetail, headers},
+    api::{ErrorBody, Health, ProjectList, QueryKind, QueryRequest, RunDetail, SqlRequest, headers},
     ipc,
 };
 use web_time::Instant;
@@ -32,6 +32,21 @@ pub enum Ask {
         run: String,
         query: Box<QueryRequest>,
     },
+    /// Whether anything failed silently, at `snapshot` or now.
+    Health {
+        project: String,
+        run: String,
+        snapshot: Option<i64>,
+    },
+    Sql(SqlRequest),
+}
+
+/// The rows of a SQL query, as they came.
+#[derive(Clone, Debug)]
+pub struct Rows {
+    pub batch: arrow_array::RecordBatch,
+    /// The query had more rows than the server gives.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +59,8 @@ pub enum Answer {
     Grid(LayerGrid),
     Routing(Routing),
     Hits(Vec<Hit>),
+    Health(Box<Health>),
+    Sql(Rows),
 }
 
 /// What came with an answer.
@@ -80,7 +97,9 @@ impl Failure {
         let status = match e {
             Error::NotFound(_) => 404,
             Error::Invalid(_) => 400,
+            Error::Forbidden(_) => 403,
             Error::Conflict(_) => 409,
+            Error::TooLarge(_) => 413,
             Error::Busy(_) => 429,
             Error::Unavailable(_) => 503,
             _ => 500,
@@ -93,7 +112,9 @@ impl Failure {
             0 => "server unreachable".into(),
             400 => "400 Bad Request".into(),
             401 => "401 Unauthorized".into(),
+            403 => "403 Forbidden".into(),
             404 => "404 Not Found".into(),
+            413 => "413 Too Large".into(),
             429 => "429 Busy".into(),
             503 => "503 Unavailable".into(),
             s => s.to_string(),
@@ -176,6 +197,7 @@ impl<T: Send + 'static> Client<T> {
 
 fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
     let project = |p: &str| format!("{base}/v1/projects/{}", encode(p));
+    let headers = || ehttp::Headers::new(&[("Content-Type", "application/json"), ("Accept", ipc::FILE_TYPE)]);
     let mut r = match ask {
         Ask::Projects => ehttp::Request::get(format!("{base}/v1/projects")),
         Ask::Runs { project: p, more } => {
@@ -186,7 +208,17 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
         Ask::Query { project: p, run, query } => {
             let body = serde_json::to_vec(query).unwrap_or_default();
             let mut r = ehttp::Request::post(format!("{}/runs/{}/query", project(p), encode(run)), body);
-            r.headers = ehttp::Headers::new(&[("Content-Type", "application/json"), ("Accept", ipc::FILE_TYPE)]);
+            r.headers = headers();
+            r
+        }
+        Ask::Health { project: p, run, snapshot } => {
+            let at = snapshot.map_or(String::new(), |s| format!("?snapshot={s}"));
+            ehttp::Request::get(format!("{}/runs/{}/health{at}", project(p), encode(run)))
+        }
+        Ask::Sql(sql) => {
+            let mut r =
+                ehttp::Request::post(format!("{base}/v1/query/sql"), serde_json::to_vec(sql).unwrap_or_default());
+            r.headers = headers();
             r
         }
     };
@@ -238,6 +270,11 @@ fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, std::resu
         return (meta, Err(Failure { status: r.status, message }));
     }
     let total = number(headers::TOTAL).map(|v| v.max(0) as usize);
+    if let Ask::Sql(_) = ask {
+        let truncated = r.headers.get(headers::TRUNCATED).is_some();
+        let rows = ipc::read_file(&r.bytes).map(|(batch, _)| Answer::Sql(Rows { batch, truncated }));
+        return (meta, rows.map_err(|e| Failure { status: r.status, message: e.to_string() }));
+    }
     let answer = parse(ask, &r.bytes, &meta, total).map_err(|e| Failure { status: r.status, message: e.to_string() });
     (meta, answer)
 }
@@ -258,6 +295,8 @@ fn parse(ask: &Ask, data: &[u8], meta: &Meta, total: Option<usize>) -> Result<An
             let (batch, metadata) = ipc::read_file(data)?;
             decode(query.kind, &batch, meta, &metadata)?
         }
+        Ask::Health { .. } => Answer::Health(json(data)?),
+        Ask::Sql(_) => return Err(Error::invalid("decoded with its headers")),
     })
 }
 
@@ -296,6 +335,14 @@ mod tests {
         let r = request("", None, &Ask::Query { project: "p".into(), run: "r/1".into(), query });
         assert_eq!(r.url, "/v1/projects/p/runs/r%2F1/query");
         assert_eq!(serde_json::from_slice::<QueryRequest>(&r.body).unwrap().view, ViewName::AllAttempts);
+
+        let health = |snapshot| Ask::Health { project: "p".into(), run: "r/1".into(), snapshot };
+        assert_eq!(request("", None, &health(None)).url, "/v1/projects/p/runs/r%2F1/health");
+        assert_eq!(request("", None, &health(Some(4))).url, "/v1/projects/p/runs/r%2F1/health?snapshot=4");
+        let sql = SqlRequest { sql: "SELECT 1".into(), ..SqlRequest::default() };
+        let r = request("http://h:1", None, &Ask::Sql(sql));
+        assert_eq!((r.url.as_str(), r.method.as_str()), ("http://h:1/v1/query/sql", "POST"));
+        assert_eq!(serde_json::from_slice::<SqlRequest>(&r.body).unwrap().sql, "SELECT 1");
     }
 
     fn response(status: u16, body: &[u8], headers: &[(&str, &str)]) -> ehttp::Response {
@@ -307,6 +354,21 @@ mod tests {
             headers: ehttp::Headers::new(headers),
             bytes: body.to_vec(),
         }
+    }
+
+    #[test]
+    fn rows_come_with_whether_there_were_more() {
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+        let one: ArrayRef = std::sync::Arc::new(Int32Array::from(vec![1, 2]));
+        let batch = RecordBatch::try_from_iter([("n", one)]).unwrap();
+        let body = ipc::write_file(&batch, ipc::Compression::None, &[]).unwrap();
+        let ask = Ask::Sql(SqlRequest::default());
+        for (header, want) in [(vec![], false), (vec![("x-trk-truncated", "10000")], true)] {
+            let Ok(Answer::Sql(r)) = read(&ask, Ok(response(200, &body, &header))).1 else { panic!() };
+            assert_eq!((r.batch.num_rows(), r.truncated), (2, want));
+        }
+        let e = response(403, br#"{"error":"Forbidden","message":"read-only"}"#, &[]);
+        assert_eq!(read(&ask, Ok(e)).1.unwrap_err().title(), "403 Forbidden");
     }
 
     #[test]

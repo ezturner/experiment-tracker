@@ -146,3 +146,42 @@ async fn acknowledged_batches_survive_kill_9() {
     let out = stdout(&run(dir.path(), &["store", "check", "--rounds", "0"]));
     assert!(out.contains("1 segments") && out.contains("verified"), "{out}");
 }
+
+#[test]
+fn queries_from_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    stdout(&run(dir.path(), &["bench", "seed-marin", "--runs", "40", "--steps", "32768"]));
+    let hero = ["--run", "marin-535b-hero"];
+    let ask = |q: &str, more: &[&str]| run(dir.path(), &[&["query", q][..], &hero, more].concat());
+
+    let t = stdout(&ask("SELECT name, lr, forked_from FROM runs WHERE name LIKE 'marin%' ORDER BY name", &[]));
+    let lines: Vec<&str> = t.lines().collect();
+    assert_eq!(lines.len(), 6, "{t}");
+    assert!(lines[0].starts_with("name ") && lines[0].ends_with("forked_from"));
+    assert!(lines[2].contains("fork-lr2e4") && lines[2].contains("2.000e-4") && lines[2].ends_with("marin-535b-hero"));
+    assert!(t.contains('—'), "a run without a parent");
+    let t = stdout(&ask("SELECT kind, value FROM anomalies ORDER BY kind LIMIT 1", &["--format", "tsv"]));
+    assert_eq!(t, "kind\tvalue\nnan\tNaN\n");
+    let t = stdout(&ask("SELECT count(*) AS n FROM routing", &["--format", "json", "--project", "east"]));
+    assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!([{ "n": 18_432 }]));
+
+    let e = failure(&ask("DROP TABLE runs", &[]));
+    assert!(e.contains("read-only SQL engine rejects write statements"), "{e}");
+    assert!(failure(&ask("SELECT * FROM nope", &[])).contains("there are runs"));
+    assert!(failure(&run(dir.path(), &["query", "SELECT * FROM routing"])).contains("name it"));
+
+    // What the ledger's [Copy CLI] puts on the clipboard. An anomaly is a failed check.
+    let health = |more: &[&str]| run(dir.path(), &[&["query", "--run", "marin-535b-hero"][..], more].concat());
+    let o = health(&["--snap", "1", "health"]);
+    let t = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("× ANOMALY (3)") && t.contains("DIRTY (+3 files)") && t.contains("48/48 layers"), "{t}");
+    let o = health(&["health", "--format", "json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((&v["verdict"], &v["nans"]["count"], &v["spikes"]["count"]), (&json!("anomaly"), &json!(14), &json!(3)));
+
+    // A server that holds the store open is no obstacle.
+    let server = Served::new(dir.path());
+    assert!(stdout(&ask("SELECT 1 AS one", &[])).contains("one"));
+    drop(server);
+}

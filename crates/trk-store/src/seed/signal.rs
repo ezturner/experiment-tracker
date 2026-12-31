@@ -200,6 +200,20 @@ impl Metric {
     }
 }
 
+/// What changes for a run that left another one at a fork. Both share every sample up to `at`.
+#[derive(Clone, Copy, Debug)]
+pub struct Branch {
+    /// Last shared step.
+    pub at: i64,
+    /// Draws its own noise from there on.
+    pub key: u64,
+    /// Relative change of loss and gradients that it settles at.
+    pub loss: f64,
+    pub grad: f64,
+}
+/// Steps of the full run in which a branch covers two thirds of the way to where it settles.
+const SETTLE: f64 = 700.0;
+
 /// How one run deviates from the common curves.
 #[derive(Clone, Copy, Debug)]
 pub struct Character {
@@ -215,6 +229,7 @@ pub struct Character {
     pub last: i64,
     /// Layer 31 grows before the rewind, and everything diverges after it in attempt 4.
     pub incident: bool,
+    pub branch: Option<Branch>,
 }
 
 impl Character {
@@ -223,7 +238,15 @@ impl Character {
         let t = &self.time;
         // Shorter runs follow the same curves, compressed.
         let full = step as f64 * FULL as f64 / t.steps as f64;
-        let jitter = |amount: f64| 1.0 + amount * noise(m.key ^ (rank as u64) << 32, step);
+        let branch = self.branch.filter(|b| step > b.at);
+        let key = m.key ^ branch.map_or(0, |b| b.key);
+        let jitter = |amount: f64| 1.0 + amount * noise(key ^ (rank as u64) << 32, step);
+        // How far the branch has moved away from the run it left.
+        let (loss_gain, grad_gain) = branch.map_or((1.0, 1.0), |b| {
+            let since = (step - b.at) as f64 * FULL as f64 / t.steps as f64;
+            let way = 1.0 - (-since / SETTLE).exp();
+            (1.0 + b.loss * way, 1.0 + b.grad * way)
+        });
         // 0 at the rewind, 1 at the crash; only the abandoned attempt goes there.
         let lost = if ghost { ((step - t.rewind) as f64 / (t.crash - t.rewind) as f64).max(0.0) } else { 0.0 };
         // Rank 7 drifts away from the others while layer 31 grows.
@@ -240,11 +263,11 @@ impl Character {
         };
         match m.shape {
             Shape::Loss => {
-                let v = loss(full) * self.loss * m.base * (1.0 + 0.05 * outlier + 1.65 * runaway * runaway);
+                let v = loss(full) * self.loss * loss_gain * m.base * (1.0 + 0.05 * outlier + 1.65 * runaway * runaway);
                 coarse((v + 9.0 * (1.0 - (-2.2 * lost).exp())) * jitter(m.noise))
             }
             Shape::Grad => {
-                let v = grad(full) * m.base * (1.0 + 0.35 * outlier + 2.0 * runaway * runaway);
+                let v = grad(full) * grad_gain * m.base * (1.0 + 0.35 * outlier + 2.0 * runaway * runaway);
                 coarse(v * (6.0 * lost).exp() * jitter(m.noise))
             }
             Shape::LearningRate => f64::from((self.lr / 3e-4 * m.base * (full / 2000.0).min(1.0)) as f32),
@@ -275,9 +298,9 @@ impl Character {
                 let level = m.base * (1.22 - 0.3 * l as f64 / LAYERS as f64) * (0.55 + 0.45 * grad(full));
                 let own = if l == HOT_LAYER { (2.12 * drift * drift).exp() } else { 1.0 };
                 let spread = (6.0 * lost * (-distance / 9.0).exp()).exp();
-                coarse(level * own * spread * jitter(m.noise))
+                coarse(level * grad_gain * own * spread * jitter(m.noise))
             }
-            Shape::Eval => coarse(m.base * loss(full) / loss(FULL as f64) * self.loss * jitter(m.noise)),
+            Shape::Eval => coarse(m.base * loss(full) / loss(FULL as f64) * self.loss * loss_gain * jitter(m.noise)),
             Shape::Constant => f64::from(m.base as f32),
             Shape::Step => f64::from((m.base * step as f64) as f32),
             Shape::Seconds => f64::from((m.base * self.start_s + self.step_s * step as f64) as f32),
@@ -353,8 +376,17 @@ mod tests {
     #[test]
     fn throughput_and_drops_breathe() {
         let time = Timeline::new(FULL);
-        let c =
-            Character { time, lr: 3e-4, loss: 1.0, start_s: 0.0, step_s: 4.0, runaway: 0, last: FULL, incident: false };
+        let c = Character {
+            time,
+            lr: 3e-4,
+            loss: 1.0,
+            start_s: 0.0,
+            step_s: 4.0,
+            runaway: 0,
+            last: FULL,
+            incident: false,
+            branch: None,
+        };
         for name in ["throughput/mfu", "moe/drop_fraction"] {
             let m = Metric::new(1, name);
             let band = |at: i64| {
@@ -370,6 +402,32 @@ mod tests {
             assert!(heights[192] < 0.3, "{name}: half the bands cover {:.2} of the plot", heights[192]);
             assert!(hi / lo < 1.95, "{name}: {lo} to {hi}");
         }
+    }
+
+    /// The two runs agree up to the fork; after it the branch is lower, by more than the noise.
+    #[test]
+    fn a_branch_leaves_gradually() {
+        let time = Timeline::new(FULL);
+        let a = Character {
+            time,
+            lr: 3e-4,
+            loss: 1.0,
+            start_s: 0.0,
+            step_s: 4.0,
+            runaway: 0,
+            last: FULL,
+            incident: false,
+            branch: None,
+        };
+        let b = Character { branch: Some(Branch { at: time.fork, key: 9, loss: -0.035, grad: -0.12 }), ..a };
+        let m = Metric::new(1, "train/loss");
+        let mean = |c: &Character, from: i64| {
+            (0..256).map(|i| c.value(&m, from + i, i as i32 % RANKS, false)).sum::<f64>() / 256.0
+        };
+        assert_eq!(mean(&a, time.fork - 300), mean(&b, time.fork - 300));
+        let gap = |at: i64| mean(&b, time.fork + at) / mean(&a, time.fork + at) - 1.0;
+        assert!((-0.012..0.0).contains(&gap(1)), "{}", gap(1));
+        assert!((-0.037..-0.031).contains(&gap(2600)), "{}", gap(2600));
     }
 
     #[test]

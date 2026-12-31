@@ -251,6 +251,9 @@ impl SummaryValues {
 
 pub type Summary = BTreeMap<String, SummaryValues>;
 
+/// Key in [`RunRecordV4::host_meta`]: paths that differed from `git_sha` when the run started.
+pub const GIT_DIRTY_FILES: &str = "git_dirty_files";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunRecordV4 {
     pub id: RunId,

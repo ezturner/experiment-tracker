@@ -1,0 +1,161 @@
+//! Cells of an arbitrary record batch, read and written the same way by the server, the CLI and
+//! the UI.
+
+use arrow_array::{
+    Array, RecordBatch,
+    cast::AsArray,
+    types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type},
+};
+use arrow_schema::DataType;
+use serde_json::{Value, json};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cell<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    /// Beyond `i64`, for counters.
+    Big(u64),
+    Float(f64),
+    /// Kept apart, so that `0.1` does not turn into `0.10000000149011612`.
+    Single(f32),
+    Text(&'a str),
+}
+
+impl Cell<'_> {
+    pub fn is_nan(self) -> bool {
+        self.number().is_some_and(f64::is_nan)
+    }
+    pub fn number(self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(v as f64),
+            Self::Big(v) => Some(v as f64),
+            Self::Float(v) => Some(v),
+            Self::Single(v) => Some(f64::from(v)),
+            _ => None,
+        }
+    }
+}
+
+/// The shortest text that reads back as the same value. Nothing at all for NULL.
+impl fmt::Display for Cell<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => Ok(()),
+            Self::Bool(v) => v.fmt(f),
+            Self::Int(v) => v.fmt(f),
+            Self::Big(v) => v.fmt(f),
+            Self::Float(v) => v.fmt(f),
+            Self::Single(v) => v.fmt(f),
+            Self::Text(v) => v.fmt(f),
+        }
+    }
+}
+
+/// Whether `cell` can read a column of this type.
+pub fn is_plain(t: &DataType) -> bool {
+    use DataType::*;
+    matches!(t, Boolean | Int32 | Int64 | UInt64 | Float32 | Float64 | Utf8)
+}
+
+pub fn is_number(t: &DataType) -> bool {
+    use DataType::*;
+    matches!(t, Int32 | Int64 | UInt64 | Float32 | Float64)
+}
+
+/// One value of a column with a type that [`is_plain`]; NULL for any other.
+pub fn cell(a: &dyn Array, row: usize) -> Cell<'_> {
+    if row >= a.len() || a.is_null(row) {
+        return Cell::Null;
+    }
+    match a.data_type() {
+        DataType::Boolean => Cell::Bool(a.as_boolean().value(row)),
+        DataType::Int32 => Cell::Int(a.as_primitive::<Int32Type>().value(row).into()),
+        DataType::Int64 => Cell::Int(a.as_primitive::<Int64Type>().value(row)),
+        DataType::UInt64 => {
+            let v = a.as_primitive::<UInt64Type>().value(row);
+            i64::try_from(v).map_or(Cell::Big(v), Cell::Int)
+        }
+        DataType::Float32 => Cell::Single(a.as_primitive::<Float32Type>().value(row)),
+        DataType::Float64 => Cell::Float(a.as_primitive::<Float64Type>().value(row)),
+        DataType::Utf8 => Cell::Text(a.as_string::<i32>().value(row)),
+        _ => Cell::Null,
+    }
+}
+
+/// Names, then rows, separated by tabs: what a spreadsheet takes from the clipboard. Tabs and line
+/// breaks inside a value become spaces.
+pub fn tsv(b: &RecordBatch) -> String {
+    let clean = |s: String| if s.contains(['\t', '\n', '\r']) { s.replace(['\t', '\n', '\r'], " ") } else { s };
+    let schema = b.schema();
+    let mut out: String = schema.fields().iter().map(|f| clean(f.name().clone())).collect::<Vec<_>>().join("\t");
+    out.push('\n');
+    for row in 0..b.num_rows() {
+        for (i, c) in b.columns().iter().enumerate() {
+            if i > 0 {
+                out.push('\t');
+            }
+            out.push_str(&clean(cell(c, row).to_string()));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// One object per row. JSON has no NaN or infinity, so those are strings, as everywhere in the API.
+pub fn json(b: &RecordBatch) -> Vec<Value> {
+    let schema = b.schema();
+    let value = |c: Cell<'_>| match c {
+        Cell::Null => Value::Null,
+        Cell::Bool(v) => json!(v),
+        Cell::Int(v) => json!(v),
+        Cell::Big(v) => json!(v),
+        Cell::Text(v) => json!(v),
+        Cell::Float(_) | Cell::Single(_) => match c.number().unwrap_or(f64::NAN) {
+            v if v.is_nan() => json!("NaN"),
+            v if v == f64::INFINITY => json!("Infinity"),
+            v if v == f64::NEG_INFINITY => json!("-Infinity"),
+            // The digits of the single, not those of its conversion.
+            v => c.to_string().parse::<f64>().map_or(json!(v), |v| json!(v)),
+        },
+    };
+    let row = |r: usize| {
+        let cells = schema.fields().iter().zip(b.columns()).map(|(f, c)| (f.name().clone(), value(cell(c, r))));
+        Value::Object(cells.collect())
+    };
+    (0..b.num_rows()).map(row).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, BooleanArray, Float32Array, Float64Array, Int64Array, StringArray, UInt64Array};
+    use std::sync::Arc;
+
+    #[test]
+    fn cells_keep_null_nan_and_precision_apart() {
+        let columns: [(&str, ArrayRef); 6] = [
+            ("text", Arc::new(StringArray::from(vec![Some("a\tb"), None]))),
+            ("n", Arc::new(Int64Array::from(vec![Some(-3), None]))),
+            ("big", Arc::new(UInt64Array::from(vec![u64::MAX, 7]))),
+            ("f", Arc::new(Float64Array::from(vec![Some(f64::NAN), Some(2e-4)]))),
+            ("s", Arc::new(Float32Array::from(vec![0.1, f32::INFINITY]))),
+            ("dead", Arc::new(BooleanArray::from(vec![true, false]))),
+        ];
+        let b = RecordBatch::try_from_iter(columns).unwrap();
+        assert!(cell(b.column(3), 0).is_nan() && cell(b.column(1), 1) == Cell::Null);
+        assert_eq!(cell(b.column(2), 0), Cell::Big(u64::MAX));
+        assert_eq!(cell(b.column(2), 1), Cell::Int(7));
+        assert_eq!(cell(b.column(0), 99), Cell::Null);
+        let lines = tsv(&b);
+        let mut lines = lines.lines();
+        assert_eq!(lines.next(), Some("text\tn\tbig\tf\ts\tdead"));
+        assert_eq!(lines.next(), Some("a b\t-3\t18446744073709551615\tNaN\t0.1\ttrue"));
+        assert_eq!(lines.next(), Some("\t\t7\t0.0002\tinf\tfalse"));
+        let rows = json(&b);
+        assert_eq!(rows[0]["f"], "NaN");
+        assert_eq!(rows[0]["s"], 0.1);
+        assert_eq!((&rows[1]["n"], &rows[1]["s"]), (&Value::Null, &json!("Infinity")));
+    }
+}

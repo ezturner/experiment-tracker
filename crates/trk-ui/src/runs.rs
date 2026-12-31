@@ -11,7 +11,11 @@ use egui_extras::{Column, TableBuilder};
 use std::sync::Arc;
 use trk_core::{NULL, RunState};
 use trk_viz_data::{Filter, RunsTable};
-use trk_viz_scene::{format, link::Kinds, scene::FAVORITE_RUN};
+use trk_viz_scene::{
+    format,
+    link::{Kinds, Screen},
+    scene::FAVORITE_RUN,
+};
 use web_time::Instant;
 
 /// The rows on screen, and what they were computed from.
@@ -113,18 +117,12 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
     // Right to left: compare, then what the filter did.
     let checked = cx.scene.checked.len();
     let on = checked >= 2;
-    let ink = if cx.local.only_checked {
-        t.ink_primary
-    } else if on {
-        t.ink_secondary
-    } else {
-        t.ink_muted
-    };
+    let ink = if on { t.ink_primary } else { t.ink_muted };
     let compare = bar.button(Side::Right, "compare", Spans::new(format!("[Compare ({checked})]"), font::ui(), ink));
     if let Some(r) = compare {
-        let r = r.on_hover_text(if on { "show only the checked runs" } else { "check two runs to compare them" });
+        let r = r.on_hover_text(if on { "what sets these runs apart (4)" } else { "check two runs to compare them" });
         if r.clicked() && on {
-            cx.local.only_checked = !cx.local.only_checked;
+            cx.go(Screen::Compare);
         }
     }
     if !on {

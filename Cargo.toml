@@ -14,6 +14,7 @@ trk-core = { path = "crates/trk-core" }
 trk-store = { path = "crates/trk-store" }
 trk-compat = { path = "compat" }
 trk-server = { path = "crates/trk-server" }
+trk-sql = { path = "crates/trk-sql" }
 trk-shaders = { path = "crates/trk-shaders" }
 trk-viz-data = { path = "crates/trk-viz-data" }
 trk-viz-scene = { path = "crates/trk-viz-scene" }
@@ -30,6 +31,12 @@ blake3 = "1"
 bytemuck = { version = "1.25", features = ["derive"] }
 bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
+# Shares our arrow 60. Without the default features it can open neither Parquet nor archives, and
+# `trk-sql` takes the remaining file readers away. Never part of the web build.
+datafusion = { version = "56.1", default-features = false, features = [
+    "sql", "recursive_protection", "string_expressions", "unicode_expressions", "regex_expressions",
+    "datetime_expressions", "math_expressions",
+] }
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "wgpu", "wayland", "x11"] }
 egui_extras = { version = "0.38.1", default-features = false }
 # `ring` spares native builds the C toolchain that `aws-lc` needs.
@@ -53,6 +60,7 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.7", features = ["cors", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 web-time = "1.1"
 zstd = "0.14"
 

@@ -1,8 +1,9 @@
 //! `trk bench seed-marin`: a project shaped like Marin's public 535B run.
 //!
 //! `marin-535b-hero` continues `marin-535b-v2-parent` from step 390,250. The parent restarted three
-//! times, blew up on rank 7 and was rewound to step 352,321. Around them sit three more large runs
-//! and thousands of small ones to filter. All of it goes through the ordinary segment writer, so
+//! times, blew up on rank 7 and was rewound to step 352,321. `marin-535b-fork-lr2e4` leaves the hero
+//! run at that same step with a lower learning rate, and does better. Around them sit two more large
+//! runs and thousands of small ones to filter. All of it goes through the ordinary segment writer, so
 //! every step is stored, indexed and queryable the moment this returns. Same configuration, same
 //! data, apart from timestamps. Seeding again replaces the sample with one that is up to date.
 
@@ -44,7 +45,7 @@ use trk_core::{
 pub const PROJECT: &str = "east";
 pub const HERO: &str = "marin-535b-hero";
 pub const PARENT: &str = "marin-535b-v2-parent";
-const FORK: &str = "marin-535b-fork-lr2e4";
+pub const FORK: &str = "marin-535b-fork-lr2e4";
 const STALE: &str = "marin-535b-moe-rebal";
 const ABLATION: &str = "marin-535b-ablation-41";
 
@@ -87,6 +88,8 @@ struct Stretch {
     ghost: bool,
 }
 const BATCH: i64 = 1024;
+/// Steps between evals around the fork and after it.
+const EVALS: i64 = 256;
 
 impl Stretch {
     fn batch(&self, step: i64) -> i64 {
@@ -200,6 +203,11 @@ impl<'a> Scalars<'a> {
             steps.extend((first..at.hi).step_by(stride as usize));
             if at.hi - 1 == c.last && steps.last() != Some(&c.last) {
                 steps.push(c.last);
+            }
+            // Evals run more often once the branches are under comparison.
+            if m.shape == Shape::Eval && self.big.stride < EVALS {
+                let from = (c.time.fork - 2048) / EVALS * EVALS;
+                steps.extend((from..at.hi).step_by(EVALS as usize).filter(|s| *s >= at.lo));
             }
             // Every step around the incident for the layers on screen, as after raising the log rate.
             if stride == 16 && matches!(m.shape, Shape::LayerGrad(_)) {
@@ -410,6 +418,56 @@ fn scatter(metric: &'static str, n: i64, last: i64, stride: i64, value: impl Fn(
         .collect()
 }
 
+/// The whole recipe of a large run, hyperparameters and data mixture alike.
+fn recipe(lr: f64) -> Json {
+    let mut all = config(lr);
+    let extra = json!({
+        "optim": {
+            "eps": 1e-8, "max_grad_norm": 1.0, "schedule": "warmup_constant", "min_lr_ratio": 1.0,
+            "router_lr_multiplier": 0.5, "decay_norms": false
+        },
+        "model": {
+            "vocab_size": 128_256, "intermediate_dim": 21_504, "num_kv_heads": 8, "head_dim": 128,
+            "rope_theta": 500_000.0, "norm_eps": 1e-5, "tie_embeddings": false, "qk_norm": true,
+            "init_scale": 0.02, "shared_experts": 2, "expert_dim": 2_688, "router": "sinkhorn_free",
+            "router_z_loss": 1e-4, "load_balancing_loss": 1e-2, "router_bias_rate": 1e-3,
+            "capacity_factor": 1.25, "dtype": "bf8"
+        },
+        "trainer": {
+            "num_train_steps": 1_000_000, "steps_per_eval": 256, "steps_per_checkpoint": 1000,
+            "keep_last_checkpoints": 24, "mp_param": "f32", "mp_compute": "bf16", "remat": "offload",
+            "scan_layers": true, "log_every": 1, "watch_every": 16, "loss_scale": "none"
+        },
+        "checkpoint": { "average_last": 11, "async_save": true, "format": "zarr3", "retain_opt_state": true },
+        "eval": { "max_docs": 4096, "dropless": true, "batch_size": 256, "ema": false }
+    });
+    // Two levels: section, then key.
+    if let (Some(all), Json::Object(extra)) = (all.as_object_mut(), extra) {
+        for (section, keys) in extra {
+            match (all.get_mut(&section).and_then(Json::as_object_mut), keys) {
+                (Some(have), Json::Object(keys)) => have.extend(keys),
+                (_, keys) => drop(all.insert(section, keys)),
+            }
+        }
+    }
+    const SOURCES: [&str; 8] = ["web", "code", "papers", "books", "math", "forums", "wiki", "news"];
+    let components = (0..40u64).map(|i| {
+        let draw = |k: u64| unit(i << 8 ^ k ^ 0x6d69_7800);
+        let name = format!("{}_{:02}", SOURCES[i as usize % 8], i / 8);
+        let part = json!({
+            "weight": (draw(1) * 5e3).round() / 1e5,
+            "quality_floor": (draw(2) * 4.0).floor(),
+            "shards": 64 + (draw(3) * 960.0) as i64,
+            "max_repeats": 1 + (draw(4) * 3.0) as i64,
+            "seed": mix(i) as u16,
+            "shuffle_buffer": 1 << (12 + i % 4)
+        });
+        (name, part)
+    });
+    all["data"]["components"] = Json::Object(components.collect());
+    all
+}
+
 fn config(lr: f64) -> Json {
     json!({
         "optim": { "name": "adamw", "learning_rate": lr, "weight_decay": 0.05, "warmup_steps": 2000, "beta1": 0.9, "beta2": 0.95 },
@@ -538,9 +596,19 @@ fn bigs(
     let t = Timeline::new(cfg.steps);
     let step_s = 4.0;
     // The hero logged its last step just now.
-    let start_s = (now_ms() / 1000) as f64 - (cfg.steps + t.crash - t.rewind) as f64 * step_s;
-    let base =
-        Character { time: t, lr: 3e-4, loss: 1.0, start_s, step_s, runaway: 0, last: cfg.steps, incident: false };
+    let now = (now_ms() / 1000) as f64;
+    let start_s = now - (cfg.steps + t.crash - t.rewind) as f64 * step_s;
+    let base = Character {
+        time: t,
+        lr: 3e-4,
+        loss: 1.0,
+        start_s,
+        step_s,
+        runaway: 0,
+        last: cfg.steps,
+        incident: false,
+        branch: None,
+    };
     let (metrics, names) = (Arc::new(metrics), Arc::new(names));
     let coarse: Vec<usize> = names
         .iter()
@@ -589,11 +657,14 @@ fn bigs(
     let mut hero = big(1, HERO, base, finish(cfg.steps, 1.8421, 0.6142, 0.941));
     hero.stretches = chain(attempt + 5, &[(t.fork + 1, cfg.steps + 1, false)]);
 
-    // A fork that only just started.
-    let last = t.fork + 200.min(cfg.steps - t.fork);
-    let mut lower = Character { last, lr: 2e-4, loss: 0.999, ..base };
-    lower.start_s += (cfg.steps - last) as f64 * step_s;
-    let mut fork = big(2, FORK, lower, finish(last, 1.8394, 0.6138, 0.941));
+    // Left the hero ten minutes after that started, on twice the hardware, so it is further along.
+    let last = t.at(396_000);
+    let branch = Branch { at: t.fork, key: 0x6c72_3265, loss: -0.035, grad: -0.12 };
+    let mut lower = Character { last, lr: 2e-4, branch: Some(branch), ..base };
+    let since = (cfg.steps - t.fork) as f64 * step_s - 600.0f64.min((cfg.steps - t.fork) as f64);
+    lower.step_s = since / (last - t.fork) as f64;
+    lower.start_s = now - (last + t.crash - t.rewind) as f64 * lower.step_s;
+    let mut fork = big(2, FORK, lower, finish(last, 1.7786, 0.5921, 0.831));
     fork.stretches = chain(attempt + 6, &[(t.fork + 1, last + 1, false)]);
 
     // Two complete runs at a coarse log rate.
@@ -640,8 +711,10 @@ impl Big {
         let mut inputs = vec![];
         let live = self.name == HERO || self.name == FORK;
         if live {
-            let p = &all[0];
-            parent = Some(HistoryParent { parent_run: p.run, fork_step: t.fork, pinned_snapshot: p.head() });
+            // The other branch leaves the hero run before that logged a step of its own.
+            let p = if self.name == HERO { &all[0] } else { &all[1] };
+            let pinned_snapshot = if self.name == HERO { p.head() } else { p.stretches[0].rev };
+            parent = Some(HistoryParent { parent_run: p.run, fork_step: t.fork, pinned_snapshot });
             let uri = |step: i64, part: &str| format!("gs://marin-us-east-02a/checkpoints/{PARENT}/step-{step}/{part}");
             inputs.extend((0..11).map(|i| {
                 let step = t.fork - (10 - i) * t.at(1000);
@@ -652,16 +725,18 @@ impl Big {
                     source_step: Some(step),
                 }
             }));
-            inputs.push(CheckpointInput {
-                uri: uri(t.fork, "opt_state"),
-                role: CheckpointRole::Optimizer,
-                weight: None,
-                source_step: Some(t.fork),
-            });
+            let whole =
+                |part, role| CheckpointInput { uri: uri(t.fork, part), role, weight: None, source_step: Some(t.fork) };
+            // The branch resets the optimizer: its moments belong to the old learning rate.
+            if self.name == HERO {
+                inputs.push(whole("opt_state", CheckpointRole::Optimizer));
+            }
+            inputs.push(whole("dataloader", CheckpointRole::Dataloader));
         }
         let (state, notes, reason) = match self.name {
             PARENT => (RunState::Finished, "Rewound after rank 7 corrupted layer 31's gradients.", "finished"),
             HERO => (RunState::Running, "Continues the parent from an average of its last 11 checkpoints.", ""),
+            FORK => (RunState::Running, "Same start as the hero run, at two thirds of its learning rate.", ""),
             ABLATION => (RunState::Failed, "Ran away without the router bias.", "loss diverged"),
             _ => (RunState::Running, "", ""),
         };
@@ -673,6 +748,13 @@ impl Big {
         if live {
             host[LIVE_SAMPLE.0] = LIVE_SAMPLE.1.into();
         }
+        if self.name == HERO {
+            host[trk_core::GIT_DIRTY_FILES] = json!(["experiments/hero_recipe.py", "lib/moe/router.py", "uv.lock"]);
+        }
+        let sha = match self.name {
+            FORK => "9b4e10d27c5a3f60e81b94d2a7c6f5038e1d4b92",
+            _ => "8f3a2c1d5e6b7f8091a2b3c4d5e6f708192a3b4c",
+        };
         let mut record = RunRecordV4 {
             id: self.run,
             project,
@@ -682,8 +764,8 @@ impl Big {
             notes: (!notes.is_empty()).then(|| notes.into()),
             state,
             version: 1,
-            config: config(c.lr),
-            git_sha: Some("8f3a2c1d5e6b7f8091a2b3c4d5e6f708192a3b4c".into()),
+            config: recipe(c.lr),
+            git_sha: Some(sha.into()),
             git_dirty: self.name == HERO,
             command: Some(format!("python hero_recipe.py --run-id {}", self.name)),
             host_meta: host,
@@ -723,7 +805,7 @@ impl Big {
             let link = LineageRef { parent: p.parent_run, child: self.run, pinned_snapshot: p.pinned_snapshot };
             ops.push(Op::LineageRef(link));
             let detail = json!({
-                "parent_run": PARENT, "fork_step": p.fork_step, "pinned_snapshot": p.pinned_snapshot, "weights_averaged": 11
+                "parent_run": if self.name == HERO { PARENT } else { HERO }, "fork_step": p.fork_step, "pinned_snapshot": p.pinned_snapshot, "weights_averaged": 11
             });
             ops.push(event(None, t.fork, time(first), "fork", detail));
         }

@@ -14,6 +14,7 @@ pub mod ipc;
 pub mod model;
 pub mod redact;
 pub mod schema;
+pub mod table;
 
 pub use batch::{BatchV4, Counts, FixedCountsBatch, FixedCountsSeries, Receipt, ScalarColumns, ScalarView, Watermarks};
 pub use error::{Error, Result};

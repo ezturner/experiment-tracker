@@ -100,7 +100,7 @@ const LABEL_ROW: f32 = 12.0;
 const LABELS: f32 = 18.0;
 
 /// Draws `text` at the first of `spots` that is free and covers the least of the curve.
-fn label(
+pub fn label(
     painter: &egui::Painter,
     t: &WireframeTheme,
     text: Spans,
@@ -178,12 +178,24 @@ fn draw_ghosts(
 pub fn x_axis(painter: &egui::Painter, t: &WireframeTheme, axes: Axes, cell: Rect, gap: f32, count: usize) {
     let steps = step_ticks(axes.v, count);
     let apart = steps.windows(2).map(|w| (w[1] - w[0]) as f64).next().unwrap_or(axes.v.span());
+    // Thousands only where every tick is one: 352,320 must not read "352k".
+    let text = |s: i64| if apart >= 1000.0 { tick_label(s as f64, apart) } else { format::steps(s) };
+    x_ticks(painter, t, axes, cell, gap, steps.into_iter().map(|s| (s as f64, text(s))));
+}
+
+/// Ticks at the given positions, leaving out labels that would run into the one before.
+pub fn x_ticks(
+    painter: &egui::Painter,
+    t: &WireframeTheme,
+    axes: Axes,
+    cell: Rect,
+    gap: f32,
+    ticks: impl IntoIterator<Item = (f64, String)>,
+) {
     let mut free = f32::NEG_INFINITY;
-    for s in steps {
-        // Thousands only where every tick is one: 352,320 must not read "352k".
-        let label = if apart >= 1000.0 { tick_label(s as f64, apart) } else { format::steps(s) };
+    for (at, label) in ticks {
         let galley = Spans::new(label, font::tick(), t.ink_muted).galley(painter);
-        let (x, w) = (axes.x(s as f64), galley.size().x);
+        let (x, w) = (axes.x(at), galley.size().x);
         let left = (x - w / 2.0).max(cell.left() + 2.0).min(cell.right() - 2.0 - w);
         if left < free {
             continue;
@@ -195,28 +207,57 @@ pub fn x_axis(painter: &egui::Painter, t: &WireframeTheme, axes: Axes, cell: Rec
     }
 }
 
-/// Zoom, pan and brush, the same on every plot that has the step axis.
-pub fn gestures(cx: &mut Cx<'_>, ui: &Ui, r: &Response, axes: Axes, d: &RunDetail) {
+/// Grid lines across `plot`, and their labels in the gutter left of it.
+pub fn y_axis(
+    painter: &egui::Painter,
+    t: &WireframeTheme,
+    plot: Rect,
+    left: f32,
+    ticks: impl IntoIterator<Item = (f32, String)>,
+) {
+    const HALF: f32 = 6.0;
+    for (y, label) in ticks {
+        paint::hline(&painter.with_clip_rect(plot), plot.left()..=plot.right(), y, t.grid_subtle);
+        if y > plot.top() + HALF && y < plot.bottom() - HALF {
+            let gutter = Rect::from_min_max(pos2(left + 2.0, y - HALF), pos2(plot.left() - 5.0, y + HALF));
+            place(painter, gutter, Align2::RIGHT_CENTER, Spans::new(label, font::tick(), t.ink_muted));
+        }
+    }
+}
+
+/// What a gesture on a plot asks of its axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Move {
+    /// Around a step, by a factor.
+    Zoom(f64, f64),
+    Pan(f64),
+    To(Viewport),
+    Reset,
+}
+
+/// Zoom, pan and brush, the same on every plot that has a step axis.
+pub fn moves(cx: &mut Cx<'_>, ui: &Ui, r: &Response, axes: Axes) -> Vec<Move> {
+    let mut out = vec![];
     if cx.scene.sweep_progress().is_some() {
-        return;
+        return out;
     }
     let (scroll, pinch, space) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta(), i.key_down(egui::Key::Space)));
     if let Some(p) = r.hover_pos() {
         let factor = 1.2f64.powf(f64::from(-scroll.y / 40.0)) / f64::from(pinch);
         if (factor - 1.0).abs() > 1e-4 {
-            cx.scene.zoom_at(axes.step(p.x), factor, d);
+            out.push(Move::Zoom(axes.step(p.x), factor));
         }
         if scroll.x != 0.0 {
-            cx.scene.pan(f64::from(-scroll.x / axes.rect.width()) * axes.v.span(), d);
+            out.push(Move::Pan(f64::from(-scroll.x / axes.rect.width()) * axes.v.span()));
         }
     }
     if r.double_clicked() {
-        cx.scene.reset_zoom();
+        out.push(Move::Reset);
     }
     if r.dragged_by(PointerButton::Middle) || (space && r.dragged()) {
-        cx.scene.pan(f64::from(-r.drag_delta().x / axes.rect.width()) * axes.v.span(), d);
+        out.push(Move::Pan(f64::from(-r.drag_delta().x / axes.rect.width()) * axes.v.span()));
         cx.local.brush = None;
-        return;
+        return out;
     }
     let at = r.interact_pointer_pos().map(|p| axes.step(p.x).clamp(axes.v.start, axes.v.end));
     if r.drag_started_by(PointerButton::Primary)
@@ -232,7 +273,20 @@ pub fn gestures(cx: &mut Cx<'_>, ui: &Ui, r: &Response, axes: Axes, d: &RunDetai
         && let Some([a, b]) = cx.local.brush.take()
         && (b - a).abs() / axes.v.span() * f64::from(axes.rect.width()) > 4.0
     {
-        cx.scene.zoom_to(Viewport::new(a.min(b).floor(), a.max(b).ceil()), d);
+        out.push(Move::To(Viewport::new(a.min(b).floor(), a.max(b).ceil())));
+    }
+    out
+}
+
+/// [`moves`] on the open run's own axis.
+pub fn gestures(cx: &mut Cx<'_>, ui: &Ui, r: &Response, axes: Axes, d: &RunDetail) {
+    for m in moves(cx, ui, r, axes) {
+        match m {
+            Move::Zoom(step, factor) => cx.scene.zoom_at(step, factor, d),
+            Move::Pan(steps) => cx.scene.pan(steps, d),
+            Move::To(v) => cx.scene.zoom_to(v, d),
+            Move::Reset => cx.scene.reset_zoom(),
+        }
     }
 }
 
@@ -264,11 +318,14 @@ pub fn crosshair(cx: &Cx<'_>, painter: &egui::Painter, axes: Axes) {
 }
 
 /// One slot of the readout: its text, and the characters it keeps free for longer ones.
-struct Slot {
-    label: &'static str,
-    text: String,
-    chars: usize,
-    color: Color32,
+#[derive(Clone)]
+pub struct Slot {
+    pub label: &'static str,
+    pub text: String,
+    pub chars: usize,
+    pub color: Color32,
+    /// Color of the run it belongs to.
+    pub swatch: Option<Color32>,
 }
 
 pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect, marks: &[Mark]) {
@@ -305,21 +362,8 @@ pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect,
     let y = |value: f64| axes.rect.bottom() - (range.fraction(value) as f32) * axes.rect.height();
 
     let (values, apart) = range.ticks(4);
-    for value in values {
-        let at = y(value);
-        paint::hline(&plot, axes.rect.left()..=axes.rect.right(), at, t.grid_subtle);
-        let half = 6.0;
-        if at > axes.rect.top() + half && at < axes.rect.bottom() - half {
-            let gutter =
-                Rect::from_min_max(pos2(cell.left() + 2.0, at - half), pos2(axes.rect.left() - 5.0, at + half));
-            place(
-                &painter,
-                gutter,
-                Align2::RIGHT_CENTER,
-                Spans::new(tick_label(value, apart), font::tick(), t.ink_muted),
-            );
-        }
-    }
+    let ticks = values.into_iter().map(|value| (y(value), tick_label(value, apart)));
+    y_axis(&painter, t, axes.rect, cell.left(), ticks);
     draw_marks(&plot, t, axes, marks);
 
     let color = t.series[p.color % 8];
@@ -541,9 +585,9 @@ fn readout(
         row.min == row.max && strip.width == 1 || d.metrics.iter().any(|m| m.id.0 == strip.metric && m.writers < 2);
 
     let last = format::steps(trk_viz_scene::scene::last_step(d)).len();
-    let mut out = vec![Slot { label: "", text: format::steps(step), chars: last, color: t.ink_primary }];
+    let mut out = vec![Slot { label: "", text: format::steps(step), chars: last, color: t.ink_primary, swatch: None }];
     let mut push = |label, text: String, reserve: usize, color| {
-        out.push(Slot { label, chars: reserve.max(text.chars().count()), text, color });
+        out.push(Slot { label, chars: reserve.max(text.chars().count()), text, color, swatch: None });
     };
     let nans = (row.nan_count > 0).then(|| format!("⚠ {} NaN", row.nan_count));
     let outlier = ranks.zip(outliers.first()).and_then(|(r, w)| Some((*w, r.at(*w, step as f64)?)));
@@ -581,22 +625,9 @@ fn readout(
 /// Name on the left, readout on the right. A narrow cell goes without the median's label first, then
 /// without the range, then the step: the scrubber shows that one too.
 fn header(cx: &Cx<'_>, painter: &egui::Painter, cell: Rect, p: &Panel, mut slots: Vec<Slot>, note: Option<&str>) {
-    let t = cx.t;
-    let bar = Rect::from_min_size(cell.min, vec2(cell.width(), size::PLOT_HEADER)).shrink2(vec2(size::PAD, 0.0));
-    let swatch = Rect::from_center_size(pos2(bar.left() + 3.0, bar.center().y), vec2(6.0, 6.0));
-    painter.rect_filled(swatch, 0.0, t.series[p.color % 8]);
-    let name = Spans::new(&p.name, font::mono(), t.ink_primary);
-    let wanted = name.clone().galley(painter).size().x;
-    let start = bar.left() + 12.0;
-
-    let digit = Spans::new("0", font::readout(), t.ink_muted).galley(painter).size().x;
-    const APART: f32 = 8.0;
-    let width = |s: &[Slot]| {
-        let of = |s: &Slot| (s.chars + s.label.chars().count()) as f32 * digit;
-        s.iter().map(of).sum::<f32>() + APART * s.len().saturating_sub(1) as f32
-    };
-    let room = bar.right() - start - wanted.min(150.0) - 6.0;
-    while width(&slots) > room {
+    let name = Spans::new(&p.name, font::mono(), cx.t.ink_primary);
+    let room = room(cell, name.clone().galley(painter).size().x);
+    while width(painter, &slots) > room {
         if let Some(s) = slots.iter_mut().find(|s| s.label == "med ") {
             s.label = "";
         } else if let Some(i) = slots.iter().position(|s| s.text.contains("..")) {
@@ -607,12 +638,58 @@ fn header(cx: &Cx<'_>, painter: &egui::Painter, cell: Rect, p: &Panel, mut slots
             break;
         }
     }
+    title(painter, cx.t, cell, Some(cx.t.series[p.color % 8]), name, &slots, note);
+}
+
+/// Space between two slots, with a hairline in its middle.
+const APART: f32 = 8.0;
+/// A run's color in front of its value.
+const SWATCH: f32 = 8.0;
+
+fn digit(painter: &egui::Painter) -> f32 {
+    Spans::new("0", font::readout(), Color32::PLACEHOLDER).galley(painter).size().x
+}
+fn slot_width(s: &Slot, digit: f32) -> f32 {
+    let swatch = if s.swatch.is_some() { SWATCH } else { 0.0 };
+    (s.chars + s.label.chars().count()) as f32 * digit + swatch
+}
+/// What a readout needs.
+pub fn width(painter: &egui::Painter, slots: &[Slot]) -> f32 {
+    let digit = digit(painter);
+    slots.iter().map(|s| slot_width(s, digit)).sum::<f32>() + APART * slots.len().saturating_sub(1) as f32
+}
+/// What a header has for it, beside a name `name` wide. A long one gives way.
+pub fn room(cell: Rect, name: f32) -> f32 {
+    cell.width() - 2.0 * size::PAD - 12.0 - name.min(150.0) - 6.0
+}
+
+/// The row above a plot.
+pub fn title(
+    painter: &egui::Painter,
+    t: &WireframeTheme,
+    cell: Rect,
+    swatch: Option<Color32>,
+    name: Spans,
+    slots: &[Slot],
+    note: Option<&str>,
+) {
+    let bar = Rect::from_min_size(cell.min, vec2(cell.width(), size::PLOT_HEADER)).shrink2(vec2(size::PAD, 0.0));
+    let square = |x: f32| Rect::from_center_size(pos2(x + 3.0, bar.center().y), vec2(6.0, 6.0));
+    let mut start = bar.left();
+    if let Some(c) = swatch {
+        painter.rect_filled(square(start), 0.0, c);
+        start += 12.0;
+    }
+    let digit = digit(painter);
     let mut x = bar.right();
     for (i, s) in slots.iter().enumerate().rev() {
-        let w = (s.chars + s.label.chars().count()) as f32 * digit;
+        let w = slot_width(s, digit);
         let r = Rect::from_min_max(pos2(x - w, bar.top()), pos2(x, bar.bottom()));
         let text = Spans::new(s.label, font::readout(), t.ink_muted).then(&s.text, font::readout(), s.color);
-        place(painter, r, Align2::RIGHT_CENTER, text);
+        let drawn = place(painter, r, Align2::RIGHT_CENTER, text);
+        if let Some(c) = s.swatch {
+            painter.rect_filled(square(drawn.left() - SWATCH), 0.0, c);
+        }
         x -= w;
         if i > 0 && s.text.is_empty() {
             x -= APART;

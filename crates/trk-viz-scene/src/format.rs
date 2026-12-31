@@ -90,6 +90,20 @@ pub fn delta(v: f64, beside: f64) -> String {
     if small && beside.abs() >= 1e-3 { format!("{v:+.4}") } else { signed(v) }
 }
 
+/// A difference with the digits of the two values it is between: `-0.0027` for `1.8421` and `1.8394`.
+pub fn difference(v: f64, beside: f64) -> String {
+    let fixed = format!("{v:+.4}");
+    let (small, large) = ((1e-3..1e4).contains(&beside.abs()), v.abs() >= 1e4);
+    match v {
+        0.0 => "0".into(),
+        v if !v.is_finite() => value(v),
+        // Nothing left after rounding is not the same as nothing.
+        v if small && !large && v.abs() >= 5e-5 => fixed,
+        v if v.abs() >= 1e-3 && !large => fixed,
+        v => format!("{}{}", if v < 0.0 { '-' } else { '+' }, value(v.abs())),
+    }
+}
+
 /// `3.8 KB`
 pub fn bytes(n: usize) -> String {
     match n as f64 {
@@ -133,6 +147,22 @@ pub fn millis(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn differences_keep_the_digits_of_their_values() {
+        for (v, beside, want) in [
+            (-0.0027, 1.8421, "-0.0027"),
+            (0.00012, 0.0171, "+0.0001"),
+            (-1e-4, 3e-4, "-1.00e-4"),
+            (1e-6, 1.8, "+1.00e-6"),
+            (0.0, 1.8, "0"),
+            (12.5, 612.0, "+12.5000"),
+            (-2.4e7, 1e8, "-2.40e7"),
+            (f64::NAN, 1.0, "NaN"),
+        ] {
+            assert_eq!(difference(v, beside), want);
+        }
+    }
 
     #[test]
     fn numbers_read_like_the_wireframe() {

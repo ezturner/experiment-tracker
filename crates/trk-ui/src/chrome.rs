@@ -6,7 +6,11 @@ use crate::{
     theme::{WireframeTheme, font, size},
 };
 use eframe::egui::{self, Align2, Area, CursorIcon, Frame, Id, Order, Panel, Pos2, Rect, Sense, Ui, pos2, vec2};
-use trk_core::{RunState, api::ViewName, filter};
+use trk_core::{
+    RunState,
+    api::{SQL_PRESETS, ViewName},
+    filter,
+};
 use trk_viz_data::{Failure, series::median};
 use trk_viz_scene::{
     format,
@@ -25,7 +29,7 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         bar.separator(Side::Left);
 
         let project = cx.scene.project.clone().unwrap_or("…".into());
-        let on_run = cx.scene.screen != Screen::Runs;
+        let on_run = matches!(cx.scene.screen, Screen::Run | Screen::Routing);
         let mut label = Spans::new(project, font::mono(), if on_run { t.ink_secondary } else { t.ink_primary });
         if let Some(run) = cx.scene.run.as_ref().filter(|_| on_run) {
             label = label.then(" / ", font::mono(), t.ink_muted).then(run, font::mono(), t.ink_primary);
@@ -37,9 +41,13 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         }
         bar.separator(Side::Left);
 
-        for (i, (screen, name)) in
-            [(Screen::Runs, "1:Runs"), (Screen::Run, "2:Run"), (Screen::Routing, "3:Routing")].into_iter().enumerate()
-        {
+        let tabs = [
+            (Screen::Runs, "1:Runs"),
+            (Screen::Run, "2:Run"),
+            (Screen::Routing, "3:Routing"),
+            (Screen::Compare, "4:Compare"),
+        ];
+        for (i, (screen, name)) in tabs.into_iter().enumerate() {
             let on = cx.scene.screen == screen;
             let ink = if on { t.ink_primary } else { t.ink_secondary };
             let galley = Spans::new(name, font::ui(), ink).galley(bar.ui.painter());
@@ -55,7 +63,7 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                 bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
             }
             if response.clicked() {
-                cx.scene.screen = screen;
+                cx.go(screen);
             }
         }
         if on_run {
@@ -113,6 +121,20 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         });
         let source = if cx.local.direct { format!("{mode} · direct") } else { mode.into() };
         bar.text(Side::Right, Spans::new(source, font::ui(), t.ink_muted));
+        bar.separator(Side::Right);
+        let ink = if cx.scene.sql.open { t.ink_primary } else { t.ink_secondary };
+        if let Some(r) = bar.button(Side::Right, "sql", Spans::new("[SQL]", font::ui(), ink)) {
+            if cx.scene.sql.open {
+                let line = Rect::from_min_max(
+                    pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
+                    pos2(r.rect.right() - 4.0, r.rect.bottom()),
+                );
+                bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
+            }
+            if r.on_hover_text("ask with SQL, read-only (Shift S)").clicked() {
+                crate::sql::toggle(cx.scene, cx.local);
+            }
+        }
     });
 }
 
@@ -134,7 +156,7 @@ pub fn problem(cx: &mut Cx<'_>, ui: &mut Ui) {
     let Some(p) = cx.session.problem(cx.time) else { return };
     // The filter bar and the empty run page explain these in place.
     let in_place = (cx.scene.screen == Screen::Runs && p.failure.status == 400)
-        || (cx.scene.screen != Screen::Runs && cx.session.run_failure().is_some());
+        || (matches!(cx.scene.screen, Screen::Run | Screen::Routing) && cx.session.run_failure().is_some());
     if in_place {
         return;
     }
@@ -215,23 +237,7 @@ pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
             let r = ui.max_rect();
             paint::hline(ui.painter(), r.left()..=r.right(), r.top(), t.hairline);
             let mut bar = Bar::new(ui, t, r);
-            for (key, what) in [
-                ("1 2 3", "screens"),
-                ("/", "filter"),
-                ("Ctrl K", "go to"),
-                ("v", "view"),
-                ("b", "ranks"),
-                ("h", "heatmap"),
-                ("[", "tree"),
-                ("0", "reset zoom"),
-                ("j k Enter", "rows"),
-                ("g", "GPU/CPU"),
-                ("⇧P", "profiler"),
-                ("⇧T", "theme"),
-                ("drag", "zoom"),
-                ("wheel", "zoom at cursor"),
-                ("⇧wheel", "pan"),
-            ] {
+            for (key, what) in help(cx.scene.screen) {
                 let s =
                     Spans::new(key, font::footer(), t.ink_primary).then(format!(" {what}"), font::small(), t.ink_muted);
                 bar.text(Side::Left, s);
@@ -241,9 +247,38 @@ pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
     }
 }
 
+/// The keys that do something on a screen.
+fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let all: &[_] = &[("1 2 3 4", "screens"), ("Ctrl K", "go to"), ("Shift S", "SQL")];
+    let own: &[_] = match screen {
+        Screen::Runs => &[("/", "filter"), ("j k", "rows"), ("Enter", "open"), ("Space", "check")],
+        Screen::Run => &[
+            ("/", "filter"),
+            ("i", "integrity"),
+            ("v", "view"),
+            ("b", "ranks"),
+            ("h", "heatmap"),
+            ("[", "tree"),
+            ("0", "reset zoom"),
+        ],
+        Screen::Routing => &[("/", "filter"), ("j k Enter", "rows"), ("v", "view")],
+        Screen::Compare => &[("a", "align"), ("d", "Δ strips"), ("c", "config"), ("0", "reset zoom")],
+    };
+    let plots: &[_] = match screen {
+        Screen::Run | Screen::Compare => &[("drag", "zoom"), ("wheel", "zoom at cursor"), ("Shift wheel", "pan")],
+        _ => &[],
+    };
+    let rest: &[_] = &[("g", "GPU/CPU"), ("Shift P", "profiler"), ("Shift T", "theme")];
+    [all, own, plots, rest].into_iter().flatten().copied()
+}
+
 fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
     let t = cx.t;
     let mut bar = Bar::new(ui, t, r);
+    if cx.scene.screen == Screen::Compare {
+        crate::compare::footer(cx, &mut bar);
+        return;
+    }
     let mono = |s: String, c| Spans::new(s, font::footer(), c);
     let Some(d) = cx.session.detail().cloned().filter(|_| cx.scene.screen != Screen::Runs) else {
         let n = cx.session.runs().map(|r| r.total);
@@ -564,20 +599,26 @@ enum Command {
     Theme,
     Profiler,
     Pin,
+    Ledger,
+    Sql(Option<usize>),
+    OnlyChecked,
     CopyLink,
     Run(String),
     Metric(i32),
     Group(String),
 }
 
-const SHOWN: usize = 18;
+const SHOWN: usize = 24;
 
-fn commands() -> Vec<(Command, String, String)> {
+fn commands(checked: usize) -> Vec<(Command, String, String)> {
     let mut out: Vec<(Command, String, String)> = vec![];
     let mut add = |c: Command, name: &str, key: &str| out.push((c, name.to_owned(), key.to_owned()));
     add(Command::Screen(Screen::Runs), "go: Runs", "1");
     add(Command::Screen(Screen::Run), "go: Run", "2");
     add(Command::Screen(Screen::Routing), "go: Routing", "3");
+    add(Command::Screen(Screen::Compare), "go: Compare", "4");
+    add(Command::Ledger, "toggle: integrity ledger", "i");
+    add(Command::Sql(None), "toggle: SQL drawer", "Shift S");
     add(Command::View(ViewName::Lineage), "view: Lineage", "v");
     add(Command::View(ViewName::Execution), "view: Exec", "v");
     add(Command::View(ViewName::AllAttempts), "view: All attempts", "v");
@@ -588,10 +629,16 @@ fn commands() -> Vec<(Command, String, String)> {
     add(Command::Tree, "toggle: metric tree", "[");
     add(Command::ResetZoom, "reset zoom", "0");
     add(Command::Compute, "toggle: GPU / CPU", "g");
-    add(Command::Theme, "toggle: dark / light", "⇧T");
-    add(Command::Profiler, "toggle: profiler", "⇧P");
+    add(Command::Theme, "toggle: dark / light", "Shift T");
+    add(Command::Profiler, "toggle: profiler", "Shift P");
     add(Command::Pin, "toggle: pin snapshot", "");
     add(Command::CopyLink, "copy: link to this view", "");
+    if checked > 0 {
+        add(Command::OnlyChecked, &format!("toggle: only the {checked} checked runs"), "");
+    }
+    for (i, p) in SQL_PRESETS.iter().enumerate() {
+        add(Command::Sql(Some(i)), &format!("sql: {}", p.name), "");
+    }
     out
 }
 
@@ -610,7 +657,7 @@ pub fn palette(cx: &mut Cx<'_>, ctx: &egui::Context) {
             items.push((Command::Run(table.name(r).into()), table.name(r).into(), "run".into()));
         }
     }
-    items.extend(commands().into_iter().filter(|c| matches(&c.1)));
+    items.extend(commands(cx.scene.checked.len()).into_iter().filter(|c| matches(&c.1)));
     if let (Some(d), false) = (cx.session.detail(), words.is_empty()) {
         let groups = d.groups.iter().filter(|g| g.metrics.len() > 1 && matches(&g.key));
         items.extend(
@@ -678,12 +725,12 @@ pub fn palette(cx: &mut Cx<'_>, ctx: &egui::Context) {
 
 fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
     let on_run = |cx: &mut Cx<'_>| {
-        if cx.scene.screen == Screen::Runs {
+        if matches!(cx.scene.screen, Screen::Runs | Screen::Compare) {
             cx.scene.screen = Screen::Run;
         }
     };
     match c {
-        Command::Screen(s) => cx.scene.screen = s,
+        Command::Screen(s) => cx.go(s),
         Command::View(v) => {
             on_run(cx);
             cx.scene.view = v;
@@ -711,6 +758,17 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
         Command::Pin => {
             cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
             cx.session.refresh_run();
+        }
+        Command::Ledger => {
+            let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
+            cx.go(Screen::Run);
+            cx.scene.ledger = !on;
+        }
+        Command::Sql(None) => crate::sql::toggle(cx.scene, cx.local),
+        Command::Sql(Some(i)) => cx.scene.sql.choose(i),
+        Command::OnlyChecked => {
+            cx.go(Screen::Runs);
+            cx.local.only_checked = !cx.local.only_checked;
         }
         Command::CopyLink => {
             let link = (cx.local.link)(&cx.scene.link());
@@ -744,11 +802,14 @@ pub fn toast(cx: &mut Cx<'_>, ctx: &egui::Context) {
         return;
     }
     let screen = ctx.content_rect();
-    let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - size::FOOTER - 18.0), vec2(120.0, 20.0));
+    let text = Spans::new(text, font::small(), cx.t.ink_primary);
+    let width = ctx.fonts_mut(|f| f.layout_job(text.clone().job()).size().x);
+    let size = vec2((width + 20.0).max(120.0).ceil(), 20.0);
+    let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - size::FOOTER - 18.0), size);
     Area::new(Id::unique("toast")).order(Order::Tooltip).fixed_pos(r.min).interactable(false).show(ctx, |ui| {
         ui.allocate_rect(r, Sense::hover());
         paint::box_(ui.painter(), cx.t, r);
-        place(ui.painter(), r, Align2::CENTER_CENTER, Spans::new(text, font::small(), cx.t.ink_primary));
+        place(ui.painter(), r, Align2::CENTER_CENTER, text);
     });
     ctx.request_repaint_after(std::time::Duration::from_millis(200));
 }

@@ -5,13 +5,16 @@
 mod app;
 mod brush;
 mod chrome;
+mod compare;
 mod dock;
 mod gpu;
+mod ledger;
 mod paint;
 mod plot;
 mod routing;
 mod run;
 mod runs;
+mod sql;
 mod theme;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -61,7 +64,7 @@ mod native {
         /// Read a data directory directly, without any server.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
-        /// runs, run or routing
+        /// runs, run, routing or compare
         #[arg(long)]
         screen: Option<String>,
         #[arg(long)]

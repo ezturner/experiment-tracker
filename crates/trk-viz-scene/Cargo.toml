@@ -11,9 +11,10 @@ publish.workspace = true
 trk-core.workspace = true
 trk-shaders.workspace = true
 trk-viz-data.workspace = true
+arrow-array.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 trk-server.workspace = true

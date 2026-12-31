@@ -28,6 +28,9 @@ impl Spans {
     pub fn galley(self, painter: &Painter) -> std::sync::Arc<egui::Galley> {
         painter.layout_job(self.0)
     }
+    pub fn job(self) -> LayoutJob {
+        self.0
+    }
     /// Cut off with an ellipsis at `width`.
     pub fn clipped(mut self, painter: &Painter, width: f32) -> std::sync::Arc<egui::Galley> {
         self.0.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));

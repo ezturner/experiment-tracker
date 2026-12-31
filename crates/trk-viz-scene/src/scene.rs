@@ -3,12 +3,13 @@
 use crate::{
     anomaly::{self, Row},
     axis::Viewport,
+    compare::Compare,
     link::{BandMode, Colormap, Compute, Kinds, Link, Screen, Theme},
     moe,
     timing::{Rolling, Sample, Sweep, SweepFrame, SweepResult},
     tree::Section,
 };
-use trk_core::api::{RunDetail, ViewName};
+use trk_core::api::{RunDetail, SQL_PRESETS, ViewName};
 use trk_viz_data::{Sort, series::Hit};
 
 /// Opened when a link names no run and the project has it.
@@ -58,6 +59,13 @@ pub struct Scene {
     pub anomaly_filter: String,
     pub colormap: Colormap,
 
+    // Screen 4
+    pub compare: Compare,
+
+    /// Whether the run can be trusted, spelled out.
+    pub ledger: bool,
+    pub sql: Drawer,
+
     pub compute: Compute,
     /// Whether this device can run compute shaders at all.
     pub gpu_available: bool,
@@ -74,6 +82,30 @@ pub struct Scene {
     /// Viewport of the sweep frame being drawn.
     swaying: Option<Viewport>,
     webgl: bool,
+}
+
+/// The SQL drawer below any screen.
+#[derive(Clone, Debug, Default)]
+pub struct Drawer {
+    pub open: bool,
+    pub text: String,
+    /// Preset the text still is.
+    pub preset: Option<usize>,
+    /// Set to have the session run the text.
+    pub ask: bool,
+}
+
+impl Drawer {
+    /// Fills in a preset and runs it.
+    pub fn choose(&mut self, preset: usize) {
+        if let Some(p) = SQL_PRESETS.get(preset) {
+            *self = Self { open: true, text: p.sql.into(), preset: Some(preset), ask: true };
+        }
+    }
+    /// Shows `text` without running it.
+    pub fn show(&mut self, text: String) {
+        *self = Self { open: true, text, preset: None, ask: false };
+    }
 }
 
 impl Default for Scene {
@@ -103,6 +135,9 @@ impl Default for Scene {
             kinds: Kinds::All,
             anomaly_filter: String::new(),
             colormap: Colormap::Inferno,
+            compare: Compare::default(),
+            ledger: false,
+            sql: Drawer::default(),
             compute: Compute::Gpu,
             gpu_available: true,
             profiler: false,
@@ -124,7 +159,11 @@ impl Scene {
         let d = Self::default();
         let mut s = Self {
             // A link to a run means that run, not the table.
-            screen: link.screen.unwrap_or(if link.run.is_some() || link.sweep { Screen::Run } else { Screen::Runs }),
+            screen: link.screen.unwrap_or(match () {
+                _ if !link.runs.is_empty() => Screen::Compare,
+                _ if link.run.is_some() || link.sweep => Screen::Run,
+                _ => Screen::Runs,
+            }),
             project: link.project,
             run: link.run,
             theme: link.theme.unwrap_or_default(),
@@ -144,11 +183,28 @@ impl Scene {
             held: link.hover_step,
             snap: link.snap,
             webgl: link.webgl,
+            ledger: link.ledger,
+            compare: Compare {
+                align: link.align.unwrap_or_default(),
+                all_keys: link.all_keys.unwrap_or(false),
+                delta: link.delta.unwrap_or(true),
+                config: link.config.unwrap_or(true),
+                ..Compare::default()
+            },
             ..Self::default()
         };
+        for name in &link.runs {
+            s.compare.add(name);
+        }
+        match link.sql_preset {
+            Some(i) => s.sql.choose(i),
+            None if link.sql => s.sql.choose(0),
+            None => {}
+        }
         if let Some([a, b]) = link.steps {
             match s.screen {
                 Screen::Routing => s.window = Some([a, b]),
+                Screen::Compare => s.compare.zoom = Some(Viewport::new(a as f64, b as f64)),
                 _ => s.zoom = Some(Viewport::new(a as f64, b as f64)),
             }
         }
@@ -157,11 +213,14 @@ impl Scene {
 
     /// A link that reproduces this view.
     pub fn link(&self) -> Link {
-        let on_run = self.screen != Screen::Runs;
+        let on_run = matches!(self.screen, Screen::Run | Screen::Routing);
         let run = |b: bool| on_run && b;
+        let whole = |v: Viewport| [v.start.max(0.0).round() as i64, v.end.round() as i64];
+        let on_compare = self.screen == Screen::Compare;
         let steps = match self.screen {
             Screen::Runs => None,
-            Screen::Run => self.zoom.map(|v| [v.start.max(0.0).round() as i64, v.end.round() as i64]),
+            Screen::Run => self.zoom.map(whole),
+            Screen::Compare => self.compare.zoom.map(whole),
             Screen::Routing => self.window,
         };
         let text = |s: &String| (!s.is_empty()).then(|| s.clone());
@@ -184,10 +243,18 @@ impl Scene {
             profiler: self.profiler,
             // Opening the link again should show the view, not measure it again.
             sweep: false,
-            hover_step: self.held.filter(|_| self.screen == Screen::Run),
-            snap: self.snap,
-            filter: text(&self.filter).filter(|_| !on_run),
-            sort: (!on_run && self.sort != d.sort).then(|| self.sort.text()),
+            hover_step: self.held.filter(|_| self.screen == Screen::Run || on_compare),
+            snap: self.snap.filter(|_| !on_compare),
+            filter: text(&self.filter).filter(|_| self.screen == Screen::Runs),
+            sort: (self.screen == Screen::Runs && self.sort != d.sort).then(|| self.sort.text()),
+            runs: if on_compare { self.compare.runs.clone() } else { vec![] },
+            align: on_compare.then_some(self.compare.align),
+            all_keys: (on_compare && self.compare.all_keys).then_some(true),
+            delta: (on_compare && !self.compare.delta).then_some(false),
+            config: (on_compare && !self.compare.config).then_some(false),
+            ledger: self.ledger && self.screen == Screen::Run,
+            sql: self.sql.open,
+            sql_preset: self.sql.preset.filter(|_| self.sql.open),
             webgl: self.webgl,
         }
     }
@@ -209,6 +276,7 @@ impl Scene {
         self.pinned_metric = None;
         self.window = None;
         self.snap = None;
+        self.ledger = false;
         self.anomaly_filter.clear();
         self.end_sweep();
     }
@@ -220,6 +288,7 @@ impl Scene {
         self.select_run(name);
         self.kinds = kinds;
         self.anomaly_filter.clear();
+        self.ledger = false;
         self.screen = Screen::Routing;
     }
 
@@ -421,7 +490,7 @@ pub fn last_step(d: &RunDetail) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::tests::detail;
+    use crate::{link::Align, panels::tests::detail};
 
     fn run() -> RunDetail {
         let mut names: Vec<String> = [
@@ -572,6 +641,32 @@ mod tests {
         s.zoom_to(Viewport::around(100, 50), &d);
         s.open_run("other");
         assert!(s.is_zoomed(), "the same run keeps its zoom");
+    }
+
+    #[test]
+    fn comparisons_ledgers_and_queries_are_part_of_the_link() {
+        let text = "screen=compare&runs=a,b&align=tokens&diff=all&delta=0&config=0&step=100..900&sql=1&sql_preset=1";
+        let s = Scene::open(Link::parse(text));
+        assert_eq!((s.compare.runs.len(), s.compare.align, s.compare.all_keys), (2, Align::Tokens, true));
+        assert!(!s.compare.delta && !s.compare.config && s.compare.is_zoomed() && !s.is_zoomed());
+        assert!(s.sql.open && s.sql.ask && s.sql.text == SQL_PRESETS[1].sql);
+        assert_eq!(Scene::open(s.link()).link(), s.link());
+        let written = s.link().write();
+        for part in
+            ["screen=compare", "runs=a,b", "align=tokens", "diff=all", "delta=0", "step=100..900", "sql_preset=1"]
+        {
+            assert!(written.contains(part), "{written}");
+        }
+        assert_eq!(Scene::open(Link::parse("runs=a,b")).screen, Screen::Compare);
+
+        let mut s = Scene::open(Link::parse("run=x&ledger=1"));
+        assert!(s.ledger && s.screen == Screen::Run && s.link().ledger && !s.sql.open);
+        // A look at the anomalies closes it, and another run's says nothing about this one.
+        s.open_anomalies("x", Kinds::Nans);
+        assert!(!s.ledger);
+        s.ledger = true;
+        s.open_run("y");
+        assert!(!s.ledger);
     }
 
     #[test]

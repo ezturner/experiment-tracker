@@ -5,8 +5,10 @@
 
 pub mod anomaly;
 pub mod axis;
+pub mod compare;
 pub mod format;
 pub mod heat;
+pub mod ledger;
 pub mod link;
 pub mod moe;
 pub mod panels;

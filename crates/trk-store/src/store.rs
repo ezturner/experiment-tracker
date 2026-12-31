@@ -107,9 +107,23 @@ pub struct Store {
     /// Serializes attempt creation per run, so 64 ranks with one token create one attempt.
     creating: Mutex<HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
     folds: Mutex<HashMap<RunId, (blake3::Hash, Arc<Vec<Group>>)>>,
+    contents: moka::sync::Cache<ContentsKey, Arc<Contents>>,
+    pub(crate) healths: moka::sync::Cache<ContentsKey, Arc<Health>>,
+    /// How often a run's metrics had to be listed because [`Self::contents`] did not hold them.
+    pub listed: AtomicU64,
     background: Mutex<Option<tokio::task::JoinHandle<()>>>,
     _lock: Option<File>,
 }
+
+/// What a run logged, as one view of one snapshot shows it.
+struct Contents {
+    metrics: Vec<MetricInfo>,
+    groups: Arc<Vec<Group>>,
+}
+/// Run, snapshot, lineage epoch and view: everything that decides which segments a scope opens.
+type ContentsKey = (RunId, i64, i64, ViewMode);
+/// Metrics listed by the cached [`Contents`] together, about 200 bytes each.
+const MAX_CONTENTS: u64 = 256 << 10;
 
 /// A request resolved against one snapshot.
 #[derive(Clone, Debug)]
@@ -227,6 +241,12 @@ impl Store {
             engine,
             creating: Mutex::default(),
             folds: Mutex::default(),
+            contents: moka::sync::Cache::builder()
+                .max_capacity(MAX_CONTENTS)
+                .weigher(|_, c: &Arc<Contents>| c.metrics.len() as u32 + 1)
+                .build(),
+            healths: moka::sync::Cache::new(1024),
+            listed: AtomicU64::new(0),
             background: Mutex::default(),
             _lock: guard,
         });
@@ -510,10 +530,7 @@ impl Store {
         q.check()?;
         let graph = self.runs.graph(run).await?;
         let head = self.metrics.head(run).await?;
-        let snapshot = q.snapshot.unwrap_or(head);
-        if !(0..=head).contains(&snapshot) {
-            return Err(Error::Invalid(format!("the run is at snapshot {head}, not {snapshot}")));
-        }
+        let snapshot = pinned(q.snapshot, head)?;
         let lineage = self.lineage(run, snapshot).await?;
         let view = q.view_mode(lineage.latest_attempt())?;
         let mut scope = self.scope(graph.project, run, snapshot, view, &lineage)?;
@@ -534,13 +551,14 @@ impl Store {
             }
         }
         if !q.groups.is_empty() {
-            let (names, ids) = self.contents(&scope).await?;
-            let groups = self.folded(run, &names);
+            let contents = self.contents(&scope, lineage.epoch()).await?;
             for key in &q.groups {
-                let g = groups.iter().find(|g| g.key == *key);
+                // Folding sorts by key.
+                let g = contents.groups.binary_search_by(|g| g.key.as_str().cmp(key)).ok();
                 let g = g.ok_or_else(|| Error::NotFound(format!("group '{key}' not found in this run")))?;
+                let g = &contents.groups[g];
                 for (i, m) in g.members.iter().enumerate() {
-                    let metric = ids[m.input];
+                    let metric = contents.metrics[m.input].id;
                     // Groups with several indexes have no single layer axis; number their rows.
                     let axis = if g.kind == GroupKind::LayerAxis { m.axes.first().copied() } else { None };
                     layers.push(Layer { layer: axis.map_or(i as i32, |a| a as i32), metric });
@@ -552,15 +570,27 @@ impl Store {
         Ok(Resolved { scope, layers, lineage_epoch: lineage.epoch(), truncate_from })
     }
 
-    /// Names and ids of the metrics with data anywhere in the lineage.
-    async fn contents(&self, scope: &QueryScope) -> Result<(Vec<String>, Vec<MetricId>)> {
-        let found = self.metrics.contents(scope).await?;
-        Ok(found.into_iter().map(|m| (m.name, m.id)).unzip())
+    /// Metrics with data anywhere in the view, and the groups they fold into.
+    ///
+    /// Listing them reads the index of every segment, which for a run with thousands of metrics
+    /// takes longer than answering from the result cache. A query by group needs the list before it
+    /// can even look there, so it is kept per snapshot.
+    async fn contents(&self, scope: &QueryScope, epoch: i64) -> Result<Arc<Contents>> {
+        let key = (scope.run, scope.snapshot, epoch, scope.view);
+        if let Some(c) = self.contents.get(&key) {
+            return Ok(c);
+        }
+        self.listed.fetch_add(1, Relaxed);
+        let metrics = self.metrics.contents(scope).await?;
+        let groups = self.folded(scope.run, &metrics);
+        let c = Arc::new(Contents { metrics, groups });
+        self.contents.insert(key, c.clone());
+        Ok(c)
     }
 
-    fn folded(&self, run: RunId, names: &[String]) -> Arc<Vec<Group>> {
+    fn folded(&self, run: RunId, metrics: &[MetricInfo]) -> Arc<Vec<Group>> {
         let mut h = blake3::Hasher::new();
-        for n in names {
+        for n in metrics.iter().map(|m| &m.name) {
             h.update(n.as_bytes());
             h.update(&[0]);
         }
@@ -569,7 +599,8 @@ impl Store {
         if let Some((_, groups)) = cache.get(&run).filter(|c| c.0 == key) {
             return groups.clone();
         }
-        let groups = Arc::new(fold(names));
+        let names: Vec<&str> = metrics.iter().map(|m| m.name.as_str()).collect();
+        let groups = Arc::new(fold(&names));
         if cache.len() >= 256 {
             cache.clear();
         }
@@ -610,18 +641,24 @@ impl Store {
     }
 
     pub async fn run_detail(&self, run: RunId) -> Result<RunDetail> {
+        self.run_detail_at(run, None).await
+    }
+
+    /// What was known at `snapshot`, or now. State, settings and events are always the current ones.
+    pub async fn run_detail_at(&self, run: RunId, snapshot: Option<i64>) -> Result<RunDetail> {
         let record = self.runs.get_run_by_id(run).await?;
         if record.deleted_at.is_some() {
             return Err(Error::NotFound(format!("run {run} not found")));
         }
-        let snapshot = self.metrics.head(run).await?;
+        let head = self.metrics.head(run).await?;
+        let snapshot = pinned(snapshot, head)?;
         let lineage = self.lineage(run, snapshot).await?;
         let all = self.scope(record.project, run, snapshot, ViewMode::AllAttempts, &lineage)?;
         let pieces = lineage.pieces(ViewMode::Lineage)?;
-        let metrics = self.metrics.contents(&all).await?;
-        let names: Vec<String> = metrics.iter().map(|m| m.name.clone()).collect();
-        let folded = self.folded(run, &names);
-        let groups = folded
+        let contents = self.contents(&all, lineage.epoch()).await?;
+        let metrics = &contents.metrics;
+        let groups = contents
+            .groups
             .iter()
             .map(|g| GroupInfo {
                 key: g.key.clone(),
@@ -688,7 +725,7 @@ impl Store {
             attempts,
             writers,
             pieces,
-            metrics,
+            metrics: metrics.clone(),
             groups,
             schemas,
             events,
@@ -823,6 +860,13 @@ pub struct Garbage {
     /// Unneeded, but too recent to touch.
     pub in_grace: usize,
     pub live_bytes: u64,
+}
+
+fn pinned(wanted: Option<i64>, head: i64) -> Result<i64> {
+    match wanted {
+        Some(s) if !(0..=head).contains(&s) => Err(Error::Invalid(format!("the run is at snapshot {head}, not {s}"))),
+        s => Ok(s.unwrap_or(head)),
+    }
 }
 
 fn resolve(dict: &MetricDict, m: &MetricRef) -> Result<MetricId> {

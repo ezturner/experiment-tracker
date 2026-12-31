@@ -12,15 +12,13 @@ use eframe::egui::{
 };
 use trk_core::{CheckpointRole, RunState, api::RunDetail};
 use trk_viz_scene::{
-    anomaly, format,
+    anomaly, format, ledger,
     link::{BandMode, Kinds, Screen},
     tree::{self, Flags, Row},
 };
 
 /// Share of the workspace the open heatmap takes, before its rows are rounded to whole pixels.
 const DOCK: f32 = 0.34;
-/// The server stores a rank's heartbeat every 30 s, so this is two missed ones and some slack.
-const SILENT_AFTER_MS: i64 = 90_000;
 
 pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;
@@ -43,7 +41,10 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         let marks = plot::marks(&d);
         scrubber(cx, ui, &d, &marks, Rect::from_min_size(strip.min, vec2(strip.width(), size::SCRUBBER)));
         let row = Rect::from_min_size(strip.min + vec2(0.0, size::SCRUBBER), vec2(strip.width(), size::TRUST));
-        trust(cx, ui, &d, &marks, row);
+        let anchor = trust(cx, ui, &d, &marks, row);
+        if cx.scene.ledger {
+            crate::ledger::show(cx, ui, &d, pos2(anchor, row.bottom() + 4.0));
+        }
         paint::hline(ui.painter(), all.left()..=all.right(), strip.bottom() - 1.0, t.hairline);
 
         let work = Rect::from_min_max(pos2(all.left(), strip.bottom()), all.max);
@@ -95,7 +96,7 @@ fn layers(cx: &Cx<'_>, d: &RunDetail) -> usize {
 }
 
 /// Six cells, three by two, on whole points, with one point between them for the hairline.
-fn cell(grid: Rect, i: usize) -> Rect {
+pub fn cell(grid: Rect, i: usize) -> Rect {
     let (column, row) = ((i % 3) as f32, (i / 3) as f32);
     let x = |c: f32| (grid.left() + grid.width() * c / 3.0).round();
     let y = |r: f32| (grid.top() + grid.height() * r / 2.0).round();
@@ -177,7 +178,8 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
     }
 }
 
-fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) {
+/// Returns where its own ledger hangs from: the left edge of `git:`.
+fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) -> f32 {
     let t = cx.t;
     let mono = |s: &str, c| Spans::new(s, font::mono(), c);
     let mut bar = Bar::new(ui, t, r);
@@ -250,6 +252,9 @@ fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: R
             cx.scene.screen = Screen::Routing;
         }
     }
+    let mut anchor = r.left() + size::PAD;
+    let mut ledger = false;
+    const OPEN: &str = "click for the integrity ledger (i)";
     if let Some(sha) = &d.run.git_sha {
         bar.separator(Side::Left);
         let short: String = sha.chars().take(7).collect();
@@ -258,22 +263,30 @@ fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: R
             label = label.then("*", font::mono(), t.spike_amber);
         }
         let state = if d.run.git_dirty { "uncommitted changes at launch" } else { "clean tree" };
-        bar.button(Side::Left, "git", label).map(|r| r.on_hover_text(format!("{sha}\n{state}")));
+        if let Some(r) = bar.button(Side::Left, "git", label) {
+            anchor = r.rect.left();
+            ledger |= r.on_hover_text(format!("{sha}\n{state}\n{OPEN}")).clicked();
+        }
     }
     bar.separator(Side::Left);
-    let beats: Vec<_> =
-        d.writers.iter().filter(|w| w.record.run == d.run.id).map(|w| w.record.last_heartbeat_at).collect();
-    let all = beats.len();
-    // A client may log without ever sending heartbeats. That says nothing about its ranks.
-    if d.run.state == RunState::Running && beats.iter().any(Option::is_some) {
-        let live = beats.iter().flatten().filter(|at| cx.now_ms - **at <= SILENT_AFTER_MS).count();
-        let color = if live == all { t.healthy_green } else { t.spike_amber };
-        let text = mono("writers:", t.ink_muted).then(format!("{live}/{all}"), font::mono(), color);
-        let tip = format!("{live} of {all} ranks sent a heartbeat in the last {} s", SILENT_AFTER_MS / 1000);
-        bar.button(Side::Left, "writers", text).map(|r| r.on_hover_text(tip));
-    } else {
-        bar.text(Side::Left, mono("writers:", t.ink_muted).then(all.to_string(), font::mono(), t.ink_secondary));
+    let text = mono("writers:", t.ink_muted);
+    let (text, tip) = match ledger::alive(d, cx.now_ms) {
+        (Some(live), all) => {
+            let color = if live == all { t.healthy_green } else { t.spike_amber };
+            let seconds = ledger::SILENT_AFTER_MS / 1000;
+            let tip = format!("{live} of {all} ranks sent a heartbeat in the last {seconds} s\n{OPEN}");
+            (text.then(format!("{live}/{all}"), font::mono(), color), tip)
+        }
+        // A client may log without ever sending heartbeats. That says nothing about its ranks.
+        (None, all) => (text.then(all.to_string(), font::mono(), t.ink_secondary), OPEN.to_owned()),
+    };
+    if let Some(r) = bar.button(Side::Left, "writers", text) {
+        ledger |= r.on_hover_text(tip).clicked();
     }
+    if ledger {
+        cx.scene.ledger = !cx.scene.ledger;
+    }
+    anchor
 }
 
 /// Where the weights came from: parent run, fork point, and every blended checkpoint.

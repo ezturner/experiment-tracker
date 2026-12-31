@@ -1,0 +1,329 @@
+//! The run integrity ledger: everything that decides whether a run can be trusted, in short lines.
+
+use crate::{format, link::Kinds};
+use trk_core::{
+    CheckpointInput, CheckpointRole, GIT_DIRTY_FILES, RunState,
+    api::{Health, RunDetail, Verdict},
+};
+
+/// The server stores a rank's heartbeat every 30 s, so this is two missed ones and some slack.
+pub const SILENT_AFTER_MS: i64 = 90_000;
+
+/// What `[Copy SQL]` puts on the clipboard: the anomalies behind the verdict, worst first.
+pub const CHECK: &str = "SELECT kind, metric, writer, count(*) AS n, min(step) AS first_step, max(step) AS last_step \
+                         FROM anomalies GROUP BY kind, metric, writer ORDER BY kind, n DESC";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Plain,
+    Good,
+    Warn,
+    Bad,
+    /// Nothing to say, or nothing yet.
+    Quiet,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub label: &'static str,
+    pub text: String,
+    /// Follows `text` in ordinary ink.
+    pub note: String,
+    pub tone: Tone,
+    /// Anomalies that `[Inspect →]` opens.
+    pub inspect: Option<Kinds>,
+}
+
+/// Checkpoints of one role, blended or alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blend {
+    pub role: &'static str,
+    /// `11-avg` or `1.00`
+    pub weight: String,
+    pub step: String,
+    pub uri: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ledger {
+    /// `None` while the checks are on their way.
+    pub verdict: Option<(Verdict, usize)>,
+    pub provenance: Vec<Line>,
+    pub writers: Vec<Line>,
+    pub checks: Vec<Line>,
+    pub fork: Option<String>,
+    pub blend: Vec<Blend>,
+    /// The command that checks the same thing from a shell.
+    pub cli: String,
+}
+
+/// Where the ledger is being read.
+#[derive(Clone, Copy, Debug)]
+pub struct Place<'a> {
+    pub snapshot: i64,
+    /// Not pinned to a snapshot.
+    pub live: bool,
+    /// Mode of the server, `local` or `file`.
+    pub mode: &'a str,
+    /// Set if the store holds more than one.
+    pub project: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// `PG+Local`
+pub fn mode_name(mode: &str) -> &'static str {
+    match mode {
+        "local" => "PG+Local",
+        "cluster" => "Cluster",
+        _ => "Mem/File",
+    }
+}
+
+fn age(ms: i64) -> String {
+    match ms.max(0) {
+        ms if ms < 10_000 => format!("{:.1}s", ms as f64 / 1e3),
+        ms => format::age(ms),
+    }
+}
+
+/// Ranks of the run itself that were heard of lately, and all of them. `None` if the client sends no
+/// heartbeats at all, which says nothing about its ranks.
+pub fn alive(d: &RunDetail, now_ms: i64) -> (Option<usize>, usize) {
+    let beats: Vec<Option<i64>> =
+        d.writers.iter().filter(|w| w.record.run == d.run.id).map(|w| w.record.last_heartbeat_at).collect();
+    let known = d.run.state == RunState::Running && beats.iter().any(Option::is_some);
+    let live = beats.iter().flatten().filter(|at| now_ms - **at <= SILENT_AFTER_MS).count();
+    (known.then_some(live), beats.len())
+}
+
+fn blend(inputs: &[CheckpointInput]) -> Vec<Blend> {
+    let roles = [
+        (CheckpointRole::Weights, "weights"),
+        (CheckpointRole::Optimizer, "optimizer"),
+        (CheckpointRole::Dataloader, "dataloader"),
+        (CheckpointRole::EnvState, "env state"),
+    ];
+    let of = |(role, name)| {
+        let all: Vec<&CheckpointInput> = inputs.iter().filter(|c| c.role == role).collect();
+        // The newest stands for all of them.
+        let newest = all.iter().max_by_key(|c| c.source_step)?;
+        Some(Blend {
+            role: name,
+            weight: match all.len() {
+                1 => format!("{:.2}", newest.weight.unwrap_or(1.0)),
+                n => format!("{n}-avg"),
+            },
+            step: newest.source_step.map_or("—".into(), format::steps),
+            uri: newest.uri.clone(),
+        })
+    };
+    roles.into_iter().filter_map(of).collect()
+}
+
+fn checks(h: Option<&Health>) -> Vec<Line> {
+    let line = |label, tone, text: String| Line { label, tone, text, ..Line::default() };
+    let labels = ["NaN samples", "Loss / grad spikes", "Frozen loss (>500st)", "Dead / zero-grad", "Skipped step gaps"];
+    let Some(h) = h else { return labels.map(|l| line(l, Tone::Quiet, "checking…".into())).to_vec() };
+    let count = |n: usize| format::steps(n as i64);
+    let nans = match h.nans.count {
+        0 => line(labels[0], Tone::Good, "✓ 0".into()),
+        n => {
+            let shown: Vec<String> = h.nans.attempts.iter().take(3).map(|a| format!("#{a}")).collect();
+            let more = if h.nans.attempts.len() > 3 { ", …" } else { "" };
+            Line {
+                note: if shown.is_empty() { String::new() } else { format!(" (att {}{more})", shown.join(", ")) },
+                inspect: Some(Kinds::Nans),
+                ..line(labels[0], Tone::Bad, format!("⚠ {}", count(n)))
+            }
+        }
+    };
+    let spikes = match h.spikes.count {
+        0 => line(labels[1], Tone::Good, "✓ 0".into()),
+        n => {
+            let top = h.spikes.top.as_ref();
+            let note = top.map(|t| format!(" (max {} @ {})", format::short(t.value), format::steps(t.step)));
+            Line {
+                note: note.unwrap_or_default(),
+                inspect: Some(Kinds::Spikes),
+                ..line(labels[1], Tone::Warn, format!("▲ {}", count(n)))
+            }
+        }
+    };
+    let pass = |label, note: String| Line { note, ..line(label, Tone::Good, "✓ pass".into()) };
+    let loss = match &h.loss {
+        None => line(labels[2], Tone::Quiet, "— no loss for 500 steps".into()),
+        Some(l) if l.frozen => {
+            Line { note: format!(" {}", l.metric), ..line(labels[2], Tone::Bad, "× frozen".into()) }
+        }
+        Some(l) => pass(labels[2], format!(" (σ={})", format::brief(l.sigma))),
+    };
+    let layers = match &h.layers {
+        None => line(labels[3], Tone::Quiet, "— no gradients per layer".into()),
+        Some(l) if l.dead.is_empty() => pass(labels[3], format!(" ({0}/{0} layers updating)", l.layers)),
+        Some(l) => {
+            let shown: Vec<String> = l.dead.iter().take(4).map(|l| format!("L{l:02}")).collect();
+            let more = if l.dead.len() > 4 { " …" } else { "" };
+            Line {
+                note: format!(" {}{more}", shown.join(" ")),
+                ..line(labels[3], Tone::Bad, format!("× {} of {}", l.dead.len(), l.layers))
+            }
+        }
+    };
+    let gaps = match &h.gaps[..] {
+        [] => Line { note: " in Lineage".into(), ..line(labels[4], Tone::Good, "✓ 0 gaps".into()) },
+        [[a, b], rest @ ..] => {
+            let more = if rest.is_empty() { "" } else { " …" };
+            let text = format!("× {}", count(h.gaps.len()));
+            let note = format!(" ({}..{}{more})", format::steps(*a), format::steps(*b));
+            Line { note, ..line(labels[4], Tone::Bad, text) }
+        }
+    };
+    vec![nans, spikes, loss, layers, gaps]
+}
+
+pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
+    let line = |label, tone, text: String, note: String| Line { label, tone, text, note, inspect: None };
+    let sha: String = d.run.git_sha.as_deref().unwrap_or("—").chars().take(7).collect();
+    let files = d.run.host_meta.get(GIT_DIRTY_FILES).and_then(|f| f.as_array()).map(Vec::len);
+    let (tone, tree) = match (&d.run.git_sha, d.run.git_dirty, files) {
+        (None, false, _) => (Tone::Quiet, "not recorded".to_owned()),
+        (_, true, Some(n)) => (Tone::Warn, format!("DIRTY (+{n} file{})", if n == 1 { "" } else { "s" })),
+        (_, true, None) => (Tone::Warn, "DIRTY".into()),
+        _ => (Tone::Good, "clean".into()),
+    };
+    let state = if at.live { "live" } else { "pinned" };
+    let command = d.run.command.clone();
+    let provenance = vec![
+        line("git_sha", tone, tree, sha),
+        line(
+            "snapshot",
+            Tone::Plain,
+            format!("snap={}", at.snapshot),
+            format!(" ({state}) · mode={}", mode_name(at.mode)),
+        ),
+        match command {
+            Some(c) => line("command", Tone::Plain, c, String::new()),
+            None => line("command", Tone::Quiet, "not recorded".into(), String::new()),
+        },
+    ];
+
+    let own = d.writers.iter().filter(|w| w.record.run == d.run.id);
+    let last = own.filter_map(|w| w.record.last_heartbeat_at).max();
+    let heard = last.map_or(String::new(), |b| format!(" (last hb {} ago)", age(at.now_ms - b)));
+    let ranks = match alive(d, at.now_ms) {
+        (Some(n), all) if n == all => line("writers", Tone::Good, format!("● {n} / {all} active"), heard),
+        (Some(n), all) => line("writers", Tone::Warn, format!("▲ {n} / {all} active"), heard),
+        (None, all) => line("writers", Tone::Plain, all.to_string(), format!(" ({})", d.run.state.as_str())),
+    };
+    let w = &d.watermarks;
+    let step = |s: Option<i64>| s.map_or("—".into(), format::steps);
+    let lag = w.visible_step.unwrap_or(0) - w.durable_step.unwrap_or(0);
+    let marks = format!("dur={} · vis={}", step(w.durable_step), step(w.visible_step));
+    let writers =
+        vec![ranks, line("watermarks", Tone::Plain, marks, format!(" · lag={} steps", format::steps(lag.max(0))))];
+
+    // The CLI's default mode needs no flag.
+    let mode = if at.mode == "local" { String::new() } else { format!("--mode {} ", at.mode) };
+    let project = at.project.map_or(String::new(), |p| format!("--project {p} "));
+    Ledger {
+        verdict: h.map(|h| h.verdict(&d.run, at.now_ms)),
+        provenance,
+        writers,
+        checks: checks(h),
+        fork: d.parent.as_ref().map(|p| format!("{} @ {}", p.name, format::steps(p.link.fork_step))),
+        blend: blend(&d.run.checkpoint_inputs),
+        cli: format!("trk query {mode}{project}--run {} --snap {} health", d.run.name, at.snapshot),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::detail;
+    use trk_core::api::{LayerCheck, LossCheck, NanCheck, SpikeCheck, TopSpike};
+
+    const AT: Place<'_> = Place { snapshot: 4, live: true, mode: "local", project: None, now_ms: 1_000_000 };
+
+    fn healthy() -> Health {
+        Health {
+            loss: Some(LossCheck { metric: "train/loss".into(), sigma: 0.0141, samples: 501, frozen: false }),
+            layers: Some(LayerCheck { layers: 48, dead: vec![] }),
+            ..Health::default()
+        }
+    }
+    fn texts(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| format!("{}{}", l.text, l.note)).collect()
+    }
+
+    #[test]
+    fn five_checks_say_what_they_found() {
+        let mut d = detail(&["train/loss"]);
+        (d.run.name, d.run.git_sha) = ("hero".into(), Some("8f3a2c1dd".into()));
+        let l = build(&d, Some(&healthy()), AT);
+        assert_eq!(l.verdict, Some((Verdict::Verified, 0)));
+        assert_eq!(
+            texts(&l.checks),
+            ["✓ 0", "✓ 0", "✓ pass (σ=0.014)", "✓ pass (48/48 layers updating)", "✓ 0 gaps in Lineage"]
+        );
+        assert!(l.checks.iter().all(|c| c.tone == Tone::Good && c.inspect.is_none()));
+        assert_eq!(l.cli, "trk query --run hero --snap 4 health");
+
+        d.run.git_dirty = true;
+        d.run.host_meta = serde_json::json!({ GIT_DIRTY_FILES: ["a", "b", "c"] });
+        let spike = TopSpike { metric: "train/grad_norm".into(), step: 352_318, value: 84.21 };
+        let h = Health { spikes: SpikeCheck { count: 3, top: Some(spike) }, ..healthy() };
+        let l = build(&d, Some(&h), AT);
+        assert_eq!(l.verdict, Some((Verdict::Warn, 2)));
+        assert_eq!(
+            (texts(&l.checks)[1].as_str(), l.checks[1].inspect),
+            ("▲ 3 (max 84.21 @ 352,318)", Some(Kinds::Spikes))
+        );
+        assert_eq!((l.provenance[0].text.as_str(), l.provenance[0].note.as_str()), ("DIRTY (+3 files)", "8f3a2c1"));
+
+        let bad = Health {
+            nans: NanCheck { count: 1400, attempts: vec![1, 2, 4, 5] },
+            loss: Some(LossCheck { metric: "loss".into(), sigma: 0.0, samples: 501, frozen: true }),
+            layers: Some(LayerCheck { layers: 48, dead: vec![2, 31] }),
+            gaps: vec![[1000, 4999], [6000, 6100]],
+            ..Health::default()
+        };
+        let l = build(&d, Some(&bad), Place { mode: "file", project: Some("east"), live: false, ..AT });
+        assert_eq!(l.verdict.unwrap().0, Verdict::Anomaly);
+        assert_eq!(
+            texts(&l.checks),
+            ["⚠ 1,400 (att #1, #2, #4, …)", "✓ 0", "× frozen loss", "× 2 of 48 L02 L31", "× 2 (1,000..4,999 …)"]
+        );
+        assert_eq!(l.checks[0].inspect, Some(Kinds::Nans));
+        assert_eq!(l.cli, "trk query --mode file --project east --run hero --snap 4 health");
+        assert_eq!(texts(&l.provenance)[1], "snap=4 (pinned) · mode=Mem/File");
+
+        // A run that logs neither is not reported as sound.
+        let l = build(&d, Some(&Health::default()), AT);
+        assert_eq!((l.checks[2].tone, l.checks[3].tone), (Tone::Quiet, Tone::Quiet));
+        // Nothing is claimed before the answer is here.
+        let l = build(&d, None, AT);
+        assert!(l.verdict.is_none() && l.checks.len() == 5 && l.checks.iter().all(|c| c.tone == Tone::Quiet));
+    }
+
+    #[test]
+    fn averaged_checkpoints_take_one_row() {
+        let input = |role, step, weight| CheckpointInput {
+            uri: format!("gs://b/ckpt-{step}"),
+            role,
+            weight,
+            source_step: Some(step),
+        };
+        let mut all: Vec<_> =
+            (0..11).map(|i| input(CheckpointRole::Weights, 380_250 + i * 1000, Some(1.0 / 11.0))).collect();
+        all.push(input(CheckpointRole::Optimizer, 390_250, None));
+        let rows = blend(&all);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].weight.as_str(), rows[0].step.as_str(), rows[0].uri.as_str()),
+            ("11-avg", "390,250", "gs://b/ckpt-390250")
+        );
+        assert_eq!((rows[1].role, rows[1].weight.as_str()), ("optimizer", "1.00"));
+        assert!(blend(&[]).is_empty());
+    }
+}

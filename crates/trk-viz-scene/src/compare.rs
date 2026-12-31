@@ -1,0 +1,950 @@
+//! Screen 4: runs on one axis, what separates them, and where they part.
+
+use crate::{
+    axis::{Viewport, step_ticks, tick_label},
+    format,
+    link::Align,
+    panels::{self, Strip},
+    scene::last_step,
+};
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc};
+use trk_core::{CheckpointInput, CheckpointRole, Clock, Goal, MetricKind, api::RunDetail};
+use trk_viz_data::RunsTable;
+
+/// Most runs side by side: as many as the series palette keeps apart at a glance.
+pub const MOST: usize = 5;
+/// Steps shown before the fork.
+pub const BEFORE: i64 = 1_500;
+/// Compared when nothing else was picked and the project has both.
+pub const FAVORITES: [&str; 2] = [crate::scene::FAVORITE_RUN, "marin-535b-fork-lr2e4"];
+
+pub fn letter(run: usize) -> char {
+    (b'A' + run as u8) as char
+}
+
+/// The screen's own state.
+#[derive(Clone, Debug)]
+pub struct Compare {
+    /// Names; the first is the baseline.
+    pub runs: Vec<String>,
+    pub align: Align,
+    pub all_keys: bool,
+    pub delta: bool,
+    /// Whether the configuration table is open.
+    pub config: bool,
+    /// In steps of the baseline, so it means the same under every alignment. `None` shows what the
+    /// alignment is about.
+    pub(crate) zoom: Option<Viewport>,
+    /// Boxes checked in the table when they were last taken over.
+    pub(crate) taken: Vec<i64>,
+}
+
+impl Default for Compare {
+    fn default() -> Self {
+        Self { runs: vec![], align: Align::Fork, all_keys: false, delta: true, config: true, zoom: None, taken: vec![] }
+    }
+}
+
+impl Compare {
+    /// Takes over what is checked in the table, unless that is what is compared already.
+    pub fn take(&mut self, checked: &[(i64, String)]) {
+        let ids: Vec<i64> = checked.iter().map(|c| c.0).collect();
+        if checked.len() >= 2 && ids != self.taken {
+            self.runs = checked.iter().take(MOST).map(|c| c.1.clone()).collect();
+            self.taken = ids;
+            self.zoom = None;
+        }
+    }
+    pub fn add(&mut self, name: &str) {
+        if self.runs.len() < MOST && !self.runs.iter().any(|r| r == name) {
+            self.runs.push(name.to_owned());
+        }
+    }
+    /// Two always stay.
+    pub fn remove(&mut self, run: usize) {
+        if self.runs.len() > 2 && run < self.runs.len() {
+            self.runs.remove(run);
+        }
+    }
+    pub fn promote(&mut self, run: usize) {
+        if run < self.runs.len() {
+            self.runs[..=run].rotate_right(1);
+        }
+    }
+    pub fn cycle_align(&mut self) {
+        self.align = Align::ALL[(self.align as usize + 1) % 3];
+    }
+
+    pub fn viewport(&self, axis: &Axis) -> Viewport {
+        self.zoom.map_or(axis.home, |v| v.clamp(axis.full))
+    }
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom.is_some()
+    }
+    pub fn zoom_to(&mut self, v: Viewport, axis: &Axis) {
+        self.zoom = Some(v.clamp(axis.full));
+    }
+    pub fn zoom_at(&mut self, step: f64, factor: f64, axis: &Axis) {
+        self.zoom_to(self.viewport(axis).zoom(step, factor, axis.full), axis);
+    }
+    pub fn pan(&mut self, steps: f64, axis: &Axis) {
+        self.zoom_to(self.viewport(axis).pan(steps, axis.full), axis);
+    }
+    pub fn reset_zoom(&mut self) {
+        self.zoom = None;
+    }
+}
+
+// ----------------------------------------------------------------------------------------- history
+
+/// Last step two runs have in common. `None` if they share no history, or never part.
+pub fn common_fork(a: &RunDetail, b: &RunDetail) -> Option<i64> {
+    let pieces = |d: &RunDetail| -> Vec<(i64, i32, i64, i64)> {
+        let of = |p: &trk_core::PieceV4| {
+            let r = p.step_range.clone()?;
+            Some((p.run.0, p.attempt.0, r.start, r.end))
+        };
+        // A fork of a fork at the same step inherits nothing from the one in between.
+        d.pieces.iter().filter_map(of).filter(|p| p.2 < p.3).collect()
+    };
+    let mut end = None;
+    for (x, y) in pieces(a).iter().zip(&pieces(b)) {
+        if (x.0, x.1, x.2) != (y.0, y.1, y.2) {
+            break;
+        }
+        end = Some(x.3.min(y.3));
+        if x.3 != y.3 {
+            break;
+        }
+    }
+    end.filter(|e| *e < i64::MAX && *e > 0).map(|e| e - 1)
+}
+
+/// Tokens one step trains on, if the configuration says so.
+pub fn tokens_per_step(d: &RunDetail) -> Option<f64> {
+    const KEYS: [&str; 3] = ["per_step_token_budget", "tokens_per_step", "global_batch_tokens"];
+    fn find(v: &Value, key: &str) -> Option<f64> {
+        let o = v.as_object()?;
+        o.get(key).and_then(Value::as_f64).or_else(|| o.values().find_map(|v| find(v, key)))
+    }
+    KEYS.iter().find_map(|k| find(&d.run.config, k)).filter(|t| *t > 0.0)
+}
+
+// -------------------------------------------------------------------------------------------- axis
+
+/// The axis all plots share. Positions on it are steps of the baseline, whatever it is labeled in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Axis {
+    /// What was asked for, or [`Align::Step`] where the runs do not allow it.
+    pub align: Align,
+    /// Last step all of the runs that share history with the baseline have in common.
+    pub fork: Option<i64>,
+    pub full: Viewport,
+    pub home: Viewport,
+    /// Tokens per step of the baseline.
+    tokens: Option<f64>,
+    /// Steps of each run per step of the baseline.
+    ratio: Vec<f64>,
+}
+
+/// Whether the runs can be lined up like this.
+pub fn allows(align: Align, runs: &[Arc<RunDetail>]) -> bool {
+    match align {
+        Align::Step => true,
+        Align::Fork => runs.iter().skip(1).any(|d| common_fork(&runs[0], d).is_some()),
+        Align::Tokens => !runs.is_empty() && runs.iter().all(|d| tokens_per_step(d).is_some()),
+    }
+}
+
+impl Axis {
+    pub fn new(wanted: Align, runs: &[Arc<RunDetail>]) -> Self {
+        let align = if allows(wanted, runs) { wanted } else { Align::Step };
+        let base = runs.first();
+        let fork = base.and_then(|a| runs.iter().skip(1).filter_map(|d| common_fork(a, d)).min());
+        let tokens = base.and_then(|a| tokens_per_step(a));
+        let ratio: Vec<f64> = match (align, tokens) {
+            (Align::Tokens, Some(a)) => runs.iter().map(|d| tokens_per_step(d).map_or(1.0, |t| a / t)).collect(),
+            _ => vec![1.0; runs.len()],
+        };
+        let ends = runs.iter().zip(&ratio).map(|(d, r)| (last_step(d) + 1) as f64 / r);
+        let end = ends.fold(1.0, f64::max);
+        let full = Viewport::new(0.0, end);
+        let home = match fork.filter(|_| align == Align::Fork) {
+            Some(f) => Viewport::new((f - BEFORE).max(0) as f64, end),
+            None => full,
+        };
+        Self { align, fork, full, home, tokens, ratio }
+    }
+
+    /// The steps of one run under a stretch of the axis.
+    pub fn own(&self, run: usize, v: Viewport) -> Viewport {
+        let r = self.ratio.get(run).copied().unwrap_or(1.0);
+        Viewport::new(v.start * r, v.end * r)
+    }
+    pub fn own_step(&self, run: usize, step: f64) -> f64 {
+        step * self.ratio.get(run).copied().unwrap_or(1.0)
+    }
+    /// Where a step of one run is on the axis.
+    pub fn place(&self, run: usize, own: f64) -> f64 {
+        own / self.ratio.get(run).copied().unwrap_or(1.0)
+    }
+
+    /// Positions of about `n` ticks, and their labels.
+    pub fn ticks(&self, v: Viewport, n: usize) -> Vec<(f64, String)> {
+        let of = |shift: f64| {
+            let steps = step_ticks(Viewport::new(v.start - shift, v.end - shift), n);
+            let apart = steps.windows(2).map(|w| w[1] - w[0]).next().unwrap_or(1);
+            (steps, apart)
+        };
+        match (self.align, self.fork, self.tokens) {
+            (Align::Fork, Some(f), _) => {
+                let (steps, apart) = of(f as f64);
+                let text = |s: i64| if apart >= 1000 { tick_label(s as f64, apart as f64) } else { format::steps(s) };
+                let sign = |s: i64| if s > 0 { "+" } else { "" };
+                steps.into_iter().map(|s| ((s + f) as f64, format!("{}{}", sign(s), text(s)))).collect()
+            }
+            (Align::Tokens, _, Some(t)) => {
+                let (all, apart) = crate::axis::ticks(v.start * t, v.end * t, n);
+                all.into_iter().map(|k| (k / t, tokens(k, apart))).collect()
+            }
+            _ => {
+                let (steps, apart) = of(0.0);
+                let text = |s: i64| if apart >= 1000 { tick_label(s as f64, apart as f64) } else { format::steps(s) };
+                steps.into_iter().map(|s| (s as f64, text(s))).collect()
+            }
+        }
+    }
+
+    /// A position as it is read out: `390,430`, `+180` or `1.637T`.
+    pub fn read(&self, step: f64) -> String {
+        let step = step.floor();
+        match (self.align, self.fork, self.tokens) {
+            (Align::Fork, Some(f), _) => match step as i64 - f {
+                s if s > 0 => format!("+{}", format::steps(s)),
+                s => format::steps(s),
+            },
+            (Align::Tokens, _, Some(t)) => tokens(step * t, step * t / 1e4),
+            _ => format::steps(step as i64),
+        }
+    }
+    /// The longest text [`Self::read`] gives.
+    pub fn widest(&self) -> usize {
+        self.read(self.full.start).len().max(self.read(self.full.end - 1.0).len()).max(4)
+    }
+}
+
+/// `1.64T`, `820B`, with enough digits to tell apart numbers `apart` from each other.
+fn tokens(v: f64, apart: f64) -> String {
+    let (unit, letter) = match v.abs() {
+        a if a >= 1e12 => (1e12, "T"),
+        a if a >= 1e9 => (1e9, "B"),
+        a if a >= 1e6 => (1e6, "M"),
+        0.0 => return "0".into(),
+        _ => return format::steps(v.round() as i64),
+    };
+    let decimals = (0..=6).find(|d| apart / unit * 10f64.powi(*d) >= 0.999).unwrap_or(6);
+    let text = format!("{:.1$}", v / unit, decimals as usize);
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    format!("{text}{letter}")
+}
+
+// ------------------------------------------------------------------------------------------ panels
+
+/// One metric in every run. Runs name their metrics themselves, so each has its own number for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Panel {
+    pub name: String,
+    pub metrics: Vec<Option<i32>>,
+    pub goal: Option<Goal>,
+}
+
+/// The baseline's overview, as far as the others have it.
+pub fn overview(runs: &[Arc<RunDetail>]) -> Vec<Panel> {
+    let Some(a) = runs.first() else { return vec![] };
+    let id = |d: &RunDetail, name: &str| {
+        let m = d.metrics.iter().find(|m| m.name == name)?;
+        (m.kind == MetricKind::Scalar && m.clock == Clock::Step).then_some(m.id.0)
+    };
+    let of = |p: panels::Panel| Panel {
+        metrics: runs.iter().map(|d| id(d, &p.name)).collect(),
+        goal: goal(&p.name),
+        name: p.name,
+    };
+    panels::overview(a, None).into_iter().map(of).collect()
+}
+
+/// Which way a metric should move, by its name. `None` where more is neither better nor worse.
+pub fn goal(name: &str) -> Option<Goal> {
+    const LESS: [&str; 16] = [
+        "loss",
+        "bpb",
+        "perplexity",
+        "grad_norm",
+        "drop_fraction",
+        "truncation",
+        "error",
+        "wer",
+        "kl",
+        "step_time",
+        "iteration_time",
+        "wait",
+        "latency",
+        "memory",
+        "nan",
+        "overflow",
+    ];
+    const MORE: [&str; 11] = [
+        "mfu",
+        "reward",
+        "accuracy",
+        "mmlu",
+        "tokens_per_sec",
+        "tflops",
+        "per_second",
+        "win_rate",
+        "f1",
+        "bleu",
+        "score",
+    ];
+    let name = name.to_lowercase();
+    let last = name.rsplit('/').next().unwrap_or_default();
+    // Short words only on their own: `kl` is not in `weekly`.
+    let has = |w: &str| if w.len() < 4 { last.split(['_', '.', '-']).any(|p| p == w) } else { name.contains(w) };
+    if MORE.iter().any(|w| has(w)) {
+        Some(Goal::Maximize)
+    } else if LESS.iter().any(|w| has(w)) {
+        Some(Goal::Minimize)
+    } else {
+        None
+    }
+}
+
+/// `Some(true)` if a change of `delta` is an improvement.
+pub fn improves(goal: Option<Goal>, delta: f64) -> Option<bool> {
+    let goal = goal.filter(|_| delta != 0.0 && !delta.is_nan())?;
+    Some((goal == Goal::Maximize) == (delta > 0.0))
+}
+
+// ------------------------------------------------------------------------------------------- delta
+
+/// Another run minus the baseline, at the baseline's samples.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Delta {
+    /// `(step of the baseline, difference)`
+    pub points: Vec<(f64, f64)>,
+}
+
+/// The medians of a strip as a function of the step.
+struct Line<'a> {
+    rows: Vec<&'a panels::Row>,
+    width: i64,
+    /// Further apart than this is a hole and not the metric's rhythm.
+    reach: f64,
+}
+
+impl<'a> Line<'a> {
+    fn new(s: &'a Strip) -> Self {
+        let rows: Vec<_> = s.rows.iter().filter(|r| !r.median.is_nan()).collect();
+        let mut apart: Vec<i64> = rows.windows(2).map(|w| w[1].bucket - w[0].bucket).collect();
+        let mid = apart.len() / 2;
+        let usual = if apart.is_empty() { s.width } else { *apart.select_nth_unstable(mid).1 };
+        Self { rows, width: s.width, reach: (usual.max(s.width) * 8) as f64 }
+    }
+    fn center(&self, i: usize) -> f64 {
+        panels::center(self.rows[i].bucket, self.width)
+    }
+    /// The value at `step`: a sample's own, or between two of them.
+    fn at(&self, step: f64) -> Option<f64> {
+        let next = self.rows.partition_point(|r| panels::center(r.bucket, self.width) < step - 1e-6);
+        let after = self.rows.get(next).map(|r| (self.center(next), r.median))?;
+        if (after.0 - step).abs() <= 1e-6 {
+            return Some(after.1);
+        }
+        let before = next.checked_sub(1).map(|i| (self.center(i), self.rows[i].median))?;
+        let part = (step - before.0) / (after.0 - before.0);
+        (after.0 - before.0 <= self.reach).then_some(before.1 + (after.1 - before.1) * part)
+    }
+}
+
+impl Delta {
+    /// `ratio` is steps of `b` per step of `a`.
+    pub fn new(a: &Strip, b: &Strip, ratio: f64) -> Self {
+        let line = Line::new(b);
+        let points = a.rows.iter().filter(|r| !r.median.is_nan()).filter_map(|r| {
+            let at = panels::center(r.bucket, a.width);
+            Some((at, line.at(at * ratio)? - r.median))
+        });
+        Self { points: points.collect() }
+    }
+    pub fn visible(&self, v: Viewport) -> &[(f64, f64)] {
+        // One more on either side, so the curve reaches the edges.
+        let from = self.points.partition_point(|p| p.0 < v.start).saturating_sub(1);
+        let to = (self.points.partition_point(|p| p.0 < v.end) + 1).min(self.points.len());
+        &self.points[from.min(to)..to]
+    }
+    /// The difference at the last sample up to `step`.
+    pub fn at(&self, step: f64) -> Option<(f64, f64)> {
+        self.points.get(self.points.partition_point(|p| p.0 <= step + 0.5).checked_sub(1)?).copied()
+    }
+    /// At most one point per column of a plot `pixels` wide: the mean of what falls into it.
+    pub fn columns(&self, v: Viewport, pixels: usize) -> Vec<(f64, f64)> {
+        let shown = self.visible(v);
+        if shown.len() <= pixels.max(1) {
+            return shown.to_vec();
+        }
+        let mut out: Vec<(f64, f64, f64)> = vec![];
+        let mut last = i64::MIN;
+        // Columns stand still while panning, or the curve would flicker.
+        let wide = v.span() / pixels as f64;
+        for (x, d) in shown {
+            let column = (x / wide).floor() as i64;
+            match out.last_mut().filter(|_| column == last) {
+                Some(c) => *c = (c.0 + x, c.1 + d, c.2 + 1.0),
+                None => out.push((*x, *d, 1.0)),
+            }
+            last = column;
+        }
+        out.into_iter().map(|(x, d, n)| (x / n, d / n)).collect()
+    }
+}
+
+/// The axis of a delta pane: always shows zero, and some of either side.
+pub fn delta_range(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (mut lo, mut hi) = (0f64, 0f64);
+    for v in values.filter(|v| v.is_finite()) {
+        (lo, hi) = (lo.min(v), hi.max(v));
+    }
+    if lo == 0.0 && hi == 0.0 {
+        return (-1.0, 1.0);
+    }
+    let room = 1.0 + panels::MARGIN;
+    let least = (hi - lo) * 0.25;
+    (-(-lo * room).max(least), (hi * room).max(least))
+}
+
+// -------------------------------------------------------------------------------------- divergence
+
+/// Differences are judged over this many stretches after the fork, or fewer. Single buckets would
+/// raise false alarms: with noise in both runs one in six is two sigmas away.
+const STRETCHES: i64 = 96;
+
+/// How much the baseline scatters around its own trend: from rank to rank and from bucket to
+/// bucket. Robust against spikes.
+pub fn noise(a: &Strip) -> f64 {
+    fn middle(mut v: Vec<f64>) -> f64 {
+        v.retain(|x| x.is_finite());
+        if v.is_empty() {
+            return 0.0;
+        }
+        let mid = v.len() / 2;
+        *v.select_nth_unstable_by(mid, f64::total_cmp).1
+    }
+    let rows: Vec<_> = a.rows.iter().filter(|r| !r.median.is_nan()).collect();
+    // The range of several dozen samples spans about six standard deviations.
+    let ranks = middle(rows.iter().map(|r| (r.max - r.min) / 6.0).collect());
+    let moves = middle(rows.windows(2).map(|w| (w[1].median - w[0].median).abs()).collect());
+    // Median absolute deviation to standard deviation; two samples differ by √2 of it.
+    ranks.hypot(moves * 1.4826 / std::f64::consts::SQRT_2)
+}
+
+/// Where `b` leaves `a` for good: the first stretch after `fork` whose mean difference is beyond two
+/// sigmas of the baseline's noise, and the next one's too, on the same side.
+pub fn divergence(a: &Strip, b: &Strip, fork: i64) -> Option<i64> {
+    let sigma = noise(a);
+    let delta = Delta::new(a, b, 1.0);
+    let after = &delta.points[delta.points.partition_point(|p| p.0 <= fork as f64)..];
+    let last = after.last()?.0 as i64;
+    let wide = ((last - fork) / STRETCHES).max(a.width).max(1).cast_unsigned().next_power_of_two().cast_signed();
+    // `(stretch, sum, samples)`
+    let mut parts: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    for (x, d) in after {
+        // Rounded up: the bucket around the fork has its middle after it and belongs there.
+        let part = parts.entry((x.ceil() as i64 - fork - 1) / wide).or_default();
+        *part = (part.0 + d, part.1 + 1.0);
+    }
+    let level = a.rows.iter().rev().find(|r| !r.median.is_nan()).map_or(0.0, |r| r.median.abs());
+    // Without any noise the last digit of a float still is some.
+    let limit = (2.0 * sigma).max(level * 1e-6);
+    let beyond: Vec<(i64, f64)> = parts.into_iter().map(|(i, (sum, n))| (i, sum / n)).collect();
+    let far = |d: f64| d.abs() > limit;
+    let pair = beyond.windows(2).find(|w| far(w[0].1) && far(w[1].1) && (w[0].1 > 0.0) == (w[1].1 > 0.0))?;
+    Some(fork + 1 + pair[0].0 * wide)
+}
+
+// ------------------------------------------------------------------------------------------ config
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub text: String,
+    /// Not what the baseline has.
+    pub differs: bool,
+    /// `(-33.3%)`
+    pub change: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub key: String,
+    pub cells: Vec<Cell>,
+    pub differs: bool,
+}
+
+/// Every configuration key of the runs, and where they come from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Diff {
+    pub rows: Vec<Row>,
+    /// Positions in `rows` of the keys that differ.
+    pub changed: Vec<usize>,
+}
+
+/// `{"a": {"b": 1}}` as `a.b = 1`.
+fn flatten(prefix: &str, v: &Value, out: &mut BTreeMap<String, Value>) {
+    match v {
+        Value::Object(o) if !o.is_empty() => {
+            for (k, v) in o {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten(&key, v, out);
+            }
+        }
+        Value::Object(_) | Value::Null if prefix.is_empty() => {}
+        v => drop(out.insert(prefix.to_owned(), v.clone())),
+    }
+}
+
+/// As written, except that floats too small to read get an exponent: `3.00e-4`.
+fn show(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => match n.as_f64().filter(|_| n.is_f64()) {
+            Some(f) if f != 0.0 && !(1e-3..1e9).contains(&f.abs()) => {
+                let text = format!("{f:e}");
+                let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+                let decimals = digits.split_once('.').map_or(0, |d| d.1.len());
+                if decimals >= 2 { text } else { format!("{:.2}e{exponent}", digits.parse().unwrap_or(f)) }
+            }
+            _ => n.to_string(),
+        },
+        v => v.to_string(),
+    }
+}
+
+fn change(a: &Value, b: &Value) -> Option<String> {
+    let (a, b) = (a.as_f64().filter(|_| a.is_number())?, b.as_f64().filter(|_| b.is_number())?);
+    if a == 0.0 || a == b {
+        return None;
+    }
+    let percent = (b - a) / a.abs() * 100.0;
+    Some(match percent.abs() {
+        p if p < 0.05 => format!("({}<0.1%)", if percent < 0.0 { '-' } else { '+' }),
+        p if p >= 1000.0 => format!("(×{})", format::brief(b / a)),
+        _ => format!("({percent:+.1}%)"),
+    })
+}
+
+/// `11-avg (ckpt-390250) + optim + dataloader`
+fn blend(inputs: &[CheckpointInput]) -> String {
+    let of = |role: CheckpointRole| inputs.iter().filter(move |c| c.role == role);
+    let mut parts: Vec<String> = vec![];
+    let weights = of(CheckpointRole::Weights).count();
+    if weights > 0 {
+        let newest = of(CheckpointRole::Weights).filter_map(|c| c.source_step).max();
+        let at = newest.map_or(String::new(), |s| format!(" (ckpt-{s})"));
+        parts.push(if weights > 1 { format!("{weights}-avg{at}") } else { format!("weights{at}") });
+    }
+    for (role, name) in [
+        (CheckpointRole::Optimizer, "optim"),
+        (CheckpointRole::Dataloader, "dataloader"),
+        (CheckpointRole::EnvState, "env"),
+    ] {
+        if of(role).next().is_some() {
+            parts.push(name.into());
+        }
+    }
+    parts.join(" + ")
+}
+
+pub fn diff(runs: &[Arc<RunDetail>]) -> Diff {
+    let flat: Vec<BTreeMap<String, Value>> = runs
+        .iter()
+        .map(|d| {
+            let mut out = BTreeMap::new();
+            flatten("", &d.run.config, &mut out);
+            out
+        })
+        .collect();
+    let mut keys: Vec<&String> = flat.iter().flat_map(BTreeMap::keys).collect();
+    keys.sort();
+    keys.dedup();
+    let row = |key: String, cells: Vec<Cell>| Row { differs: cells.iter().any(|c| c.differs), key, cells };
+    let mut rows: Vec<Row> = keys
+        .into_iter()
+        .map(|key| {
+            let base = flat[0].get(key);
+            let cells = flat.iter().map(|f| {
+                let v = f.get(key);
+                // `1` and `1.0` are the same setting.
+                let same =
+                    v == base || matches!((v, base), (Some(a), Some(b)) if a.is_number() && a.as_f64() == b.as_f64());
+                Cell {
+                    text: v.map_or("—".into(), show),
+                    differs: !same,
+                    change: base.zip(v).filter(|_| !same).and_then(|(a, b)| change(a, b)),
+                }
+            });
+            row(key.clone(), cells.collect())
+        })
+        .collect();
+
+    // What no configuration file says: history, weights and code. `(text, everything behind it)`
+    let facts = |of: &dyn Fn(&RunDetail) -> (String, String)| -> Vec<Cell> {
+        let all: Vec<_> = runs.iter().map(|d| of(d)).collect();
+        let cell = |(text, whole): &(String, String)| {
+            let differs = *whole != all[0].1;
+            // The same summary of different things must not look the same.
+            let text = if differs && *text == all[0].0 { format!("{text} [other files]") } else { text.clone() };
+            Cell { text: if text.is_empty() { "—".into() } else { text }, differs, change: None }
+        };
+        all.iter().map(cell).collect()
+    };
+    if !runs.is_empty() {
+        rows.push(row(
+            "history_parent".into(),
+            facts(&|d| {
+                let of = |p: &trk_core::api::ParentInfo| format!("{} @ {}", p.name, format::steps(p.link.fork_step));
+                let text = d.parent.as_ref().map(of).unwrap_or_default();
+                (text.clone(), text)
+            }),
+        ));
+        rows.push(row(
+            "checkpoint_inputs".into(),
+            facts(&|d| {
+                let inputs = &d.run.checkpoint_inputs;
+                let mut whole: Vec<String> = inputs.iter().map(|c| format!("{c:?}")).collect();
+                whole.sort();
+                (blend(inputs), whole.join("\n"))
+            }),
+        ));
+        rows.push(row(
+            "git_sha".into(),
+            facts(&|d| {
+                let Some(sha) = &d.run.git_sha else { return Default::default() };
+                let short: String = sha.chars().take(7).collect();
+                let text = if d.run.git_dirty { format!("{short}* (dirty)") } else { format!("{short}  (clean)") };
+                (text, format!("{sha} {}", d.run.git_dirty))
+            }),
+        ));
+    }
+    let changed = (0..rows.len()).filter(|i| rows[*i].differs).collect();
+    Diff { rows, changed }
+}
+
+// ------------------------------------------------------------------------------------------ choice
+
+/// Runs to compare when nobody chose any: the favorites, or else `run` and one related to it.
+pub fn default_pair(table: &RunsTable, run: Option<&str>) -> Vec<String> {
+    let [a, b] = FAVORITES;
+    if table.find(a).is_some() && table.find(b).is_some() {
+        return vec![a.into(), b.into()];
+    }
+    let own = run.filter(|r| table.find(r).is_some()).or((!table.is_empty()).then(|| table.name(0)));
+    let Some(own) = own else { return vec![] };
+    std::iter::once(own.to_owned()).chain(partner(table, own)).collect()
+}
+
+/// What to compare `run` with: a fork of it, its parent, or any other run.
+pub fn partner(table: &RunsTable, run: &str) -> Option<String> {
+    let own = table.find(run);
+    let any = |wanted: &dyn Fn(usize) -> bool| (0..table.len()).find(|r| Some(*r) != own && wanted(*r));
+    let child = own.and_then(|o| any(&|r| table.parent[r] == table.id[o]));
+    let parent = own.and_then(|o| any(&|r| table.id[r] == table.parent[o]));
+    child.or(parent).or(any(&|_| true)).map(|r| table.name(r).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::detail;
+    use serde_json::json;
+    use trk_viz_data::series::{Band, Bands};
+
+    /// `(run, attempt, start, end)`
+    fn run(name: &str, pieces: &[(i64, i32, i64, i64)], last: i64, config: Value) -> Arc<RunDetail> {
+        let mut d = detail(&["train/loss", "optim/learning_rate", "throughput/mfu"]);
+        d.run.name = name.into();
+        d.run.config = config;
+        d.watermarks.visible_step = Some(last);
+        d.pieces = pieces
+            .iter()
+            .map(|p| trk_core::PieceV4 {
+                run: trk_core::RunId(p.0),
+                attempt: trk_core::GlobalAttemptId(p.1),
+                snapshot: 1,
+                step_range: Some(p.2..p.3),
+                time_range_ms: None,
+            })
+            .collect();
+        Arc::new(d)
+    }
+    const END: i64 = i64::MAX;
+
+    #[test]
+    fn the_fork_is_the_last_step_two_runs_share() {
+        let none = || json!({});
+        let parent = run("p", &[(1, 1, 0, 500), (1, 2, 500, END)], 1200, none());
+        let hero = run("h", &[(1, 1, 0, 500), (1, 2, 500, 1000), (2, 3, 1000, END)], 1300, none());
+        // Forked off the hero where the hero itself forked: an empty piece in between.
+        let fork = run("f", &[(1, 1, 0, 500), (1, 2, 500, 1000), (2, 3, 1000, 1000), (3, 4, 1000, END)], 1500, none());
+        let early = run("e", &[(1, 1, 0, 300), (4, 5, 300, END)], 900, none());
+        let other = run("o", &[(9, 9, 0, END)], 100, none());
+        for (a, b, want) in [
+            (&hero, &fork, Some(999)),
+            (&fork, &hero, Some(999)),
+            (&parent, &hero, Some(999)),
+            (&hero, &early, Some(299)),
+            (&hero, &other, None),
+            (&hero, &hero, None),
+        ] {
+            assert_eq!(common_fork(a, b), want, "{} {}", a.run.name, b.run.name);
+        }
+
+        let axis = Axis::new(Align::Fork, &[hero.clone(), fork.clone()]);
+        assert_eq!((axis.align, axis.fork), (Align::Fork, Some(999)));
+        assert_eq!((axis.full, axis.home), (Viewport::new(0.0, 1501.0), Viewport::new(0.0, 1501.0)));
+        // Three runs line up where the first of them leaves.
+        assert_eq!(Axis::new(Align::Fork, &[hero.clone(), fork, early]).fork, Some(299));
+        // Strangers fall back to plain steps.
+        let axis = Axis::new(Align::Fork, &[hero, other]);
+        assert_eq!((axis.align, axis.fork, axis.home), (Align::Step, None, axis.full));
+    }
+
+    #[test]
+    fn the_axis_reads_in_steps_since_the_fork_or_tokens() {
+        let pieces = |own: i64| [(1, 1, 0, 390_251), (own, own as i32, 390_251, END)];
+        let config = |t: i64| json!({ "trainer": { "per_step_token_budget": t } });
+        let a = run("a", &pieces(2), 393_216, config(4_000_000));
+        let b = run("b", &pieces(3), 396_000, config(8_000_000));
+        let runs = [a.clone(), b];
+
+        let axis = Axis::new(Align::Fork, &runs);
+        assert_eq!(axis.home, Viewport::new(388_750.0, 396_001.0));
+        assert_eq!(axis.own(1, axis.home), axis.home);
+        let ticks = axis.ticks(axis.home, 6);
+        assert!(ticks.contains(&(390_250.0, "0".into())) && ticks.contains(&(392_250.0, "+2k".into())), "{ticks:?}");
+        let near = axis.ticks(Viewport::new(390_100.0, 390_600.0), 5);
+        assert!(near.contains(&(390_150.0, "-100".into())) && near.contains(&(390_350.0, "+100".into())), "{near:?}");
+        assert_eq!([390_430.5, 390_250.0, 388_750.0].map(|s| axis.read(s)), ["+180", "0", "-1,500"]);
+
+        let axis = Axis::new(Align::Step, &runs);
+        assert_eq!((axis.home, axis.read(390_430.2)), (axis.full, "390,430".into()));
+
+        // Steps of `b` are twice as large: it is ahead of `a` at the same step.
+        let axis = Axis::new(Align::Tokens, &runs);
+        assert_eq!((axis.own_step(1, 1000.0), axis.place(1, 500.0)), (500.0, 1000.0));
+        assert_eq!(axis.full.end, 792_002.0);
+        let ticks = axis.ticks(axis.full, 4);
+        assert!(ticks.contains(&(0.0, "0".into())) && ticks.contains(&(250_000.0, "1T".into())), "{ticks:?}");
+        assert_eq!((axis.read(390_250.0), axis.read(20_000.0)), ("1.561T".into(), "80B".into()));
+        assert!(!allows(Align::Tokens, &[a, run("c", &pieces(4), 10, json!({}))]));
+    }
+
+    /// Medians every `width` steps from `start` on.
+    fn strip(start: i64, width: i64, values: &[f64], spread: f64) -> Strip {
+        let n = values.len();
+        let band = Band {
+            metric: 1,
+            attempt: None,
+            bucket: (0..n as i64).map(|i| start + i * width).collect(),
+            min: values.iter().map(|v| v - spread).collect(),
+            max: values.iter().map(|v| v + spread).collect(),
+            median: values.to_vec(),
+            count: vec![1; n],
+            nan_count: vec![0; n],
+            max_step: vec![0; n],
+            max_writer: vec![0; n],
+        };
+        Strip::build(&Bands { width, series: vec![band] }, 1, &[], |_| None)
+    }
+    /// Uniform in [-1, 1], always the same.
+    fn wobble(i: i64, seed: u64) -> f64 {
+        let x = (i as u64 ^ seed << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let x = (x ^ x >> 29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((x ^ x >> 32) as u32) as f64 / f64::from(u32::MAX) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn a_difference_is_taken_at_the_baselines_samples() {
+        let a = strip(0, 2, &[1.0, 2.0, 3.0, f64::NAN, 5.0], 0.0);
+        let d = Delta::new(&a, &strip(0, 2, &[1.0, 2.5, 2.0, 4.0], 0.0), 1.0);
+        assert_eq!(d.points, [(0.5, 0.0), (2.5, 0.5), (4.5, -1.0)], "where both have values");
+        // Coarser samples are read in between; half the ratio reads half as far.
+        let b = strip(0, 4, &[0.0, 4.0, 8.0], 0.0);
+        assert_eq!(Delta::new(&a, &b, 1.0).points[..2], [(2.5, -1.0), (4.5, 0.0)]);
+        assert_eq!(Delta::new(&a, &b, 2.0).points[..2], [(2.5, 1.5), (4.5, 4.5)]);
+        assert_eq!(
+            (d.at(2.0), d.at(3.9), d.at(99.0), d.at(-1.0)),
+            (Some((2.5, 0.5)), Some((2.5, 0.5)), Some((4.5, -1.0)), None)
+        );
+
+        // A hole is not bridged.
+        let mut holed = strip(0, 1, &(0..100).map(f64::from).collect::<Vec<_>>(), 0.0);
+        holed.rows.retain(|r| r.bucket < 20 || r.bucket > 80);
+        let whole = strip(0, 1, &[0.0; 100], 0.0);
+        let d = Delta::new(&whole, &holed, 1.0);
+        assert!(d.points.iter().all(|p| p.0 < 20.0 || p.0 > 80.0) && d.points.len() == 39);
+
+        let many = Delta { points: (0..1000).map(|i| (f64::from(i), 2.0)).collect() };
+        let columns = many.columns(Viewport::new(0.0, 1000.0), 100);
+        assert!(columns.len() == 100 && columns.iter().all(|c| c.1 == 2.0));
+        assert_eq!(many.columns(Viewport::new(0.0, 50.0), 100).len(), 51);
+    }
+
+    #[test]
+    fn a_delta_axis_always_shows_zero_and_both_signs() {
+        assert_eq!(delta_range([].into_iter()), (-1.0, 1.0));
+        let (lo, hi) = delta_range([-0.04, -0.01, f64::NAN, 0.001].into_iter());
+        assert!(lo < -0.045 && hi > 0.010 && hi < 0.015, "{lo} {hi}");
+        let (lo, hi) = delta_range([5.0].into_iter());
+        assert!(hi > 5.7 && lo < -1.2);
+    }
+
+    #[test]
+    fn runs_diverge_where_the_difference_outgrows_the_noise() {
+        const FORK: i64 = 1_000;
+        let series = |seed: u64, shift: &dyn Fn(i64) -> f64| {
+            let value = |i: i64| {
+                let step = i * 2;
+                // The same history up to the fork, then noise of its own.
+                let own = if step <= FORK { 0 } else { seed };
+                1.8 + 0.02 * wobble(i, own) + if step > FORK { shift(step - FORK) } else { 0.0 }
+            };
+            strip(0, 2, &(0..3_000).map(value).collect::<Vec<_>>(), 0.01)
+        };
+        let base = series(1, &|_| 0.0);
+        let sigma = noise(&base);
+        assert!((0.008..0.02).contains(&sigma), "{sigma}");
+        // Never, however long two noisy curves run side by side.
+        for seed in 2..12 {
+            assert_eq!(divergence(&base, &series(seed, &|_| 0.0), FORK), None, "{seed}");
+        }
+        // At once.
+        assert_eq!(divergence(&base, &series(2, &|_| -0.2), FORK), Some(FORK + 1));
+        // Gradually: reported once the shift is about two sigmas.
+        let at = divergence(&base, &series(2, &|s| -1e-4 * s as f64), FORK).unwrap() - FORK;
+        assert!((sigma * 1.4e4..sigma * 2.8e4).contains(&(at as f64)), "{at}");
+        // One wild stretch is a spike and not a divergence.
+        assert_eq!(divergence(&base, &series(2, &|s| if (600..620).contains(&s) { 1.0 } else { 0.0 }), FORK), None);
+        // A constant that changes has no noise to hide in; one that does not never diverges.
+        let lr = |v: f64| strip(0, 2, &(0..3_000).map(|i| if i <= 500 { 3e-4 } else { v }).collect::<Vec<_>>(), 0.0);
+        assert_eq!(divergence(&lr(3e-4), &lr(2e-4), FORK), Some(FORK + 1));
+        assert_eq!(divergence(&lr(3e-4), &lr(3e-4), FORK), None);
+        // The bucket around the fork shows the new value; the change still came after the fork.
+        let wide = |v: f64| strip(0, 32, &(0..200).map(|i| if i <= 30 { 3e-4 } else { v }).collect::<Vec<_>>(), 0.0);
+        assert_eq!(divergence(&wide(3e-4), &wide(2e-4), FORK), Some(FORK + 1));
+        // Nothing after the fork, nothing to say.
+        assert_eq!(divergence(&base, &base, 9_000), None);
+    }
+
+    #[test]
+    fn green_means_better_and_not_lower() {
+        for (name, want) in [
+            ("train/loss", Some(Goal::Minimize)),
+            ("eval_dropless/bpb", Some(Goal::Minimize)),
+            ("train/grad_norm", Some(Goal::Minimize)),
+            ("moe/drop_fraction", Some(Goal::Minimize)),
+            ("throughput/mfu", Some(Goal::Maximize)),
+            ("throughput/tokens_per_sec", Some(Goal::Maximize)),
+            ("eval/mmlu", Some(Goal::Maximize)),
+            ("policy/kl", Some(Goal::Minimize)),
+            ("optim/learning_rate", None),
+            ("data/weekly", None),
+            ("entropy", None),
+        ] {
+            assert_eq!(goal(name), want, "{name}");
+        }
+        assert_eq!(improves(Some(Goal::Minimize), -0.1), Some(true));
+        assert_eq!(improves(Some(Goal::Maximize), -0.1), Some(false));
+        assert_eq!((improves(None, 1.0), improves(Some(Goal::Minimize), 0.0)), (None, None));
+    }
+
+    #[test]
+    fn only_what_differs_is_a_difference() {
+        let config = |lr: f64, extra: Value| {
+            let mut c = json!({
+                "optim": { "learning_rate": lr, "name": "adamw", "warmup": 2000 },
+                "data": { "mix": ["web", "code"], "seed": 0 }
+            });
+            c["model"] = extra;
+            c
+        };
+        let a = run("a", &[], 10, config(3e-4, json!({ "layers": 48, "norm": 1.0 })));
+        let mut b = (*run("b", &[], 10, config(2e-4, json!({ "layers": 48, "norm": 1, "router": "topk" })))).clone();
+        b.run.git_sha = Some("9b4e10d2aa".into());
+        let mut c = (*a).clone();
+        (c.run.git_sha, c.run.git_dirty) = (Some("8f3a2c1".into()), true);
+        let input = |uri: &str| CheckpointInput {
+            uri: uri.into(),
+            role: CheckpointRole::Weights,
+            weight: Some(0.5),
+            source_step: Some(390_250),
+        };
+        b.run.checkpoint_inputs = vec![input("a"), input("b")];
+        c.run.checkpoint_inputs = vec![input("a"), input("c")];
+
+        let d = diff(&[a.clone(), Arc::new(b.clone())]);
+        let changed: Vec<&str> = d.changed.iter().map(|i| d.rows[*i].key.as_str()).collect();
+        assert_eq!(changed, ["model.router", "optim.learning_rate", "checkpoint_inputs", "git_sha"]);
+        assert_eq!(d.rows.len(), 5 + 3 + 3, "8 settings of the two, and what they come from");
+        let of = |key: &str| &d.rows.iter().find(|r| r.key == key).unwrap().cells;
+        assert_eq!(
+            (of("optim.learning_rate")[0].text.as_str(), of("optim.learning_rate")[1].text.as_str()),
+            ("3.00e-4", "2.00e-4")
+        );
+        assert_eq!(of("optim.learning_rate")[1].change.as_deref(), Some("(-33.3%)"));
+        assert_eq!((of("model.router")[0].text.as_str(), of("model.router")[1].text.as_str()), ("—", "topk"));
+        assert_eq!(
+            (of("data.mix")[0].text.as_str(), of("git_sha")[1].text.as_str()),
+            (r#"["web","code"]"#, "9b4e10d  (clean)")
+        );
+        assert_eq!(of("checkpoint_inputs")[1].text, "2-avg (ckpt-390250)");
+
+        // Three runs: a key differs as soon as one of them does. The same words for other files say so.
+        let d = diff(&[Arc::new(b), a.clone(), Arc::new(c)]);
+        let blend = &d.rows.iter().find(|r| r.key == "checkpoint_inputs").unwrap().cells;
+        assert_eq!((blend[2].text.as_str(), blend[2].differs), ("2-avg (ckpt-390250) [other files]", true));
+        assert!(diff(&[a.clone(), a]).changed.is_empty());
+        assert_eq!(diff(&[]), Diff::default());
+        assert_eq!(
+            [json!(1e-8), json!(3.25e-5), json!(0.05), json!(4_194_304), json!(1e12)].map(|v| show(&v)),
+            ["1.00e-8", "3.25e-5", "0.05", "4194304", "1.00e12"]
+        );
+    }
+
+    #[test]
+    fn the_baseline_leads_and_two_always_stay() {
+        let mut c = Compare::default();
+        let checked = |ids: &[i64]| ids.iter().map(|i| (*i, format!("r{i}"))).collect::<Vec<_>>();
+        c.take(&checked(&[1]));
+        assert!(c.runs.is_empty());
+        c.take(&checked(&[1, 2, 3]));
+        c.promote(2);
+        assert_eq!(c.runs, ["r3", "r1", "r2"]);
+        c.take(&checked(&[1, 2, 3]));
+        assert_eq!(c.runs, ["r3", "r1", "r2"], "coming back changes nothing");
+        c.remove(1);
+        c.remove(1);
+        assert_eq!(c.runs, ["r3", "r2"]);
+        c.add("r2");
+        (4..9).for_each(|i| c.add(&format!("r{i}")));
+        assert_eq!(c.runs, ["r3", "r2", "r4", "r5", "r6"]);
+        c.take(&checked(&[7, 8]));
+        assert_eq!(c.runs, ["r7", "r8"]);
+        let align: Vec<Align> = (0..3)
+            .map(|_| {
+                c.cycle_align();
+                c.align
+            })
+            .collect();
+        assert_eq!(align, [Align::Tokens, Align::Step, Align::Fork]);
+    }
+}

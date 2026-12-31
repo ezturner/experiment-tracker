@@ -1,9 +1,9 @@
 //! The frame loop: input, data, measurements, then whichever screen is open.
 
 use crate::{
-    chrome,
+    chrome, compare,
     gpu::{self, Gpu},
-    routing, run, runs,
+    routing, run, runs, sql,
     theme::{self, WireframeTheme},
 };
 use eframe::egui::{self, Key, Modifiers, Ui};
@@ -11,6 +11,7 @@ use std::{collections::VecDeque, time::Duration};
 use trk_viz_data::Client;
 use trk_viz_scene::{
     Link, Scene, Session,
+    compare::MOST,
     link::{Compute, Screen, Theme},
     session::Tag,
     timing::Sample,
@@ -38,6 +39,10 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// Goes to a screen, which for the fourth means with the runs checked on the first.
+    pub fn go(&mut self, screen: Screen) {
+        self.local.go(self.scene, self.session, screen, self.time);
+    }
     pub fn open_palette(&mut self) {
         self.scene.palette = true;
         self.local.palette_text.clear();
@@ -62,6 +67,11 @@ pub struct Local {
     pub scroll_to: Option<usize>,
     pub only_checked: bool,
     pub state_menu: bool,
+    /// Screen 4's `[+Run]`: what is typed there, and whether it just opened.
+    pub add_run: Option<(String, bool)>,
+    /// The SQL drawer's result, laid out.
+    pub sql: sql::View,
+    pub focus_sql: bool,
     pub pointing: bool,
     pub tree_row: Option<usize>,
     pub tree_offset: f32,
@@ -84,6 +94,29 @@ pub struct Local {
     pub direct: bool,
     /// Turns a link into something that can be pasted elsewhere.
     pub link: Box<dyn Fn(&Link) -> String>,
+}
+
+impl Local {
+    fn go(&mut self, scene: &mut Scene, session: &Session, screen: Screen, time: f64) {
+        scene.screen = screen;
+        if screen != Screen::Run {
+            scene.ledger = false;
+        }
+        self.add_run = None;
+        self.brush = None;
+        let Some(table) = session.runs().filter(|_| screen == Screen::Compare && scene.checked.len() >= 2) else {
+            return;
+        };
+        let named = scene.checked.iter().filter_map(|id| {
+            let row = table.id.binary_search(id).ok()?;
+            Some((*id, table.name(row).to_owned()))
+        });
+        let named: Vec<_> = named.collect();
+        scene.compare.take(&named);
+        if named.len() > MOST {
+            self.toast = Some((format!("comparing the first {MOST} of {} checked runs", named.len()), time + 3.0));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +185,9 @@ impl App {
                 scroll_to: None,
                 only_checked: false,
                 state_menu: false,
+                add_run: None,
+                sql: sql::View::default(),
+                focus_sql: false,
                 pointing: false,
                 tree_row: None,
                 tree_offset: 0.0,
@@ -228,7 +264,7 @@ impl App {
         self.kernel_us.map_or(16, |us| (4_000.0 / us.max(1.0)).clamp(1.0, 64.0) as u32)
     }
 
-    fn keyboard(&mut self, ctx: &egui::Context) -> Keys {
+    fn keyboard(&mut self, ctx: &egui::Context, time: f64) -> Keys {
         let typing = ctx.memory(|m| m.focused().is_some()) && ctx.egui_wants_keyboard_input();
         let palette = self.scene.palette;
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -254,10 +290,18 @@ impl App {
         let on_run = self.scene.screen == Screen::Run;
         // On plots, space is for panning.
         keys.space = self.scene.screen == Screen::Runs && pressed(Modifiers::NONE, Key::Space);
-        for (key, screen) in [(Key::Num1, Screen::Runs), (Key::Num2, Screen::Run), (Key::Num3, Screen::Routing)] {
+        for (key, screen) in [
+            (Key::Num1, Screen::Runs),
+            (Key::Num2, Screen::Run),
+            (Key::Num3, Screen::Routing),
+            (Key::Num4, Screen::Compare),
+        ] {
             if pressed(Modifiers::NONE, key) {
-                self.scene.screen = screen;
+                self.local.go(&mut self.scene, &self.session, screen, time);
             }
+        }
+        if pressed(Modifiers::SHIFT, Key::S) {
+            sql::toggle(&mut self.scene, &mut self.local);
         }
         if pressed(Modifiers::NONE, Key::Slash) {
             self.local.focus_filter = true;
@@ -277,10 +321,25 @@ impl App {
         if pressed(Modifiers::NONE, Key::G) {
             self.scene.toggle_compute();
         }
-        if self.scene.screen != Screen::Runs && pressed(Modifiers::NONE, Key::V) {
+        if matches!(self.scene.screen, Screen::Run | Screen::Routing) && pressed(Modifiers::NONE, Key::V) {
             self.scene.cycle_view();
         }
+        if self.scene.screen == Screen::Compare {
+            let c = &mut self.scene.compare;
+            if pressed(Modifiers::NONE, Key::A) {
+                compare::cycle(&mut self.scene, &mut self.session);
+            } else if pressed(Modifiers::NONE, Key::D) {
+                c.delta = !c.delta;
+            } else if pressed(Modifiers::NONE, Key::C) {
+                c.config = !c.config;
+            } else if pressed(Modifiers::NONE, Key::Num0) {
+                c.reset_zoom();
+            }
+        }
         if on_run {
+            if pressed(Modifiers::NONE, Key::I) {
+                self.scene.ledger = !self.scene.ledger;
+            }
             if pressed(Modifiers::NONE, Key::B) {
                 self.scene.toggle_band();
             }
@@ -302,11 +361,16 @@ impl App {
         let (s, l) = (&mut self.scene, &mut self.local);
         if s.palette {
             s.palette = false;
+        } else if l.add_run.take().is_some() {
         } else if l.state_menu {
             l.state_menu = false;
         } else if l.brush.take().is_some() {
         } else if s.profiler {
             s.profiler = false;
+        } else if s.ledger {
+            s.ledger = false;
+        } else if s.sql.open {
+            s.sql.open = false;
         } else if s.help {
             s.help = false;
         } else {
@@ -317,6 +381,7 @@ impl App {
                 }
                 Screen::Run => s.tree_search.clear(),
                 Screen::Routing => s.anomaly_filter.clear(),
+                Screen::Compare => {}
             }
         }
     }
@@ -332,7 +397,7 @@ impl eframe::App for App {
             WireframeTheme::of(self.scene.theme).apply(&ctx, self.scene.theme);
             self.themed = Some(self.scene.theme);
         }
-        let mut keys = self.keyboard(&ctx);
+        let mut keys = self.keyboard(&ctx, time);
         let wake = self.session.update(&mut self.scene, time);
 
         if let Some(n) = self.settled {
@@ -383,10 +448,14 @@ impl eframe::App for App {
         chrome::top_bar(&mut cx, ui);
         chrome::problem(&mut cx, ui);
         chrome::footer(&mut cx, ui);
+        if cx.scene.sql.open {
+            sql::show(&mut cx, ui);
+        }
         match cx.scene.screen {
             Screen::Runs => runs::show(&mut cx, ui),
             Screen::Run => run::show(&mut cx, ui),
             Screen::Routing => routing::show(&mut cx, ui),
+            Screen::Compare => compare::show(&mut cx, ui),
         }
         if cx.scene.profiler {
             chrome::profiler(&mut cx, &ctx);

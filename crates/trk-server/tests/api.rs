@@ -265,6 +265,147 @@ both_modes!(forks_inherit_through_the_api, env, {
     api.server.stop().await.unwrap();
 });
 
+both_modes!(groups_are_answered_from_the_cache, env, {
+    let api = env.serve(Options::default()).await;
+    let names: Vec<String> = (0..6).map(|l| format!("layers.{l}.norm")).collect();
+    let ids = api.register(1, &names.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let counts: Vec<Value> =
+        (0..6).map(|l| json!({ "name": format!("moe/layer_{l}/expert_counts"), "kind": "fixed_counts" })).collect();
+    let moe = api.post("/v1/projects/demo/metrics:intern", json!({ "metrics": counts })).await.ok().json();
+    let post = async |body: Value| api.post(&format!("{RUN}/schemas"), body).await.ok().json();
+    let schema = post(json!({ "type": "routing", "experts": 3 })).await["schema_id"].as_u64().unwrap();
+    let placement = post(json!({ "type": "placement", "logical": [0, 1, 2] })).await["placement_id"].as_u64().unwrap();
+    let log = async |seq: i64, steps: std::ops::Range<i64>| {
+        let mut c = ScalarColumns::default();
+        for (l, m) in ids.metrics.iter().enumerate() {
+            steps.clone().for_each(|s| c.push(*m, Some(s), None, None, (l as i64 + s) as f64));
+        }
+        let of = |m: &Value| FixedCountsSeries {
+            metric: m.as_i64().unwrap() as i32,
+            schema_id: schema as u32,
+            placement_id: placement as u32,
+            width: 3,
+            times_ms: vec![1; steps.clone().count()],
+            counts: Counts::U32([1, 10, 100].repeat(steps.clone().count())),
+            steps: steps.clone().collect(),
+        };
+        let routed = FixedCountsBatch { series: moe["ids"].as_array().unwrap().iter().map(of).collect() };
+        api.frame(RUN, Key { attempt: ids.attempt, writer: ids.writers[0], seq }, &c, &routed).await.ok();
+    };
+    log(1, 0..64).await;
+    let asks = [
+        json!({ "kind": "heatmap", "groups": ["layers.N.norm"], "max_buckets": 8 }),
+        json!({ "kind": "routing_sum", "groups": ["moe/layer_N/expert_counts"], "step_range": [10, 60] }),
+    ];
+    // How often metrics were listed, and how many queries were computed.
+    let work = async || {
+        let s = api.get("/v1/stats").await.ok().json();
+        let of = |k: &str| s["queries"][k].as_i64().unwrap();
+        (of("listed"), of("computed"), s["engine"]["range_reads"].as_i64().unwrap())
+    };
+    let first = [api.query(RUN, asks[0].clone()).await, api.query(RUN, asks[1].clone()).await];
+    assert!(first.iter().all(|r| r.header(headers::PATH) != "cache"));
+    assert_eq!(ints::<UInt64Type>(&first[1].table(), "count")[..3], [50, 500, 5000]);
+    let before = work().await;
+    assert_eq!((before.0, before.1), (1, 2), "both read one list of metrics");
+    for _ in 0..3 {
+        for (ask, first) in asks.iter().zip(&first) {
+            let r = api.query(RUN, ask.clone()).await;
+            assert_eq!((r.header(headers::PATH), &r.body), ("cache", &first.body));
+        }
+    }
+    assert_eq!(work().await, before, "a repeated question does no work at all");
+
+    // New data makes a new snapshot, and with it a new answer.
+    log(2, 64..128).await;
+    let r = api.query(RUN, asks[0].clone()).await;
+    assert!(r.header(headers::PATH) != "cache" && r.body != first[0].body);
+    assert_eq!(work().await.0, 2);
+    // A pinned viewer keeps the old one.
+    let mut pinned = asks[0].clone();
+    pinned["snapshot"] = first[0].number(headers::SNAPSHOT).into();
+    let r = api.query(RUN, pinned).await;
+    assert_eq!((r.header(headers::PATH), &r.body), ("cache", &first[0].body));
+    api.query(RUN, json!({ "kind": "heatmap", "groups": ["layers.N.nope"] })).await.error(404, "NotFound");
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(sql_reads_and_never_writes, env, {
+    let api = env.serve(Options::default()).await;
+    let ids =
+        api.register(2, &["train/loss", "layers.0.grad", "layers.1.grad", "layers.2.grad", "layers.3.grad"]).await;
+    let mut c = series(ids.metrics[0], 0..1000, |s| if s == 700 { f64::NAN } else { 2.0 + 0.1 * (s % 7) as f64 });
+    for m in &ids.metrics[1..] {
+        (0..1000).for_each(|s| c.push(*m, Some(s), None, None, if *m == ids.metrics[3] { 0.0 } else { 1.0 }));
+    }
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    api.frame(RUN, key, &c, &FixedCountsBatch::default()).await.ok();
+    let sql = async |q: &str| api.post("/v1/query/sql", json!({ "sql": q, "project": "demo", "run": "r1" })).await;
+
+    let r = sql("SELECT kind, step, metric, writer, value FROM anomalies").await;
+    let t = r.table();
+    assert_eq!((t.num_rows(), ints::<Int64Type>(&t, "step")), (1, vec![700]));
+    assert_eq!(t.column_by_name("writer").unwrap().as_string::<i32>().value(0), "r0");
+    assert!(floats(&t, "value")[0].is_nan() && !t.column_by_name("value").unwrap().is_null(0));
+    assert!(r.number(headers::SERVER_US) > 0 && r.number(headers::ROWS) == 1);
+    let detail = api.get(RUN).await.ok().json();
+    assert_eq!(detail["snapshot"], r.number(headers::SNAPSHOT));
+    assert!(!r.headers.contains_key(headers::TRUNCATED));
+
+    for preset in trk_core::api::SQL_PRESETS {
+        let t = sql(preset.sql).await.table();
+        assert!(t.num_columns() >= 4, "{}", preset.name);
+    }
+    // For a shell and an agent.
+    let ask = json!({ "sql": "SELECT name, loss FROM runs", "project": "demo" });
+    let r = api.request(Method::POST, "/v1/query/sql").header("accept", "application/json").json(&ask);
+    let r = api.send(r).await.ok().json();
+    assert_eq!((&r["rows"][0]["name"], &r["truncated"]), (&json!("r1"), &json!(false)));
+
+    for write in [
+        "DROP TABLE runs",
+        "INSERT INTO runs VALUES (1)",
+        "UPDATE runs SET loss = 0",
+        "DELETE FROM runs",
+        "CREATE TABLE t (x INT)",
+        "COPY runs TO '/tmp/trk-escape.csv'",
+        "COPY (SELECT * FROM runs) TO 's3://bucket/x.parquet'",
+        "SELECT 1; DROP TABLE runs",
+        "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM 'https://example.com/x.csv'",
+    ] {
+        let message = sql(write).await.error(403, "Forbidden");
+        assert!(message.contains("read-only SQL engine"), "{write}: {message}");
+    }
+    assert!(!std::path::Path::new("/tmp/trk-escape.csv").exists());
+    for wrong in ["", "SELEKT 1", "SELECT * FROM", "SELECT nope FROM runs", "SELECT * FROM nope"] {
+        sql(wrong).await.error(400, "Invalid");
+    }
+    api.post("/v1/query/sql", json!({ "sql": "SELECT 1", "project": "nope" })).await.error(404, "NotFound");
+    api.post("/v1/query/sql", json!({ "sql": "SELECT 1", "limit": 5 })).await.error(400, "Invalid");
+    api.get("/v1/query/sql").await.error(405, "Invalid");
+    assert_eq!(api.get(RUN).await.ok().json()["run"]["version"], detail["run"]["version"], "nothing was written");
+
+    // The same facts as a verdict: a NaN, and a layer without gradients.
+    let h = api.get(&format!("{RUN}/health")).await.ok().json();
+    assert_eq!((&h["verdict"], &h["findings"]), (&json!("anomaly"), &json!(2)));
+    assert_eq!(
+        (&h["nans"], &h["layers"]),
+        (&json!({ "count": 1, "attempts": [1] }), &json!({ "layers": 4, "dead": [2] }))
+    );
+    assert_eq!((&h["loss"]["frozen"], &h["gaps"], &h["live"]), (&json!(false), &json!([]), &json!(true)));
+    // Steps 1000 to 4999 are skipped, then the loss stands still.
+    let key = Key { seq: 2, ..key };
+    api.frame(RUN, key, &series(ids.metrics[0], 5000..6000, |_| 2.0), &FixedCountsBatch::default()).await.ok();
+    let now = api.get(&format!("{RUN}/health")).await.ok().json();
+    assert_eq!((&now["loss"]["frozen"], now["gaps"].as_array().unwrap().len()), (&json!(true), 1));
+    let gap: [i64; 2] = serde_json::from_value(now["gaps"][0].clone()).unwrap();
+    assert!((1000..1010).contains(&gap[0]) && (4990..5000).contains(&gap[1]), "{gap:?}");
+    let old = api.get(&format!("{RUN}/health?snapshot={}", h["snapshot"])).await.ok().json();
+    assert_eq!((&old["loss"], &old["live"]), (&h["loss"], &json!(false)));
+    api.server.stop().await.unwrap();
+});
+
 both_modes!(edits_and_the_runs_table, env, {
     let api = env.serve(Options::default()).await;
     let new = |i: usize| json!({ "name": format!("run-{i}"), "group": "g", "tags": ["t"], "config": { "optim": { "learning_rate": i as f64 * 1e-4 } } });
@@ -388,7 +529,7 @@ async fn bad_input_gets_a_clear_answer() {
     api.get("/v1/what").await.error(404, "NotFound");
     api.get("/what").await.error(404, "NotFound");
     api.get(&batches).await.error(405, "Invalid");
-    for later in ["/v1/query/sql", "/v1/mcp", &format!("{RUN}/stream"), "/v1/projects/demo/artifacts/x"] {
+    for later in ["/v1/mcp", &format!("{RUN}/stream"), "/v1/projects/demo/artifacts/x"] {
         api.post(later, json!({})).await.error(501, "Unsupported");
     }
     // None of it changed the run.

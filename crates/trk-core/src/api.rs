@@ -24,7 +24,9 @@ pub mod headers {
     pub const TOTAL: &str = "x-trk-total";
     pub const MATCHED: &str = "x-trk-matched";
     pub const NEXT_CURSOR: &str = "x-trk-next-cursor";
-    pub const ALL: [&str; 12] = [
+    /// `/query/sql`: present when the row cap cut the result short.
+    pub const TRUNCATED: &str = "x-trk-truncated";
+    pub const ALL: [&str; 13] = [
         SNAPSHOT,
         LINEAGE_EPOCH,
         TRUNCATE_FROM,
@@ -37,6 +39,7 @@ pub mod headers {
         TOTAL,
         MATCHED,
         NEXT_CURSOR,
+        TRUNCATED,
     ];
 }
 
@@ -434,6 +437,151 @@ pub struct RunDetail {
     pub events: Vec<Event>,
 }
 
+/// Most rows a SQL query returns.
+pub const MAX_SQL_ROWS: usize = 10_000;
+
+/// `POST /v1/query/sql`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqlRequest {
+    /// One `SELECT` or `WITH` statement.
+    pub sql: String,
+    /// Slug of the project the tables describe. May be left out if there is only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The run that `anomalies`, `routing` and `metrics` describe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Reads the run at this snapshot instead of its head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<i64>,
+}
+
+/// A question worth asking of most projects.
+#[derive(Clone, Copy, Debug)]
+pub struct Preset {
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const SQL_PRESETS: [Preset; 3] = [
+    Preset {
+        name: "Top Runs by eval_bpb",
+        sql: "SELECT run_id, state, step, loss, eval_bpb, grad_max FROM runs ORDER BY eval_bpb ASC LIMIT 50",
+    },
+    Preset {
+        name: "Worst MoE Layers",
+        sql: "SELECT layer, max(ratio_to_layer_mean) AS max_over_mean, \
+              count(*) FILTER (WHERE is_dead) AS dead_experts, sum(tokens) AS tokens \
+              FROM routing GROUP BY layer ORDER BY max_over_mean DESC",
+    },
+    Preset {
+        name: "Anomaly Summary",
+        sql: "SELECT metric, writer, count(*) FILTER (WHERE kind = 'nan') AS nans, \
+              max(value) FILTER (WHERE kind = 'spike') AS peak_spike, \
+              min(step) AS first_step, max(step) AS last_step \
+              FROM anomalies GROUP BY metric, writer ORDER BY nans DESC, peak_spike DESC NULLS LAST",
+    },
+];
+
+/// An expert that gets less than this share of its layer's mean is dead.
+pub const DEAD_BELOW: f64 = 0.01;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    #[default]
+    Verified,
+    /// Nothing failed silently, but something deserves a look.
+    Warn,
+    Anomaly,
+}
+
+/// `GET /v1/projects/{project}/runs/{run}/health`: checks for failures that raise no error, over
+/// what the `lineage` view of one snapshot shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub run: String,
+    pub snapshot: i64,
+    /// The snapshot is the newest one.
+    pub live: bool,
+    pub nans: NanCheck,
+    pub spikes: SpikeCheck,
+    /// Missing if the run logs no loss, or not yet for [`FROZEN_STEPS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<LossCheck>,
+    /// Missing if the run logs no gradient norm per layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayerCheck>,
+    /// Ranges `[first, last]` of steps that should be there and are not.
+    #[serde(default)]
+    pub gaps: Vec<[i64; 2]>,
+}
+
+/// A loss that has not moved for this many steps is frozen.
+pub const FROZEN_STEPS: i64 = 500;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NanCheck {
+    pub count: usize,
+    /// Numbers of the attempts that logged them.
+    #[serde(default)]
+    pub attempts: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpikeCheck {
+    pub count: usize,
+    /// The largest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<TopSpike>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TopSpike {
+    pub metric: String,
+    pub step: i64,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LossCheck {
+    pub metric: String,
+    /// Standard deviation over the last steps on one rank.
+    pub sigma: f64,
+    pub samples: usize,
+    pub frozen: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LayerCheck {
+    pub layers: usize,
+    /// Layers with a gradient norm of exactly zero at every recent sample.
+    #[serde(default)]
+    pub dead: Vec<i32>,
+}
+
+impl Health {
+    /// The verdict, and how many findings led to it.
+    pub fn verdict(&self, run: &RunRecordV4, now_ms: i64) -> (Verdict, usize) {
+        let failed = [
+            self.nans.count > 0,
+            self.loss.as_ref().is_some_and(|l| l.frozen),
+            self.layers.as_ref().is_some_and(|l| !l.dead.is_empty()),
+            !self.gaps.is_empty(),
+        ];
+        let doubtful =
+            [run.git_dirty, self.spikes.count > 0, crate::filter::is_stale(run.state, run.last_visible_ms, now_ms)];
+        let count = |v: &[bool]| v.iter().filter(|x| **x).count();
+        let verdict = match (count(&failed), count(&doubtful)) {
+            (0, 0) => Verdict::Verified,
+            (0, _) => Verdict::Warn,
+            _ => Verdict::Anomaly,
+        };
+        (verdict, count(&failed) + count(&doubtful))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub error: String,
@@ -469,6 +617,27 @@ mod tests {
             serde_json::from_str(r#"{"kind":"find","test":{"kind":"anomaly"},"limit":1000}"#).unwrap();
         assert_eq!(q.test, Some(Test::Anomaly(Spike::default())));
         q.check().unwrap();
+    }
+
+    #[test]
+    fn the_verdict_follows_the_worst_finding() {
+        let mut run = RunRecordV4 { state: RunState::Running, last_visible_ms: Some(1_000_000), ..Default::default() };
+        let mut h = Health { layers: Some(LayerCheck { layers: 4, dead: vec![] }), ..Health::default() };
+        assert_eq!(h.verdict(&run, 1_000_000), (Verdict::Verified, 0));
+        assert_eq!(h.verdict(&run, 2_000_000), (Verdict::Warn, 1), "nothing arrived for a while");
+        run.state = RunState::Finished;
+        run.git_dirty = true;
+        h.spikes.count = 3;
+        assert_eq!(h.verdict(&run, 2_000_000), (Verdict::Warn, 2));
+        h.nans.count = 14;
+        assert_eq!(h.verdict(&run, 2_000_000), (Verdict::Anomaly, 3));
+        let clean = RunRecordV4::default();
+        let one = |h: Health| h.verdict(&clean, 0);
+        assert_eq!(one(Health { gaps: vec![[5, 9]], ..Health::default() }), (Verdict::Anomaly, 1));
+        let dead = Some(LayerCheck { layers: 4, dead: vec![2] });
+        assert_eq!(one(Health { layers: dead, ..Health::default() }).0, Verdict::Anomaly);
+        let frozen = Some(LossCheck { frozen: true, ..LossCheck::default() });
+        assert_eq!(one(Health { loss: frozen, ..Health::default() }).0, Verdict::Anomaly);
     }
 
     #[test]

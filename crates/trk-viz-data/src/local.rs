@@ -1,16 +1,22 @@
 //! Reads a data directory in-process, so the desktop app needs no server.
 
-use crate::client::{Answer, Ask, Meta, columns, decode};
-use std::{path::Path, sync::Arc, time::Instant};
+use crate::client::{Answer, Ask, Meta, Rows, columns, decode};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use trk_core::{
     Error, Result,
     api::{ProjectInfo, ProjectList, RunsTableQuery},
 };
+use trk_sql::Sql;
 use trk_store::{Mode, Store, StoreConfig};
 
 pub struct Local {
     runtime: tokio::runtime::Runtime,
     store: Arc<Store>,
+    sql: Arc<Sql>,
 }
 
 /// `store.json` says which catalog describes the directory.
@@ -41,16 +47,27 @@ impl Local {
             .build()
             .map_err(|e| Error::Unavailable(format!("cannot start background threads: {e}")))?;
         let store = runtime.block_on(Store::open(config))?;
-        Ok(Self { runtime, store })
+        // What a server does in its background work: nobody else sends the sample's heartbeats.
+        runtime.block_on(store.runs.touch_samples());
+        let runs = store.runs.clone();
+        runtime.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                runs.touch_samples().await;
+            }
+        });
+        let sql = Arc::new(Sql::new(store.clone()));
+        Ok(Self { runtime, store, sql })
     }
 
     pub fn ask(&self, ask: Ask, done: impl FnOnce(Result<(Meta, Answer)>) + Send + 'static) {
-        let store = self.store.clone();
-        self.runtime.spawn(async move { done(answer(&store, ask).await) });
+        let (store, sql) = (self.store.clone(), self.sql.clone());
+        self.runtime.spawn(async move { done(answer(&store, &sql, ask).await) });
     }
 }
 
-async fn answer(store: &Store, ask: Ask) -> Result<(Meta, Answer)> {
+async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
     let start = Instant::now();
     let took = |meta: Meta| Meta { server_us: Some(start.elapsed().as_micros() as u64), ..meta };
     match ask {
@@ -99,6 +116,17 @@ async fn answer(store: &Store, ask: Ask) -> Result<(Meta, Answer)> {
             let answer = decode(query.kind, &a.batch, &meta, &a.metadata)?;
             Ok((meta, answer))
         }
+        Ask::Health { project, run, snapshot } => {
+            let id = store.run(&project, &run).await?.id;
+            let health = store.health(id, snapshot).await?;
+            Ok((took(Meta { snapshot: Some(health.snapshot), ..Meta::default() }), Answer::Health(Box::new(health))))
+        }
+        Ask::Sql(request) => {
+            let a = sql.query(&request).await?;
+            let bytes = a.batch.get_array_memory_size();
+            let meta = took(Meta { snapshot: a.snapshot, path: "sql".into(), bytes, ..Meta::default() });
+            Ok((meta, Answer::Sql(Rows { batch: a.batch, truncated: a.truncated })))
+        }
     }
 }
 
@@ -128,6 +156,7 @@ mod tests {
         });
         let (woke, wake) = mpsc::channel();
         let woke = std::sync::Mutex::new(woke);
+        let opened = trk_store::now_ms();
         let c = Client::open(dir.path(), move || woke.lock().unwrap().send(()).unwrap()).unwrap();
         let get = |ask: Ask| {
             c.ask(7, ask);
@@ -150,6 +179,7 @@ mod tests {
         let (meta, a) = get(Ask::Run { project: project.clone(), run: run.clone() });
         let Ok(Answer::Run(d)) = a else { panic!("{a:?}") };
         assert_eq!((meta.snapshot, d.groups.len()), (Some(d.snapshot), 258));
+        assert!(d.run.last_visible_ms.unwrap() >= opened, "the sample's live runs are heard of");
         let query = |q: QueryRequest| Ask::Query { project: project.clone(), run: run.clone(), query: Box::new(q) };
         let loss = vec![trk_core::ingest::MetricRef::Name("train/loss".into())];
         let (meta, a) = get(query(QueryRequest { metrics: loss.clone(), ..QueryRequest::new(QueryKind::Bands) }));
@@ -166,6 +196,17 @@ mod tests {
         let test = Some(Test::Anomaly(trk_core::api::Spike::default()));
         let (_, a) = get(query(QueryRequest { test, view: ViewName::Lineage, ..QueryRequest::new(QueryKind::Find) }));
         assert!(matches!(a, Ok(Answer::Hits(h)) if h.len() == 17));
+        let (_, a) = get(Ask::Health { project: project.clone(), run: run.clone(), snapshot: None });
+        assert!(matches!(a, Ok(Answer::Health(h)) if (h.nans.count, h.spikes.count, h.live) == (14, 3, true)));
+        let sql = |text: &str| {
+            let (project, run) = (Some(project.clone()), Some(run.clone()));
+            Ask::Sql(trk_core::api::SqlRequest { sql: text.into(), project, run, snapshot: None })
+        };
+        let (meta, a) = get(sql("SELECT count(*) FROM anomalies"));
+        assert!(matches!(a, Ok(Answer::Sql(r)) if r.batch.num_rows() == 1 && !r.truncated));
+        assert_eq!((meta.snapshot, meta.path.as_str()), (Some(d.snapshot), "sql"));
+        assert_eq!(get(sql("DROP TABLE runs")).1.unwrap_err().title(), "403 Forbidden");
+        assert_eq!(get(sql("SELECT")).1.unwrap_err().status, 400);
         let (_, a) = get(Ask::Run { project, run: "nope".into() });
         assert_eq!(a.unwrap_err().status, 404);
     }

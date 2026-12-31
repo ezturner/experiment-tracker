@@ -59,6 +59,7 @@ pub(crate) struct App {
     pub store: Arc<Store>,
     pub options: Options,
     pub queries: query::Queries,
+    pub sql: trk_sql::Sql,
     /// Ingest has its own admission pool, so slow queries never hold up a training job.
     pub ingest: Semaphore,
     pub instance: String,
@@ -74,6 +75,7 @@ pub fn app(store: Arc<Store>, options: Options) -> Router {
     let cors = cors(&options);
     let state: Shared = Arc::new(App {
         queries: query::Queries::new(options.result_cache_bytes, cores.max(4)),
+        sql: trk_sql::Sql::new(store.clone()),
         ingest: Semaphore::new(1024),
         instance: format!("{}-{:x}", std::process::id(), trk_store::now_ms()),
         started: Instant::now(),

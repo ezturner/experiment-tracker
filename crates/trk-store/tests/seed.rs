@@ -5,7 +5,7 @@ use std::sync::Arc;
 use trk_core::{RunId, RunRecordV4, RunState, ViewMode, api::*, filter::is_stale, ingest::MetricRef};
 use trk_store::{
     Mode, Store, StoreConfig,
-    seed::{self, HERO, PARENT, PROJECT, SeedConfig},
+    seed::{self, FORK, HERO, PARENT, PROJECT, SeedConfig},
     testing::PgSchema,
 };
 
@@ -54,6 +54,80 @@ async fn check_states(store: &Arc<Store>, cfg: SeedConfig) {
     assert!(store.run(PROJECT, HERO).await.unwrap().last_visible_ms > hero.last_visible_ms);
     assert_eq!(store.run(PROJECT, "marin-535b-moe-rebal").await.unwrap(), quiet);
     assert_eq!(runs.len(), cfg.runs + 5);
+}
+
+/// The fork leaves the hero at the hero's own first step, with other settings and a better loss.
+async fn check_fork(store: &Arc<Store>, cfg: SeedConfig) {
+    let run = async |name| store.run_detail(store.run(PROJECT, name).await.unwrap().id).await.unwrap();
+    let (hero, fork) = (run(HERO).await, run(FORK).await);
+    let link = &fork.parent.as_ref().unwrap();
+    let at = hero.parent.as_ref().unwrap().link.fork_step;
+    assert_eq!((link.name.as_str(), link.link.fork_step), (HERO, at));
+    let last = fork.run.last_step.unwrap();
+    assert!(last > cfg.steps, "it went further than the hero: {last}");
+    // Same history up to the fork, down to the attempt.
+    let shown = |d: &RunDetail| {
+        let ranges = d.pieces.iter().filter_map(|p| Some((p.run, p.attempt, p.step_range.clone()?)));
+        ranges.filter(|p| p.2.start < p.2.end).collect::<Vec<_>>()
+    };
+    let (a, b) = (shown(&hero), shown(&fork));
+    assert_eq!(a[..5], b[..5]);
+    assert_eq!((a.len(), b.len(), a[4].2.end, b[5].2.start), (6, 6, at + 1, at + 1));
+    assert_eq!((fork.run.spike_count, fork.run.nan_count), (3, 14), "inherited");
+
+    let config = |d: &RunDetail| d.run.config.clone();
+    assert_eq!(config(&fork)["optim"]["learning_rate"], 2e-4);
+    let mut same = config(&fork);
+    same["optim"]["learning_rate"] = 3e-4.into();
+    assert_eq!(same, config(&hero), "the learning rate is the only setting that differs");
+    assert!(fork.run.git_sha != hero.run.git_sha && !fork.run.git_dirty && hero.run.git_dirty);
+    assert_eq!(hero.run.host_meta[trk_core::GIT_DIRTY_FILES].as_array().unwrap().len(), 3);
+
+    // Medians over the last tenth both have: lower loss, lower bits per byte, same throughput.
+    let mean = async |d: &RunDetail, metric: &str, range: [i64; 2]| {
+        let q = QueryRequest {
+            metrics: vec![MetricRef::Name(metric.into())],
+            step_range: Some(range),
+            ..QueryRequest::new(QueryKind::Bands)
+        };
+        let b = store.query(d.run.id, &q).await.unwrap().1.batch;
+        let v = b.column_by_name("median").unwrap();
+        let v: Vec<f64> = match v.as_primitive_opt::<Float32Type>() {
+            Some(v) => v.values().iter().map(|v| f64::from(*v)).collect(),
+            None => v.as_primitive::<Float64Type>().values().to_vec(),
+        };
+        v.iter().sum::<f64>() / v.len() as f64
+    };
+    let end = [cfg.steps - (cfg.steps - at) / 4, cfg.steps + 1];
+    for (metric, lo, hi) in
+        [("train/loss", 0.95, 0.985), ("eval_dropless/bpb", 0.95, 0.99), ("throughput/mfu", 0.99, 1.01)]
+    {
+        let ratio = mean(&fork, metric, end).await / mean(&hero, metric, end).await;
+        assert!((lo..hi).contains(&ratio), "{metric}: {ratio}");
+    }
+    let before = [at - 256, at + 1];
+    assert_eq!(mean(&fork, "train/loss", before).await, mean(&hero, "train/loss", before).await);
+}
+
+/// The ledger finds what was planted and nothing else.
+async fn check_health(store: &Arc<Store>, _: SeedConfig) {
+    let of = async |name| {
+        let id = store.run(PROJECT, name).await.unwrap().id;
+        (store.health(id, None).await.unwrap(), store.run_detail(id).await.unwrap().run)
+    };
+    let (h, run) = of(HERO).await;
+    assert_eq!((h.nans.count, h.nans.attempts.as_slice()), (14, &[1, 2, 4][..]));
+    let top = h.spikes.top.as_ref().unwrap();
+    assert_eq!((h.spikes.count, top.metric.as_str()), (3, "train/grad_norm"));
+    assert!((top.value - 84.21).abs() < 1e-4, "{}", top.value);
+    let loss = h.loss.as_ref().unwrap();
+    assert!(!loss.frozen && (0.005..0.05).contains(&loss.sigma), "{loss:?}");
+    assert_eq!(h.layers.as_ref().map(|l| (l.layers, l.dead.len())), Some((48, 0)));
+    assert!(h.gaps.is_empty() && h.live, "{:?}", h.gaps);
+    // NaNs, spikes and uncommitted files.
+    assert_eq!(h.verdict(&run, trk_store::now_ms()), (Verdict::Anomaly, 3));
+    let (h, _) = of("marin-535b-moe-rebal").await;
+    assert!(h.gaps.is_empty() && h.layers.is_some_and(|l| l.layers == 48 && l.dead.is_empty()), "{:?}", h.gaps);
 }
 
 async fn check(store: Arc<Store>, cfg: SeedConfig) {
@@ -151,6 +225,8 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     }
 
     check_states(&store, cfg).await;
+    check_fork(&store, cfg).await;
+    check_health(&store, cfg).await;
 
     // Seeding again replaces the runs and their files, and nothing else.
     let files = store.engine().io().list("segments").unwrap().len();

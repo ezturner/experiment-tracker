@@ -1,11 +1,10 @@
 //! Reading a routing matrix: imbalance, dead experts, the hottest one, and placement epochs.
 
 use crate::link::Colormap;
+pub use trk_core::api::DEAD_BELOW;
 use trk_core::{SchemaOrPlacementSpec, api::RunDetail};
 use trk_viz_data::series::{Bands, Placement, Routing};
 
-/// An expert that gets less than this share of its layer's mean is dead.
-pub const DEAD_BELOW: f64 = 0.01;
 /// Imbalance worth a warning.
 pub const HIGH_IMBALANCE: f64 = 2.5;
 /// Top of the color scale, in multiples of the layer mean.

@@ -20,6 +20,7 @@ web-time.workspace = true
 
 # Opening a data directory without a server.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+trk-sql.workspace = true
 trk-store.workspace = true
 tokio.workspace = true
 

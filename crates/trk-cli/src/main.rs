@@ -1,4 +1,4 @@
-//! `trk`: run the server, fill a store with sample data, check it.
+//! `trk`: run the server, fill a store with sample data, query and check it.
 
 use clap::{Args, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
@@ -12,6 +12,8 @@ macro_rules! say {
         let _ = writeln!(std::io::stdout(), $($t)*);
     }};
 }
+
+mod query;
 
 #[derive(Parser)]
 #[command(name = "trk", version, about = "An experiment tracker for very long, very wide training runs")]
@@ -39,6 +41,10 @@ enum Command {
         #[arg(long, env = "TRK_CORS_ORIGIN", value_delimiter = ',')]
         cors_origin: Vec<String>,
     },
+    /// Ask a store with SQL, or check the health of a run. Reads only, also next to a running server.
+    ///
+    /// Exits with 1 if `health` finds an anomaly.
+    Query(query::Query),
     /// Generate sample data.
     Bench {
         #[command(subcommand)]
@@ -138,6 +144,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let options = trk_server::Options { listen, token, web_dir, cors_origin, ..trk_server::Options::default() };
             trk_server::serve(store.config(), options).await?;
         }
+        Command::Query(q) => return query::run(q).await,
         Command::Bench { what: Bench::SeedMarin { store, runs, steps } } => {
             let cfg = StoreConfig { background: false, ..store.config() };
             let (mode, data) = (cfg.mode, cfg.data.clone());
