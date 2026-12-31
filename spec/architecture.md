@@ -14,10 +14,11 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 
 | Crate | Job |
 | --- | --- |
-| `trk-core` | Data model, log format, chart files, Parquet reading and writing |
+| `trk-core` | Data model and the log format |
+| `trk-store` | The [data access layer](storage.md): SQLite, Postgres, chart files and Parquet |
 | `trk-client` | What training code links to: log, sample hardware, upload |
 | `trk-compat` | Translate client logging requests at the HTTP boundary |
-| `trk-server` | Storage, queries, live updates, accounts |
+| `trk-server` | Queries, live updates, accounts |
 | `trk-cli` | `serve`, `sync`, `query`, `import`, `run`, `bench` |
 | `trk-ui-rune` | Native app and the WASM test |
 | `web/` | React app, built into the binary |
@@ -31,32 +32,9 @@ One Rust binary, `trk`, is the server, the command line tool and the host for th
 
 ## Storage
 
-- **Incoming data** goes to an append-only log first, then the server confirms receipt.
-- **Chart files** hold precomputed minimum, maximum, last and NaN counts at several zoom levels, sorted by metric. Every chart reads these. They're a small format of our own.
-- **Full history** is Parquet with one row per value, sorted by metric, so DuckDB, pandas and agents can read it directly. Chart files can always be rebuilt from it.
-- **The newest steps** are answered from memory until they're written to files, so live charts don't wait.
-- **Runs, config and users** are in SQLite locally or Postgres for teams.
-- **Media and artifacts** are deduplicated files on disk or in S3-compatible storage.
+There are two stores behind one data access layer: a SQL database for runs and users, and a metric store for history. Each can be swapped without touching the rest of the code. [Storage](storage.md) has the interface, the rules and the benchmark results behind the choices.
 
 One server is the v1 limit. Postgres and S3 leave room for several later.
-
-## Which database
-
-I ran the same 32 million values through each candidate ([full results](../benchmarks/scale/README.md)). Time to answer a 50-chart dashboard, 64 lines per chart:
-
-| Store | One row per value | Precomputed chunks |
-| --- | ---: | ---: |
-| Plain files | | 1 ms |
-| RocksDB | | 2 ms |
-| Postgres | 1,184 ms | 13 ms |
-| CockroachDB | 1,568 ms, on a tenth of the data | 37 ms |
-| ClickHouse | 140 ms | not tested |
-
-- **How data is laid out matters far more than which database holds it.**
-- **Metric history goes in files.** They were fastest to read, need no service, and keep the disk-only mode possible.
-- **Postgres over CockroachDB.** Postgres was faster at charts and at filtering the runs table. CockroachDB committed more small updates per second (about 700 against 470), but both are far above what run heartbeats need. This was one node; CockroachDB is built for many.
-- **CockroachDB also isn't open source.** Self-hosting needs its [Enterprise license](https://www.cockroachlabs.com/cockroachdb-enterprise-license), which is a poor default for an MIT project.
-- **RocksDB isn't needed.** It's a library, not a server, and it was no faster to read than plain files.
 
 ## Reference dashboard
 
@@ -85,7 +63,7 @@ These are proposals. CI should fail when one is missed.
 | Zoom step on the reference dashboard | 16 ms | 5.5 ms in a bare test page; Plotly with every point took 6.6 s |
 | Browser memory for the reference dashboard | 300 MB | 14 MB in a bare test page; Plotly 3.1 GB |
 | New value visible in an open chart | 2 s | Not measured |
-| All of the above while 64 ranks are writing | Same targets | Not measured |
+| All of the above while 64 ranks are writing | Same targets | Server time for 50 charts: 0.6 ms, slowest 1% up to 3.3 ms. Browser not measured |
 | Filter or sort 10,000 runs | 100 ms | Postgres 0.4 ms for a page of 50 |
 
 The test page had no axes, labels or hover, and the largest data set was a tenth of the reference run. The remaining risk is keeping these numbers in a finished product.

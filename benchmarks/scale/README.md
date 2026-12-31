@@ -30,6 +30,22 @@ CockroachDB refused bulk copy from this driver, so rows were compared separately
 
 **More metrics:** plain files with 1,000 metrics (640 million values, 2.6 GB) took 0.2 ms per chart and 2 ms for 50. Over HTTP a chart took 0.2 to 0.4 ms from memory and 1.3 to 2.4 ms from disk.
 
+## Reading while writing
+
+`src/live.rs`: 64 writers × 1,000 metrics, starting from 3,000 finished steps. Each batch of 10 steps is synced to disk before it counts, and finished steps are packed into chunks in the background. Meanwhile a reader requests 50 charts over and over. It checks that acknowledged values are present and correct, and every check passed.
+
+| | Plain files, 3 runs | RocksDB, 2 runs |
+| --- | ---: | ---: |
+| 50 charts with no writes, median | 0.5 ms | 0.8–1.6 ms |
+| At 10 steps a second (0.64 million values/s), median | 0.5–0.6 ms | 1.2–1.3 ms |
+| Same, slowest 1% | 0.6–3.3 ms | 1.7–4.4 ms |
+| Writing flat out, median | 0.7 ms | 4.0–4.1 ms |
+| Same, slowest 1% | 1.0–1.5 ms | 6.6–12.4 ms |
+| Fastest write speed, million values/s | 31–56 | 2.6–3.6 |
+| Time to confirm a batch at 10 steps a second, median | 6–12 ms | 21–25 ms |
+
+RocksDB stores one key per series per batch here. Bigger blocks would speed it up, at the cost of building the log and memory buffer that the file version already has. Both stores were called through the same Rust interface, so these times include that layer.
+
 ## The runs table
 
 100,000 runs with 50 config keys each, two runs of the test:
@@ -62,7 +78,8 @@ Chromium on the GPU, 64 lines per panel. "Zoom step" is the median time to redra
 - Synthetic data, one machine, and mostly data already in memory.
 - The WebGL page has no axes, labels or hover. uPlot and Plotly draw axes, and uPlot redraws hidden panels here.
 - Zooming only rescales data already loaded. It doesn't fetch finer detail.
-- Not tested: reading while a run is still writing, runs over 10,000 steps, object storage, a slow network, integrated graphics, or CockroachDB on several nodes, which is what it is built for.
+- The live test doesn't include the network, client protocol translation or a browser, and packs data as compressed chunks, not Parquet.
+- Not tested: runs over 10,000 steps, object storage, a slow network, integrated graphics, or CockroachDB on several nodes, which is what it is built for.
 
 ## Rerun
 
@@ -70,6 +87,7 @@ Needs Rust, libclang, Node, Chromium and about 5 GB of disk. `BIG=1` at build ti
 
     cargo build --release && T=target/release/dbbench && D=/var/tmp/scale && mkdir -p $D
     $T files $D && $T rocks $D
+    BIG=1 cargo build --release && $T live $D files && $T live $D rocks    # then rebuild without BIG
     docker run -d --name b-pg --shm-size=8g -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=bench postgres:17-alpine -c shared_buffers=4GB -c work_mem=256MB -c max_wal_size=4GB -c effective_cache_size=32GB -c random_page_cost=1.1 -c max_parallel_workers_per_gather=4 -c max_parallel_workers=16 -c max_worker_processes=20 -c jit=off
     docker run -d --name b-cr -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v26.4.3 start-single-node --insecure --cache=4GiB --max-sql-memory=4GiB
     docker run -d --name b-ch -p 127.0.0.1:18123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.12
