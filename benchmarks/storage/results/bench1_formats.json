@@ -1,0 +1,546 @@
+{
+  "dataset": {
+    "rows": 32000000,
+    "metrics": 500,
+    "writers": 64,
+    "steps": 1000,
+    "columns": [
+      "metric",
+      "writer",
+      "step",
+      "time_ms",
+      "seq",
+      "value",
+      "is_nan"
+    ],
+    "distributions": "50% noisy f32-as-f64, 20% true f64, 20% decimal hardware, 10% noisy+0.1% NaN+spikes"
+  },
+  "formats": {
+    "parquet_plain_zstd1": {
+      "size_bytes": 208400294,
+      "size_mb": 198.75,
+      "bytes_per_value": 6.513,
+      "write_s": 1.983,
+      "write_m_vals_per_s": 16.14
+    },
+    "parquet_bss_delta_zstd1": {
+      "size_bytes": 169792890,
+      "size_mb": 161.93,
+      "bytes_per_value": 5.306,
+      "write_s": 1.239,
+      "write_m_vals_per_s": 25.84
+    },
+    "parquet_bss_delta_zstd3": {
+      "size_bytes": 164194098,
+      "size_mb": 156.59,
+      "bytes_per_value": 5.131,
+      "write_s": 1.432,
+      "write_m_vals_per_s": 22.35
+    },
+    "vortex_f64_default": {
+      "size_bytes": 322713392,
+      "size_mb": 307.76,
+      "bytes_per_value": 10.085,
+      "write_s": 0.779,
+      "write_m_vals_per_s": 41.07
+    },
+    "vortex_f64_compact": {
+      "size_bytes": 130420824,
+      "size_mb": 124.38,
+      "bytes_per_value": 4.076,
+      "write_s": 0.764,
+      "write_m_vals_per_s": 41.89
+    },
+    "lance_v2": {
+      "size_bytes": 425240473,
+      "size_mb": 405.54,
+      "bytes_per_value": 13.289,
+      "write_s": 0.612,
+      "write_m_vals_per_s": 52.32
+    },
+    "arrow_ipc_zstd1": {
+      "size_bytes": 208539050,
+      "size_mb": 198.88,
+      "bytes_per_value": 6.517,
+      "write_s": 1.162,
+      "write_m_vals_per_s": 27.55
+    },
+    "arrow_ipc_lz4": {
+      "size_bytes": 345538426,
+      "size_mb": 329.53,
+      "bytes_per_value": 10.798,
+      "write_s": 0.788,
+      "write_m_vals_per_s": 40.59
+    },
+    "parquet_bss_f32_native_16M": {
+      "bytes_per_value": 4.752,
+      "write_m_vals_per_s": 35.98
+    },
+    "vortex_f32_native_16M": {
+      "bytes_per_value": 7.514,
+      "write_m_vals_per_s": 66.06
+    }
+  },
+  "distribution_breakdown": {
+    "A_noisy_f32_as_f64": {
+      "parquet_plain_zstd1_bpv": 6.041,
+      "parquet_bss_delta_zstd1_bpv": 5.052,
+      "parquet_bss_delta_zstd3_bpv": 4.827,
+      "vortex_default_bpv": 11.144,
+      "vortex_compact_bpv": 3.889,
+      "lance_bpv": 14.367,
+      "value_only_bpv": {
+        "parquet_plain_zstd1": 3.729,
+        "parquet_bss_zstd1": 3.326,
+        "vortex_alp": 6.755
+      }
+    },
+    "B_true_f64_high_entropy": {
+      "parquet_plain_zstd1_bpv": 9.943,
+      "parquet_bss_delta_zstd1_bpv": 7.697,
+      "parquet_bss_delta_zstd3_bpv": 7.672,
+      "vortex_default_bpv": 11.415,
+      "vortex_compact_bpv": 6.559,
+      "lance_bpv": 14.431,
+      "value_only_bpv": {
+        "parquet_plain_zstd1": 7.632,
+        "parquet_bss_zstd1": 5.972,
+        "vortex_alp": 7.026
+      }
+    },
+    "C_decimal_hardware": {
+      "parquet_plain_zstd1_bpv": 4.4,
+      "parquet_bss_delta_zstd1_bpv": 3.613,
+      "parquet_bss_delta_zstd3_bpv": 3.463,
+      "vortex_default_bpv": 5.517,
+      "vortex_compact_bpv": 2.016,
+      "lance_bpv": 7.62,
+      "value_only_bpv": {
+        "parquet_plain_zstd1": 2.088,
+        "parquet_bss_zstd1": 1.889,
+        "vortex_alp": 1.128
+      }
+    },
+    "D_noisy_nan_spikes": {
+      "parquet_plain_zstd1_bpv": 6.341,
+      "parquet_bss_delta_zstd1_bpv": 5.303,
+      "parquet_bss_delta_zstd3_bpv": 5.115,
+      "vortex_default_bpv": 11.184,
+      "vortex_compact_bpv": 4.188,
+      "lance_bpv": 14.492,
+      "value_only_bpv": {
+        "parquet_plain_zstd1": 4.025,
+        "parquet_bss_zstd1": 3.574,
+        "vortex_alp": 6.791
+      }
+    },
+    "A_noisy_f32_native": {
+      "parquet_plain_zstd1_bpv": 5.794,
+      "parquet_bss_delta_zstd1_bpv": 4.757,
+      "parquet_bss_delta_zstd3_bpv": 4.74,
+      "vortex_default_bpv": 7.517,
+      "vortex_compact_bpv": 3.887,
+      "lance_bpv": 10.367,
+      "value_only_bpv": {
+        "parquet_plain_zstd1": 3.483,
+        "parquet_bss_zstd1": 3.031,
+        "vortex_alp": 3.128
+      }
+    }
+  },
+  "queries": {
+    "Q1_selective_1_metric_of_500": {
+      "pyarrow_parquet_bss": {
+        "p50_ms": 17.539,
+        "min_ms": 3.903,
+        "max_ms": 208.382,
+        "samples_ms": [
+          9.615,
+          18.176,
+          17.539,
+          208.382,
+          6.62,
+          3.903,
+          17.701
+        ]
+      },
+      "vortex_default_native_scan": {
+        "p50_ms": 12.17,
+        "min_ms": 11.87,
+        "max_ms": 14.546,
+        "samples_ms": [
+          12.17,
+          11.87,
+          13.298,
+          12.715,
+          11.896,
+          14.546,
+          12.08
+        ]
+      },
+      "vortex_compact_native_scan": {
+        "p50_ms": 13.674,
+        "min_ms": 9.334,
+        "max_ms": 15.335,
+        "samples_ms": [
+          14.724,
+          13.674,
+          13.523,
+          10.506,
+          9.334,
+          15.122,
+          15.335
+        ]
+      },
+      "lance_v2_scan": {
+        "p50_ms": 117.641,
+        "min_ms": 102.068,
+        "max_ms": 144.09,
+        "samples_ms": [
+          103.88,
+          107.766,
+          117.641,
+          102.068,
+          122.428,
+          144.09,
+          141.919
+        ]
+      },
+      "duckdb_parquet_bss": {
+        "p50_ms": 21.882,
+        "min_ms": 14.444,
+        "max_ms": 28.604,
+        "samples_ms": [
+          18.456,
+          22.235,
+          21.882,
+          22.134,
+          28.604,
+          21.624,
+          14.444
+        ]
+      },
+      "duckdb_parquet_plain": {
+        "p50_ms": 16.998,
+        "min_ms": 14.136,
+        "max_ms": 21.099,
+        "samples_ms": [
+          18.94,
+          21.099,
+          21.068,
+          16.998,
+          14.136,
+          15.291,
+          15.757
+        ]
+      },
+      "duckdb_vortex_default": {
+        "p50_ms": 10.153,
+        "min_ms": 8.537,
+        "max_ms": 11.374,
+        "samples_ms": [
+          11.374,
+          11.012,
+          10.4,
+          10.153,
+          8.603,
+          8.537,
+          8.74
+        ]
+      },
+      "duckdb_vortex_compact": {
+        "p50_ms": 10.505,
+        "min_ms": 9.608,
+        "max_ms": 12.429,
+        "samples_ms": [
+          9.608,
+          9.709,
+          10.505,
+          10.203,
+          11.073,
+          11.027,
+          12.429
+        ]
+      },
+      "datafusion_parquet_bss": {
+        "p50_ms": 10.256,
+        "min_ms": 8.914,
+        "max_ms": 55.933,
+        "samples_ms": [
+          10.363,
+          10.256,
+          9.291,
+          8.914,
+          55.933,
+          9.004,
+          12.794
+        ]
+      }
+    },
+    "Q2_50_metrics_of_500": {
+      "pyarrow_parquet_bss": {
+        "p50_ms": 66.862,
+        "min_ms": 19.197,
+        "max_ms": 118.42,
+        "samples_ms": [
+          118.42,
+          52.097,
+          104.59,
+          27.798,
+          96.383,
+          66.862,
+          19.197
+        ]
+      },
+      "vortex_default_native_scan": {
+        "p50_ms": 27.78,
+        "min_ms": 26.342,
+        "max_ms": 39.383,
+        "samples_ms": [
+          39.383,
+          28.893,
+          27.78,
+          27.012,
+          26.342,
+          27.262,
+          30.521
+        ]
+      },
+      "vortex_compact_native_scan": {
+        "p50_ms": 55.229,
+        "min_ms": 41.427,
+        "max_ms": 57.763,
+        "samples_ms": [
+          51.328,
+          41.427,
+          55.984,
+          55.152,
+          55.229,
+          55.637,
+          57.763
+        ]
+      },
+      "lance_v2_scan": {
+        "p50_ms": 187.224,
+        "min_ms": 133.225,
+        "max_ms": 235.656,
+        "samples_ms": [
+          201.464,
+          189.759,
+          187.224,
+          235.656,
+          163.263,
+          133.225,
+          137.028
+        ]
+      },
+      "duckdb_parquet_bss_agg": {
+        "p50_ms": 23.528,
+        "min_ms": 19.834,
+        "max_ms": 25.057,
+        "samples_ms": [
+          25.057,
+          22.757,
+          23.989,
+          23.528,
+          23.88,
+          20.119,
+          19.834
+        ]
+      },
+      "duckdb_vortex_default_agg": {
+        "p50_ms": 28.926,
+        "min_ms": 27.361,
+        "max_ms": 32.356,
+        "samples_ms": [
+          27.361,
+          28.66,
+          29.029,
+          30.593,
+          27.536,
+          32.356,
+          28.926
+        ]
+      },
+      "duckdb_vortex_compact_agg": {
+        "p50_ms": 35.999,
+        "min_ms": 30.371,
+        "max_ms": 47.745,
+        "samples_ms": [
+          33.474,
+          30.371,
+          47.745,
+          38.189,
+          35.999,
+          34.319,
+          39.466
+        ]
+      },
+      "datafusion_parquet_bss_agg": {
+        "p50_ms": 103.383,
+        "min_ms": 84.524,
+        "max_ms": 268.645,
+        "samples_ms": [
+          268.223,
+          103.383,
+          104.85,
+          84.524,
+          99.648,
+          98.152,
+          268.645
+        ]
+      }
+    },
+    "Q3_random_take_100_of_32M": {
+      "vortex_default_random_take_100": {
+        "p50_ms": 7.126,
+        "min_ms": 6.379,
+        "max_ms": 9.731,
+        "samples_ms": [
+          6.961,
+          6.478,
+          6.379,
+          7.126,
+          7.251,
+          7.94,
+          9.731
+        ]
+      },
+      "vortex_compact_random_take_100": {
+        "p50_ms": 20.346,
+        "min_ms": 18.876,
+        "max_ms": 23.343,
+        "samples_ms": [
+          20.346,
+          23.343,
+          21.616,
+          20.602,
+          19.779,
+          19.852,
+          18.876
+        ]
+      },
+      "lance_random_take_100": {
+        "p50_ms": 2.147,
+        "min_ms": 1.858,
+        "max_ms": 2.418,
+        "samples_ms": [
+          2.287,
+          2.134,
+          1.858,
+          2.418,
+          2.147,
+          1.989,
+          2.409
+        ]
+      },
+      "parquet_bss_random_take_100": {
+        "p50_ms": 48.921,
+        "min_ms": 41.924,
+        "max_ms": 66.682,
+        "samples_ms": [
+          66.682,
+          48.921,
+          54.222,
+          59.542,
+          41.924,
+          44.732,
+          42.123
+        ]
+      }
+    },
+    "Q4_full_scan_32M": {
+      "parquet_plain_zstd1": {
+        "p50_ms": 410.218,
+        "min_ms": 200.791,
+        "max_ms": 1119.474,
+        "samples_ms": [
+          986.277,
+          410.218,
+          374.54,
+          200.791,
+          1119.474
+        ]
+      },
+      "parquet_bss_zstd1": {
+        "p50_ms": 159.825,
+        "min_ms": 122.63,
+        "max_ms": 1128.456,
+        "samples_ms": [
+          1128.456,
+          390.135,
+          159.825,
+          159.177,
+          122.63
+        ]
+      },
+      "vortex_f64_default": {
+        "p50_ms": 193.387,
+        "min_ms": 152.718,
+        "max_ms": 257.991,
+        "samples_ms": [
+          257.991,
+          152.718,
+          188.105,
+          193.387,
+          201.066
+        ]
+      },
+      "vortex_f64_compact": {
+        "p50_ms": 256.36,
+        "min_ms": 239.867,
+        "max_ms": 420.458,
+        "samples_ms": [
+          420.458,
+          256.36,
+          239.867,
+          253.132,
+          374.62
+        ]
+      },
+      "lance_v2": {
+        "p50_ms": 239.094,
+        "min_ms": 201.435,
+        "max_ms": 395.699,
+        "samples_ms": [
+          395.699,
+          271.879,
+          225.853,
+          201.435,
+          239.094
+        ]
+      },
+      "arrow_ipc_lz4": {
+        "p50_ms": 1012.38,
+        "min_ms": 155.377,
+        "max_ms": 1997.547,
+        "samples_ms": [
+          1997.547,
+          1012.38,
+          452.575,
+          155.377,
+          1030.085
+        ]
+      },
+      "arrow_ipc_zstd1": {
+        "p50_ms": 1028.956,
+        "min_ms": 645.053,
+        "max_ms": 2114.572,
+        "samples_ms": [
+          2114.572,
+          1147.879,
+          910.784,
+          645.053,
+          1028.956
+        ]
+      }
+    }
+  },
+  "correctness": {
+    "reference_m475": {
+      "rows": 64000,
+      "max": 10474.5,
+      "nan_count": 64
+    }
+  }
+}

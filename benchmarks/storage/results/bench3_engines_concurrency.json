@@ -1,0 +1,211 @@
+{
+  "T1_dedup_corrections_8M": {
+    "correctness": "PASS (only genuine spike writer=5,step=600 returned; corrected writer=3,step=500 excluded)",
+    "c1_duckdb_parquet": {
+      "p50_ms": 14.394,
+      "p95_ms": 18.842,
+      "qps": 66.3,
+      "n": 7
+    },
+    "c1_duckdb_vortex": {
+      "p50_ms": 10.5,
+      "p95_ms": 12.472,
+      "qps": 95.03,
+      "n": 7
+    },
+    "c1_duckdb_native": {
+      "p50_ms": 8.088,
+      "p95_ms": 9.738,
+      "qps": 121.0,
+      "n": 7
+    },
+    "c1_datafusion_parquet": {
+      "p50_ms": 69.835,
+      "p95_ms": 673.783,
+      "qps": 5.37,
+      "n": 7
+    },
+    "c8_duckdb_parquet": {
+      "p50_ms": 22.518,
+      "p95_ms": 29.72,
+      "qps": 294.38,
+      "n": 40
+    },
+    "c8_duckdb_vortex": {
+      "p50_ms": 29.409,
+      "p95_ms": 43.299,
+      "qps": 222.77,
+      "n": 40
+    },
+    "c8_duckdb_native": {
+      "p50_ms": 18.661,
+      "p95_ms": 33.444,
+      "qps": 338.66,
+      "n": 40
+    },
+    "c8_datafusion_parquet": {
+      "p50_ms": 139.997,
+      "p95_ms": 523.189,
+      "qps": 34.17,
+      "n": 40
+    }
+  },
+  "T2_gpu_traces_13_5M": {
+    "sizes_mb": {
+      "parquet_zstd1": 56.92,
+      "vortex": 46.68,
+      "duckdb_native": 115.01
+    },
+    "flame_graph": {
+      "c1_duckdb_parquet": {
+        "p50_ms": 30.389,
+        "p95_ms": 33.901,
+        "qps": 32.3,
+        "n": 7
+      },
+      "c1_duckdb_vortex": {
+        "p50_ms": 53.999,
+        "p95_ms": 59.882,
+        "qps": 18.38,
+        "n": 7
+      },
+      "c1_duckdb_native": {
+        "p50_ms": 23.769,
+        "p95_ms": 26.041,
+        "qps": 44.1,
+        "n": 7
+      },
+      "c1_datafusion_parquet": {
+        "p50_ms": 78.814,
+        "p95_ms": 393.628,
+        "qps": 7.65,
+        "n": 7
+      },
+      "c1_chdb_mergetree": {
+        "p50_ms": 24.063,
+        "p95_ms": 92.196,
+        "qps": 29.85,
+        "n": 7
+      },
+      "c1_chdb_parquet": {
+        "p50_ms": 34.131,
+        "p95_ms": 89.374,
+        "qps": 23.57,
+        "n": 7
+      },
+      "c8_duckdb_parquet": {
+        "p50_ms": 120.709,
+        "p95_ms": 170.752,
+        "qps": 61.05,
+        "n": 40
+      },
+      "c8_duckdb_vortex": {
+        "p50_ms": 124.1,
+        "p95_ms": 159.799,
+        "qps": 59.32,
+        "n": 40
+      },
+      "c8_duckdb_native": {
+        "p50_ms": 54.612,
+        "p95_ms": 65.382,
+        "qps": 136.98,
+        "n": 40
+      },
+      "c8_datafusion_parquet": {
+        "p50_ms": 163.866,
+        "p95_ms": 355.664,
+        "qps": 42.1,
+        "n": 40
+      }
+    },
+    "slow_gpu_diff": {
+      "c1_duckdb_parquet": {
+        "p50_ms": 40.039,
+        "p95_ms": 53.329,
+        "qps": 23.83,
+        "n": 7
+      },
+      "c1_duckdb_vortex": {
+        "p50_ms": 33.371,
+        "p95_ms": 35.415,
+        "qps": 29.69,
+        "n": 7
+      },
+      "c1_duckdb_native": {
+        "p50_ms": 16.893,
+        "p95_ms": 17.707,
+        "qps": 60.98,
+        "n": 7
+      },
+      "c1_datafusion_parquet": {
+        "p50_ms": 49.781,
+        "p95_ms": 366.081,
+        "qps": 10.66,
+        "n": 7
+      },
+      "c1_chdb_mergetree": {
+        "p50_ms": 26.614,
+        "p95_ms": 68.53,
+        "qps": 31.38,
+        "n": 7
+      },
+      "c8_duckdb_parquet": {
+        "p50_ms": 143.697,
+        "p95_ms": 187.935,
+        "qps": 51.22,
+        "n": 40
+      },
+      "c8_duckdb_vortex": {
+        "p50_ms": 156.329,
+        "p95_ms": 223.985,
+        "qps": 45.77,
+        "n": 40
+      },
+      "c8_duckdb_native": {
+        "p50_ms": 62.654,
+        "p95_ms": 70.799,
+        "qps": 120.4,
+        "n": 40
+      },
+      "c8_datafusion_parquet": {
+        "p50_ms": 206.46,
+        "p95_ms": 349.673,
+        "qps": 30.32,
+        "n": 40
+      }
+    }
+  },
+  "T3_runs_table_127k": {
+    "correctness": "PASS (exact top-50 parity across all 4 engines)",
+    "c1_sqlite_indexed": {
+      "p50_ms": 5.359,
+      "p95_ms": 5.886,
+      "qps": 184.85,
+      "n": 20
+    },
+    "c1_duckdb_native": {
+      "p50_ms": 3.157,
+      "p95_ms": 4.309,
+      "qps": 309.92,
+      "n": 20
+    },
+    "c1_duckdb_parquet": {
+      "p50_ms": 14.358,
+      "p95_ms": 16.975,
+      "qps": 69.4,
+      "n": 20
+    },
+    "c1_datafusion_parquet": {
+      "p50_ms": 9.787,
+      "p95_ms": 22.525,
+      "qps": 91.8,
+      "n": 20
+    },
+    "c1_in_memory_columnar_cache": {
+      "p50_ms": 0.169,
+      "p95_ms": 0.204,
+      "qps": 5763.65,
+      "n": 50
+    }
+  }
+}

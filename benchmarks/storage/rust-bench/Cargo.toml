@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+license = "MIT"
+name = "arch-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+arrow = { version = "60.1", default-features = false }
+arrow-ipc = { version = "60.1", features = ["zstd", "lz4"] }
+blake3 = "1"
+bytes = "1"
+datafusion = { version = "56.1", default-features = false, features = ["sql", "parquet"] }
+futures = "0.3"
+object_store = { version = "0.14.3", features = ["aws"] }
+parquet = { version = "60.1", default-features = false, features = ["arrow", "zstd", "async", "object_store"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = 0

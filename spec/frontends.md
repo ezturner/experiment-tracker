@@ -1,79 +1,73 @@
 # Front ends
 
-Two codebases, three ways to run them. All use the same server API.
+One Rust UI codebase — **`egui` (`eframe` + `egui_wgpu`)** — renders the strict minimalist wireframe on **both Native Desktop (Vulkan/Metal/DX12) and Web WASM (WebGPU + WebGL2 fallback)**, powered by custom on-disk **`rust-gpu`** compute shaders with a live **GPU vs. CPU/WASM toggle and honest microsecond timing HUD**.
 
-| Front end | Built with | Role |
-| --- | --- | --- |
-| Web | React and TypeScript | The main product |
-| Native | Rust and Rune | Desktop first, then phones |
-| Web test | The same Rune code, compiled to WASM | An experiment, served at `/wasm` |
+All data handling, scene math, and shaders live in decoupled Rust crates (`trk-viz-data`, `trk-viz-scene`, `trk-shaders`), so the UI shell stays thin and swappable (e.g., for testing `anomalyco/rune` later without rewriting any data or shader logic).
 
-## Screens for v1
+```text
+ ┌─────────────────────────────────────────────────────────────────────────┐
+ │  trk-ui (egui + eframe + egui_wgpu — Native Desktop + Web WASM)         │
+ │  Minimalist wireframe chrome (hairlines, monospace, virtualized tables) │
+ │  + custom `egui_wgpu::CallbackTrait` (compute in `prepare`, draw in     │
+ │    `paint`, per-viewport state keyed by `egui::Id`)                     │
+ └───────────────────────────┬─────────────────────────────────────────────┘
+                             │
+      ┌──────────────────────┴──────────────────────┐
+      ▼                                             ▼
+ ┌──────────────────────────────────────┐  ┌────────────────────────────────────┐
+ │ trk-shaders (checked-in `.wgsl` built│  │ trk-viz-scene + trk-viz-data       │
+ │ via the [shader builder](../shaders/build-shaders/) from       │  │ (pure Rust, native + wasm32)       │
+ │ excluded `shaders/trk-gpu-kernels`   │  │ Arrow IPC (LZ4/raw) decode, deltas,│
+ │ using on-disk `rust-gpu` v0.11.0)    │  │ CPU reference kernels, `f64` hover │
+ └──────────────────────────────────────┘  └────────────────────────────────────┘
+                             │
+                             ▼
+                    trk-core (Data model & Arrow schemas)
+```
 
-1. **Runs table:** filter, sort, group and choose columns, smooth at 10,000 runs.
-2. **Run page:** charts, config, summary, system metrics, console log and files.
-3. **Compare:** overlay runs, show only the settings that differ, find the first step where they diverge.
-4. **Tables and media:** browse examples and step through images over time.
-5. **Artifacts:** versions and which runs made or used them.
+See [spec/ux/](ux/README.md) for the wireframe design tokens, anti-AI-slop rules, public training config coverage, 3-screen MVP site map, keyboard map, and interactive flows.
 
-## What makes it feel fast
+## Why `egui` + `egui_wgpu` + `rust-gpu`
 
-- **The server does the heavy work.** A chart receives about as many points as it has pixels.
-- **Binary data, not JSON,** for metric values.
-- **All charts share one WebGL canvas.** Browsers keep only about 16 WebGL contexts alive, so one per chart fails: Plotly's charts went blank in our test. React handles layout only, never individual points.
-- **Only visible panels load and draw.** Everything seen once is cached.
-- **Without a GPU,** fall back to canvas with fewer lines, and say so on the page.
-- **Keyboard first:** a command palette, and shortcuts to move between runs.
-- **Every view is a link.** Filters, zoom and selected runs live in the URL.
+1. **Proven Native + WASM single codebase:** The exact rendering architecture behind **Rerun**. One `eframe` app runs identically on Linux/macOS/Windows and in browsers via WebAssembly.
+2. **Minimalist wireframe + rich GPU graphics:** Flat hairline chrome, monospace `tabular-nums`, virtualized 10k–127k run tables (`egui_extras::TableBuilder`), and zero dashboard-config clutter — while `wgpu` renders anti-aliased min/max/median band envelopes, spike markers, 48-layer heatmaps, and 48×384 MoE routing matrices at 60–120 FPS.
+3. **Arbitrary client-side WASM data handling:** Decoding Arrow IPC (LZ4 via pure-Rust `lz4_flex` or uncompressed — **never** C `zstd-sys` on `wasm32`), merging `since_snapshot` deltas, evaluating derived expressions, and filtering 127k runs all execute natively in Rust/WASM.
 
-## Large dashboards
+## On-Disk `rust-gpu` Shader Pipeline & Hard WGSL Guardrails
 
-Speed alone doesn't fix "clunky". With 4,000 metrics and 704 GPUs, the default view matters as much as the frame rate.
+Browser WebGPU consumes **WGSL**, while native `wgpu` consumes SPIR-V or WGSL. To avoid nightly toolchain collisions with the main workspace and WebGPU validation failures, `trk` enforces **six non-negotiable shader guardrails**:
 
-- **Never one chart per metric.** A new project opens on a short overview: loss, learning rate, gradient norm, throughput and anything alerting. Everything else is one search away.
-- **Per-layer metrics fold into groups.** Names like `grad/norm/blocks.12.attn.w_o` differ only by number, so they become one chart with a layer axis. That turns 3,806 of Marin's metrics into 257 groups.
-- **Ranks show as a band, not 64 lines.** The default is the median with a minimum-to-maximum band, plus any rank that stands out. The server precomputes the band, so 704 GPUs cost the same as 8. In our test 64 overlapping lines drew quickly but were an unreadable smear.
-- **A heatmap over time** works for ranks, layers and histograms. It answers "which node is the odd one out?" in one chart.
-- **Events are markers on every chart:** restarts, checkpoints, config changes, alerts and notes. A click opens the details.
-- **Zooming fetches finer detail** in the background. The coarse line stays until it arrives, so the chart never blanks.
-- **Charts zoom together,** and one pointer position shows on all of them.
-- **Views are files.** A team can keep its overview in the repo, as `prime-rl` does today with code.
+1. **Isolated SPIR-V guest crate:** `shaders/trk-gpu-kernels` (with its own `rust-toolchain.toml` pinned to `nightly-2026-09-25` matching `../rust-gpu` `v0.11.0`) is **excluded** from the root Cargo `[workspace]`.
+2. **On-disk build + checked-in WGSL:** the [shader builder](../shaders/build-shaders/) invokes `spirv-builder` → `.spv` → translates via `naga` (matching `egui_wgpu::wgpu`'s naga version) → validates with **`naga::valid::Validator` under `Capabilities::empty()`** (zero native-only extensions) → writes `crates/trk-shaders/generated/*.wgsl` on disk and commits them. Normal `cargo build` and `trunk build` (`wasm32-unknown-unknown`) run on stable Rust using `include_str!` with zero nightly dependency. *(Each kernel may also retain a handwritten `.wgsl` fallback if `naga` rejects a specific `rust-gpu` SPIR-V pattern; CI verifies parity.)*
+3. **Strictly 32-bit WGSL-portable primitives & Uniforms only:**
+   - **Forbidden in shaders:** `f64`, `i64`, `u64`, `#[spirv(push_constant)]`, and `bool` in storage/uniform buffers.
+   - **Required inputs:** `f32`, `u32`, `i32`, `vec2<f32>`, `vec4<f32>`, and 16-byte-aligned `#[spirv(uniform)]` structs.
+   - `trk-viz-scene` rebases `step: i64` / `time_ms: i64` relative to `viewport_origin_i64` into `f32` (`(x - origin) as f32`), passes explicit `nan_inf_mask: u32` flags (since WGSL implementations may assume fast-math without NaN/Inf), and normalizes `u64` MoE routing counts to `f32` density on CPU before upload.
+4. **WebGL2-safe render pipelines (`prepare` vs. `paint`):**
+   - **All compute passes run strictly inside `egui_wgpu::CallbackTrait::prepare()`** on `egui_encoder`, NEVER inside `paint()`.
+   - Per-viewport resources and uniform buffers are **keyed by `egui::Id`** inside `CallbackResources` (preventing multi-panel uniform clobbering across 6–50 charts). Compute dispatches **only when data, viewport, or compute mode changes** (dirty flag).
+   - **Render shaders (`vertex`/`fragment` in `paint()`) bind ONLY Uniforms, Vertex Attributes (`VERTEX`), and 2D Textures (`TEXTURE_BINDING`) — ZERO `STORAGE` bindings** — so the exact same render pipeline runs cleanly on Vulkan, Metal, DX12, WebGPU, **and** WebGL2!
+5. **Exact parity contract (GPU vs. CPU):**
+   - The `g` toggle switches **only who populates the vertex / texture buffer** (`GPU [rust-gpu]` compute pass vs `CPU [Rust/WASM]` reference kernel). The active `wgpu::Device` and render pipeline never change mid-frame.
+   - Bucket indices and counts match **bit-exact**; plotted screen geometry matches within **`<= 0.5 px`**; all numeric hover/crosshair readouts use exact **CPU `f64`** values.
+   - When a browser starts on WebGL2 (no WebGPU compute), GPU compute mode is disabled at startup and labeled `CPU [WASM] · WebGL2` honestly.
+6. **WASM runtime hygiene & honest GPU timing:**
+   - Use **`web_time::Instant`** everywhere (never `std::time::Instant`, which panics on `wasm32-unknown-unknown`).
+   - Browser WebGPU quantizes hardware timestamps to `100 µs` (or hides `TIMESTAMP_QUERY`). The HUD separately labels **CPU encode/upload µs** and **GPU execute µs** (displaying `n/a` when hardware timestamp queries are unavailable, or averaged per-dispatch time across repeated dispatches in the 100-frame A/B sweep).
+   - MVP keeps WASM single-threaded / transferable-`ArrayBuffer` without requiring `COOP`/`COEP` headers, avoiding cross-origin embed conflicts with Perfetto.
 
-## Traces and flame graphs
+## Traces and Perfetto
 
-- **Timeline:** open a trace in [Perfetto](https://perfetto.dev/docs), which is Apache 2.0 and can be [self-hosted and embedded](https://perfetto.dev/docs/visualization/embedding-the-ui). It loads the file in the browser, so we open one GPU at a time. We shouldn't write our own timeline.
-- **Flame graph across GPUs:** this one is ours to build. It adds up every GPU in the step and can show only what differs between two GPUs, two steps or two runs.
-- **From chart to trace:** a trace is a marker on the step it covers.
-- **Traces are short and on request.** Recording roughly doubled the step time on our small test model, so it can't stay on.
-
-## Measurements
-
-The [scale benchmark](../benchmarks/scale/README.md) has the drawing measurements, and the [reference dashboard](architecture.md#reference-dashboard) sets the size to test against.
-
-## Rune
-
-What fits:
-- One Rust codebase for macOS, Windows, Linux, iOS, Android and the web.
-- Apps can run without a screen and save images, which suits automated tests and coding agents.
-- `rune-kit` has line and bar charts to start from.
-
-What to plan for:
-- **Pre-release.** There are no tagged releases, so we pin a revision and schedule upgrades. It needs Rust 1.99.
-- **No outside pull requests.** We can report bugs but not send fixes.
-- **Its web version is experimental.** GPU drawing needs HTTPS unless the page is on localhost. A team opening `http://server:8080` would get the slower CPU renderer.
-- **React code can't be reused** in it.
-
-Keep Rune code to screens and input, with data fetching and chart math in a separate Rust crate. If Rune doesn't work out, the fallback is the React app in a desktop shell such as Tauri.
+- **Cross-GPU flame graphs & slow-GPU diffs** render natively in the `wgpu` canvas via `trk-viz-data`.
+- **Single-GPU timelines** open in self-hosted [Perfetto](https://perfetto.dev/docs) (Apache 2.0) served same-origin from `trk-server`.
 
 ## Judging the WASM test
 
-Build the runs table, run page and compare screen in both. Measure on the same data and machine:
+The same `trk-ui` binary is measured side by side on Native Desktop vs. Browser WASM (WebGPU & WebGL2) against these gates:
 
-| Measure | Why |
+| Measure | Target |
 | --- | --- |
-| Download size and time to first chart, uncached | WASM bundles can be large |
-| Frame rate on the [reference dashboard](architecture.md#reference-dashboard), and with 10,000 table rows | Where GPU drawing should win |
-| Text selection, find-in-page, screen readers | Usually weaker when a page is one canvas |
-| Hours to build each screen | The cost we keep paying |
-
-**Suggested rule:** React stays the main website unless WASM clearly wins on frame rate, stays close on load time, and has no serious accessibility gaps. The work isn't wasted either way, because the native app uses the same code.
+| Uncached WASM bundle size (Brotli) & localhost first chart | Tracked in CI; target `<= 500 ms` localhost first draw |
+| Frame time on Marin overview + 48-layer heatmap + 48×384 MoE routing | `<= 16 ms` (60+ FPS), `<= 8 ms` on desktop GPU |
+| 10k–127k virtualized Runs Table scroll & filter | `<= 16 ms` frame time, `< 5 ms` filter |
+| `GPU (rust-gpu)` vs `CPU (Rust/WASM)` parity & speedup | Exact bucket/count parity, `<= 0.5 px` geometry parity, honest CPU-encode vs GPU-exec timing table across Native Vulkan/Metal and Chrome WebGPU |

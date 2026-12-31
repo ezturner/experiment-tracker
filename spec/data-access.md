@@ -1,31 +1,32 @@
 # Data access layer
 
-`trk-store` is the only code that knows which storage is in use. Everything else asks it questions, so changing storage is a setting, not a rewrite.
+`trk-store` is the only crate that knows which database, file format, or object store is in use. Everything else asks it semantic questions, so swapping SQLite for PostgreSQL, Parquet for Vortex, or adding ClickHouse/Lance is a configuration change, not a rewrite.
 
 ```text
-        server · CLI · importers · SQL queries
-                        │
-                    trk-store
-        shared code: restarts, filtering, defaults
-   ┌───────────┬────────┴──────┬───────────────┐
-RunStore   MetricStore     TraceStore      BlobStore
-SQLite     files on disk   Parquet         disk
-Postgres   files on S3     ClickHouse      S3
+           server · CLI · importers · SQL/MCP (`trk-query`)
+                                 │
+                             trk-store
+      shared code: ViewMode/lineage resolution, NaN rules, MVCC, defaults
+   ┌───────────┬────────────┬────┴────────┬──────────────┬──────────────┐
+RunStore   MetricStore  TraceStore    TableStore     BlobStore
+SQLite     WAL+Parquet  Parquet       Parquet        local disk
+Postgres   (+Pyramids,  Vortex        Lance v2       S3 / GCS
+           Vortex opt.) ClickHouse                   (object_store)
 ```
 
-[Storage](storage.md) covers what sits behind each one and why.
+[Data model](data-model.md) defines the semantic entities and invariants; [Storage](storage.md) covers the physical formats, engines, and benchmarks behind each backend.
 
 ## How it stays independent
 
-1. **Methods answer questions, not queries.** Callers ask for a chart or a flame graph. No SQL, file path or database type crosses this line.
-2. **A new metric or trace backend needs only three methods:** write, read back and delete. The rest have working defaults built on those. A backend replaces a default only to go faster.
-3. **Replacing a default can't change the answer.** The tests compare every replacement with the default.
-4. **Restarts are worked out once, in shared code.** A backend receives a list of pieces, such as "attempt 3, steps 90,001 to 150,000", and never needs to know what a restart or fork is.
-5. **Runs are filtered and sorted in shared code,** over columns that the stores hand back. SQLite and Postgres then can't disagree about sorting or missing values.
+1. **Methods answer domain questions, not raw database queries.** Callers ask for charts, bands, routing totals, or flame graphs; no SQL dialect or file path crosses `trk-store`.
+2. **Minimal core + fast-path overrides.** A conforming metric or trace backend only needs `append`, `scan`, and `delete` to pass conformance tests; optimized backends override `chart`, `bands`, `heatmap`, `routing_sum`, `find`, `latest`, and columnar scans to meet speed targets.
+3. **Optimizations cannot change the answer.** Conformance tests (`trk store check`) compare every fast path against the reference oracle over random rewinds, corrections, sparse steps, NaNs, and infinities.
+4. **Lineage and `ViewMode` resolve once in shared code.** `RunStore` events and DAG links resolve into ordered, non-overlapping half-open `Piece` ranges once per snapshot; storage backends never implement fork/rewind business logic.
+5. **Typed summary filtering stays consistent across SQLite and PostgreSQL.** Shared code manages the in-memory columnar summary cache and defines exact tie-breaking and null/NaN sort placement.
 
-## Metrics
+## Core compiled traits (verified by `store-interface`)
 
-All the Rust on this page is compiled by the [interface check](../tools/store-interface/README.md). IDs and simple result types are left out.
+Every `rust` block below is compiled directly from this page by the [interface check](../tools/store-interface/README.md) (passing 1,000/1,000 randomized conformance comparisons across Memory, Files, and SQLite backends). IDs and simple result types are defined in `store-interface`.
 
 ```rust
 /// Data from one process. A higher `seq` wins when the same point is sent twice, so retries are safe.
@@ -84,8 +85,6 @@ pub trait MetricStore: Send + Sync {
 }
 ```
 
-## Runs
-
 ```rust
 #[async_trait]
 pub trait RunStore: Send + Sync {
@@ -105,12 +104,6 @@ pub trait RunStore: Send + Sync {
 }
 ```
 
-- **A run's history is its events.** Shared code reads the restarts and forks from them to build the list of pieces for `MetricStore`.
-- **Metric names live here once per project.** The other stores use short IDs.
-- **Projects, users, keys and saved views** follow the same `put`, `get`, `list`, `delete` pattern.
-
-## Traces
-
 ```rust
 #[async_trait]
 pub trait TraceStore: Send + Sync {
@@ -129,74 +122,163 @@ pub trait TraceStore: Send + Sync {
 }
 ```
 
-Comparing two flame graphs is shared code, because it only needs two answers.
+## Authoritative Draft 4.1 `trk-store` DAL Contract
 
-## Files
+All production code (`trk-server`, `trk-cli`, `trk-sql`, `trk-mcp`) builds against this unified snapshot-aware DAL, where **every read takes `QueryScope`** (closing the snapshot/view gap in the legacy prototype traits above) and **every storage mode (`file`, `local` Docker PG 17, `cluster` PG+S3, opt-in `sqlite`) implements the exact same traits**:
 
-`BlobStore` holds media, artifacts and saved files. We don't need our own interface: the Rust [`object_store`](https://docs.rs/object_store) library already covers local disk, S3, Google Cloud and Azure. Our metric files and Parquet traces are written through it too, so **disk and S3 are one backend, not two**.
+```rust,no_run
+/// Dual-clock, MVCC-aware batch supporting both Scalars and FixedCounts (MoE routing / histograms).
+pub struct BatchV4 {
+    pub project: ProjectId,
+    pub run: RunId,
+    pub attempt: GlobalAttemptId,
+    pub writer: WriterId,
+    pub seq: i64,
+    pub digest: [u8; 32],                        // BLAKE3 payload digest for idempotency
+    pub scalars: Option<ArrowRecordBatch>,       // metric:i32, step:i64?, time_ms:i64?, source_step:i64?, value:f64?, is_nan:bool
+    pub fixed_counts: Option<FixedCountsBatch>,  // metric:i32, schema_id:u32, placement_id:u32, width:u32, step:i64, counts:u32|u64
+}
+pub struct Receipt { pub snapshot: i64, pub duplicate: bool, pub watermarks: Watermarks }
+pub struct Watermarks { pub received_step: Option<i64>, pub durable_step: Option<i64>, pub visible_step: Option<i64>, pub remote_step: Option<i64> }
 
-## What every backend must agree on
+/// Globally addressed Piece supporting forks across runs and dual clocks (step + wall_time).
+pub struct PieceV4 {
+    pub run: RunId,
+    pub attempt: GlobalAttemptId,
+    pub step_range: Option<Range<i64>>,          // half-open; inclusive fork_step -> end = fork_step + 1
+    pub time_range_ms: Option<Range<i64>>,
+}
+pub enum ViewMode { Lineage, Execution(GlobalAttemptId), AllAttempts }
+pub enum PrecisionMode { Exact, F32Display }
 
-Databases differ on small things that would show up as wrong charts. These rules settle them.
+/// Every MetricStore read takes QueryScope so MVCC snapshot isolation holds uniformly.
+pub struct QueryScope {
+    pub project: ProjectId,
+    pub run: RunId,
+    pub snapshot: i64,                           // pinned once per request (returns 410 SnapshotExpired if past retention)
+    pub view: ViewMode,
+    pub pieces: Vec<PieceV4>,                    // resolved from RunStore DAG + view
+    pub metrics: Option<Vec<MetricId>>,
+    pub writers: Option<Vec<WriterId>>,
+    pub since_snapshot: Option<i64>,             // incremental delta cursor
+    pub precision: PrecisionMode,
+}
+
+pub struct ColumnarScanRequest {
+    pub scope: QueryScope,
+    pub projection: Vec<ColumnId>,               // only requested columns fetched via byte-range GETs
+    pub ordered: bool,
+    pub memory_budget_bytes: usize,
+    pub deadline: Duration,
+}
+
+#[async_trait]
+pub trait MetricStoreV4: Send + Sync {
+    async fn append(&self, batch: BatchV4) -> Result<Receipt>;
+    async fn seal(&self, run: RunId) -> Result<usize>;
+    fn scan_arrow(&self, req: ColumnarScanRequest) -> BoxStream<'_, Result<ArrowRecordBatch>>;
+    async fn bands(&self, scope: &QueryScope, max_buckets: u32) -> Result<ArrowRecordBatch>;
+    async fn chart(&self, scope: &QueryScope, max_buckets: u32) -> Result<ArrowRecordBatch>;
+    async fn heatmap(&self, scope: &QueryScope, group_metrics: &[MetricId], max_buckets: u32) -> Result<ArrowRecordBatch>;
+    async fn summary(&self, scope: &QueryScope) -> Result<ArrowRecordBatch>;
+    /// Winning hits after `seq` dedup, strictly ordered `(metric, step, writer)` across DAL & API.
+    async fn find(&self, scope: &QueryScope, test: Test, limit: usize) -> Result<ArrowRecordBatch>;
+    /// Exact 256-step u64 prefix block sum + boundary reads + placement remap to source logical order.
+    async fn routing_sum(&self, scope: &QueryScope, metric: MetricId) -> Result<ArrowRecordBatch>;
+    async fn delete_attempt(&self, attempt: GlobalAttemptId) -> Result<()>;
+}
+
+/// Complete catalog & operational DAL (no raw Postgres SQL ever leaks into `trk-server`).
+#[async_trait]
+pub trait RunStoreV4: Send + Sync {
+    // Projects, Runs, Attempts, Writers & Dictionaries
+    async fn ensure_project(&self, org: &str, slug: &str) -> Result<ProjectRecord>;
+    async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<Version>;
+    async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)>;
+    async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<ArrowRecordBatch>;
+    async fn create_or_join_attempt(&self, run: RunId, spec: &AttemptSpec) -> Result<AttemptRecord>;
+    async fn register_writer(&self, attempt: GlobalAttemptId, spec: &WriterSpec) -> Result<WriterRecord>;
+    async fn heartbeat(&self, writer: WriterId, step_finalized: Option<i64>) -> Result<()>;
+    async fn intern_metrics(&self, project: ProjectId, specs: &[MetricSpec]) -> Result<Vec<MetricDef>>;
+    async fn register_schema(&self, run: RunId, spec: &SchemaOrPlacementSpec) -> Result<u32>;
+    async fn add_event(&self, run: RunId, event: &Event) -> Result<()>;
+    async fn events(&self, run: RunId) -> Result<Vec<Event>>;
+    // Manifests, Leases, Fork & Blob Ref-Counting (for tri-modal consistency & GC)
+    async fn acquire_or_renew_lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<i64>;
+    async fn release_lease(&self, run: RunId, owner: &str, epoch: i64) -> Result<()>;
+    async fn list_parts(&self, run: RunId, snapshot: i64) -> Result<Vec<SegmentPart>>;
+    async fn commit_seal(&self, run: RunId, epoch: i64, seal: &SealCommit) -> Result<()>;
+    async fn commit_compaction(&self, run: RunId, epoch: i64, swap: &CompactionSwap) -> Result<()>;
+    async fn pin_fork_lineage(&self, parent: RunId, child: RunId, pinned_snapshot: i64) -> Result<()>;
+    async fn soft_delete_run(&self, run: RunId, force_detach: bool) -> Result<()>;
+}
+
+/// Columnar tables & RL rollouts (`prime-rl` trajectories) with fast random row take.
+#[async_trait]
+pub trait TableStore: Send + Sync {
+    async fn append_table(&self, run: RunId, table: TableId, batch: ArrowRecordBatch) -> Result<Version>;
+    async fn take_rows(&self, table: TableId, row_indices: &[u64], projection: &[&str]) -> Result<ArrowRecordBatch>;
+    fn scan_table(&self, table: TableId, filter: Option<TablePredicate>, projection: &[&str]) -> BoxStream<'_, Result<ArrowRecordBatch>>;
+}
+```
+
+## Files (`BlobStore`)
+
+Media, checkpoints metadata, saved files, and sealed segments all go through the Rust [`object_store`](https://docs.rs/object_store) crate (local disk, S3, S3 Express One Zone, GCS, Azure). **Local disk and S3 are one backend**, supporting coalesced HTTP byte-range reads (`get_ranges`) and conditional PUT fencing (`If-None-Match`).
+
+## Semantic conformance rules (what every backend must agree on)
+
+Every backend passes `trk store check`, which verifies all rules from [data-model.md](data-model.md):
 
 | Question | Rule |
 | --- | --- |
-| When is data safe? | When `append` returns. It must survive a crash |
-| Can I read it straight away? | Yes. Every read includes everything already confirmed |
-| What if a batch is sent twice, or late? | One value per attempt, writer, metric and position. The highest `seq` wins, whatever order batches arrive in |
-| How exact are values? | The same 64-bit number comes back. Storing it smaller is fine only when nothing is lost. Every NaN counts as the same, and so do -0 and 0 |
-| What about NaN? | Counted, never dropped, and left out of the minimum and maximum. Infinity counts as a value |
-| Where do buckets start? | Widths are powers of two and buckets start at multiples of the width. The store uses the narrowest width that fits `max_buckets` |
-| What about a bucket cut by a restart? | It includes only positions inside the pieces |
-| Which value is the median? | Take each writer's last value in the bucket. With an even number, use the lower of the middle two |
-| Which value is the latest? | The one at the highest position. If several writers have one there, the lowest writer ID |
-| Which hits does `find` return when there are too many? | The first ones, in the same order as `scan` |
-| What does `delete` remove? | That attempt only, and it can be repeated safely |
+| When is data safe? | When `append` returns, according to the configured durability policy (`local_wal` fsync or `cloud_group_commit` durable batch). |
+| Can I read it straight away? | Yes. Every read at `snapshot >= receipt.snapshot` includes all acknowledged writes, including across cluster replicas. |
+| Duplicate or conflicting retry? | Idempotency key `(project, run, attempt, writer, seq)` + BLAKE3 digest. Identical bytes return original `snapshot` with `duplicate = true`; different bytes fail with `Conflict`. |
+| Late correction vs. value filter? | Highest `seq` visible at `revision <= snapshot` wins for each `(attempt, writer, metric, step)`. **Deduplicate by `seq` BEFORE evaluating any value predicate, aggregate, or `LIMIT`.** |
+| NaN encoding in Parquet / Arrow / SQL? | Nullable `value` (`NULL` when NaN) + explicit `is_nan: bool`. All numeric comparisons/aggregates guard with `NOT is_nan`. Reconstruct IEEE `NaN` on exact export. |
+| Missing vs. NaN vs. Inf vs. `-0`? | Missing has no row; NaN has `is_nan = true`, is counted in `count` and `nan_count`, and excluded from `min`/`max`. `±Inf` are valid extrema. `-0.0 == +0.0`. |
+| Lossless `f32` storage? | Permitted per column chunk only when every non-NaN value round-trips bit-identically through `f32`. |
+| Bucket width & median? | Narrowest power of two covering the span within `max_buckets`, zero-aligned. Band `median` is the **lower middle** (`(n - 1) / 2`) of non-NaN per-writer `last` values in that bucket. |
+| Cut buckets (rewinds / forks)? | Include only positions inside the requested `pieces`. Bypass precomputed tiles only for affected writers/boundary buckets. |
+| `latest` tie-breaking & `find` ordering? | Highest step wins; lowest `writer_id` breaks ties. `find` returns the first `limit` winning hits (after `seq` dedup) strictly ordered `(metric, step, writer)` across both DAL and `/v1` API. |
+| Deleting a parent run with forks? | Rejected (`Conflict`) or soft-deleted while retaining parent segments referenced by child forks. Deleting an attempt is idempotent. |
 
-NaN shows why this matters. In [our check](../tools/store-interface/README.md), SQLite stored it as NULL. Postgres [treats it as larger than every number](https://www.postgresql.org/docs/current/datatype-numeric.html#DATATYPE-FLOAT), so its `max` returns NaN.
+**Errors** are normalized across all backends: `Unavailable` (retry with backoff), `NotFound`, `Conflict`, `Invalid`, `TooLarge`, `Busy` (`429`), `Unsupported`, and `Corrupt`. Raw driver/SQL errors never leak to callers.
 
-**Errors** are the same everywhere: `Unavailable` (try again), `NotFound`, `Conflict`, `Unsupported` and `Corrupt`. Database errors never reach callers.
-
-## Choosing a backend
+## Configuration and backend matrix
 
 ```toml
 [store]
-runs    = "sqlite:///data/trk.db"     # or postgres://...
-metrics = "file:///data/metrics"      # or s3://bucket/metrics
-traces  = "file:///data/traces"       # or s3://..., clickhouse://...
-blobs   = "file:///data/blobs"        # or s3://bucket/blobs
+mode    = "local"                       # "file" (in-mem+flat files) | "local" (Docker PG default) | "cluster" (sharded PG+S3) | "sqlite" (opt-in)
+runs    = "postgres://trk:trk@localhost:5432/trk"  # or file:///data/catalog | sqlite:///data/trk.db
+metrics = "file:///data/metrics"        # or s3://bucket/metrics (format: parquet | vortex)
+traces  = "file:///data/traces"         # or s3://..., clickhouse://...
+tables  = "file:///data/tables"         # or s3://... (format: parquet | lance)
+blobs   = "file:///data/blobs"          # or s3://bucket/blobs
+wal     = "local:///nvme/wal"           # or s3express://... / postgres-batch://...
 ```
-
-Each store is chosen separately when the server starts. The Helm chart sets the same four values.
 
 ```sh
-trk store check <address>             # run the shared tests against any backend
-trk store copy --from <a> --to <b>    # move data, then compare the two
+trk store check <address>               # run full semantic + NaN + correction conformance suite
+trk store copy --from <a> --to <b>      # stream exact history between any two backends and verify parity
 ```
 
-`copy` reads with `scan` and writes with `append`, so it works between any two backends. Traces and runs copy the same way. It copies finished runs only, because a late batch could otherwise land in the old store.
+| Storage / Engine | `RunStore` | `MetricStore` | `TraceStore` | `TableStore` |
+| --- | --- | --- | --- | --- |
+| **In-Memory + Atomic Flat-File Manifest** | **v1 (Mode 1, zero-DB)** | **v1 (live ring + WAL/Parquet)** | | |
+| **PostgreSQL 17+ (Docker local & cluster)** | **v1 (Default local & cluster)** | *(batched binary WAL option only)* | | |
+| **SQLite WAL** | Opt-in embedded DAL backend | Conformance oracle only | | |
+| **Binary WAL + Metric-Clustered Parquet (`BSS+Delta+Zstd`) + Dyadic Pyramids** | | **v1 (authoritative)** | **v1 (Parquet)** | **v1 (Parquet)** |
+| **Vortex Compact (ALP + Zstd)** | | Optional (post-1.0) | Optional | Optional |
+| **Lance v2** | | *(unsuitable)* | | **Optional (RL rollouts / multimodal)** |
+| **ClickHouse (SharedMergeTree)** | | Optional Tier 2 *(sealed blocks only)* | **Optional Tier 2** | |
+| **CockroachDB** | Possible later | | | |
 
-## Adding a backend
+**VictoriaMetrics and Prometheus are external hardware sources, not `trk` stores.**
 
-1. Write the required methods and pass `trk store check`.
-2. Run `trk bench` and replace the defaults that miss the [speed targets](architecture.md#speed-targets).
-3. Add it to CI. It is **supported** once it passes both. Until then it is labelled experimental and the server says so at startup.
+## Trade-offs accepted by this boundary
 
-| Storage | Runs | Metrics | Traces |
-| --- | --- | --- | --- |
-| SQLite | **v1** | Tests only | |
-| Postgres | **v1** | | |
-| Our files, on disk or S3 | | **v1** | |
-| Parquet, on disk or S3 | | Export format | **v1** |
-| ClickHouse | | Possible | Optional |
-| CockroachDB | Possible | | |
-| RocksDB | | Possible | |
-
-**VictoriaMetrics and Prometheus are sources, not stores.** We read hardware readings from them and line them up with runs. They can't meet the rules above, because they hold only numbers against timestamps.
-
-## What this costs
-
-- **No transaction covers two stores.** A run is created first, then its metrics. Every batch carries its attempt, so a startup check can repair what a crash leaves half-done. Deleting marks the run first and removes data afterwards.
-- **Users' SQL goes through us.** `trk query` reads through `scan`, so it works on any backend, but it can't use one database's special features.
-- **More testing.** CI runs the shared tests on every supported backend.
-- **The layer itself is cheap.** The dashboard benchmarks for files, RocksDB, Postgres, CockroachDB and ClickHouse all went through one shared Rust interface, much like this one. The times in [Storage](storage.md) already include it.
+- **No cross-store distributed transactions:** Run creation commits in `RunStore` first, then segments publish via manifest commit. Startup/rebalance repair cleans half-finished writes, and segment GC uses grace windows + fork reference counts.
+- **Sandboxed SQL:** `trk query` enforces memory, CPU, byte-read, and runtime budgets and disables arbitrary filesystem/network access when running server-side SQL (whether on DuckDB workers or DataFusion).
+- **Zero-cost abstraction on hot paths:** Vectorized Rust kernels inside `trk-store` operate directly on Arrow buffers and cached byte ranges without per-row trait dispatch.

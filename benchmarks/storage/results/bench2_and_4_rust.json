@@ -1,0 +1,184 @@
+{
+  "bench2a_and_2c_layout_and_datafusion": {
+    "Q_1_metric_of_500": {
+      "metric_clustered_byte_range": {
+        "bytes_read_per_query": 399713,
+        "full_gets_per_query": 0,
+        "latency": {
+          "min_ms": 0.793,
+          "n": 15,
+          "p50_ms": 0.85,
+          "p95_ms": 1.323,
+          "p99_ms": 1.323
+        },
+        "range_gets_per_query": 3
+      },
+      "read_amplification_reduction_x": 247.2,
+      "real_datafusion_persistent_c1": {
+        "min_ms": 3.054,
+        "n": 15,
+        "p50_ms": 3.939,
+        "p95_ms": 5.43,
+        "p99_ms": 5.43
+      },
+      "real_datafusion_persistent_c8": {
+        "min_ms": 9.049,
+        "n": 64,
+        "p50_ms": 21.326,
+        "p95_ms": 23.354,
+        "p99_ms": 30.842
+      },
+      "stack_writer_whole_file": {
+        "bytes_read_per_query": 98795713,
+        "full_gets_per_query": 64,
+        "latency": {
+          "min_ms": 41.929,
+          "n": 5,
+          "p50_ms": 43.444,
+          "p95_ms": 54.532,
+          "p99_ms": 54.532
+        },
+        "range_gets_per_query": 0
+      }
+    },
+    "Q_50_metrics_of_500": {
+      "metric_clustered_byte_range": {
+        "bytes_read_per_query": 9959499,
+        "latency": {
+          "min_ms": 24.216,
+          "n": 15,
+          "p50_ms": 25.04,
+          "p95_ms": 28.214,
+          "p99_ms": 28.214
+        },
+        "range_gets_per_query": 75
+      },
+      "read_amplification_reduction_x": 9.9,
+      "real_datafusion_persistent_c1": {
+        "min_ms": 35.033,
+        "n": 15,
+        "p50_ms": 49.666,
+        "p95_ms": 51.403,
+        "p99_ms": 51.403
+      },
+      "stack_writer_whole_file": {
+        "bytes_read_per_query": 98795713,
+        "full_gets_per_query": 64,
+        "latency": {
+          "min_ms": 35.278,
+          "n": 5,
+          "p50_ms": 37.138,
+          "p95_ms": 38.316,
+          "p99_ms": 38.316
+        }
+      }
+    },
+    "dataset": "500 metrics x 64 writers x 1,000 steps = 32M rows",
+    "storage_bytes": {
+      "metric_clustered_1_file": 98824498,
+      "metric_clustered_bpv": 3.088,
+      "writer_bpv": 3.087,
+      "writer_partitioned_64_files": 98795713
+    },
+    "summary_1_writer_500k_rows": {
+      "native_rust_vectorized_kernel": {
+        "min_ms": 5.488,
+        "n": 10,
+        "p50_ms": 5.995,
+        "p95_ms": 6.607,
+        "p99_ms": 6.607
+      },
+      "stack_per_request_datafusion_stub": {
+        "min_ms": 14.382,
+        "n": 10,
+        "p50_ms": 15.451,
+        "p95_ms": 16.216,
+        "p99_ms": 16.216
+      }
+    }
+  },
+  "bench2b_dyadic_pyramid_1_26B_values": {
+    "lines_50x64_wire_comparison_raw_bytes": {
+      "compact_f32_u32_20B_cell": 24576000,
+      "reduction_x": 2.8,
+      "stack_f64_i64_56B_cell": 68812800
+    },
+    "pyramid_build_from_base16_ms": 527.64,
+    "scale": {
+      "metrics": 50,
+      "steps": 393216,
+      "total_scalars": 1258291200,
+      "writers": 64
+    },
+    "uncompressed_overhead_bpv": {
+      "base16_writer_tiles_bpv": 1.25,
+      "extra_dyadic_levels_64_to_4096_bpv": 0.415,
+      "extra_pyramid_pct_of_base16": 33.2,
+      "precomputed_band_pyramid_bpv": 0.006
+    },
+    "whole_run_50_charts_bands_384_buckets": {
+      "band_ipc_uncompressed_bytes": 769466,
+      "band_ipc_zstd1_bytes": 207418,
+      "delta_1_bucket_50_charts_bytes": 3834,
+      "dyadic_precomputed_band_pyramid": {
+        "min_ms": 0.074,
+        "n": 30,
+        "p50_ms": 0.081,
+        "p95_ms": 0.139,
+        "p99_ms": 0.164
+      },
+      "dyadic_writer_pyramid_custom_subset": {
+        "min_ms": 9.16,
+        "n": 20,
+        "p50_ms": 10.4,
+        "p95_ms": 13.681,
+        "p99_ms": 13.681
+      },
+      "stack_single_base16_rebuild": {
+        "min_ms": 226.895,
+        "n": 5,
+        "p50_ms": 233.855,
+        "p95_ms": 375.367,
+        "p99_ms": 375.367
+      }
+    }
+  },
+  "bench4_ingest_and_live_topology": {
+    "mode_A_per_batch_json_serialized_fsync": {
+      "fsync_count": 1600,
+      "throughput_m_vals_per_s": 18.17,
+      "write_latency": {
+        "min_ms": 0.327,
+        "n": 1600,
+        "p50_ms": 1.92,
+        "p95_ms": 8.476,
+        "p99_ms": 21.266
+      }
+    },
+    "mode_B_binary_group_commit_wal_ring_singleflight": {
+      "concurrent_8_readers_50_charts_live_latency": {
+        "min_ms": 0.0,
+        "n": 96,
+        "p50_ms": 0.572,
+        "p95_ms": 0.982,
+        "p99_ms": 0.983
+      },
+      "fsync_count": 25,
+      "throughput_m_vals_per_s": 37.42,
+      "wal_crash_recovery_verified_batches": 1600,
+      "write_latency": {
+        "min_ms": 1.18,
+        "n": 1600,
+        "p50_ms": 1.54,
+        "p95_ms": 2.593,
+        "p99_ms": 2.657
+      }
+    },
+    "payload_bytes_per_1k_metrics": {
+      "binary_columnar": 8024,
+      "json": 46503,
+      "reduction_x": 5.8
+    },
+    "workload": "64 concurrent writers x 25 steps x 1,000 metrics = 1.6M live samples (fsync durable)"
+  }
+}

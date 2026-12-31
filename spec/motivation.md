@@ -46,4 +46,4 @@ Talk to about five people, starting with the author of the flight recorder, some
 - "What did you build yourself, and what made you do it?"
 - "How many nodes, metrics and steps do you keep? Could we have the shape of the data, without the data?"
 
-The answers replace the assumed sizes in the [reference dashboard](architecture.md#reference-dashboard).
+The answers replace the assumed sizes in the [reference dashboard](architecture.md#reference-workloads).

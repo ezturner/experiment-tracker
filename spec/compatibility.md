@@ -15,3 +15,5 @@ Check integrations with Hugging Face Trainer, Lightning and `prime-rl` separatel
 A client can discard older steps before sending them. Use the native attempt model for rewinds, forks and per-host writers.
 
 Profiler data needs its own import path. Preserve rank and step when handing traces to Perfetto.
+
+Test Levanter capture with a fork, multiple checkpoint inputs and an evaluation written alongside the training step.
