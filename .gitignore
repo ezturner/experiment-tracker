@@ -1,5 +1,11 @@
-/target
 /data
 /trk-data
 /crates/trk-ui/dist
 /shaders/*/target*
+
+**/target/
+**/__pycache__/
+**/.venv/
+*.log
+.env
+/benchmarks/storage/rust-bench/Cargo.lock

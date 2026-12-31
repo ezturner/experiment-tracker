@@ -1,5 +1,7 @@
 # Concurrency, Consistency, and Failure Recovery
 
+> This design includes planned capabilities. See the [user guide](../docs/guide.md) for the supported operations.
+
 This specification closes the multi-pod, multi-rank, and crash-safety edge cases for `trk`'s **stateful-hot (run-affinity), stateless-cold (object-store authoritative)** architecture.
 
 ## 1. Run-Affinity Ownership & Split-Brain Fencing

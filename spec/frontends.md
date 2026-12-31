@@ -1,5 +1,7 @@
 # Front ends
 
+> See the [user guide](../docs/guide.md#look-at-runs) for current screens, shortcuts and build commands.
+
 One Rust UI codebase — **`egui` (`eframe` + `egui_wgpu`)** — renders the strict minimalist wireframe on **both Native Desktop (Vulkan/Metal/DX12) and Web WASM (WebGPU + WebGL2 fallback)**, powered by custom on-disk **`rust-gpu`** compute shaders with a live **GPU vs. CPU/WASM toggle and honest microsecond timing HUD**.
 
 All data handling, scene math, and shaders live in decoupled Rust crates (`trk-viz-data`, `trk-viz-scene`, `trk-shaders`), so the UI shell stays thin and swappable (e.g., for testing `anomalyco/rune` later without rewriting any data or shader logic).

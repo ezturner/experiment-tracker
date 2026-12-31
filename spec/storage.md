@@ -1,5 +1,7 @@
 # Storage, databases, and query engines
 
+> The [storage modes](architecture.md#storage-and-ownership) are implemented with Parquet. Alternative formats and engines below describe experiments and proposals.
+
 All persistence sits behind the `trk-store` crate ([data access layer](data-access.md)). No SQL dialect, object path, or engine type leaks into the HTTP server, CLI, or UI. For measurements, see the [architecture deep dive](../benchmarks/storage/README.md) and [scale benchmark](../benchmarks/scale/README.md).
 
 ```text

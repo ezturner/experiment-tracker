@@ -2,7 +2,7 @@
 
 Use narrow controls, quiet backgrounds and fine dividers to keep the data easy to read. The same layouts apply to desktop and web.
 
-## Design discipline (anti-AI-slop rules)
+## Design principles
 
 Every screen in both Native Desktop and Web WASM (`egui` + `egui_wgpu` + `rust-gpu`) must obey:
 

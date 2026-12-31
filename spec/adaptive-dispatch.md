@@ -1,5 +1,7 @@
 # Heterogeneous Compute & Adaptive Dispatch Research (`trk`)
 
+> These measurements informed the initial design. See the [compute router](../crates/trk-viz-scene/src/router.rs) for thresholds in use today.
+
 Empirical synthesis of CPU (Native Rust x86-64 / WASM32) vs GPU (`rust-gpu` v0.11.0 -> SPIR-V -> `naga` WGSL -> Vulkan / WebGPU) performance measured directly on this workstation (**AMD Ryzen 9950X3D + NVIDIA GeForce RTX 5070 Ti**), plus concrete architecture for **Expansion Wave 3**.
 
 ---

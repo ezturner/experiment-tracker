@@ -281,12 +281,7 @@ pub fn run_decimate_cpu(u: &DecimateUniforms, src: &[BandBucketGpu], dst: &mut [
 }
 
 /// CPU/WASM execution of `heatmap_quantize_cs` — identical algorithm to the `rust-gpu` shader.
-pub fn run_heatmap_quantize_cpu(
-    u: &HeatmapUniforms,
-    values: &[f32],
-    masks: &[u32],
-    rgba_out: &mut [u32],
-) {
+pub fn run_heatmap_quantize_cpu(u: &HeatmapUniforms, values: &[f32], masks: &[u32], rgba_out: &mut [u32]) {
     let total = ((u.rows * u.cols) as usize).min(values.len()).min(rgba_out.len());
     let span = u.v_max - u.v_min;
     let denom = if span > 1e-12 { span } else { 1.0 };
@@ -305,11 +300,7 @@ pub fn run_heatmap_quantize_cpu(
             let t1 = 1.0 - t;
             t = 1.0 - t1 * t1 * t1;
         }
-        let (r, g, b) = if u.colormap == 1 {
-            viridis_rgb(t)
-        } else {
-            inferno_rgb(t)
-        };
+        let (r, g, b) = if u.colormap == 1 { viridis_rgb(t) } else { inferno_rgb(t) };
         rgba_out[idx] = pack_rgba8(r, g, b, 1.0);
     }
 }
@@ -411,7 +402,13 @@ mod tests {
             src.push(BandBucketGpu {
                 x_rel: i as f32,
                 min_v: if is_nan { 0.0 } else { 1.0 },
-                max_v: if is_spike { 99.5 } else if is_nan { 0.0 } else { 2.0 },
+                max_v: if is_spike {
+                    99.5
+                } else if is_nan {
+                    0.0
+                } else {
+                    2.0
+                },
                 med_v: 1.5,
                 flags: if is_nan { FLAG_ALL_NAN | FLAG_HAS_NAN } else { 0 },
                 count: 1,
@@ -443,16 +440,8 @@ mod tests {
 
     #[test]
     fn cpu_heatmap_distinguishes_nan_dead_and_hot() {
-        let u = HeatmapUniforms {
-            rows: 1,
-            cols: 4,
-            v_min: 0.0,
-            v_max: 1.0,
-            colormap: 0,
-            log_scale: 0,
-            _pad0: 0,
-            _pad1: 0,
-        };
+        let u =
+            HeatmapUniforms { rows: 1, cols: 4, v_min: 0.0, v_max: 1.0, colormap: 0, log_scale: 0, _pad0: 0, _pad1: 0 };
         let values = [0.0, 1.0, 0.5, 0.0];
         let masks = [MASK_NORMAL, MASK_NORMAL, MASK_NAN, MASK_DEAD];
         let mut out = [0u32; 4];

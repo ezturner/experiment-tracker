@@ -1,5 +1,7 @@
 # Data Management: Compaction, GC, Versioning, Backup & Security
 
+> This design includes planned capabilities. See the [user guide](../docs/guide.md) for the supported operations.
+
 This page defines the full data lifecycle after data is written — snapshot-safe compaction, grace-window garbage collection, format upgrades, disaster recovery, and security/secret hygiene.
 
 ## 1. Snapshot-Safe Compaction State Machine (L0 → L1 → L2)

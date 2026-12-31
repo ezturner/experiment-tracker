@@ -1,5 +1,7 @@
 # Data access layer
 
+> The runnable [interface check](../tools/store-interface/README.md) covers the original traits. See [the production traits](../crates/trk-store/src/traits.rs) for the current implementation.
+
 `trk-store` is the only crate that knows which database, file format, or object store is in use. Everything else asks it semantic questions, so swapping SQLite for PostgreSQL, Parquet for Vortex, or adding ClickHouse/Lance is a configuration change, not a rewrite.
 
 ```text
@@ -26,7 +28,7 @@ Postgres   (+Pyramids,  Vortex        Lance v2       S3 / GCS
 
 ## Core compiled traits (verified by `store-interface`)
 
-Every `rust` block below is compiled directly from this page by the [interface check](../tools/store-interface/README.md) (passing 1,000/1,000 randomized conformance comparisons across Memory, Files, and SQLite backends). IDs and simple result types are defined in `store-interface`.
+The [interface check](../tools/store-interface/README.md) compiles the three `rust` blocks in this section. It supplies the ID and result types and compares the memory, file and SQLite metric backends.
 
 ```rust
 /// Data from one process. A higher `seq` wins when the same point is sent twice, so retries are safe.
@@ -124,7 +126,7 @@ pub trait TraceStore: Send + Sync {
 
 ## Authoritative Draft 4.1 `trk-store` DAL Contract
 
-All production code (`trk-server`, `trk-cli`, `trk-sql`, `trk-mcp`) builds against this unified snapshot-aware DAL, where **every read takes `QueryScope`** (closing the snapshot/view gap in the legacy prototype traits above) and **every storage mode (`file`, `local` Docker PG 17, `cluster` PG+S3, opt-in `sqlite`) implements the exact same traits**:
+The proposed contract passes `QueryScope` into every read so a caller can select a snapshot and a view. The following `rust,no_run` example is a design sketch.
 
 ```rust,no_run
 /// Dual-clock, MVCC-aware batch supporting both Scalars and FixedCounts (MoE routing / histograms).

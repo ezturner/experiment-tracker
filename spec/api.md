@@ -1,5 +1,7 @@
 # API Specification (`/v1` HTTP, Binary Columnar, Arrow IPC and SSE)
 
+> The [server router](../crates/trk-server/src/routes.rs) defines the implemented endpoints. Streaming, general table queries and artifact APIs are planned. MCP runs over stdio.
+
 One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**, **`trk-client`**, **`trk-cli`**, and **AI agents (MCP/SQL)** identically across all three storage modes (`file` flat-file/in-memory, `local` Docker Postgres 17 + local Parquet, `cluster` scaled Postgres + S3).
 
 ## 1. Conventions, Auth & Headers
