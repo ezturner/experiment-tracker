@@ -84,6 +84,12 @@ pub fn signed(v: f64) -> String {
     format!("{}{text}", if v < 0.0 { '-' } else { '+' })
 }
 
+/// [`signed`], but written like the `value` it belongs to: `+0.0009` beside `0.0171`, not `+8.80e-4`.
+pub fn delta(v: f64, beside: f64) -> String {
+    let small = (5e-5..1e-3).contains(&v.abs());
+    if small && beside.abs() >= 1e-3 { format!("{v:+.4}") } else { signed(v) }
+}
+
 /// `3.8 KB`
 pub fn bytes(n: usize) -> String {
     match n as f64 {
@@ -134,6 +140,8 @@ mod tests {
         assert_eq!([value(1.8421), value(84.21), value(3e-4), value(0.0)], ["1.8421", "84.2100", "3.00e-4", "0.0000"]);
         assert_eq!([value(f64::NAN), value(18_412_990.0), value(12_345.6)], ["NaN", "1.84e7", "12,346"]);
         assert_eq!([short(4.91), signed(3.068), signed(-0.5)], ["4.910", "+3.068", "-0.500"]);
+        assert_eq!([delta(8.8e-4, 0.0171), delta(-7.3e-4, 0.48)], ["+0.0009", "-0.0007"]);
+        assert_eq!([delta(3.068, 1.8), delta(1e-6, 0.5), delta(8e-5, 3e-4)], ["+3.068", "+1.00e-6", "+8.00e-5"]);
         assert_eq!([84.21, 612.5, 4596.2, 1e-4].map(short), ["84.21", "612.5", "4596", "1.00e-4"]);
         assert_eq!(
             [1.3, 14.82, 612.5, 4596.0, 1000.0, 2.1e7].map(brief),

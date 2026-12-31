@@ -203,7 +203,30 @@ macro_rules! pick {
     };
 }
 
+/// Everything that refers to a run, before the run itself. `$1` is the list of runs.
+const PURGE: [&str; 11] = [
+    "DELETE FROM trk_receipts WHERE attempt_id IN (SELECT attempt_id FROM trk_attempts WHERE run_id = ANY($1))",
+    "DELETE FROM trk_receipt_marks WHERE run_id = ANY($1)",
+    "DELETE FROM trk_run_leases WHERE run_key = ANY($1)",
+    "DELETE FROM trk_lineage_refs WHERE parent_run_id = ANY($1) OR child_run_id = ANY($1)",
+    "DELETE FROM trk_parts WHERE run_id = ANY($1)",
+    "DELETE FROM trk_events WHERE run_id = ANY($1)",
+    "DELETE FROM trk_schemas WHERE run_id = ANY($1)",
+    "DELETE FROM trk_heads WHERE run_id = ANY($1)",
+    "DELETE FROM trk_writers WHERE run_id = ANY($1)",
+    "DELETE FROM trk_attempts WHERE run_id = ANY($1)",
+    "DELETE FROM trk_runs WHERE run_id = ANY($1)",
+];
+
 async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
+    for op in ops {
+        if let Op::Purge { runs } = op {
+            let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
+            for sql in PURGE {
+                sqlx::query(sql).bind(&runs).execute(&mut *tx).await.map_err(db)?;
+            }
+        }
+    }
     upsert!(tx, latest(pick!(ops, Project), |p| p.id), "trk_projects", "project_id", {
         "project_id": "bigint" => |p| p.id.0,
         "org_id": "text" => |p| p.org.as_str(),

@@ -496,6 +496,7 @@ impl Store {
             snapshot,
             view,
             pieces: l.pieces(view)?,
+            lineage: l.pieces(ViewMode::Lineage)?,
             metrics: None,
             writers: None,
             step_range: None,
@@ -848,10 +849,17 @@ pub fn concat(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
 /// Seals due runs, merges small segments and keeps the runs table current.
 async fn maintain(store: Weak<Store>, engine: Arc<Engine>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    // Well inside the 30 s after which a run counts as silent.
+    let mut samples = tokio::time::interval(Duration::from_secs(5));
+    samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
+            _ = samples.tick() => {
+                engine.runs().touch_samples().await;
+                continue;
+            }
             () = engine.pressure.notified() => {}
         }
         let Some(store) = store.upgrade() else { return };

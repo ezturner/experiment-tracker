@@ -1,4 +1,4 @@
-//! Heatmaps as the cells the quantizing kernel colors: one per physical pixel column and row.
+//! Heatmaps as the cells the quantizing kernel colors.
 
 use crate::{
     Viewport,
@@ -6,7 +6,6 @@ use crate::{
     link::Colormap,
     moe::{self, DEAD_BELOW, Matrix},
 };
-use std::ops::Range;
 use trk_shaders::{HeatmapUniforms, MASK_DEAD, MASK_NAN, MASK_NORMAL};
 use trk_viz_data::series::LayerGrid;
 
@@ -33,28 +32,27 @@ impl Cells {
         self.masks.resize(rows * self.stride, MASK_DEAD);
     }
 
-    /// Layers over `columns` pixels of `v`. Each cell takes the largest value it covers, so a
-    /// one-step explosion never falls between two pixels. A cell with any NaN shows it.
-    pub fn layers(&mut self, g: &LayerGrid, v: Viewport, columns: usize, scale: &Scale) {
-        self.reset(g.layers.len(), columns);
-        // From the sample that still stands at the left edge of a pixel to the last bucket in it.
-        let from = |b: Range<usize>| if b.is_empty() { b } else { g.shown(b.start)..b.end };
-        let cover: Vec<Range<usize>> = (0..columns).map(|c| from(buckets(g, v, c, columns))).collect();
+    /// The whole grid, laid out by `t`. Each cell takes the largest value it covers, so a one-step
+    /// explosion never falls between two pixels. A cell with any NaN shows it.
+    pub fn layers(&mut self, g: &LayerGrid, t: Tiling, scale: &Scale) {
+        self.reset(g.layers.len(), t.columns);
         for row in 0..self.rows {
-            let of = |v: &Range<usize>| g.cell(row, v.start)..g.cell(row, v.start) + v.len();
-            let out = row * self.stride;
-            for (c, buckets) in cover.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
+            for c in 0..g.columns.div_ceil(t.stride) {
+                // From the sample that still stands where the cell begins to its last bucket.
+                let from = g.shown(c * t.stride);
+                let to = ((c + 1) * t.stride).min(g.columns);
                 let (mut top, mut seen, mut nans) = (f64::NEG_INFINITY, 0, 0);
-                for i in of(buckets) {
+                for i in g.cell(row, from)..g.cell(row, from) + (to - from) {
                     top = top.max(g.values[i]);
                     seen += g.count[i];
                     nans += g.nan_count[i];
                 }
+                let out = row * self.stride + 1 + c;
                 if nans > 0 {
-                    self.masks[out + c] = MASK_NAN;
+                    self.masks[out] = MASK_NAN;
                 } else if seen > 0 && top.is_finite() {
-                    self.values[out + c] = scale.of(top) as f32;
-                    self.masks[out + c] = MASK_NORMAL;
+                    self.values[out] = scale.of(top) as f32;
+                    self.masks[out] = MASK_NORMAL;
                 }
             }
         }
@@ -79,18 +77,31 @@ impl Cells {
     }
 }
 
-/// Buckets under pixel column `c` of `columns`. At least the one below its center, if there is any.
-fn buckets(g: &LayerGrid, v: Viewport, c: usize, columns: usize) -> Range<usize> {
-    let at = |f: f64| (v.step_at(f / columns as f64) - g.first as f64) / g.width as f64;
-    let clamp = |i: f64| i.clamp(0.0, g.columns as f64) as usize;
-    let (from, to) = (at(c as f64), at(c as f64 + 1.0));
-    // Buckets that start inside the column, so every bucket lands in exactly one.
-    let inside = clamp(from.ceil())..clamp(to.ceil());
-    if !inside.is_empty() {
-        return inside;
+/// How a layer grid lies in its texture: a cell for every `stride` buckets, and one without data at
+/// either end for what is before and after them. Panning only moves the window over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tiling {
+    pub stride: usize,
+    /// Cells across, with both ends.
+    pub columns: usize,
+}
+
+impl Tiling {
+    /// As fine as it can be while every cell of `v` still gets one of its `pixels`, and no more than
+    /// `limit` cells across.
+    pub fn new(g: &LayerGrid, v: Viewport, pixels: usize, limit: usize) -> Self {
+        let buckets = v.span() / g.width as f64;
+        // Not one more for the last digit, which changes from place to place.
+        let sharp = (buckets / pixels.max(1) as f64 * (1.0 - 1e-9)).ceil() as usize;
+        let stride = sharp.max(g.columns.div_ceil(limit.saturating_sub(2).max(1))).max(1);
+        Self { stride, columns: g.columns.div_ceil(stride) + 2 }
     }
-    let under = at(c as f64 + 0.5).floor();
-    if under < 0.0 || under >= g.columns as f64 { 0..0 } else { under as usize..under as usize + 1 }
+    /// Where `v` begins in the texture and how wide it is, as shares of the texture's width.
+    pub fn window(&self, g: &LayerGrid, v: Viewport) -> [f32; 2] {
+        let cell = (g.width * self.stride as i64) as f64;
+        let at = |step: f64| (1.0 + (step - g.first as f64) / cell) / self.columns as f64;
+        [at(v.start) as f32, (v.span() / cell / self.columns as f64) as f32]
+    }
 }
 
 /// Lowest and highest value of the whole grid: a scale that holds still while panning.
@@ -213,32 +224,60 @@ mod tests {
         g
     }
 
+    /// The cell the GPU picks for each pixel.
+    fn sampled(g: &LayerGrid, v: Viewport, pixels: usize) -> (Tiling, Vec<usize>) {
+        let t = Tiling::new(g, v, pixels, 8192);
+        let [start, span] = t.window(g, v);
+        let at = |p: usize| start + (p as f32 + 0.5) / pixels as f32 * span;
+        (t, (0..pixels).map(|p| (at(p) * t.columns as f32).clamp(0.0, t.columns as f32 - 1.0) as usize).collect())
+    }
+
     #[test]
     fn every_bucket_reaches_a_pixel() {
         let g = grid();
-        for (v, columns) in [
+        for (v, pixels) in [
             (Viewport::new(0.0, 4400.0), 333),
             (Viewport::new(0.0, 4400.0), 1100),
             (Viewport::new(400.0, 4400.0), 7),
             (Viewport::new(1234.5, 1834.5), 91),
         ] {
-            let mut seen = vec![0; g.columns];
-            for c in 0..columns {
-                buckets(&g, v, c, columns).for_each(|b| seen[b] += 1);
+            let (t, seen) = sampled(&g, v, pixels);
+            let start = |b: usize| (g.first + b as i64 * g.width) as f64;
+            for b in (0..g.columns).filter(|b| start(*b) >= v.start && start(*b) < v.end) {
+                let (from, to) = (b / t.stride * t.stride, (b / t.stride + 1) * t.stride);
+                if start(from) >= v.start && start(to) <= v.end {
+                    assert!(seen.contains(&(1 + b / t.stride)), "bucket {b} is lost at {pixels} pixels");
+                }
             }
-            let whole = (0..g.columns).filter(|b| {
-                let start = (g.first + *b as i64 * g.width) as f64;
-                start >= v.start && start < v.end
-            });
-            for b in whole {
-                assert!(seen[b] > 0, "bucket {b} is lost at {columns} columns");
-                assert!(seen[b] == 1 || v.span() / columns as f64 <= g.width as f64, "bucket {b} at {columns}");
-            }
+            assert!(seen.is_sorted());
         }
         // Zoomed in past the buckets, each fills several pixels.
-        let v = Viewport::new(400.0, 440.0);
-        assert!((0..100).all(|c| buckets(&g, v, c, 100) == (c / 10..c / 10 + 1)));
-        assert_eq!(buckets(&g, Viewport::new(0.0, 100.0), 5, 10), 0..0, "before the data");
+        let (t, seen) = sampled(&g, Viewport::new(400.0, 440.0), 100);
+        assert_eq!(t, Tiling { stride: 1, columns: 1002 });
+        assert!((0..100).all(|p| seen[p] == 1 + p / 10));
+        // Before the data and after it there are only the empty ends.
+        assert!(sampled(&g, Viewport::new(0.0, 390.0), 50).1.iter().all(|c| *c == 0));
+        let (t, seen) = sampled(&g, Viewport::new(4500.0, 9000.0), 50);
+        assert!(seen.iter().all(|c| *c == t.columns - 1), "{t:?} {seen:?}");
+    }
+
+    #[test]
+    fn panning_moves_the_window_and_leaves_the_cells_alone() {
+        let g = grid();
+        let of = |start: f64| {
+            let v = Viewport::new(start, start + 1160.0);
+            (Tiling::new(&g, v, 290, 8192), Tiling::new(&g, v, 290, 8192).window(&g, v))
+        };
+        let (home, at) = of(400.0);
+        assert_eq!((home.stride, at[0]), (1, 1.0 / 1002.0));
+        for i in 0..100 {
+            let (t, w) = of(400.0 + f64::from(i) * 7.3);
+            assert_eq!((t, w[1]), (home, at[1]));
+            assert!(w[0] >= at[0]);
+        }
+        // A device with small textures gets coarser cells, never fewer steps.
+        let small = Tiling::new(&g, Viewport::new(400.0, 440.0), 100, 256);
+        assert!(small.columns <= 256 && (small.columns - 2) * small.stride >= g.columns, "{small:?}");
     }
 
     #[test]
@@ -253,7 +292,7 @@ mod tests {
         assert_eq!(Scale::new((0.0, 0.0)).fraction(0.0), 0.0);
 
         let mut cells = Cells::default();
-        cells.layers(&grid(), Viewport::new(0.0, 4400.0), 100, &Scale::new((1.0, 14.8)));
+        cells.layers(&grid(), Tiling { stride: 11, columns: 93 }, &Scale::new((1.0, 14.8)));
         let top = cells.values.iter().copied().fold(0.0, f32::max);
         assert!((f64::from(top) - 14.8f64.ln()).abs() < 1e-6);
     }
@@ -273,17 +312,20 @@ mod tests {
     fn explosions_nans_and_gaps_survive_any_width() {
         let g = grid();
         let mut cells = Cells::default();
-        for columns in [100, 348, 1160] {
-            cells.layers(&g, Viewport::new(0.0, 4400.0), columns, &Scale { lo: 1.0, hi: 14.8, log: false });
-            assert_eq!((cells.rows, cells.columns, cells.stride % 64), (2, columns, 0));
+        for pixels in [100, 348, 1160] {
+            let v = Viewport::new(0.0, 4400.0);
+            let t = Tiling::new(&g, v, pixels, 8192);
+            cells.layers(&g, t, &Scale { lo: 1.0, hi: 14.8, log: false });
+            assert_eq!((cells.rows, cells.columns, cells.stride % 64), (2, t.columns, 0));
             let second = &cells.values[cells.stride..];
             assert_eq!(second.iter().copied().fold(0.0, f32::max), 14.8);
             assert!(cells.values[..cells.stride].iter().all(|v| *v <= 1.0), "the other layer stays calm");
             assert!(
                 cells.masks[cells.stride..].contains(&MASK_NAN) && !cells.masks[..cells.stride].contains(&MASK_NAN)
             );
-            let gap = 2600 * columns / 4400;
-            assert_eq!((cells.masks[gap], cells.masks[0]), (MASK_DEAD, MASK_DEAD));
+            // Step 2,600 is missing, and both ends hold nothing.
+            let gap = 1 + 550 / t.stride;
+            assert_eq!([gap, 0, t.columns - 1].map(|c| cells.masks[c]), [MASK_DEAD; 3]);
         }
         assert_eq!(extent(&g), Some((1.0, 14.8)));
         assert_eq!(extent(&LayerGrid::default()), None);

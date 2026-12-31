@@ -63,7 +63,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut plots = areas.chain(docked.then_some(dock));
         let over = plots.find(|a| ui.rect_contains_pointer(*a)).zip(ui.input(|i| i.pointer.interact_pos()));
         let v = cx.scene.viewport(&d);
-        cx.scene.cursor = over.map(|(rect, p)| plot::Axes { rect, v }.step(p.x));
+        cx.scene.point_at(over.map(|(rect, p)| plot::Axes { rect, v }.step(p.x)));
 
         let epochs = plot::epoch_marks(&cx.session.epochs());
         for (i, p) in panels.iter().enumerate() {

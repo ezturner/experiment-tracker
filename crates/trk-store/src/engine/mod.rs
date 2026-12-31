@@ -34,7 +34,7 @@ use std::{
 use tokio::sync::{Notify, oneshot};
 use trk_core::{
     BatchV4, Clock, Error, GlobalAttemptId, MetricId, MetricKind, NULL, Receipt, Result, RunId, ScalarColumns,
-    ScalarView, SchemaOrPlacementSpec, Watermarks, WriterId,
+    ScalarView, SchemaOrPlacementSpec, ViewMode, Watermarks, WriterId,
     api::{MetricInfo, Test},
     check_step,
     frame::{self, Frame, Key},
@@ -419,6 +419,16 @@ impl Engine {
         out
     }
 
+    /// Drops what is cached about runs that no longer exist, and deletes their files.
+    pub async fn forget(&self, runs: &[RunId], files: Vec<String>) -> Result<()> {
+        {
+            let mut hot = self.hot.write();
+            runs.iter().for_each(|r| drop(hot.remove(r)));
+        }
+        let io = self.io.clone();
+        blocking(move || io.remove(&files)).await
+    }
+
     /// Runs with unsealed revisions, for a clean shutdown.
     pub fn unsealed(&self) -> Vec<RunId> {
         self.hot.read().values().filter(|h| h.needs_seal()).map(|h| h.run).collect()
@@ -785,7 +795,14 @@ impl MetricStoreV4 for Engine {
     }
     async fn find(&self, scope: &QueryScope, test: Test, limit: usize) -> Result<Answer> {
         let plan = self.plan(scope).await?;
-        blocking(move || plan.find(test, limit)).await
+        let spikes = matches!(test, Test::Spike(_) | Test::Anomaly(_));
+        let lineage = if spikes && scope.view == ViewMode::AllAttempts {
+            let shown = QueryScope { view: ViewMode::Lineage, pieces: scope.lineage.clone(), ..scope.clone() };
+            Some(self.plan(&shown).await?)
+        } else {
+            None
+        };
+        blocking(move || plan.find(test, limit, lineage.as_ref())).await
     }
     async fn routing_sum(&self, scope: &QueryScope, layers: &[Layer]) -> Result<Answer> {
         let mut scope = scope.clone();

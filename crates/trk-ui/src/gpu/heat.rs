@@ -1,4 +1,5 @@
 //! A heatmap: `heatmap_quantize` fills a texture with one texel per cell, drawn without filtering.
+//! The texture holds the whole grid, so panning and most of zooming only move a window over it.
 
 use super::{Kernels, bind, grow, meter::us, uniform};
 use eframe::{
@@ -10,7 +11,7 @@ use trk_shaders::HeatmapUniforms;
 use trk_viz_data::series::LayerGrid;
 use trk_viz_scene::{
     Viewport,
-    heat::{self, Cells, Scale},
+    heat::{self, Cells, Scale, Tiling},
     link::{Colormap, Compute},
     moe::{self, Matrix},
 };
@@ -22,6 +23,7 @@ pub enum Source {
     Layers {
         grid: Arc<LayerGrid>,
         viewport: Viewport,
+        /// Pixels across, which decide how many buckets a cell joins.
         columns: usize,
         scale: Scale,
     },
@@ -29,24 +31,37 @@ pub enum Source {
 }
 
 impl Source {
-    fn fill(&self, map: Colormap, cells: &mut Cells) -> HeatmapUniforms {
+    /// What the cells depend on besides the data itself, and the part of them to show.
+    fn layout(&self, limit: usize) -> (Option<Tiling>, [f32; 4]) {
         match self {
-            Self::Layers { grid, viewport, columns, scale } => {
-                cells.layers(grid, *viewport, *columns, scale);
-                heat::uniforms(cells, map, scale.ends())
+            Self::Layers { grid, viewport, columns, .. } => {
+                let t = Tiling::new(grid, *viewport, *columns, limit);
+                let [left, width] = t.window(grid, *viewport);
+                (Some(t), [left, 0.0, width, 1.0])
             }
-            Self::Experts(m) => {
-                cells.experts(m, map);
-                heat::uniforms(cells, map, moe::color_range(map))
-            }
+            Self::Experts(_) => (None, [0.0, 0.0, 1.0, 1.0]),
         }
     }
+    fn fill(&self, tiling: Option<Tiling>, map: Colormap, cells: &mut Cells) -> HeatmapUniforms {
+        let ends = match (self, tiling) {
+            (Self::Layers { grid, scale, .. }, Some(t)) => {
+                cells.layers(grid, t, scale);
+                scale.ends()
+            }
+            (Self::Experts(m), _) => {
+                cells.experts(m, map);
+                moe::color_range(map)
+            }
+            (Self::Layers { .. }, None) => unreachable!("a layer grid always has a layout"),
+        };
+        heat::uniforms(cells, map, ends)
+    }
+    /// Whether both have the same cells, wherever their windows are.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Self::Layers { grid: a, viewport: v, columns: c, scale: r },
-                Self::Layers { grid: b, viewport: w, columns: d, scale: s },
-            ) => Arc::ptr_eq(a, b) && (v, c, r) == (w, d, s),
+            (Self::Layers { grid: a, scale: r, .. }, Self::Layers { grid: b, scale: s, .. }) => {
+                Arc::ptr_eq(a, b) && r == s
+            }
             (Self::Experts(a), Self::Experts(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -65,14 +80,21 @@ pub struct Heat {
 
 #[derive(Default)]
 struct Map {
-    done: Option<(Source, Colormap, bool)>,
+    /// What `cells` holds. Only this changing uploads them again.
+    filled: Option<(Source, Option<Tiling>, Colormap)>,
     cells: Cells,
+    input: HeatmapUniforms,
+    /// Whether the buffers hold `cells`, which only the compute shader needs.
+    uploaded: bool,
+    /// Who colored the texture, if it shows `cells`.
+    colored: Option<bool>,
     values: Option<wgpu::Buffer>,
     masks: Option<wgpu::Buffer>,
     colors: Option<wgpu::Buffer>,
     uniforms: Option<wgpu::Buffer>,
     group: Option<wgpu::BindGroup>,
     texture: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    window: Option<(wgpu::Buffer, [f32; 4])>,
     rgba: Vec<u32>,
 }
 
@@ -89,24 +111,37 @@ impl Heat {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         use wgpu::BufferUsages as Usage;
-        let on_gpu = k.on_gpu(self.compute);
-        let done = m.done.as_ref().is_some_and(|d| d.0.same(&self.source) && (d.1, d.2) == (self.map, on_gpu));
-        if self.repeat.is_none() && done {
-            return;
-        }
-        // Picking a cell for each pixel is the same work for both paths and counts as input.
         let start = Instant::now();
-        let u = self.source.fill(self.map, &mut m.cells);
-        m.done = Some((self.source.clone(), self.map, on_gpu));
+        let on_gpu = k.on_gpu(self.compute);
+        let (tiling, window) = self.source.layout(device.limits().max_texture_dimension_2d as usize);
+        let filled = m.filled.as_ref();
+        if !filled.is_some_and(|f| f.0.same(&self.source) && (f.1, f.2) == (tiling, self.map)) {
+            // Joining buckets into cells is the same work for both paths and counts as input.
+            m.input = self.source.fill(tiling, self.map, &mut m.cells);
+            m.filled = Some((self.source.clone(), tiling, self.map));
+            (m.uploaded, m.colored) = (false, None);
+        }
         let c = &m.cells;
         if c.is_empty() {
             m.texture = None;
             return;
         }
+        let shown = m.window.get_or_insert_with(|| (uniform::<[f32; 4]>(device, "heatmap window"), [f32::NAN; 4]));
+        let moved = shown.1 != window;
+        if moved {
+            queue.write_buffer(&shown.0, 0, bytemuck::cast_slice(&window));
+            shown.1 = window;
+        }
+        if self.repeat.is_none() && m.colored == Some(on_gpu) {
+            if moved {
+                k.meter.add(|s| s.upload_us += us(start));
+            }
+            return;
+        }
         k.meter.ran();
         let extent = wgpu::Extent3d { width: c.columns as u32, height: c.rows as u32, depth_or_array_layers: 1 };
         if m.texture.as_ref().is_none_or(|t| t.0.size() != extent) {
-            m.texture = Some(texture(k, device, extent));
+            m.texture = Some(texture(k, device, extent, &shown.0));
         }
         let Some((texture, _)) = &m.texture else { return };
         let layout =
@@ -119,9 +154,12 @@ impl Heat {
             fresh |= grow(device, &mut m.colors, "colors", size, Usage::STORAGE | Usage::COPY_SRC);
             let uniforms = m.uniforms.get_or_insert_with(|| uniform::<HeatmapUniforms>(device, "quantize"));
             let (Some(values), Some(masks), Some(colors)) = (&m.values, &m.masks, &m.colors) else { return };
-            queue.write_buffer(values, 0, bytemuck::cast_slice(&c.values));
-            queue.write_buffer(masks, 0, bytemuck::cast_slice(&c.masks));
-            queue.write_buffer(uniforms, 0, bytemuck::bytes_of(&u));
+            if fresh || !m.uploaded {
+                queue.write_buffer(values, 0, bytemuck::cast_slice(&c.values));
+                queue.write_buffer(masks, 0, bytemuck::cast_slice(&c.masks));
+                queue.write_buffer(uniforms, 0, bytemuck::bytes_of(&m.input));
+                m.uploaded = true;
+            }
             k.meter.add(|s| s.upload_us += us(start));
 
             let start = Instant::now();
@@ -155,18 +193,24 @@ impl Heat {
             k.meter.add(|s| s.upload_us += us(start));
             let start = Instant::now();
             m.rgba.resize(c.len(), 0);
-            trk_shaders::run_heatmap_quantize_cpu(&u, &c.values, &c.masks, &mut m.rgba);
+            trk_shaders::run_heatmap_quantize_cpu(&m.input, &c.values, &c.masks, &mut m.rgba);
             let took = us(start);
             k.meter.add(|s| *s.compute_us.get_or_insert(0.0) += took);
             let start = Instant::now();
             queue.write_texture(texture.as_image_copy(), bytemuck::cast_slice(&m.rgba), layout, extent);
             k.meter.add(|s| s.upload_us += us(start));
         }
+        m.colored = Some(on_gpu);
         k.meter.add(|s| s.points += c.len() as u64);
     }
 }
 
-fn texture(k: &Kernels, device: &wgpu::Device, size: wgpu::Extent3d) -> (wgpu::Texture, wgpu::BindGroup) {
+fn texture(
+    k: &Kernels,
+    device: &wgpu::Device,
+    size: wgpu::Extent3d,
+    window: &wgpu::Buffer,
+) -> (wgpu::Texture, wgpu::BindGroup) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("heatmap"),
         size,
@@ -184,6 +228,7 @@ fn texture(k: &Kernels, device: &wgpu::Device, size: wgpu::Extent3d) -> (wgpu::T
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&k.nearest) },
+            wgpu::BindGroupEntry { binding: 2, resource: window.as_entire_binding() },
         ],
     });
     (texture, group)

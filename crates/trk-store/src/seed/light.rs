@@ -5,7 +5,7 @@ use super::{
     signal::{coarse, mix, noise, unit},
 };
 use crate::{
-    catalog::{Op, RunHead},
+    catalog::{LIVE_SAMPLE, Op, RunHead},
     engine::{
         io::SegmentIo,
         publish,
@@ -37,6 +37,8 @@ pub struct Plan {
 }
 
 pub struct Small {
+    /// Pretends to be training right now.
+    live: bool,
     record: RunRecordV4,
     attempt: i32,
     writer: i32,
@@ -64,8 +66,18 @@ impl SeriesSource for Source {
     }
 }
 
+/// Small runs that are still going, whatever the size of the project.
+const LIVE: usize = 12;
+
 const SWEEPS: [&str; 8] =
     ["lr-sweep", "wd-sweep", "moe-router", "data-mix", "muon-vs-adamw", "init-scale", "seq-len", "fp8-ablation"];
+
+/// Whether a run is one of ours, judging by its name and group.
+pub fn owns(r: &RunRecordV4) -> bool {
+    let Some(sweep) = r.group.as_deref().filter(|g| SWEEPS.contains(g)) else { return false };
+    let number = r.name.strip_prefix(sweep).and_then(|n| n.strip_prefix('-'));
+    number.is_some_and(|n| n.len() >= 5 && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// Spikes under the default test, in a single writer's series: what `find` would report.
 fn spikes(rows: &Rows) -> i32 {
@@ -119,14 +131,18 @@ impl Plan {
 
         let off = (lr / 3e-4).log10();
         let hot = off > 0.55 && draw(6) < 0.6;
+        let every = (self.count / LIVE).max(1);
+        let live = i as usize % every == every / 2 && (i as usize) < every * LIVE;
         let state = match draw(7) {
+            _ if live => RunState::Running,
             _ if hot => [RunState::Crashed, RunState::Failed][usize::from(draw(8) < 0.5)],
-            p if p < 0.78 => RunState::Finished,
-            p if p < 0.84 => RunState::Preempted,
-            p if p < 0.89 => RunState::Failed,
-            p if p < 0.92 => RunState::Killed,
-            p if p < 0.93 => RunState::Crashed,
-            p if p < 0.985 => RunState::Running,
+            p if p < 0.80 => RunState::Finished,
+            p if p < 0.87 => RunState::Preempted,
+            p if p < 0.91 => RunState::Failed,
+            p if p < 0.94 => RunState::Killed,
+            p if p < 0.96 => RunState::Crashed,
+            // Their machines went away without a word: running on paper, stale in the table.
+            p if p < 0.995 => RunState::Running,
             _ => RunState::Created,
         };
         let stride = [16, 64, 256, 512][(draw(9) * 4.0) as usize & 3];
@@ -134,8 +150,9 @@ impl Plan {
         let last = (samples - 1) * stride;
         let step_ms = 180 + (draw(11) * 900.0) as i64;
         let age = match state {
-            RunState::Running if draw(12) < 0.7 => (draw(13) * 8_000.0) as i64,
-            RunState::Running | RunState::Created => (draw(13) * 7_200_000.0) as i64,
+            RunState::Running if live => 0,
+            RunState::Running => 60_000 + (draw(13).powi(2) * 30.0 * 86_400_000.0) as i64,
+            RunState::Created => (draw(13) * 7_200_000.0) as i64,
             _ => 60_000 + (draw(13).powi(2) * 90.0 * 86_400_000.0) as i64,
         };
         let seen = self.now - age;
@@ -212,6 +229,7 @@ impl Plan {
             created_at: started,
             updated_at: seen,
             finished_at: state.is_terminal().then_some(seen),
+            host_meta: if live { json!({ LIVE_SAMPLE.0: LIVE_SAMPLE.1 }) } else { json!({}) },
             ..RunRecordV4::default()
         };
         let mut part = None;
@@ -245,12 +263,15 @@ impl Plan {
             let w = write_scalars(&staged, &source, true)?;
             part = Some(publish(io, &staged, path, run, attempt, PartKind::Scalars, 2, true, w)?);
         }
-        Ok(Small { record, attempt, writer, head: if part.is_some() { head } else { 1 }, part })
+        Ok(Small { live, record, attempt, writer, head: if part.is_some() { head } else { 1 }, part })
     }
 }
 
 impl Small {
-    pub fn records(self) -> Vec<Op> {
+    pub fn records(mut self, now: i64) -> Vec<Op> {
+        if self.live {
+            (self.record.last_visible_ms, self.record.updated_at) = (Some(now), now);
+        }
         let (r, run) = (&self.record, self.record.id);
         let spec =
             WriterSpec { label: "r00/gpu0".into(), rank: Some(0), role: WriterRole::Trainer, ..WriterSpec::default() };

@@ -27,6 +27,8 @@ pub struct QueryScope {
     pub snapshot: i64,
     pub view: ViewMode,
     pub pieces: Vec<PieceV4>,
+    /// What the `lineage` view of the same run and snapshot shows, whichever `view` is asked for.
+    pub lineage: Vec<PieceV4>,
     /// `None` means every metric.
     pub metrics: Option<Vec<MetricId>>,
     /// Any writer id of the lineage; ranks match across forks by logical slot.
@@ -323,6 +325,8 @@ pub trait RunStoreV4: Send + Sync {
     async fn get_run_by_id(&self, run: RunId) -> Result<RunRecordV4>;
     async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<RunsPage>;
     /// Attempts, writers and schemas of one run, shared without copying.
+    /// Every run of a project, deleted ones included.
+    async fn all_runs(&self, project: ProjectId) -> Result<Vec<RunRecordV4>>;
     async fn graph(&self, run: RunId) -> Result<Arc<RunGraph>>;
 
     async fn create_or_join_attempt(&self, run: RunId, new: &NewAttempt) -> Result<AttemptRecord>;
@@ -347,6 +351,8 @@ pub trait RunStoreV4: Send + Sync {
     /// Updates the in-memory summary cache. The next seal makes it durable.
     async fn update_live(&self, run: RunId, live: &LiveSummary) -> Result<()>;
 
+    /// Keeps the live runs of the sample project looking alive, in memory only.
+    async fn touch_samples(&self);
     async fn pin_fork_lineage(&self, parent: RunId, child: RunId, pinned_snapshot: i64) -> Result<()>;
     /// Revisions of `parent` that live forks read.
     async fn fork_pins(&self, parent: RunId) -> Result<Vec<i64>>;

@@ -4,7 +4,7 @@
 //! times, blew up on rank 7 and was rewound to step 352,321. Around them sit three more large runs
 //! and thousands of small ones to filter. All of it goes through the ordinary segment writer, so
 //! every step is stored, indexed and queryable the moment this returns. Same configuration, same
-//! data, apart from timestamps.
+//! data, apart from timestamps. Seeding again replaces the sample with one that is up to date.
 
 mod light;
 pub mod names;
@@ -12,7 +12,7 @@ mod signal;
 
 use crate::{
     blocking,
-    catalog::{LineageRef, Op, RunHead},
+    catalog::{LIVE_SAMPLE, LineageRef, Op, RunHead},
     engine::{
         counts::{CountRow, CountSource, write_counts},
         io::SegmentIo,
@@ -30,6 +30,7 @@ use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use signal::*;
 use std::{
+    collections::HashSet,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -43,6 +44,9 @@ use trk_core::{
 pub const PROJECT: &str = "east";
 pub const HERO: &str = "marin-535b-hero";
 pub const PARENT: &str = "marin-535b-v2-parent";
+const FORK: &str = "marin-535b-fork-lr2e4";
+const STALE: &str = "marin-535b-moe-rebal";
+const ABLATION: &str = "marin-535b-ablation-41";
 
 #[derive(Clone, Copy, Debug)]
 pub struct SeedConfig {
@@ -60,9 +64,9 @@ impl Default for SeedConfig {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seeded {
-    /// The project already existed and was left alone.
-    pub skipped: bool,
     pub runs: usize,
+    /// Runs of an earlier seeding that these took the place of.
+    pub replaced: usize,
     pub segments: usize,
     pub rows: u64,
     pub bytes: u64,
@@ -90,6 +94,10 @@ impl Stretch {
     }
     fn last_rev(&self) -> i64 {
         self.rev + self.batch(self.hi - 1)
+    }
+    /// Steps' worth of time lost before this attempt: what was abandoned cannot be had back.
+    fn delay(&self, t: &Timeline) -> i64 {
+        if self.lo >= t.rewind && !self.ghost { t.crash - t.rewind } else { 0 }
     }
 }
 
@@ -219,8 +227,7 @@ impl<'a> Scalars<'a> {
         }
         let start = (c.start_s * 1000.0) as i64;
         let ms = (c.step_s * 1000.0) as i64;
-        // An abandoned attempt costs wall time that its replacement cannot get back.
-        let delay = if at.lo >= c.time.rewind && !at.ghost { (c.time.crash - c.time.rewind) * ms } else { 0 };
+        let delay = at.delay(&c.time) * ms;
         Rows {
             other: steps.iter().map(|s| start + delay + s * ms).collect(),
             src: vec![],
@@ -416,7 +423,8 @@ fn config(lr: f64) -> Json {
     })
 }
 
-/// Fills an empty store with the sample project, or leaves an existing one alone.
+/// Fills the sample project. Runs of an earlier seeding are replaced in the same commit, but only if
+/// the project holds nothing else.
 pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let start = Instant::now();
     if !(MIN_STEPS..=1 << 30).contains(&cfg.steps) {
@@ -426,9 +434,16 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         return Err(Error::invalid("--runs must be at most 1,000,000"));
     }
     let project = store.runs.ensure_project("marin", PROJECT).await?.id;
-    if store.runs.get_run(project, HERO).await.is_ok() {
-        return Ok(Seeded { skipped: true, ..Seeded::default() });
+    let old = store.runs.all_runs(project).await?;
+    let ours = |r: &RunRecordV4| [PARENT, HERO, FORK, STALE, ABLATION].contains(&r.name.as_str()) || light::owns(r);
+    if let Some(r) = old.iter().find(|r| !ours(r)) {
+        return Err(Error::Conflict(format!(
+            "project '{PROJECT}' also holds '{}', which is not part of the sample; nothing was changed. Seed another \
+             store with --data",
+            r.name
+        )));
     }
+    let old: Vec<RunId> = old.iter().map(|r| r.id).collect();
     let names = names::all();
     let mut specs: Vec<MetricSpec> = names.iter().map(MetricSpec::scalar).collect();
     specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
@@ -471,20 +486,37 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     })
     .await?;
 
-    let mut ops = vec![];
-    for b in bigs.iter() {
-        ops.extend(b.records(project, &bigs));
+    let known: HashSet<RunId> = old.iter().copied().collect();
+    for run in store.engine().unsealed().into_iter().filter(|r| known.contains(r)) {
+        // Whatever was logged to the old runs leaves the WAL before they go.
+        store.seal(run).await?;
     }
-    ops.extend(small.into_iter().flat_map(light::Small::records));
-    let mut out = Seeded { runs: big_runs as usize + cfg.runs, segments: parts.len(), ..Seeded::default() };
+    let files: Vec<String> =
+        store.runs.all_parts().await?.into_iter().filter(|p| known.contains(&p.run)).fold(vec![], |mut all, p| {
+            all.push(p.path);
+            all.extend(p.sidecar);
+            all
+        });
+    let mut ops = vec![];
+    if !old.is_empty() {
+        ops.push(Op::Purge { runs: old.clone() });
+    }
+    let now = now_ms();
+    for b in bigs.iter() {
+        ops.extend(b.records(project, &bigs, now));
+    }
+    ops.extend(small.into_iter().flat_map(|s| s.records(now)));
+    let mut out =
+        Seeded { runs: big_runs as usize + cfg.runs, replaced: old.len(), segments: parts.len(), ..Seeded::default() };
     for p in &parts {
         out.rows += p.rows as u64;
         out.bytes += (p.bytes + p.sidecar_bytes) as u64;
     }
     ops.extend(parts.into_iter().map(Op::Part));
-    // The hero makes later calls skip, so it is committed with everything else or not at all.
+    // One commit, so that a crash leaves either the old sample or the new one.
     let from = Instant::now();
     store.runs.import(ops).await?;
+    store.engine().forget(&old, files).await?;
     tracing::debug!("the catalog took {:.2?}", from.elapsed());
     let from = Instant::now();
     // Counts and extremes come from the engine itself, never from the generator's intentions.
@@ -561,7 +593,7 @@ fn bigs(
     let last = t.fork + 200.min(cfg.steps - t.fork);
     let mut lower = Character { last, lr: 2e-4, loss: 0.999, ..base };
     lower.start_s += (cfg.steps - last) as f64 * step_s;
-    let mut fork = big(2, "marin-535b-fork-lr2e4", lower, finish(last, 1.8394, 0.6138, 0.941));
+    let mut fork = big(2, FORK, lower, finish(last, 1.8394, 0.6138, 0.941));
     fork.stretches = chain(attempt + 6, &[(t.fork + 1, last + 1, false)]);
 
     // Two complete runs at a coarse log rate.
@@ -572,7 +604,7 @@ fn bigs(
     plants.extend([0, 64].map(|d| Plant { metric: "train/loss", step: nan_at + d, rank: 3, value: f64::NAN }));
     let mut stale = Character { last, loss: 1.004, ..base };
     stale.start_s = (now_ms() / 1000) as f64 - 2_520.0 - last as f64 * step_s;
-    let mut rebalanced = big(3, "marin-535b-moe-rebal", stale, plants);
+    let mut rebalanced = big(3, STALE, stale, plants);
     rebalanced.stretches = chain(attempt + 7, &[(0, last + 1, false)]);
     rebalanced.routing = None;
 
@@ -587,7 +619,7 @@ fn bigs(
     }
     let mut failing = Character { last, loss: 1.01, runaway: t.at(20_000), ..base };
     failing.start_s -= 40.0 * 86_400.0;
-    let mut ablation = big(4, "marin-535b-ablation-41", failing, plants);
+    let mut ablation = big(4, ABLATION, failing, plants);
     ablation.stretches = chain(attempt + 8, &[(0, last + 1, false)]);
     ablation.routing = None;
 
@@ -600,13 +632,14 @@ fn bigs(
 }
 
 impl Big {
-    fn records(&self, project: ProjectId, all: &[Big]) -> Vec<Op> {
+    fn records(&self, project: ProjectId, all: &[Big], now: i64) -> Vec<Op> {
         let c = &self.character;
         let t = &c.time;
         let time = |step: i64| ((c.start_s + c.step_s * step as f64) * 1000.0) as i64;
         let mut parent = None;
         let mut inputs = vec![];
-        if self.name == HERO || self.name == "marin-535b-fork-lr2e4" {
+        let live = self.name == HERO || self.name == FORK;
+        if live {
             let p = &all[0];
             parent = Some(HistoryParent { parent_run: p.run, fork_step: t.fork, pinned_snapshot: p.head() });
             let uri = |step: i64, part: &str| format!("gs://marin-us-east-02a/checkpoints/{PARENT}/step-{step}/{part}");
@@ -629,12 +662,17 @@ impl Big {
         let (state, notes, reason) = match self.name {
             PARENT => (RunState::Finished, "Rewound after rank 7 corrupted layer 31's gradients.", "finished"),
             HERO => (RunState::Running, "Continues the parent from an average of its last 11 checkpoints.", ""),
-            "marin-535b-ablation-41" => (RunState::Failed, "Ran away without the router bias.", "loss diverged"),
+            ABLATION => (RunState::Failed, "Ran away without the router bias.", "loss diverged"),
             _ => (RunState::Running, "", ""),
         };
         let last = self.stretches.last().map_or(0, |s| s.hi - 1);
-        let ended = time(last + if self.name == PARENT { t.crash - t.rewind } else { 0 });
-        let first = self.stretches.first().map_or(0, |s| s.lo);
+        let ended = self.stretches.last().map_or(0, |s| time(last + s.delay(t)));
+        let seen = if live { now } else { ended };
+        let first = self.stretches.first().map_or(0, |s| s.lo + s.delay(t));
+        let mut host = json!({ "hosts": 64, "devices": 256, "platform": "tpu" });
+        if live {
+            host[LIVE_SAMPLE.0] = LIVE_SAMPLE.1.into();
+        }
         let mut record = RunRecordV4 {
             id: self.run,
             project,
@@ -648,13 +686,13 @@ impl Big {
             git_sha: Some("8f3a2c1d5e6b7f8091a2b3c4d5e6f708192a3b4c".into()),
             git_dirty: self.name == HERO,
             command: Some(format!("python hero_recipe.py --run-id {}", self.name)),
-            host_meta: json!({ "hosts": 64, "devices": 256, "platform": "tpu" }),
+            host_meta: host,
             history_parent: parent,
             checkpoint_inputs: inputs.clone(),
             last_step: Some(last),
             created_at: time(first),
-            updated_at: ended,
-            last_visible_ms: Some(if self.name == HERO { now_ms() } else { ended }),
+            updated_at: seen,
+            last_visible_ms: Some(seen),
             finished_at: state.is_terminal().then_some(ended),
             ..RunRecordV4::default()
         };
@@ -692,7 +730,7 @@ impl Big {
         let reasons = ["preempted", "preempted", "host maintenance", "NaN in train/loss on rank 7", reason];
         for (i, s) in self.stretches.iter().enumerate() {
             let is_last = i + 1 == self.stretches.len();
-            let delay = if s.number == 5 { t.crash - t.rewind } else { 0 };
+            let delay = s.delay(t);
             let reason = if is_last { reason } else { reasons[i.min(4)] };
             ops.push(Op::Attempt(AttemptRecord {
                 id: GlobalAttemptId(s.id),
@@ -725,7 +763,7 @@ impl Big {
                 run: self.run,
                 logical_slot: spec.logical_slot(),
                 spec,
-                last_heartbeat_at: Some(ended),
+                last_heartbeat_at: Some(seen),
                 step_finalized: Some(last),
             }));
         }

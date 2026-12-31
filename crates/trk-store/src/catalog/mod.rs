@@ -7,7 +7,7 @@ pub mod state;
 use crate::traits::*;
 use async_trait::async_trait;
 use parking_lot::RwLock;
-pub use state::{Lease, LineageRef, Op, RunGraph, RunHead, State};
+pub use state::{LIVE_SAMPLE, Lease, LineageRef, Op, RunGraph, RunHead, State};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, MetricDef, MetricSpec, ProjectId, ProjectRecord, Result, RunId,
@@ -130,6 +130,10 @@ impl RunStoreV4 for Catalog {
         self.read(|s| s.summary(project)?.query(q))
     }
 
+    async fn all_runs(&self, project: ProjectId) -> Result<Vec<RunRecordV4>> {
+        self.read(|s| Ok(s.all_runs(project)))
+    }
+
     async fn graph(&self, run: RunId) -> Result<Arc<RunGraph>> {
         self.read(|s| s.graph(run))
     }
@@ -235,6 +239,14 @@ impl RunStoreV4 for Catalog {
 
     async fn update_live(&self, run: RunId, live: &LiveSummary) -> Result<()> {
         self.inner.state.write().update_live(run, live)
+    }
+
+    async fn touch_samples(&self) {
+        // Most stores hold none, and then nobody has to wait for the lock.
+        let samples = self.inner.state.read().live_samples();
+        if !samples.is_empty() {
+            self.inner.state.write().touch(&samples);
+        }
     }
 
     async fn pin_fork_lineage(&self, parent: RunId, child: RunId, pinned_snapshot: i64) -> Result<()> {

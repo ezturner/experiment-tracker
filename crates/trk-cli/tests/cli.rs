@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
 };
 
@@ -70,7 +70,15 @@ fn seed_check_and_gc() {
     let dir = tempfile::tempdir().unwrap();
     let seed = ["bench", "seed-marin", "--runs", "40", "--steps", "32768"];
     assert!(stdout(&run(dir.path(), &seed)).contains("45 runs"));
-    assert!(stdout(&run(dir.path(), &seed)).contains("already seeded"));
+    // Again: the sample is replaced, and nothing of the first one stays behind.
+    let segments = || -> Vec<PathBuf> {
+        let runs = std::fs::read_dir(dir.path().join("segments")).unwrap().map(|d| d.unwrap().path());
+        runs.flat_map(|d| std::fs::read_dir(d).unwrap().map(|f| f.unwrap().path())).collect()
+    };
+    let first = segments();
+    assert!(stdout(&run(dir.path(), &seed)).contains("replaced the 45 runs"));
+    let second = segments();
+    assert!(!second.is_empty() && first.iter().all(|f| !second.contains(f)), "old segments are deleted");
     let out = stdout(&run(dir.path(), &["store", "check", "--rounds", "14"]));
     assert!(out.contains("every row, index and tile verified") && out.contains("match the reference"), "{out}");
     let out = stdout(&run(dir.path(), &["store", "gc", "--dry-run", "--grace", "0"]));
@@ -78,9 +86,7 @@ fn seed_check_and_gc() {
     assert!(failure(&run(dir.path(), &["store", "gc"])).contains("--dry-run"));
 
     // One flipped byte in a segment is found and named.
-    let run_dir = dir.path().join("segments/1");
-    let file = std::fs::read_dir(run_dir).unwrap().map(|f| f.unwrap().path());
-    let file = file.filter(|p| p.to_string_lossy().ends_with("scalars.parquet")).min().unwrap();
+    let file = second.into_iter().filter(|p| p.to_string_lossy().ends_with("scalars.parquet")).min().unwrap();
     let mut bytes = std::fs::read(&file).unwrap();
     let middle = bytes.len() / 3;
     bytes[middle] ^= 0x10;

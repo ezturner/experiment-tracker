@@ -17,7 +17,7 @@ pub const HEATMAP_QUANTIZE_WGSL: &str = include_str!("../generated/heatmap_quant
 pub const BAND_RENDER_WGSL: &str = include_str!("../generated/band_render.wgsl");
 /// WebGL2 + WebGPU + Native portable antialiased line shader over the same vertices.
 pub const LINE_RENDER_WGSL: &str = include_str!("../generated/line_render.wgsl");
-/// WebGL2 + WebGPU + Native portable 2D heatmap quad render shader (2D texture + sampler only).
+/// WebGL2 + WebGPU + Native portable 2D heatmap quad render shader (2D texture, sampler, and a uniform for the part to show).
 pub const HEATMAP_RENDER_WGSL: &str = include_str!("../generated/heatmap_render.wgsl");
 
 /// Bucket flag bits shared between CPU, `rust-gpu` compute shaders, and render shaders.

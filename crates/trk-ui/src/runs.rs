@@ -202,8 +202,10 @@ const COLUMNS: [(&str, &str, &str, f32); 7] = [
     ("bpb_ckpt", "BPB", "(ckpt)", 94.0),
     ("grad_max", "GRAD", "(max)", 94.0),
     ("lr", "LR", "(sum)", 82.0),
-    ("spike_count", "ANOMALIES", "", 104.0),
+    ("spike_count", "ANOMALIES", "", 104.0 + EDGE),
 ];
+/// More space right of the last column, which ends at the window.
+const EDGE: f32 = 6.0;
 
 fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
     let t = cx.t;
@@ -235,6 +237,8 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
         .striped(true)
         .sense(Sense::click())
         .auto_shrink(false)
+        .min_scrolled_height(0.0)
+        .max_scroll_height(paint::whole_rows(body.height() - size::TABLE_HEADER))
         .column(Column::exact(26.0))
         .column(Column::remainder().at_least(200.0).clip(true));
     for (.., width) in COLUMNS {
@@ -274,7 +278,7 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
                 let (cell, response) = row.col(|ui| anomalies(ui, t, table, r));
                 if response.clicked() {
                     // Two slots: spikes on the left, NaNs on the right.
-                    let nan = response.interact_pointer_pos().is_some_and(|p| p.x > cell.right() - 46.0);
+                    let nan = response.interact_pointer_pos().is_some_and(|p| p.x > cell.right() - 46.0 - EDGE);
                     cx.scene.open_anomalies(table.name(r), if nan { Kinds::Nans } else { Kinds::Spikes });
                 } else if open {
                     cx.local.runs_row = Some(i);
@@ -349,7 +353,9 @@ fn title(cx: &mut Cx<'_>, ui: &mut Ui, (key, name, source): (&str, &str, &str), 
     if sorted {
         spans = spans.then(if cx.scene.sort.descending { " ▾" } else { " ▴" }, font::tick(), t.ink_primary);
     }
-    place(ui.painter(), inner(r), if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, spans);
+    let edge = if key == COLUMNS[COLUMNS.len() - 1].0 { EDGE } else { 0.0 };
+    let inner = Rect::from_min_max(inner(r).min, inner(r).max - vec2(edge, 0.0));
+    place(ui.painter(), inner, if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, spans);
     paint::hline(ui.painter(), r.left()..=r.right(), r.bottom() - 1.0, t.hairline);
     if response.clicked() {
         cx.scene.sort.click(key);
@@ -445,6 +451,6 @@ fn anomalies(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize) {
             paint::hline(ui.painter(), drawn.left()..=drawn.right(), drawn.bottom() - 1.0, ink);
         }
     };
-    slot(rect.right() - 44.0, "▲", table.spikes[r], t.spike_amber);
-    slot(rect.right(), "⚠", table.nans[r], t.nan_vermilion);
+    slot(rect.right() - EDGE - 44.0, "▲", table.spikes[r], t.spike_amber);
+    slot(rect.right() - EDGE, "⚠", table.nans[r], t.nan_vermilion);
 }

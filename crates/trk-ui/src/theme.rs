@@ -34,6 +34,8 @@ pub struct WireframeTheme {
 
     pub series: [Color32; 8],
     pub band_fill_alpha: u8,
+    /// For a band that would otherwise tint most of its plot.
+    pub band_wide_alpha: u8,
     pub muted_rank_alpha: u8,
 }
 
@@ -72,6 +74,10 @@ pub mod font {
     pub fn footer() -> FontId {
         FontId::monospace(11.0)
     }
+    /// The readout above a plot. Digits are exactly six pixels wide.
+    pub fn readout() -> FontId {
+        FontId::monospace(10.0)
+    }
     pub fn tick() -> FontId {
         FontId::monospace(10.5)
     }
@@ -102,7 +108,7 @@ impl WireframeTheme {
         spike_amber: Color32::from_rgb(0xF5, 0x9E, 0x0B),   // #F59E0B
         nan_vermilion: Color32::from_rgb(0xEF, 0x44, 0x44), // #EF4444
         annotation_cyan: Color32::from_rgb(0x22, 0xD3, 0xEE), // #22D3EE
-        ghost_attempt: Color32::from_rgba_unmultiplied_const(0xF5, 0x9E, 0x0B, 0x8C), // #F59E0B @ 55%
+        ghost_attempt: Color32::from_rgba_unmultiplied_const(0xF5, 0x9E, 0x0B, 0xBF), // #F59E0B @ 75%
         healthy_green: Color32::from_rgb(0x22, 0xC5, 0x5E), // #22C55E
 
         series: [
@@ -116,6 +122,7 @@ impl WireframeTheme {
             Color32::from_rgb(0xC0, 0xC6, 0xD0), // 7: Light Slate
         ],
         band_fill_alpha: 46,  // 18%
+        band_wide_alpha: 26,  // 10%
         muted_rank_alpha: 38, // 15%
     };
 
@@ -137,10 +144,10 @@ impl WireframeTheme {
         ink_muted: Color32::from_rgb(0x88, 0x92, 0xA2),     // #8892A2
 
         accent_active: Color32::from_rgb(0x25, 0x63, 0xEB), // #2563EB
-        spike_amber: Color32::from_rgb(0xD9, 0x77, 0x06),   // #D97706
+        spike_amber: Color32::from_rgb(0xB4, 0x53, 0x09),   // #B45309
         nan_vermilion: Color32::from_rgb(0xDC, 0x26, 0x26), // #DC2626
-        annotation_cyan: Color32::from_rgb(0x08, 0x91, 0xB2), // #0891B2
-        ghost_attempt: Color32::from_rgba_unmultiplied_const(0xD9, 0x77, 0x06, 0x99), // #D97706 @ 60%
+        annotation_cyan: Color32::from_rgb(0x0E, 0x74, 0x90), // #0E7490
+        ghost_attempt: Color32::from_rgba_unmultiplied_const(0xB4, 0x53, 0x09, 0xBF), // #B45309 @ 75%
         healthy_green: Color32::from_rgb(0x16, 0xA3, 0x4A), // #16A34A
 
         series: [
@@ -154,6 +161,7 @@ impl WireframeTheme {
             Color32::from_rgb(0x52, 0x58, 0x66), // 7: Slate
         ],
         band_fill_alpha: 41,  // 16%
+        band_wide_alpha: 26,  // 10%
         muted_rank_alpha: 38, // 15%
     };
 
@@ -164,8 +172,9 @@ impl WireframeTheme {
         }
     }
 
-    pub fn band_fill(&self, series: usize) -> Color32 {
-        self.faded(self.series[series % 8], self.band_fill_alpha)
+    /// `wide` for a band that takes most of its plot.
+    pub fn band_fill(&self, series: usize, wide: bool) -> Color32 {
+        self.faded(self.series[series % 8], if wide { self.band_wide_alpha } else { self.band_fill_alpha })
     }
     pub fn muted_rank(&self) -> Color32 {
         self.faded(self.ink_muted, self.muted_rank_alpha)
@@ -220,6 +229,8 @@ impl WireframeTheme {
             s.spacing.scroll.bar_width = 6.0;
             s.spacing.scroll.floating = true;
             s.spacing.scroll.floating_width = 3.0;
+            // No gradient over the last row: a table ends where its rows do.
+            s.spacing.scroll.fade.strength = 0.0;
             s.interaction.tooltip_delay = 0.2;
             s.animation_time = 0.0;
         });
@@ -275,6 +286,10 @@ mod tests {
             for mark in [t.spike_amber, t.nan_vermilion, t.annotation_cyan, t.series[0], t.series[1], t.series[2]] {
                 assert!(contrast(mark, t.bg_canvas) >= 3.0, "{mark:?}");
             }
+            // These are written out as small text too.
+            for ink in [t.spike_amber, t.annotation_cyan] {
+                assert!(contrast(ink, t.bg_canvas) >= 4.5, "{ink:?}");
+            }
         }
     }
 
@@ -283,7 +298,8 @@ mod tests {
         for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
             assert!(t.grid_subtle.a() <= 0x0F, "at most 6 %");
             assert!((0x70..=0x80).contains(&t.crosshair.a()));
-            assert!((0x8C..=0x99).contains(&t.ghost_attempt.a()));
+            assert_eq!(t.ghost_attempt.a(), 0xBF);
+            assert!(t.band_wide_alpha < t.band_fill_alpha);
         }
     }
 }

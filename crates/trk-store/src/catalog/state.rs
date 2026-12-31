@@ -16,7 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
     time::Duration,
 };
@@ -78,7 +78,15 @@ pub enum Op {
     #[serde(with = "packed_receipts")]
     Receipts(ReceiptBlock),
     Lease(Lease),
+    /// The one op that is not an upsert: these runs and all that belongs to them are gone. It comes
+    /// first in its commit, so that new runs may take their names.
+    Purge {
+        runs: Vec<RunId>,
+    },
 }
+
+/// `host_meta` of a run made up by the seeder to look live: nobody else sends its heartbeats.
+pub const LIVE_SAMPLE: (&str, &str) = ("sample", "live");
 
 /// Receipts are 48 bytes each and come by the thousand, so they are packed rather than spelled out.
 mod packed_receipts {
@@ -320,6 +328,18 @@ impl State {
                     entry.lease = Some(l);
                 }
             }
+            Op::Purge { runs } => {
+                let gone: HashSet<RunId> = runs.into_iter().collect();
+                for run in &gone {
+                    let Some(entry) = self.runs.remove(run) else { continue };
+                    let Some((_, p)) = self.projects.get_mut(&entry.record.project) else { continue };
+                    if p.names.get(&entry.record.name) == Some(run) {
+                        p.names.remove(&entry.record.name);
+                    }
+                    p.summary.remove(*run);
+                }
+                self.runs.values_mut().for_each(|r| r.children.retain(|c| !gone.contains(&c.child)));
+            }
         }
     }
 
@@ -372,6 +392,16 @@ impl State {
     pub fn run_named(&self, project: ProjectId, name: &str) -> Result<&RunRecordV4> {
         let id = self.projects.get(&project).and_then(|(_, p)| p.names.get(name));
         self.run(*id.ok_or_else(|| Error::NotFound(format!("run '{name}' not found")))?)
+    }
+    pub fn all_runs(&self, project: ProjectId) -> Vec<RunRecordV4> {
+        self.runs.values().map(|r| &r.record).filter(|r| r.project == project).cloned().collect()
+    }
+    /// Running runs the seeder marked with [`LIVE_SAMPLE`].
+    pub fn live_samples(&self) -> Vec<RunId> {
+        let (key, value) = LIVE_SAMPLE;
+        let sample = |r: &RunRecordV4| r.host_meta.get(key).and_then(|v| v.as_str()) == Some(value);
+        let running = self.runs.values().map(|r| &r.record).filter(|r| r.state == RunState::Running);
+        running.filter(|r| r.deleted_at.is_none() && sample(r)).map(|r| r.id).collect()
     }
     pub fn graph(&self, run: RunId) -> Result<Arc<RunGraph>> {
         Ok(self.entry(run)?.graph.clone())
@@ -810,6 +840,19 @@ impl State {
             p.summary.update_live(&entry.record, live);
         }
         Ok(())
+    }
+}
+
+impl State {
+    /// As if every writer of these runs had just been heard from. Nothing is written to the
+    /// journal: the runs are made up, and the next start does this again.
+    pub fn touch(&mut self, runs: &[RunId]) {
+        let live = LiveSummary { last_visible_ms: Some(now_ms()), ..LiveSummary::default() };
+        for run in runs {
+            let Some(entry) = self.runs.get_mut(run) else { continue };
+            Arc::make_mut(&mut entry.graph).writers.iter_mut().for_each(|w| w.last_heartbeat_at = live.last_visible_ms);
+            let _ = self.update_live(*run, &live);
+        }
     }
 }
 

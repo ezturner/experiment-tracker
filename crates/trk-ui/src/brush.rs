@@ -60,7 +60,7 @@ pub fn show(
 
     let body = Rect::from_x_y_ranges(edges[0]..=edges[1].max(edges[0] + 1.0), track.y_range());
     let painter = ui.painter();
-    painter.rect_filled(body, 0.0, t.accent_active.gamma_multiply(0.12));
+    painter.rect_filled(body, 0.0, t.accent_active.gamma_multiply(0.18));
     for (i, e) in edges.into_iter().enumerate() {
         // Two points wide, inside the window.
         let e = if i == 0 { e } else { e - 2.0 };

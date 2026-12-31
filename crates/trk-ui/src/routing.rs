@@ -28,6 +28,8 @@ const KPI: f32 = 20.0;
 const HOVER: f32 = 18.0;
 /// Share of what is left that the matrix takes; the table gets the rest.
 const MATRIX: f32 = 0.58;
+/// The table without its rows: two hairlines' worth of space, its toolbar and its header.
+const TABLE_AROUND: f32 = 1.0 + size::TOOLBAR + size::TABLE_HEADER + 1.0;
 
 pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;
@@ -45,8 +47,12 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
             let epochs = cx.session.epochs();
             step_brush(cx, ui, &d, &epochs, slice(BRUSH));
             let (kpi, hover) = (slice(KPI), slice(HOVER));
+            // Whole pixels per layer first, then as many whole table rows as fit below them.
             let rest = all.bottom() - hover.bottom();
-            matrix(cx, ui, &d, &epochs, kpi, hover, slice((rest * MATRIX).round()));
+            let layers = cx.session.matrix().map_or(48, |m| m.layers.len());
+            let cells = dock::body_height(ui, rest * MATRIX, layers);
+            let table = TABLE_AROUND + paint::whole_rows(rest - cells - TABLE_AROUND);
+            matrix(cx, ui, &d, &epochs, kpi, hover, slice((rest - table).max(80.0)));
         } else {
             let r = slice(24.0);
             ui.painter().rect_filled(r, 0.0, t.bg_panel);
@@ -125,7 +131,6 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
     kpis(cx, ui, d, epochs, window, m.as_deref(), kpi);
 
     let (rows, experts) = m.as_ref().map_or((48, 384), |m| (m.layers.len().max(1), m.experts.max(1)));
-    let body = Rect::from_min_max(body.min + vec2(0.0, 4.0), body.max);
     let plot = dock::area(ui, body, rows);
     let r = ui.interact(plot, ui.scope_id().with("matrix"), Sense::click());
     let under = r.hover_pos().map(|p| {
@@ -161,7 +166,11 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
         let left = (x - w / 2.0).clamp(plot.left(), plot.right() - w);
         if left > last {
             vline(&painter, x, plot.bottom()..=plot.bottom() + 3.0, t.hairline_strong);
-            painter.galley(paint::snap(&painter, pos2(left, plot.bottom() + 3.0)), galley, Color32::PLACEHOLDER);
+            painter.galley(
+                paint::snap(&painter, pos2(left, plot.bottom() + dock::AXIS_GAP + 1.0)),
+                galley,
+                Color32::PLACEHOLDER,
+            );
             last = left + w + 8.0;
         }
     }
@@ -192,13 +201,19 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
     if let Some((row, expert, _)) = m.kpi.hot {
         // Points at the hottest cell, which is three pixels wide.
         let c = cell(row, expert).expand(3.0);
-        ui.painter_at(plot.expand(4.0)).rect_stroke(c, 0.0, Stroke::new(1.0, t.spike_amber), egui::StrokeKind::Outside);
+        ui.painter_at(plot.expand(4.0)).rect_stroke(
+            c,
+            0.0,
+            Stroke::new(1.0, dock::OVER.spike_amber),
+            egui::StrokeKind::Outside,
+        );
     }
 }
 
 fn kpis(cx: &Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], window: [i64; 2], m: Option<&Matrix>, r: Rect) {
     let t = cx.t;
     let mut bar = Bar::new(ui, t, r);
+    bar.apart = 6.0;
     let mono = |s: String, c| Spans::new(s, font::mono(), c);
     let item = |bar: &mut Bar<'_>, label: &str, value: String, warn: bool| {
         bar.separator(Side::Left);
@@ -211,8 +226,9 @@ fn kpis(cx: &Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], window: [i64;
     let Some(m) = m else { return };
     let k = &m.kpi;
     item(&mut bar, "obs=", format::steps(k.observed_steps), false);
-    item(&mut bar, "max/mean=", format!("{:.2}×", k.imbalance), k.imbalance > HIGH_IMBALANCE);
     item(&mut bar, "dead=", format!("{} (<1%)", k.dead), k.dead > 0);
+    // Each layer's busiest expert against its mean, averaged over the layers. `hot` is the worst of them.
+    item(&mut bar, "avg_max=", format!("{:.2}×", k.imbalance), k.imbalance > HIGH_IMBALANCE);
     if let Some((row, expert, ratio)) = k.hot {
         let hot = format!("L{:02}:E{expert:03} ({ratio:.2}×)", m.layers[row]);
         item(&mut bar, "hot=", hot, ratio > HIGH_IMBALANCE);
@@ -248,8 +264,9 @@ fn hover_row(
     let mono = |s: &str, c| Spans::new(s, font::mono(), c);
     // Nothing under the pointer: the hottest cell is the one worth reading.
     let hot = m.and_then(|m| m.kpi.hot).map(|(row, e, _)| (row, e));
-    let (word, at) = if under.is_some() { ("Hover: ", under) } else { ("Hot:   ", hot) };
+    let (word, at) = if under.is_some() { ("Hover: ", under) } else { ("Hot: ", hot) };
     let mut bar = Bar::new(ui, t, r);
+    bar.apart = 6.0;
     let Some((m, (row, expert))) = m.zip(at) else { return };
     let Some((tokens, ratio)) = m.cell(row, expert) else { return };
     let slot = epochs.get(moe::epoch_at(epochs, window[1] - 1)).and_then(|e| moe::physical(e, expert));
@@ -257,22 +274,19 @@ fn hover_row(
     let name = mono(word, t.ink_muted)
         .then(format!("L{:02} · E{expert:03}", m.layers[row]), font::mono(), t.ink_primary)
         .then(phys, font::mono(), t.ink_secondary);
-    bar.fixed(Side::Left, 230.0, Align2::LEFT_CENTER, name);
-    bar.separator(Side::Left);
-    let tokens = mono("tokens=", t.ink_muted).then(format::steps(tokens as i64), font::mono(), t.ink_primary);
-    bar.fixed(Side::Left, 170.0, Align2::LEFT_CENTER, tokens);
-    bar.separator(Side::Left);
+    bar.text(Side::Left, name);
     let warn = ratio > HIGH_IMBALANCE || ratio < moe::DEAD_BELOW;
-    let text = mono(&format!("{ratio:.2}×"), if warn { t.spike_amber } else { t.ink_primary }).then(
-        " layer mean",
-        font::mono(),
-        t.ink_muted,
-    );
-    bar.fixed(Side::Left, 120.0, Align2::LEFT_CENTER, text);
+    let ratio_ink = if warn { t.spike_amber } else { t.ink_primary };
+    let item = |bar: &mut Bar<'_>, value: String, ink, unit: &str| {
+        bar.separator(Side::Left);
+        bar.text(Side::Left, mono(&value, ink).then(unit, font::mono(), t.ink_muted));
+    };
+    item(&mut bar, format!("{ratio:.2}×"), ratio_ink, " layer mean");
+    item(&mut bar, format!("{:.2}%", m.share(ratio) * 100.0), t.ink_primary, " share");
+    // Last, because its width changes from cell to cell.
     bar.separator(Side::Left);
-    let share =
-        mono(&format!("{:.2}%", m.share(ratio) * 100.0), t.ink_primary).then(" share", font::mono(), t.ink_muted);
-    bar.fixed(Side::Left, 100.0, Align2::LEFT_CENTER, share);
+    let tokens = format::steps(tokens as i64);
+    bar.text(Side::Left, mono("tokens=", t.ink_muted).then(tokens, font::mono(), t.ink_primary));
 }
 
 /// `(title, width, right-aligned)`
@@ -343,7 +357,13 @@ fn table(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, area: Rect) {
 
     let body = Rect::from_min_max(pos2(area.left(), head.bottom()), area.max);
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("anomalies"));
-    let mut builder = TableBuilder::new(&mut inner).striped(true).sense(Sense::click()).auto_shrink(false);
+    inner.shrink_clip_rect(body);
+    let mut builder = TableBuilder::new(&mut inner)
+        .striped(true)
+        .sense(Sense::click())
+        .auto_shrink(false)
+        .min_scrolled_height(0.0)
+        .max_scroll_height(paint::whole_rows(body.height() - size::TABLE_HEADER));
     for (_, width, _) in COLUMNS {
         builder = builder.column(match width {
             Some(w) => Column::exact(w),

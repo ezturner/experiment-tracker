@@ -25,7 +25,9 @@ lists the flags; each also has a `TRK_...` variable. Listening on anything but l
 
 `seed-marin` writes project `east`: `marin-535b-hero` at step 393,216 with 3,806 metrics, the parent it
 forked from with its rewind, three relatives, and 10,000 small sweep runs. `--runs` and `--steps` make
-it smaller.
+it smaller. Run it again to replace the sample; it refuses if `east` holds any run of your own. The sample
+has fourteen live runs, the hero among them. Nothing writes to them, so whatever has the store open keeps their
+heartbeats fresh, in memory only.
 
 ```sh
 curl -s localhost:8080/v1/projects/east/runs/marin-535b-hero | jq '.run.state, .attempts'
@@ -64,6 +66,8 @@ The browser's address always holds the current view, and the desktop app takes t
 | `ranks`, `heatmap`, `tree`, `profiler` | `1` or `0` |
 | `group`, `layer`, `map` | the heatmap's layer group, its layer, and `inferno`, `viridis` or `logratio` |
 | `kind` | `all`, `spike` or `nan` in the jump table |
+| `hover_step` | a step for the crosshair, until the pointer moves over a plot |
+| `sweep` | `1` opens the profiler and runs the A/B sweep once the run is on screen |
 | `q`, `sort` | the runs filter, and a column as in `loss:asc` |
 | `snap` | a pinned snapshot, so every number stays the same |
 | `theme`, `compute`, `renderer` | `dark` or `light`; `gpu` or `cpu`; `webgl2` to try the fallback |
@@ -76,7 +80,8 @@ A filter is a list of terms that must all hold: `lr<=3e-4 loss<2.2 state:run swe
 `fail`, `crash`, `pre`, `kill` and `stale` (running, but silent for 30 s). A bare word matches part of a name.
 
 The curves and the heatmaps are computed by the shaders in [`shaders/`](shaders), written in Rust. Where
-there is no WebGPU, the same kernels run on the CPU and the page says so. While a run is live its curves
+there is no WebGPU, the same kernels run on the CPU and the page says so. Their input stays on the GPU: a frame
+without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
 at the latest after five minutes.
 

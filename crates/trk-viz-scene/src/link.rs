@@ -79,6 +79,10 @@ pub struct Link {
     pub compute: Option<Compute>,
     pub theme: Option<Theme>,
     pub profiler: bool,
+    /// Starts the A/B sweep once the run is on screen. Not part of the links trk writes for a view.
+    pub sweep: bool,
+    /// Step the crosshair starts at, until the pointer takes it.
+    pub hover_step: Option<i64>,
     /// Pinned snapshot.
     pub snap: Option<i64>,
     pub filter: Option<String>,
@@ -189,6 +193,8 @@ impl Link {
                     }
                 }
                 "profiler" => l.profiler = flag(&v) == Some(true),
+                "sweep" => l.sweep = flag(&v) == Some(true),
+                "hover_step" => l.hover_step = v.parse().ok().filter(|s: &i64| *s >= 0),
                 "snap" => l.snap = v.parse().ok(),
                 "q" => l.filter = text(),
                 "sort" => l.sort = text(),
@@ -252,6 +258,12 @@ impl Link {
         if self.profiler {
             put("profiler", "1");
         }
+        if self.sweep {
+            put("sweep", "1");
+        }
+        if let Some(v) = self.hover_step {
+            put("hover_step", &v.to_string());
+        }
         if let Some(v) = self.snap {
             put("snap", &v.to_string());
         }
@@ -309,6 +321,8 @@ mod tests {
             compute: Some(Compute::Gpu),
             theme: Some(Theme::Dark),
             profiler: true,
+            sweep: true,
+            hover_step: Some(352_318),
             snap: Some(1428),
             filter: Some("lr <= 3e-4 loss < 2.2".into()),
             sort: Some("loss_lst:asc".into()),
@@ -320,7 +334,10 @@ mod tests {
 
     #[test]
     fn nonsense_is_ignored() {
-        assert_eq!(Link::parse("?screen=9&view=x&step=5..1&step=a..b&layer=q&zoom=3&&=&%=1&run="), Link::default());
+        assert_eq!(
+            Link::parse("?screen=9&view=x&step=5..1&step=a..b&layer=q&hover_step=-4&sweep=maybe&zoom=3&&=&%=1&run="),
+            Link::default()
+        );
         assert_eq!(Link::parse("run=%zz%4").run.as_deref(), Some("%zz%4"));
     }
 }

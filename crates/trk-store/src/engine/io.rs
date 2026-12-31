@@ -27,6 +27,8 @@ pub trait SegmentIo: Send + Sync {
     /// Returns once these published objects would survive a power cut. Call before committing them
     /// to the manifest.
     fn sync(&self, paths: &[&str]) -> Result<()>;
+    /// Deletes objects the manifest no longer mentions. Missing ones are fine.
+    fn remove(&self, paths: &[String]) -> Result<()>;
     /// Every object below `prefix` with its size and modification time.
     fn list(&self, prefix: &str) -> Result<Vec<(String, u64, i64)>>;
     /// `(requests, bytes)` so far.
@@ -133,6 +135,19 @@ impl SegmentIo for LocalIo {
             }
         }
         Ok(out)
+    }
+
+    fn remove(&self, paths: &[String]) -> Result<()> {
+        paths.par_iter().try_for_each(|p| match std::fs::remove_file(self.root.join(p)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err("delete segment")(e)),
+            _ => Ok(()),
+        })?;
+        let mut dirs: Vec<PathBuf> = paths.iter().filter_map(|p| self.root.join(p).parent().map(Into::into)).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        // Only empty ones go: whatever else lies in there is not ours to delete.
+        dirs.par_iter().for_each(|d| drop(std::fs::remove_dir(d)));
+        Ok(())
     }
 
     fn staging(&self, path: &str) -> Result<PathBuf> {

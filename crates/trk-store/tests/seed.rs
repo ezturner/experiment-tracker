@@ -2,7 +2,7 @@
 
 use arrow_array::{cast::AsArray, types::*};
 use std::sync::Arc;
-use trk_core::{RunId, ViewMode, api::*, ingest::MetricRef};
+use trk_core::{RunId, RunRecordV4, RunState, ViewMode, api::*, filter::is_stale, ingest::MetricRef};
 use trk_store::{
     Mode, Store, StoreConfig,
     seed::{self, HERO, PARENT, PROJECT, SeedConfig},
@@ -12,6 +12,48 @@ use trk_store::{
 async fn hits(store: &Arc<Store>, run: RunId, view: ViewName, test: Test) -> usize {
     let q = QueryRequest { view, test: Some(test), limit: Some(MAX_FIND), ..QueryRequest::new(QueryKind::Find) };
     store.query(run, &q).await.unwrap().1.batch.num_rows()
+}
+
+/// `(metric, step, writer, attempt)` of every hit.
+async fn found(store: &Arc<Store>, run: RunId, q: &QueryRequest) -> Vec<(i32, i64, i32, i32)> {
+    let b = store.query(run, q).await.unwrap().1.batch;
+    let small = |n: &str| b.column_by_name(n).unwrap().as_primitive::<Int32Type>().values().to_vec();
+    let step = b.column_by_name("step").unwrap().as_primitive::<Int64Type>().values().to_vec();
+    let (metric, writer, attempt) = (small("metric"), small("writer"), small("attempt"));
+    (0..step.len()).map(|i| (metric[i], step[i], writer[i], attempt[i])).collect()
+}
+
+/// Live, stale and finished runs in a mix like a real project's, with the hero in good health.
+async fn check_states(store: &Arc<Store>, cfg: SeedConfig) {
+    let project = store.project(PROJECT).await.unwrap().id;
+    let runs = store.runs.all_runs(project).await.unwrap();
+    let now = trk_store::now_ms();
+    let stale = |r: &RunRecordV4| is_stale(r.state, r.last_visible_ms, now);
+    let count = |f: &dyn Fn(&RunRecordV4) -> bool| runs.iter().filter(|r| f(r)).count();
+    let share = |f: &dyn Fn(&RunRecordV4) -> bool| count(f) as f64 / runs.len() as f64;
+    assert_eq!(count(&|r| r.state == RunState::Running && !stale(r)), 2 + 12);
+    assert!((0.015..0.055).contains(&share(&stale)), "{} are stale", share(&stale));
+    let is = |s: RunState| share(&move |r| r.state == s);
+    assert!(is(RunState::Finished) > 0.6, "{}", is(RunState::Finished));
+    for s in [RunState::Failed, RunState::Crashed, RunState::Preempted] {
+        assert!((0.03..0.15).contains(&is(s)), "{} are {s:?}", is(s));
+    }
+    let hero = store.run(PROJECT, HERO).await.unwrap();
+    let beats = |d: &RunDetail| {
+        let own = d.writers.iter().filter(|w| w.record.run == d.run.id);
+        own.map(|w| w.record.last_heartbeat_at.unwrap()).collect::<Vec<_>>()
+    };
+    let before = beats(&store.run_detail(hero.id).await.unwrap());
+    assert!(before.len() == 64 && before.iter().all(|at| now - at < 30_000));
+    // A server keeps the live ones alive and leaves the others alone.
+    let quiet = store.run(PROJECT, "marin-535b-moe-rebal").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store.runs.touch_samples().await;
+    let after = beats(&store.run_detail(hero.id).await.unwrap());
+    assert!(after.iter().zip(&before).all(|(a, b)| a > b));
+    assert!(store.run(PROJECT, HERO).await.unwrap().last_visible_ms > hero.last_visible_ms);
+    assert_eq!(store.run(PROJECT, "marin-535b-moe-rebal").await.unwrap(), quiet);
+    assert_eq!(runs.len(), cfg.runs + 5);
 }
 
 async fn check(store: Arc<Store>, cfg: SeedConfig) {
@@ -26,7 +68,15 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     let spike = Test::Spike(Spike::default());
     assert_eq!((hero.spike_count, hero.nan_count), (3, 14));
     assert_eq!(hits(&store, hero.id, ViewName::Lineage, spike).await, 3);
-    // The abandoned attempt holds many more, and only `all_attempts` shows them.
+    // The abandoned attempt must not hide a spike of the lineage, however far it diverged.
+    let of =
+        |view| QueryRequest { view, test: Some(spike), limit: Some(MAX_FIND), ..QueryRequest::new(QueryKind::Find) };
+    let (shown, all) = (
+        found(&store, hero.id, &of(ViewName::Lineage)).await,
+        found(&store, hero.id, &of(ViewName::AllAttempts)).await,
+    );
+    assert!(shown.iter().all(|h| all.contains(h)), "{shown:?} is not part of {all:?}");
+    // That attempt holds many more NaNs, and only `all_attempts` shows them.
     assert!(hits(&store, hero.id, ViewName::AllAttempts, Test::Nan).await > 1000);
     assert_eq!(hero.last_step, Some(cfg.steps));
 
@@ -100,8 +150,21 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
         assert_eq!(found, (spikes[i] as usize, nans[i] as usize), "run {run}");
     }
 
-    // Seeding again changes nothing.
-    assert!(seed::marin(&store, cfg).await.unwrap().skipped);
+    check_states(&store, cfg).await;
+
+    // Seeding again replaces the runs and their files, and nothing else.
+    let files = store.engine().io().list("segments").unwrap().len();
+    let again = seed::marin(&store, cfg).await.unwrap();
+    assert_eq!((again.runs, again.replaced), (cfg.runs + 5, cfg.runs + 5));
+    assert_eq!(store.engine().io().list("segments").unwrap().len(), files);
+    let fresh = store.run(PROJECT, HERO).await.unwrap();
+    assert!(fresh.id > hero.id && (fresh.spike_count, fresh.nan_count) == (3, 14));
+    assert!(store.runs.get_run_by_id(hero.id).await.is_err());
+    // Not when somebody keeps work of their own there.
+    store.create_run(project, CreateRun { name: "mine".into(), ..CreateRun::default() }).await.unwrap();
+    let refused = seed::marin(&store, cfg).await.unwrap_err().to_string();
+    assert!(refused.contains("'mine'"), "{refused}");
+    assert_eq!(store.run(PROJECT, HERO).await.unwrap(), fresh);
     let report = trk_store::check::integrity(&store).await.unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
 }

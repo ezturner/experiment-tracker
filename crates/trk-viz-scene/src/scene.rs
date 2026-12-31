@@ -37,6 +37,8 @@ pub struct Scene {
     zoom: Option<Viewport>,
     /// Step under the pointer, on whichever plot it is.
     pub cursor: Option<f64>,
+    /// Step a link puts the crosshair at, until the pointer is on a plot.
+    held: Option<i64>,
     pub tree: bool,
     pub tree_search: String,
     pub sections: Vec<Section>,
@@ -88,6 +90,7 @@ impl Default for Scene {
             band: BandMode::Bands,
             zoom: None,
             cursor: None,
+            held: None,
             tree: true,
             tree_search: String::new(),
             sections: vec![Section::Overview, Section::Layers],
@@ -121,7 +124,7 @@ impl Scene {
         let d = Self::default();
         let mut s = Self {
             // A link to a run means that run, not the table.
-            screen: link.screen.unwrap_or(if link.run.is_some() { Screen::Run } else { Screen::Runs }),
+            screen: link.screen.unwrap_or(if link.run.is_some() || link.sweep { Screen::Run } else { Screen::Runs }),
             project: link.project,
             run: link.run,
             theme: link.theme.unwrap_or_default(),
@@ -136,7 +139,9 @@ impl Scene {
             kinds: link.kinds.unwrap_or_default(),
             colormap: link.colormap.unwrap_or_default(),
             compute: link.compute.unwrap_or_default(),
-            profiler: link.profiler,
+            // The profiler is where a sweep's result shows up.
+            profiler: link.profiler || link.sweep,
+            held: link.hover_step,
             snap: link.snap,
             webgl: link.webgl,
             ..Self::default()
@@ -177,6 +182,9 @@ impl Scene {
             compute: (self.chosen_compute() == Compute::Cpu).then_some(Compute::Cpu),
             theme: (self.theme == Theme::Light).then_some(Theme::Light),
             profiler: self.profiler,
+            // Opening the link again should show the view, not measure it again.
+            sweep: false,
+            hover_step: self.held.filter(|_| self.screen == Screen::Run),
             snap: self.snap,
             filter: text(&self.filter).filter(|_| !on_run),
             sort: (!on_run && self.sort != d.sort).then(|| self.sort.text()),
@@ -194,6 +202,7 @@ impl Scene {
         self.run = Some(name.to_owned());
         self.zoom = None;
         self.cursor = None;
+        self.held = None;
         self.group = None;
         self.layer = None;
         self.writer = None;
@@ -275,6 +284,15 @@ impl Scene {
         let at =
             g.and_then(|g| g.axes.iter().position(|a| a.first() == Some(&i64::from(layer))).map(|i| g.metrics[i].0));
         self.pinned_metric = if self.pinned_metric == at { None } else { at };
+    }
+
+    /// Puts the crosshair where the pointer is, or else where the link wanted it.
+    pub fn point_at(&mut self, step: Option<f64>) {
+        if step.is_some() {
+            self.held = None;
+        }
+        // The middle of the step, which is on its side of every boundary.
+        self.cursor = step.or(self.held.map(|s| s as f64 + 0.5));
     }
 
     // ------------------------------------------------------------------------------- step axis
@@ -597,5 +615,28 @@ mod tests {
         assert_eq!(s.window(&d), [0, 393_217]);
         s.set_window(1e9, 1e9, &d);
         assert_eq!(s.window(&d), [393_216, 393_217]);
+    }
+
+    #[test]
+    fn a_link_holds_the_crosshair_until_the_pointer_takes_it() {
+        let mut s = Scene::open(Link::parse("screen=run&run=a&hover_step=352318"));
+        s.point_at(None);
+        assert_eq!(s.cursor, Some(352_318.5));
+        assert_eq!(s.link().hover_step, Some(352_318));
+        s.point_at(Some(7.0));
+        assert_eq!((s.cursor, s.link().hover_step), (Some(7.0), None));
+        s.point_at(None);
+        assert_eq!(s.cursor, None, "the pointer has left, and the link's step does not come back");
+        let mut s = Scene::open(Link::parse("run=a&hover_step=5"));
+        s.select_run("b");
+        s.point_at(None);
+        assert_eq!(s.cursor, None);
+    }
+
+    #[test]
+    fn a_link_to_a_sweep_opens_where_its_result_shows() {
+        let s = Scene::open(Link::parse("sweep=1"));
+        assert_eq!((s.screen, s.profiler), (Screen::Run, true));
+        assert!(!s.link().sweep && s.link().profiler, "the address then shows the view, not another sweep");
     }
 }

@@ -1,7 +1,7 @@
 //! What every screen shares: top bar, footer, error strip, command palette and the profiler.
 
 use crate::{
-    app::Cx,
+    app::{Cost, Cx},
     paint::{self, Bar, Side, Spans, place},
     theme::{WireframeTheme, font, size},
 };
@@ -11,7 +11,7 @@ use trk_viz_data::{Failure, series::median};
 use trk_viz_scene::{
     format,
     link::{Compute, Kinds, Screen, Theme},
-    timing::{Quantiles, ratio},
+    timing::{Quantiles, SweepResult, ratio},
 };
 
 pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
@@ -306,8 +306,8 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     bar.separator(Side::Right);
     let on_gpu = cx.scene.compute() == Compute::Gpu;
     let stats = if on_gpu { cx.scene.gpu_times.stats() } else { cx.scene.cpu_times.stats() };
-    let mut frames: Vec<f64> = cx.local.frames.iter().copied().collect();
-    let ms = median(&mut frames).map_or("—".into(), format::millis);
+    let recent = |f: fn(&Cost) -> f64| median(&mut cx.local.frames.iter().map(f).collect::<Vec<_>>());
+    let ms = recent(|c| c.frame_ms).map_or("—".into(), format::millis);
     let fps = cx.local.fps.map_or("—".into(), |f| format!("{f:.0}"));
     bar.fixed(
         Side::Right,
@@ -316,7 +316,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
         mono(ms, t.ink_primary).then(format!(" ({fps}fps)"), font::footer(), t.ink_muted),
     );
     bar.separator(Side::Right);
-    let us = |q: Option<Quantiles>| q.map_or("—".into(), |q| format::micros(q.p50));
+    let us = |v: Option<f64>| v.map_or("—".into(), format::micros);
     // The table has no kernels. What it computes is its filter.
     if cx.scene.screen == Screen::Runs {
         let s = mono("filter ".into(), t.ink_muted).then(
@@ -326,7 +326,9 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
         );
         bar.fixed(Side::Right, DIGIT * 13.0, Align2::RIGHT_CENTER, s);
     }
-    let kernels = [("drw ", stats.draw_us), ("cmp ", stats.compute_us), ("up ", stats.upload_us)];
+    // Uploads and draws as of late. Kernels run only when something changed, so theirs is the last known.
+    let compute = stats.compute_us.map(|q| q.p50);
+    let kernels = [("drw ", recent(|c| c.draw_us)), ("cmp ", compute), ("up ", recent(|c| c.upload_us))];
     for (label, q) in kernels.into_iter().filter(|_| cx.scene.screen != Screen::Runs) {
         let s = mono(label.into(), t.ink_muted).then(us(q), font::footer(), t.ink_primary);
         bar.fixed(Side::Right, DIGIT * (label.len() as f32 + 7.0), Align2::RIGHT_CENTER, s);
@@ -358,14 +360,30 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
             .ui
             .interact(all, bar.ui.scope_id().with("telemetry"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        if r.on_hover_text("profiler and A/B sweep (Shift P)").clicked() {
+        let tip = "up, drw, ms: median of the last 2 s; nothing is uploaded while nothing changes\n\
+                   cmp: median of the frames that had something to compute\n\
+                   click for the profiler and A/B sweep (Shift P)";
+        if r.on_hover_text(tip).clicked() {
             cx.scene.profiler = !cx.scene.profiler;
         }
     }
     r.right() - size::PAD - bar.room_taken()
 }
 
-const PROFILER: egui::Vec2 = vec2(380.0, 236.0);
+/// `p50 / p95` in two fixed halves, so the slashes of all rows line up.
+fn pair(q: Option<Quantiles>, decimals: usize) -> String {
+    let half = |v: f64| {
+        // A number too long for its half gives up its decimals first.
+        let text = format!("{v:.decimals$}");
+        if text.len() > 6 { format!("{v:>6.0}") } else { format!("{text:>6}") }
+    };
+    match q {
+        Some(q) => format!("{} / {}", half(q.p50), half(q.p95)),
+        None => format!("{:>6} / {:>6}", "—", "—"),
+    }
+}
+
+const PROFILER: egui::Vec2 = vec2(380.0, 204.0);
 
 pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
     let t = cx.t;
@@ -415,11 +433,6 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
         right(ui, 0.0, columns[1], head("GPU rust-gpu"));
         right(ui, 0.0, columns[2], head("CPU Rust/WASM"));
         paint::hline(ui.painter(), r.left()..=r.right(), row(1.0).top() - 1.0, t.hairline);
-        let cell = |q: Option<Quantiles>, decimals: usize| match q {
-            // Two fixed halves, so the slashes line up.
-            Some(q) => format!("{:>8.decimals$} /{:>8.decimals$}", q.p50, q.p95),
-            None => format!("{:>8} /{:>8}", "—", "—"),
-        };
         let mono = |s: String, c| Spans::new(s, font::mono(), c);
         for (i, (name, g, c, decimals)) in [
             ("upload µs", gpu.upload_us, cpu.upload_us, 1),
@@ -433,8 +446,8 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
             let i = i as f32 + 1.0;
             let strong = name.starts_with("compute");
             left(ui, i, Spans::new(name, font::ui(), if strong { t.ink_primary } else { t.ink_secondary }));
-            right(ui, i, columns[1], mono(cell(g, decimals), t.ink_primary));
-            right(ui, i, columns[2], mono(cell(c, decimals), t.ink_primary));
+            right(ui, i, columns[1], mono(pair(g, decimals), t.ink_primary));
+            right(ui, i, columns[2], mono(pair(c, decimals), t.ink_primary));
         }
         let points = |n: u64| if n == 0 { "—".into() } else { format::steps(n as i64) };
         left(ui, 5.0, Spans::new("active_pts", font::ui(), t.ink_secondary));
@@ -479,7 +492,8 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
                 }
             }
         }
-        if let Some(s) = swept {
+        if progress.is_none() {
+            let s = swept.unwrap_or(SweepResult { gpu, cpu });
             let b = bar.button(Side::Left, "copy tsv", Spans::new("[Copy TSV]", font::ui(), t.ink_primary));
             if b.is_some_and(|b| b.clicked()) {
                 ui_copy(cx, bar.ui, s.tsv(cx.gpu.backend));
@@ -747,5 +761,13 @@ mod tests {
     fn the_profiler_fits_its_rows() {
         // Title, eight rows and the action bar.
         const { assert!(24.0 + 18.0 * 8.0 + 28.0 <= PROFILER.y) };
+    }
+
+    #[test]
+    fn profiler_numbers_line_up_at_the_slash() {
+        let q = |p50, p95| Some(Quantiles { p50, p95, mean: p50 });
+        let rows = [pair(q(3.24, 45.17), 1), pair(q(580.0, 12_345.6), 1), pair(q(1.88, 4.06), 2), pair(None, 1)];
+        assert_eq!(rows, ["   3.2 /   45.2", " 580.0 /  12346", "  1.88 /   4.06", "     — /      —"]);
+        assert!(rows.iter().all(|r| r.chars().count() == 15 && r.chars().nth(7) == Some('/')));
     }
 }

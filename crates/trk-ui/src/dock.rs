@@ -5,7 +5,7 @@ use crate::{
     gpu::heat::{Heat, Source},
     paint::{self, Bar, Side, Spans, place, vline},
     plot::{self, Axes, Mark},
-    theme::{font, size},
+    theme::{WireframeTheme, font, size},
 };
 use eframe::{
     egui::{Align2, Color32, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2},
@@ -19,15 +19,22 @@ use trk_viz_scene::{
     link::Colormap,
 };
 
-/// Lines over cells: light in both themes, because both color maps start dark.
+/// Marks over cells wear the dark theme's colors in both themes, because the color maps start dark.
+pub const OVER: &WireframeTheme = &WireframeTheme::DARK;
+/// Lines over cells: light in both, for the same reason.
 pub const ON_CELLS: Color32 = Color32::from_rgba_premultiplied(0xB0, 0xB0, 0xB0, 0xB0);
+
+/// Between a heatmap and the hairline above it, so the first layer's label has room.
+const TOP: f32 = 5.0;
+/// Between a heatmap and the labels below it, so the last layer's label and the first step's stay apart.
+pub const AXIS_GAP: f32 = 6.0;
 
 /// The plot area of a heatmap in `cell`: whole pixels per row, and room for the color bar.
 pub fn area(ui: &Ui, cell: Rect, rows: usize) -> Rect {
     let ppp = ui.ctx().pixels_per_point();
     let full = Rect::from_min_max(
-        pos2(cell.left() + size::GUTTER_LEFT, cell.top()),
-        pos2(cell.right() - size::COLOR_BAR - 42.0, cell.bottom() - size::GUTTER_BOTTOM),
+        pos2(cell.left() + size::GUTTER_LEFT, cell.top() + TOP),
+        pos2(cell.right() - size::COLOR_BAR - 42.0, cell.bottom() - size::GUTTER_BOTTOM - AXIS_GAP),
     );
     let full = paint::snap_rect(ui.painter(), full);
     let each = (full.height() * ppp / rows.max(1) as f32).floor().max(1.0);
@@ -37,10 +44,19 @@ pub fn area(ui: &Ui, cell: Rect, rows: usize) -> Rect {
 /// The height nearest to `wanted` for the dock's header, axis, hairlines and whole pixels per row.
 pub fn height(ui: &Ui, wanted: f32, rows: usize) -> f32 {
     let ppp = ui.ctx().pixels_per_point();
-    let around = size::PLOT_HEADER + size::GUTTER_BOTTOM + 2.0;
+    let around = size::PLOT_HEADER + TOP + AXIS_GAP + size::GUTTER_BOTTOM + 2.0;
     let rows = rows.max(1) as f32;
     let each = ((wanted - around) * ppp / rows).round().max(1.0);
     // Few layers would leave rows as thick as bars; many must not push the panels out.
+    around + (each * rows / ppp).ceil()
+}
+
+/// The least height that gives each row as many whole pixels as `wanted` does.
+pub fn body_height(ui: &Ui, wanted: f32, rows: usize) -> f32 {
+    let ppp = ui.ctx().pixels_per_point();
+    let around = TOP + AXIS_GAP + size::GUTTER_BOTTOM;
+    let rows = rows.max(1) as f32;
+    let each = ((wanted - around) * ppp / rows).floor().max(1.0);
     around + (each * rows / ppp).ceil()
 }
 
@@ -63,7 +79,9 @@ pub fn layer_ticks(painter: &eframe::egui::Painter, cx: &Cx<'_>, rect: Rect, lay
         at.push(p);
     }
     for i in at {
-        let y = rect.top() + (i as f32 + 0.5) * each;
+        // The digits stay beside the cells, however thin the first and last row are.
+        let half = 4.0f32.min(rect.height() / 2.0);
+        let y = (rect.top() + (i as f32 + 0.5) * each).clamp(rect.top() + half, rect.bottom() - half);
         let gutter = Rect::from_min_max(pos2(rect.left() - 40.0, y - 7.0), pos2(rect.left() - 5.0, y + 7.0));
         let ink = if pinned == Some(layers[i]) { cx.t.ink_primary } else { cx.t.ink_muted };
         place(painter, gutter, Align2::RIGHT_CENTER, Spans::new(format!("L{:02}", layers[i]), font::tick(), ink));
@@ -120,7 +138,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
     let rows = grid.as_ref().map_or(48, |g| g.layers.len());
     let axes = Axes { rect: area(ui, body, rows), v };
     let painter = ui.painter_at(cell);
-    plot::x_axis(&painter, t, axes, cell, 12);
+    plot::x_axis(&painter, t, axes, cell, AXIS_GAP, 12);
 
     let r = ui.interact(axes.rect, ui.scope_id().with("layers"), Sense::click_and_drag());
     let under = r.hover_pos().zip(grid.as_ref()).map(|(p, g)| row_at(axes.rect, g, p.y));
@@ -159,7 +177,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
     color_bar(&painter, cx, axes.rect, layer_map(cx.scene.colormap), &marks_on_bar);
 
     let plot = ui.painter_at(axes.rect);
-    plot::draw_marks(&plot, t, axes, marks);
+    plot::draw_marks(&plot, OVER, axes, marks);
     let each = axes.rect.height() / rows as f32;
     if let Some(row) = cx.scene.layer.and_then(|l| grid.layers.iter().position(|x| *x == l)) {
         // Around the row rather than through it: the row is what matters.
@@ -168,7 +186,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
         }
     }
     if let Some(p) = cx.session.grid_peak(cx.scene, v) {
-        point_at(&plot, cx, axes, &grid, &p);
+        point_at(&plot, axes, &grid, &p);
     }
     if let Some(row) = under {
         let y = axes.rect.top() + (row as f32 + 0.5) * each;
@@ -189,19 +207,18 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
 }
 
 /// A ring around the layer that leaves the others behind, and how far it does.
-fn point_at(plot: &eframe::egui::Painter, cx: &Cx<'_>, axes: Axes, g: &LayerGrid, p: &heat::Peak) {
-    let t = cx.t;
+fn point_at(plot: &eframe::egui::Painter, axes: Axes, g: &LayerGrid, p: &heat::Peak) {
     let each = axes.rect.height() / g.layers.len() as f32;
     let start = g.first + p.column as i64 * g.width;
     let (x0, x1) = (axes.x(start as f64), axes.x((start + g.width) as f64));
     let half = ((x1 - x0) / 2.0).max(3.0) + 3.0;
     let y = axes.rect.top() + (p.row as f32 + 0.5) * each;
     let ring = Rect::from_center_size(pos2((x0 + x1) / 2.0, y), vec2(2.0 * half, each + 6.0));
-    plot.rect_stroke(paint::snap_rect(plot, ring), 0.0, Stroke::new(1.0, t.spike_amber), StrokeKind::Outside);
+    plot.rect_stroke(paint::snap_rect(plot, ring), 0.0, Stroke::new(1.0, OVER.spike_amber), StrokeKind::Outside);
 
-    let label = Spans::new(format!("L{:02} ", g.layers[p.row]), font::tick(), t.spike_amber)
-        .then(format::brief(p.value), font::tick(), t.spike_amber)
-        .then(format!(" · {}× med", format::brief(p.times)), font::tick(), t.spike_amber)
+    let label = Spans::new(format!("L{:02} ", g.layers[p.row]), font::tick(), OVER.spike_amber)
+        .then(format::brief(p.value), font::tick(), OVER.spike_amber)
+        .then(format!(" · {}× med", format::brief(p.times)), font::tick(), OVER.spike_amber)
         .galley(plot);
     let size = label.size();
     let left =

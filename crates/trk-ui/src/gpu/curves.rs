@@ -49,7 +49,7 @@ pub enum Shape {
     Line,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Stroke {
     pub shape: Shape,
     /// Vertices of a rank's line; `None` for all of them.
@@ -80,6 +80,9 @@ pub struct Curves {
 const PADDING: usize = 256;
 /// Buckets between the offsets a storage buffer can be bound at: 256 bytes.
 const ALIGN: usize = 8;
+/// Where the second kernel's uniforms begin, for the same reason, and the size of both.
+const SECOND: usize = 256;
+const BOTH: usize = SECOND + size_of::<BandUniforms>();
 
 /// Which buckets a plot needs, and how many of them share a pixel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +120,15 @@ struct Key {
     band: BandUniforms,
 }
 
+/// What a panel was asked to show, besides its source and strokes.
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    on_gpu: bool,
+    viewport: Viewport,
+    range: (f64, f64),
+    size: [f32; 2],
+}
+
 #[derive(Default)]
 struct Panel {
     source: Option<Source>,
@@ -127,12 +139,16 @@ struct Panel {
     decimated: Option<wgpu::Buffer>,
     bands: Option<wgpu::Buffer>,
     lines: Option<wgpu::Buffer>,
-    uniforms: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    /// For both kernels, the second one's at [`SECOND`].
+    uniforms: Option<wgpu::Buffer>,
     /// Bucket offset the groups were made for, and the groups.
     groups: Option<(usize, Option<wgpu::BindGroup>, wgpu::BindGroup)>,
     styles: Option<(wgpu::Buffer, wgpu::BindGroup)>,
-    written: Vec<RenderStyleUniforms>,
+    /// What `styles` and `draws` were made of.
+    styled: Option<(Vec<Stroke>, [f32; 2], u32)>,
     done: Option<Key>,
+    /// The view last drawn, which is quicker to compare than all that follows from it.
+    seen: Option<View>,
     vertices: u32,
     draws: Vec<(Shape, Range<u32>)>,
     cpu: Scratch,
@@ -232,24 +248,30 @@ impl Curves {
                 queue.write_buffer(buckets, 0, bytemuck::cast_slice(&p.padded));
                 p.uploaded = true;
             }
-            let (u_decimate, u_band) = p.uniforms.get_or_insert_with(|| {
-                (uniform::<DecimateUniforms>(device, "decimate"), uniform::<BandUniforms>(device, "vertices"))
-            });
-            queue.write_buffer(u_decimate, 0, bytemuck::bytes_of(&decimate));
-            queue.write_buffer(u_band, 0, bytemuck::bytes_of(&band));
+            let uniforms = p.uniforms.get_or_insert_with(|| uniform::<[u8; BOTH]>(device, "curves"));
+            let mut both = [0; BOTH];
+            both[..size_of::<DecimateUniforms>()].copy_from_slice(bytemuck::bytes_of(&decimate));
+            both[SECOND..].copy_from_slice(bytemuck::bytes_of(&band));
+            queue.write_buffer(uniforms, 0, &both);
             k.meter.add(|s| s.upload_us += us(start));
 
             let start = Instant::now();
             if fresh || p.groups.as_ref().is_none_or(|g| g.0 != plan.start) {
                 let offset = (plan.start * size_of::<BandBucketGpu>()) as u64;
                 let source = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buckets, offset, size: None });
+                let part = |offset: usize, size: usize| {
+                    let size = wgpu::BufferSize::new(size as u64);
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: uniforms, offset: offset as u64, size })
+                };
                 let decimated = p.decimated.as_ref().filter(|_| decimates);
                 let first = decimated.map(|d| {
-                    let entries = [u_decimate.as_entire_binding(), source.clone(), d.as_entire_binding()];
+                    let own = part(0, size_of::<DecimateUniforms>());
+                    let entries = [own, source.clone(), d.as_entire_binding()];
                     bind(device, &kernels.decimate, &entries)
                 });
                 let input = decimated.map_or(source, wgpu::Buffer::as_entire_binding);
-                let entries = [u_band.as_entire_binding(), input, bands.as_entire_binding(), lines.as_entire_binding()];
+                let own = part(SECOND, size_of::<BandUniforms>());
+                let entries = [own, input, bands.as_entire_binding(), lines.as_entire_binding()];
                 p.groups = Some((plan.start, first, bind(device, &kernels.vertices, &entries)));
             }
             let Some((_, first, second)) = &p.groups else { return };
@@ -302,6 +324,9 @@ impl Curves {
     }
 
     fn style(&self, k: &Kernels, p: &mut Panel, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if p.styled.as_ref().is_some_and(|s| s.0 == self.strokes && (s.1, s.2) == (self.size, p.vertices)) {
+            return;
+        }
         let styles: Vec<RenderStyleUniforms> = self
             .strokes
             .iter()
@@ -317,9 +342,6 @@ impl Curves {
         let vertices = p.vertices;
         p.draws.clear();
         p.draws.extend(self.strokes.iter().map(|s| (s.shape, s.vertices.clone().unwrap_or(0..vertices))));
-        if p.written == styles && p.styles.is_some() {
-            return;
-        }
         let size = STYLE_STRIDE * styles.len().max(1) as u64;
         if p.styles.as_ref().is_none_or(|s| s.0.size() < size) {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -350,7 +372,7 @@ impl Curves {
             }
             queue.write_buffer(buffer, 0, &bytes);
         }
-        p.written = styles;
+        p.styled = Some((self.strokes.clone(), self.size, vertices));
     }
 }
 
@@ -370,8 +392,19 @@ impl CallbackTrait for Curves {
                 c.poll(self.frame);
             }
             let p = panels.0.entry(self.id).or_default();
-            self.compute(k, p, device, queue, encoder);
-            self.style(k, p, device, queue);
+            let Self { viewport, range, size, .. } = *self;
+            let view = View { on_gpu: k.on_gpu(self.compute), viewport, range, size };
+            let same = p.seen == Some(view)
+                && p.source.as_ref().is_some_and(|s| s.same(&self.source))
+                && p.styled.as_ref().is_some_and(|s| s.0 == self.strokes);
+            // Nothing is uploaded, dispatched or counted for a panel that already shows this.
+            if self.repeat.is_some() || !same {
+                self.compute(k, p, device, queue, encoder);
+                let start = Instant::now();
+                self.style(k, p, device, queue);
+                k.meter.add(|s| s.upload_us += us(start));
+                p.seen = Some(view);
+            }
         }
         resources.insert(panels);
         vec![]

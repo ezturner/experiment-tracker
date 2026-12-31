@@ -122,12 +122,14 @@ pub struct Bar<'a> {
     right: f32,
     /// Separators waiting for something to separate.
     pending: [bool; 2],
+    /// Space on each side of a separator.
+    pub apart: f32,
 }
 
 impl<'a> Bar<'a> {
     pub fn new(ui: &'a mut Ui, t: &'static WireframeTheme, rect: Rect) -> Self {
         let pad = crate::theme::size::PAD;
-        Self { ui, t, rect, left: rect.left() + pad, right: rect.right() - pad, pending: [false; 2] }
+        Self { ui, t, rect, left: rect.left() + pad, right: rect.right() - pad, pending: [false; 2], apart: 4.0 }
     }
 
     pub fn room(&self) -> f32 {
@@ -140,11 +142,12 @@ impl<'a> Bar<'a> {
     /// Reserves `width` at one end.
     pub fn take(&mut self, side: Side, width: f32) -> Option<Rect> {
         let line = self.pending[side as usize];
-        if width + if line { 9.0 } else { 0.0 } > self.room() + 0.5 {
+        let around = 2.0 * self.apart + 1.0;
+        if width + if line { around } else { 0.0 } > self.room() + 0.5 {
             return None;
         }
         self.pending[side as usize] = false;
-        if line && let Some(r) = self.take(side, 9.0) {
+        if line && let Some(r) = self.take(side, around) {
             let inset = (r.height() * 0.22).round();
             vline(self.ui.painter(), r.center().x, r.top() + inset..=r.bottom() - inset, self.t.hairline_strong);
         }
@@ -163,7 +166,7 @@ impl<'a> Bar<'a> {
     pub fn gap(&mut self, side: Side, width: f32) {
         self.take(side, width);
     }
-    /// `│` with 8 points around it, before the next thing on this side, if there is room for one.
+    /// `│` with `apart` on both sides, before the next thing on this side, if there is room for one.
     pub fn separator(&mut self, side: Side) {
         self.pending[side as usize] = true;
     }
@@ -292,6 +295,12 @@ pub fn popover(ui: &Ui, t: &WireframeTheme, id: Id, at: Pos2, size: Vec2, conten
         box_(ui.painter(), t, r);
         content(ui, r.shrink2(vec2(8.0, 6.0)));
     });
+}
+
+/// The part of `height` that table rows fill completely, so none is cut in half at rest.
+pub fn whole_rows(height: f32) -> f32 {
+    use crate::theme::size::TABLE_ROW;
+    ((height + 0.5) / TABLE_ROW).floor().max(1.0) * TABLE_ROW
 }
 
 pub fn box_(painter: &Painter, t: &WireframeTheme, r: Rect) {

@@ -16,7 +16,7 @@ use trk_shaders::FLAG_IS_SPIKE;
 use trk_viz_data::series::Hit;
 use trk_viz_scene::{
     Viewport, anomaly,
-    axis::{step_ticks, tick_label, ticks},
+    axis::{step_ticks, tick_label},
     format,
     link::BandMode,
     moe::Epoch,
@@ -94,39 +94,88 @@ pub fn draw_marks(painter: &egui::Painter, t: &WireframeTheme, axes: Axes, marks
     }
 }
 
-/// Their labels, stacked where they would overlap, where they cover the least of the curve.
+/// Distance between two rows of labels inside a plot.
+const LABEL_ROW: f32 = 12.0;
+/// Where labels start below the plot's top: under the row of spikes and their values.
+const LABELS: f32 = 18.0;
+
+/// Draws `text` at the first of `spots` that is free and covers the least of the curve.
+fn label(
+    painter: &egui::Painter,
+    t: &WireframeTheme,
+    text: Spans,
+    spots: impl IntoIterator<Item = Pos2>,
+    taken: &mut Vec<Rect>,
+    covers: impl Fn(Rect) -> usize,
+) {
+    let galley = text.galley(painter);
+    let ink = |at: Pos2| Rect::from_min_size(at, galley.size()).shrink2(vec2(0.0, 2.0));
+    let free = |r: &Rect| !taken.iter().any(|x| x.intersects(*r));
+    if let Some(r) = spots.into_iter().map(ink).filter(free).min_by_key(|r| covers(*r)) {
+        painter.rect_filled(r.expand2(vec2(1.0, 0.0)), 0.0, t.bg_canvas.gamma_multiply(0.8));
+        painter.galley(paint::snap(painter, r.min - vec2(0.0, 2.0)), galley, Color32::PLACEHOLDER);
+        taken.push(r);
+    }
+}
+
+/// The labels of `marks`, left of their lines: right of one is what came after it.
 fn label_marks(
     painter: &egui::Painter,
     t: &WireframeTheme,
     axes: Axes,
     marks: &[Mark],
-    key: Option<Rect>,
+    taken: &mut Vec<Rect>,
     covers: impl Fn(Rect) -> usize,
 ) {
-    let mut taken: Vec<Rect> = key.into_iter().collect();
     for m in marks.iter().filter(|m| axes.v.contains(m.step as f64)) {
-        let galley = Spans::new(&m.label, font::tick(), t.annotation_cyan).galley(painter);
-        let (x, size) = (axes.x(m.step as f64), galley.size());
-        let left = if x + 4.0 + size.x > axes.rect.right() { x - 4.0 - size.x } else { x + 4.0 };
-        if left < axes.rect.left() {
+        let text = Spans::new(&m.label, font::tick(), t.annotation_cyan);
+        let (x, size) = (axes.x(m.step as f64), text.clone().galley(painter).size());
+        let left = if x - 4.0 - size.x >= axes.rect.left() { x - 4.0 - size.x } else { x + 5.0 };
+        if left + size.x > axes.rect.right() {
             continue;
         }
-        let spot = |y: f32| Rect::from_min_size(pos2(left, y), size);
-        let rows = |i: usize| i as f32 * (size.y + 1.0);
-        let below = (0..4).map(|i| spot(axes.rect.bottom() - 8.0 - size.y - rows(i)));
-        let above = (0..4).map(|i| spot(axes.rect.top() + 12.0 + rows(i)));
-        let free = |r: &Rect| !taken.iter().any(|x| x.expand(1.0).intersects(*r));
-        // The first of the best, so from the top down.
-        if let Some(r) = above.chain(below).filter(free).min_by_key(|r| covers(*r)) {
-            painter.rect_filled(r, 0.0, t.bg_canvas.gamma_multiply(0.8));
-            painter.galley(paint::snap(painter, r.min), galley, Color32::PLACEHOLDER);
-            taken.push(r);
-        }
+        let row = |i: usize| axes.rect.top() + LABELS + i as f32 * LABEL_ROW;
+        let below = |i: usize| axes.rect.bottom() - 8.0 - size.y - i as f32 * LABEL_ROW;
+        // A fork has a row of its own, so it lines up from plot to plot whatever is beside it.
+        let own = usize::from(m.kind == MarkKind::Fork);
+        let rows = [own, 1 - own, 2, 3].map(row).into_iter().chain((0..4).map(below));
+        label(painter, t, text, rows.map(|y| pos2(left, y)), taken, &covers);
     }
 }
 
-/// Step ticks below `axes`, never over the edge of `cell`.
-pub fn x_axis(painter: &egui::Painter, t: &WireframeTheme, axes: Axes, cell: Rect, count: usize) {
+/// The parts of attempts that were rewound past, each up to the `×` where it ended.
+fn draw_ghosts(
+    painter: &egui::Painter,
+    t: &WireframeTheme,
+    axes: Axes,
+    ghosts: &[(String, Vec<Pos2>)],
+    taken: &mut Vec<Rect>,
+    covers: impl Fn(Rect) -> usize,
+) {
+    for (name, points) in ghosts {
+        painter.extend(egui::Shape::dashed_line(points, Stroke::new(1.5, t.ghost_attempt), 5.0, 3.0));
+        let Some(end) = points.last().filter(|p| axes.rect.x_range().contains(p.x)) else { continue };
+        // Below the row of spikes: a run that ends in an explosion ends right beside its spike.
+        let (top, bottom) = (axes.rect.top() + LABELS + 7.0, axes.rect.bottom() - 8.0);
+        let end = pos2(end.x, end.y.clamp(top, bottom));
+        paint::cross(painter, end, 7.0, t.spike_amber);
+        taken.push(Rect::from_center_size(end, vec2(8.0, 8.0)));
+        let text = Spans::new(name, font::tick(), t.spike_amber);
+        let size = text.clone().galley(painter).size();
+        // Beside the cross, or a row above or below it where the curve runs through there.
+        let sides = [end.x + 6.0, end.x - 6.0 - size.x];
+        let rows = [0.0, -LABEL_ROW, LABEL_ROW].map(|dy| end.y - size.y / 2.0 + dy);
+        let inside = |p: &Pos2| {
+            let right = p.x + size.x;
+            axes.rect.x_range().contains(p.x) && right <= axes.rect.right() && p.y >= axes.rect.top() + LABELS - 2.0
+        };
+        let spots = sides.into_iter().flat_map(|x| rows.map(|y| pos2(x, y.min(bottom - size.y + 2.0)))).filter(inside);
+        label(painter, t, text, spots, taken, &covers);
+    }
+}
+
+/// Step ticks `gap` below `axes`, never over the edge of `cell`.
+pub fn x_axis(painter: &egui::Painter, t: &WireframeTheme, axes: Axes, cell: Rect, gap: f32, count: usize) {
     let steps = step_ticks(axes.v, count);
     let apart = steps.windows(2).map(|w| (w[1] - w[0]) as f64).next().unwrap_or(axes.v.span());
     let mut free = f32::NEG_INFINITY;
@@ -141,7 +190,7 @@ pub fn x_axis(painter: &egui::Painter, t: &WireframeTheme, axes: Axes, cell: Rec
         }
         free = left + w + 10.0;
         vline(painter, x, axes.rect.bottom()..=axes.rect.bottom() + 3.0, t.hairline_strong);
-        let y = axes.rect.bottom() + (size::GUTTER_BOTTOM - galley.size().y) / 2.0 + 1.0;
+        let y = axes.rect.bottom() + gap + (size::GUTTER_BOTTOM - galley.size().y) / 2.0 + 1.0;
         painter.galley(paint::snap(painter, pos2(left, y)), galley, Color32::PLACEHOLDER);
     }
 }
@@ -237,7 +286,7 @@ pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect,
     let drawn = ranks.as_ref().and_then(|_| cx.session.rank_drawing(p.metric, v, f64::from(axes.rect.width())));
 
     paint::hline(&painter, cell.left()..=cell.right(), cell.top() + size::PLOT_HEADER, t.hairline);
-    x_axis(&painter, t, axes, cell, 5);
+    x_axis(&painter, t, axes, cell, 0.0, 5);
     vline(&painter, axes.rect.left() - 1.0, axes.rect.y_range().into(), t.hairline);
     paint::hline(&painter, axes.rect.left()..=axes.rect.right(), axes.rect.bottom(), t.hairline);
 
@@ -251,19 +300,16 @@ pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect,
     let exact = ranks.is_some() || strip.width == 1 || v.span() <= 2048.0;
     let mut range = YRange::of(&strip, v, exact, ghosts);
     if let Some((lo, hi)) = drawn.as_ref().and_then(|r| r.extent(v)) {
-        let pad = ((hi - lo) * 0.06).max(hi.abs() * 1e-6);
-        range.lo = range.lo.min(lo - pad);
-        range.hi = range.hi.max(hi + pad);
+        range.include(lo, hi);
     }
     let y = |value: f64| axes.rect.bottom() - (range.fraction(value) as f32) * axes.rect.height();
 
-    let (values, apart) = ticks(range.lo, range.hi, 4);
+    let (values, apart) = range.ticks(4);
     for value in values {
         let at = y(value);
         paint::hline(&plot, axes.rect.left()..=axes.rect.right(), at, t.grid_subtle);
         let half = 6.0;
-        if at > axes.rect.top() + 2.0 && at < axes.rect.bottom() - 2.0 {
-            let at = at.clamp(axes.rect.top() + half, axes.rect.bottom() - half);
+        if at > axes.rect.top() + half && at < axes.rect.bottom() - half {
             let gutter =
                 Rect::from_min_max(pos2(cell.left() + 2.0, at - half), pos2(axes.rect.left() - 5.0, at + half));
             place(
@@ -279,17 +325,6 @@ pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect,
     let color = t.series[p.color % 8];
     let outliers = ranks.as_ref().map(|r| r.outliers(v, cx.scene.writer)).unwrap_or_default();
     curves(cx, ui, d, p, &strip, drawn.as_ref(), &outliers, axes, &range);
-
-    if ghosts {
-        for g in &strip.ghosts {
-            let points: Vec<Pos2> = g.points.iter().map(|(s, value)| pos2(axes.x(*s), y(*value))).collect();
-            plot.extend(egui::Shape::dashed_line(&points, Stroke::new(1.25, t.ghost_attempt), 6.0, 4.0));
-            if let Some(end) = points.last().filter(|p| axes.rect.x_range().contains(p.x)) {
-                let end = pos2(end.x, end.y.clamp(axes.rect.top() + 4.0, axes.rect.bottom() - 4.0));
-                paint::cross(&plot, end, 6.0, t.spike_amber);
-            }
-        }
-    }
 
     // Single samples as dots, once they are far enough apart to tell.
     let shown = strip.visible(v);
@@ -308,8 +343,20 @@ pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect,
         let through = |row: &Row| y(row.max) < r.top() && y(row.median) > r.bottom() && row.max > row.median * 2.0;
         curve.filter(|row| hit(row.median) || hit(row.min) || hit(row.max) || through(row)).count()
     };
-    let key = ranks.is_some().then(|| rank_key(&plot, t, d, axes, &outliers));
-    label_marks(&plot, t, axes, marks, key, covers);
+    let mut taken = vec![];
+    if ranks.is_some() {
+        taken.push(rank_key(&plot, t, d, axes, &outliers));
+    }
+    if ghosts {
+        let name =
+            |id: i32| d.attempts.iter().find(|a| a.record.id.0 == id).map(|a| format!("att#{}", a.record.number));
+        let drawn = strip.ghosts.iter().map(|g| {
+            let points = g.points.iter().map(|(s, value)| pos2(axes.x(*s), y(*value))).collect();
+            (name(g.attempt).unwrap_or_default(), points)
+        });
+        draw_ghosts(&plot, t, axes, &drawn.collect::<Vec<_>>(), &mut taken, covers);
+    }
+    label_marks(&plot, t, axes, marks, &mut taken, covers);
     crosshair(cx, &plot, axes);
     draw_brush(cx, &plot, axes, r.dragged());
 
@@ -356,8 +403,10 @@ fn curves(
             let writers = d.metrics.iter().find(|m| m.id.0 == p.metric).map_or(1, |m| m.writers);
             let mut all = vec![];
             if writers > 1 || strip.width > 1 {
-                let edge = color.gamma_multiply(0.55);
-                all.push(Curve { spike: t.band_fill(p.color), ..stroke(Shape::Fill, t.band_fill(p.color), 0.0) });
+                // Ranks that always lie far apart would paint the plot instead of a band in it.
+                let wide = range.coverage(strip, axes.v) > 0.5;
+                let (edge, fill) = (color.gamma_multiply(if wide { 0.35 } else { 0.55 }), t.band_fill(p.color, wide));
+                all.push(Curve { spike: fill, ..stroke(Shape::Fill, fill, 0.0) });
                 all.push(stroke(Shape::Lower, edge, 1.0));
                 all.push(Curve { spike: t.spike_amber, ..stroke(Shape::Upper, edge, 1.0) });
             }
@@ -381,6 +430,9 @@ fn curves(
     ));
 }
 
+/// Middle of the row of `▲`, below the plot's top: clear of the header above it.
+const SPIKES: f32 = 11.0;
+
 /// `▲` along the top and `|` along the bottom. Returns the spike under the pointer.
 fn rails(
     cx: &Cx<'_>,
@@ -392,7 +444,7 @@ fn rails(
     r: &Response,
 ) -> Option<Hit> {
     let t = cx.t;
-    let top = axes.rect.top() + 5.0;
+    let top = axes.rect.top() + SPIKES;
     let pointer = r.hover_pos();
     let mut under: Option<(f32, Hit)> = None;
     let mut last = f32::NEG_INFINITY;
@@ -401,7 +453,7 @@ fn rails(
     spikes.sort_by_key(|h| h.step);
     for h in &spikes {
         let x = axes.x(h.step as f64);
-        if let Some(p) = pointer.filter(|p| p.y < axes.rect.top() + 14.0 && (p.x - x).abs() < 8.0)
+        if let Some(p) = pointer.filter(|p| p.y < axes.rect.top() + SPIKES * 2.0 && (p.x - x).abs() < 8.0)
             && under.is_none_or(|u| (p.x - x).abs() < u.0)
         {
             under = Some(((p.x - x).abs(), **h));
@@ -448,18 +500,22 @@ fn rails(
 fn rank_key(plot: &egui::Painter, t: &WireframeTheme, d: &RunDetail, axes: Axes, outliers: &[i32]) -> Rect {
     let galleys: Vec<_> = outliers
         .iter()
-        .map(|w| Spans::new(anomaly::rank_label(d, *w), font::tick(), t.ink_secondary).galley(plot))
+        .map(|w| Spans::new(anomaly::rank_label(d, *w), font::readout(), t.ink_secondary).galley(plot))
         .collect();
-    let width: f32 = galleys.iter().map(|g| g.size().x + 18.0).sum();
-    let r = Rect::from_min_size(axes.rect.min + vec2(4.0, 12.0), vec2(width, 13.0));
+    // Narrow enough to end before the middle, which is where a jump puts its spike.
+    const SWATCH: f32 = 6.0;
+    const APART: f32 = 5.0;
+    let width: f32 = galleys.iter().map(|g| SWATCH + 2.0 + g.size().x + APART).sum();
+    let r = Rect::from_min_size(axes.rect.min + vec2(4.0, LABELS), vec2(width, 13.0));
     plot.rect_filled(r, 0.0, t.bg_canvas.gamma_multiply(0.8));
-    let mut x = r.left() + 2.0;
+    let mut x = r.left();
     for (i, g) in galleys.into_iter().enumerate() {
-        let swatch = Rect::from_min_size(pos2(x, r.center().y - 1.0), vec2(8.0, 2.0));
+        let swatch = Rect::from_min_size(pos2(x, r.center().y - 1.0), vec2(SWATCH, 2.0));
         plot.rect_filled(swatch, 0.0, t.series[i]);
         let w = g.size().x;
-        plot.galley(paint::snap(plot, pos2(x + 10.0, r.center().y - g.size().y / 2.0)), g, Color32::PLACEHOLDER);
-        x += w + 18.0;
+        let at = pos2(x + SWATCH + 2.0, r.center().y - g.size().y / 2.0);
+        plot.galley(paint::snap(plot, at), g, Color32::PLACEHOLDER);
+        x += SWATCH + 2.0 + w + APART;
     }
     r
 }
@@ -485,50 +541,45 @@ fn readout(
         row.min == row.max && strip.width == 1 || d.metrics.iter().any(|m| m.id.0 == strip.metric && m.writers < 2);
 
     let last = format::steps(trk_viz_scene::scene::last_step(d)).len();
-    let mut out = vec![Slot { label: "step ", text: format::steps(step), chars: last, color: t.ink_primary }];
-    let mut push = |label, text, chars, color| out.push(Slot { label, text, chars, color });
+    let mut out = vec![Slot { label: "", text: format::steps(step), chars: last, color: t.ink_primary }];
+    let mut push = |label, text: String, reserve: usize, color| {
+        out.push(Slot { label, chars: reserve.max(text.chars().count()), text, color });
+    };
+    let nans = (row.nan_count > 0).then(|| format!("⚠ {} NaN", row.nan_count));
     let outlier = ranks.zip(outliers.first()).and_then(|(r, w)| Some((*w, r.at(*w, step as f64)?)));
     if let Some((writer, (value, median))) = outlier {
         let delta = value - median;
         let high = delta.abs() > median.abs() * 0.5;
-        push(
-            "",
-            format!("{} {}", anomaly::rank_label(d, writer), format::value(value)),
-            4 + digits(format::value, 6),
-            t.ink_primary,
-        );
+        let name = anomaly::rank_label(d, writer);
+        push("", format!("{name} {}", format::value(value)), 4 + digits(format::value, 6), t.ink_primary);
         push("med ", format::value(median), digits(format::value, 6), t.ink_primary);
-        push(
-            "Δ ",
-            format::signed(delta),
-            digits(format::signed, 6),
-            if high { t.spike_amber } else { t.ink_secondary },
-        );
+        // A rank without a value has no distance, but a reason.
+        let (label, text, ink) = match nans.filter(|_| value.is_nan()) {
+            Some(n) => ("", n, t.nan_vermilion),
+            None => ("Δ ", format::delta(delta, median), if high { t.spike_amber } else { t.ink_secondary }),
+        };
+        push(label, text, digits(format::signed, 6), ink);
     } else {
         push("med ", format::value(row.median), digits(format::value, 6), t.ink_primary);
         if !single {
             let delta = row.max - row.median;
             let bucket = strip.rows.partition_point(|r| r.bucket < row.bucket);
             let high = strip.gpu.get(bucket).is_some_and(|g| g.flags & FLAG_IS_SPIKE != 0) || delta > row.median.abs();
-            let both = format!("{}..{}", format::short(row.min), format::short(row.max));
-            push("", both, digits(format::short, 5) * 2 + 2, t.ink_secondary);
-            push(
-                "Δ ",
-                format::signed(delta),
-                digits(format::signed, 6),
-                if high { t.spike_amber } else { t.ink_secondary },
-            );
+            // NaNs take the place of the range, which leaves them out. Nothing moves for them.
+            let (text, ink) = match nans {
+                Some(n) => (n, t.nan_vermilion),
+                None => (format!("{}..{}", format::short(row.min), format::short(row.max)), t.ink_secondary),
+            };
+            push("", text, digits(format::short, 5) * 2 + 2, ink);
+            let ink = if high { t.spike_amber } else { t.ink_secondary };
+            push("Δ ", format::delta(delta, row.median), digits(format::signed, 6), ink);
         }
-    }
-    // Under the pointer, room for the count as soon as the panel has any, so the rest holds still.
-    if cursor.is_some() && strip.rows[strip.visible(v)].iter().any(|r| r.nan_count > 0) {
-        let text = if row.nan_count > 0 { format!("⚠ {}", row.nan_count) } else { String::new() };
-        push("", text, 4, t.nan_vermilion);
     }
     out
 }
 
-/// Name on the left, readout on the right. Labels go first when the cell is narrow, then the range.
+/// Name on the left, readout on the right. A narrow cell goes without the median's label first, then
+/// without the range, then the step: the scrubber shows that one too.
 fn header(cx: &Cx<'_>, painter: &egui::Painter, cell: Rect, p: &Panel, mut slots: Vec<Slot>, note: Option<&str>) {
     let t = cx.t;
     let bar = Rect::from_min_size(cell.min, vec2(cell.width(), size::PLOT_HEADER)).shrink2(vec2(size::PAD, 0.0));
@@ -538,25 +589,19 @@ fn header(cx: &Cx<'_>, painter: &egui::Painter, cell: Rect, p: &Panel, mut slots
     let wanted = name.clone().galley(painter).size().x;
     let start = bar.left() + 12.0;
 
-    let digit = Spans::new("0", font::tick(), t.ink_muted).galley(painter).size().x;
+    let digit = Spans::new("0", font::readout(), t.ink_muted).galley(painter).size().x;
     const APART: f32 = 8.0;
-    let width = |s: &[Slot], labels: usize| {
-        let of =
-            |(i, s): (usize, &Slot)| (s.chars + if i >= labels { s.label.chars().count() } else { 0 }) as f32 * digit;
-        s.iter().enumerate().map(of).sum::<f32>() + APART * s.len().saturating_sub(1) as f32
+    let width = |s: &[Slot]| {
+        let of = |s: &Slot| (s.chars + s.label.chars().count()) as f32 * digit;
+        s.iter().map(of).sum::<f32>() + APART * s.len().saturating_sub(1) as f32
     };
     let room = bar.right() - start - wanted.min(150.0) - 6.0;
-    // `labels` counts the slots from the left that go without theirs.
-    let mut labels = 0;
-    while width(&slots, labels) > room && !slots.is_empty() {
-        if labels < 2 {
-            labels += 1;
+    while width(&slots) > room {
+        if let Some(s) = slots.iter_mut().find(|s| s.label == "med ") {
+            s.label = "";
         } else if let Some(i) = slots.iter().position(|s| s.text.contains("..")) {
             slots.remove(i);
-        } else if slots.len() > 2 {
-            slots.pop();
-        } else if slots.len() == 2 {
-            // The scrubber shows the step too. The value is only here.
+        } else if slots.len() > 1 {
             slots.remove(0);
         } else {
             break;
@@ -564,14 +609,10 @@ fn header(cx: &Cx<'_>, painter: &egui::Painter, cell: Rect, p: &Panel, mut slots
     }
     let mut x = bar.right();
     for (i, s) in slots.iter().enumerate().rev() {
-        let label = if i >= labels { s.label } else { "" };
-        let w = (s.chars + label.chars().count()) as f32 * digit;
+        let w = (s.chars + s.label.chars().count()) as f32 * digit;
         let r = Rect::from_min_max(pos2(x - w, bar.top()), pos2(x, bar.bottom()));
-        // The value keeps to the right of its slot and the label to the left, so neither moves.
-        place(painter, r, Align2::RIGHT_CENTER, Spans::new(&s.text, font::tick(), s.color));
-        if !label.is_empty() {
-            place(painter, r, Align2::LEFT_CENTER, Spans::new(label, font::tick(), t.ink_muted));
-        }
+        let text = Spans::new(s.label, font::readout(), t.ink_muted).then(&s.text, font::readout(), s.color);
+        place(painter, r, Align2::RIGHT_CENTER, text);
         x -= w;
         if i > 0 && s.text.is_empty() {
             x -= APART;

@@ -53,6 +53,10 @@ pub enum Shape {
     LearningRate,
     /// Constant with noise.
     Flat,
+    /// Hardware throughput: ranks move together, dip and recover.
+    Rate,
+    /// Share of tokens dropped: drifts, with bursts when routing goes out of balance.
+    Drops,
     /// Slowly growing weights.
     Weights,
     /// Gradient norm of one layer.
@@ -97,6 +101,34 @@ pub fn unit(key: u64) -> f64 {
     (mix(key) >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// Smooth noise in `[-1, 1]` that takes a new value at every whole `x`.
+fn wander(key: u64, x: f64) -> f64 {
+    let (i, f) = (x.floor() as i64, x - x.floor());
+    let (a, b) = (noise(key, i), noise(key, i + 1));
+    a + (b - a) * f * f * (3.0 - 2.0 * f)
+}
+
+/// Now and then something disturbs the machines for a few thousand steps: a sudden onset, then a
+/// slow recovery. Returns how bad it is, 0 to 1, and which host it hit if it was only one.
+fn disturbance(key: u64, full: f64) -> (f64, Option<i32>) {
+    const EVERY: f64 = 14_336.0;
+    let cell = (full / EVERY).floor();
+    let draw = |k: u64| unit(key ^ (cell as u64) << 8 ^ k);
+    if draw(1) > 0.62 {
+        return (0.0, None);
+    }
+    let length = 1_800.0 + 5_200.0 * draw(2);
+    let since = full - cell * EVERY - draw(3) * (EVERY - length);
+    if !(0.0..length).contains(&since) {
+        return (0.0, None);
+    }
+    // One tenth of the way down, the rest back up.
+    let at = since / length;
+    let shape = if at < 0.1 { at / 0.1 } else { ((1.0 - at) / 0.9).powi(2) };
+    let host = (draw(4) < 0.45).then(|| (draw(5) * f64::from(RANKS / 4)) as i32);
+    (shape * (0.35 + 0.65 * draw(6)), host)
+}
+
 /// Keeps eleven significant bits: real trainers log no more information than that, and the values
 /// compress and stay exact in `f32`.
 #[inline]
@@ -131,10 +163,10 @@ impl Metric {
             "grad/norm/total" => set(Shape::Grad, 1.0, 0.05, 128, false),
             "optim/learning_rate" => set(Shape::LearningRate, 3e-4, 0.0, 1, false),
             "optim/adam_lr" => set(Shape::LearningRate, 1e-4, 0.0, 128, false),
-            "throughput/mfu" => set(Shape::Flat, 0.482, 0.03, 8, true),
-            "throughput/tokens_per_second" => set(Shape::Flat, 2.41e6, 0.03, 16, true),
+            "throughput/mfu" => set(Shape::Rate, 0.482, 0.011, 8, true),
+            "throughput/tokens_per_second" => set(Shape::Rate, 2.41e6, 0.011, 16, true),
             "throughput/total_tokens" => set(Shape::Step, 4_194_304.0, 0.0, 128, false),
-            "moe/drop_fraction" => set(Shape::Flat, 0.018, 0.16, 16, true),
+            "moe/drop_fraction" => set(Shape::Drops, 0.018, 0.07, 16, true),
             "_step" | "global_step" => set(Shape::Step, 1.0, 0.0, 128, false),
             "_runtime" | "trainer.runtime" => set(Shape::Seconds, 0.0, 0.0, 128, false),
             "_timestamp" => set(Shape::Seconds, 1.0, 0.0, 128, false),
@@ -217,6 +249,25 @@ impl Character {
             }
             Shape::LearningRate => f64::from((self.lr / 3e-4 * m.base * (full / 2000.0).min(1.0)) as f32),
             Shape::Flat => coarse(m.base * jitter(m.noise)),
+            // Everything that reports throughput sees the same machines, hence the fixed keys.
+            Shape::Rate => {
+                let (depth, host) = disturbance(0x6d66_7500, full);
+                let depth = match host {
+                    Some(h) if h != rank / 4 => 0.0,
+                    Some(_) => 0.13 * depth,
+                    None => 0.08 * depth,
+                };
+                let common = 0.008 * wander(0x6d66_7501, full / 11_000.0) + 0.004 * wander(0x6d66_7502, full / 2_300.0);
+                let spread = m.noise * (0.6 + 0.4 * wander(0x6d66_7503, full / 17_000.0));
+                coarse(m.base * (1.0 + common - depth) * jitter(spread))
+            }
+            Shape::Drops => {
+                let (burst, host) = disturbance(0x6d6f_6500, full);
+                let burst = if host.is_some_and(|h| h != rank / 4) { 0.0 } else { 0.55 * burst };
+                let common = 0.10 * wander(0x6d6f_6501, full / 13_000.0) + 0.04 * wander(0x6d6f_6502, full / 2_900.0);
+                let spread = m.noise * (0.65 + 0.35 * wander(0x6d6f_6503, full / 19_000.0));
+                coarse(m.base * (1.0 + common + burst) * jitter(spread))
+            }
             Shape::Weights => coarse(m.base * (1.0 + 0.35 * (full / FULL as f64).sqrt()) * jitter(m.noise)),
             Shape::LayerGrad(l) => {
                 let distance = (l as f64 - HOT_LAYER as f64).abs();
@@ -294,6 +345,30 @@ mod tests {
                     && t.crash < t.fork
                     && t.fork < t.steps
             );
+        }
+    }
+
+    /// A band as tall as its plot reads as a tinted box, so ranks stay close together and move as
+    /// one far enough to leave room around them. Nothing here may count as a spike.
+    #[test]
+    fn throughput_and_drops_breathe() {
+        let time = Timeline::new(FULL);
+        let c =
+            Character { time, lr: 3e-4, loss: 1.0, start_s: 0.0, step_s: 4.0, runaway: 0, last: FULL, incident: false };
+        for name in ["throughput/mfu", "moe/drop_fraction"] {
+            let m = Metric::new(1, name);
+            let band = |at: i64| {
+                let of = |r: i32| (0..8).map(move |k| (r, at + k * m.stride));
+                let all = (0..RANKS).flat_map(of).map(|(r, s)| c.value(&m, s, r, false));
+                all.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)))
+            };
+            let bands: Vec<(f64, f64)> = (0..384).map(|i| band(i * 1024)).collect();
+            let lo = bands.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
+            let hi = bands.iter().map(|b| b.1).fold(0.0, f64::max);
+            let mut heights: Vec<f64> = bands.iter().map(|b| (b.1 - b.0) / (hi - lo)).collect();
+            heights.sort_by(f64::total_cmp);
+            assert!(heights[192] < 0.3, "{name}: half the bands cover {:.2} of the plot", heights[192]);
+            assert!(hi / lo < 1.95, "{name}: {lo} to {hi}");
         }
     }
 

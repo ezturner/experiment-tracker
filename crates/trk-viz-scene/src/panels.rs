@@ -1,6 +1,6 @@
 //! The six overview panels: which metrics they show, and the geometry behind each curve.
 
-use crate::axis::Viewport;
+use crate::axis::{Viewport, ticks};
 use std::ops::Range;
 use trk_core::{
     Clock, MetricKind,
@@ -221,10 +221,14 @@ pub struct YRange {
     pub hi: f64,
     /// `(step, value)` of each spike that rises above `hi`. The plot must label them.
     pub above: Vec<(i64, f64)>,
+    /// Nothing shown is below zero, so an axis that starts there only does so for its margin.
+    pub nonnegative: bool,
 }
 
 /// How far spikes may stretch the axis beyond the rest of the data.
 const SPIKE_STRETCH: f64 = 2.5;
+/// Free space above and below the data, as a share of what the data spans.
+pub const MARGIN: f64 = 0.15;
 
 impl YRange {
     /// `exact` shows every value. Otherwise a lone spike may not flatten the whole curve: the axis
@@ -268,12 +272,45 @@ impl YRange {
             }
         }
         if !(lo.is_finite() && top.is_finite()) {
-            return Self { lo: 0.0, hi: 1.0, above };
+            return Self { lo: 0.0, hi: 1.0, above, nonnegative: true };
         }
-        let pad = if top > lo { (top - lo) * 0.06 } else { (lo.abs() * 0.05).max(1e-9) };
-        // Rates and counts never go negative; do not suggest that they might.
-        let floor = if lo >= 0.0 { 0.0 } else { f64::NEG_INFINITY };
-        Self { lo: (lo - pad).max(floor), hi: top + pad, above }
+        let span = top - lo;
+        // Less than an `f32` can tell apart is noise in the last digit, not a slope.
+        let flat = span <= lo.abs().max(top.abs()) * 1e-6;
+        let pad = match flat {
+            false => span * MARGIN,
+            true if top != 0.0 => top.abs() * MARGIN,
+            true => 1.0,
+        };
+        Self { lo: lo - pad, hi: top + pad, above, nonnegative: lo >= 0.0 }
+    }
+
+    /// Makes room for lines from `lo` to `hi` too.
+    pub fn include(&mut self, lo: f64, hi: f64) {
+        let pad = ((hi - lo) * MARGIN).max(hi.abs() * 1e-6);
+        self.lo = self.lo.min(lo - pad);
+        self.hi = self.hi.max(hi + pad);
+        self.nonnegative &= lo >= 0.0;
+    }
+
+    /// Tick values and their distance. A rate has none below zero, where only the margin is.
+    pub fn ticks(&self, count: usize) -> (Vec<f64>, f64) {
+        let (mut values, apart) = ticks(self.lo, self.hi, count);
+        if self.nonnegative {
+            values.retain(|v| *v > -apart / 2.0);
+        }
+        (values, apart)
+    }
+
+    /// How much of the plot's height the band takes, in the middle bucket of those in view.
+    pub fn coverage(&self, strip: &Strip, v: Viewport) -> f64 {
+        let rows = strip.rows[strip.visible(v)].iter().filter(|r| !r.all_nan());
+        let mut spans: Vec<f64> = rows.map(|r| r.max - r.min).collect();
+        if spans.is_empty() {
+            return 0.0;
+        }
+        let middle = spans.len() / 2;
+        *spans.select_nth_unstable_by(middle, f64::total_cmp).1 / self.span()
     }
     pub fn span(&self) -> f64 {
         self.hi - self.lo
@@ -431,7 +468,7 @@ pub(crate) mod tests {
         let s = Strip::build(&Bands { width: 1, series: vec![band(None, &points)] }, 1, &[hit(50, 84.21)], |_| None);
         let all = Viewport::new(0.0, 100.0);
         let y = YRange::of(&s, all, false, false);
-        assert!(y.hi < 1.6, "{y:?}");
+        assert!(y.hi < 1.7, "{y:?}");
         assert_eq!(y.above, [(51, 84.21)]);
         let y = YRange::of(&s, all, true, false);
         assert!(y.hi > 84.21 && y.above.is_empty());
@@ -446,9 +483,45 @@ pub(crate) mod tests {
     fn flat_and_empty_curves_still_get_an_axis() {
         let flat = Bands { width: 1, series: vec![band(None, &[(0, 3e-4, 3e-4, 3e-4), (1, 3e-4, 3e-4, 3e-4)])] };
         let y = YRange::of(&Strip::build(&flat, 1, &[], |_| None), Viewport::new(0.0, 2.0), false, false);
-        assert!(y.lo < 3e-4 && y.hi > 3e-4 && y.lo >= 0.0);
+        assert!((y.fraction(3e-4) - 0.5).abs() < 1e-9 && (y.hi / 3e-4 - 1.15).abs() < 1e-9, "{y:?}");
+        let zero = Bands { width: 1, series: vec![band(None, &[(0, 0.0, 0.0, 0.0)])] };
+        let y = YRange::of(&Strip::build(&zero, 1, &[], |_| None), Viewport::new(0.0, 2.0), false, false);
+        assert_eq!((y.lo, y.hi), (-1.0, 1.0));
+        assert!(y.ticks(4).0.iter().all(|v| *v >= 0.0));
         let y = YRange::of(&Strip::default(), Viewport::new(0.0, 2.0), false, false);
         assert_eq!((y.lo, y.hi), (0.0, 1.0));
+    }
+
+    #[test]
+    fn curves_keep_clear_of_both_edges_without_inventing_negative_rates() {
+        // A learning rate: up from zero, then flat at its highest value.
+        let p: Vec<_> = (0..100).map(|i| (i, i.min(10) as f64 * 3e-5)).map(|(i, v)| (i, v, v, v)).collect();
+        let s = Strip::build(&Bands { width: 1, series: vec![band(None, &p)] }, 1, &[], |_| None);
+        let mut y = YRange::of(&s, Viewport::new(0.0, 100.0), false, false);
+        let edge = MARGIN / (1.0 + 2.0 * MARGIN);
+        assert!((y.fraction(3e-4) - (1.0 - edge)).abs() < 1e-9 && (y.fraction(0.0) - edge).abs() < 1e-9, "{y:?}");
+        let (values, _) = y.ticks(4);
+        assert!(values.len() >= 3 && values[0].abs() < 1e-12, "{values:?}");
+        // Only values that are there bring the ticks back.
+        y.include(-3e-4, 3e-4);
+        assert!(y.ticks(4).0[0] < 0.0 && y.fraction(-3e-4) > 0.05);
+    }
+
+    #[test]
+    fn a_band_that_fills_the_plot_is_told_from_one_that_does_not() {
+        let of = |spread: f64| {
+            let row = |i: i64| (i, i as f64 / 100.0 - spread, i as f64 / 100.0, i as f64 / 100.0 + spread);
+            let p: Vec<_> = (0..100).map(row).collect();
+            let s = Strip::build(&Bands { width: 1, series: vec![band(None, &p)] }, 1, &[], |_| None);
+            let v = Viewport::new(0.0, 100.0);
+            YRange::of(&s, v, false, false).coverage(&s, v)
+        };
+        assert!(of(0.05) < 0.1 && of(2.0) > 0.5, "{} {}", of(0.05), of(2.0));
+        assert_eq!(
+            YRange::of(&Strip::default(), Viewport::new(0.0, 1.0), false, false)
+                .coverage(&Strip::default(), Viewport::new(0.0, 1.0)),
+            0.0
+        );
     }
 
     #[test]

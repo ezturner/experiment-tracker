@@ -1,7 +1,7 @@
 //! Drawing the plots on the GPU.
 //!
 //! Compute runs only in [`CallbackTrait::prepare`](egui_wgpu::CallbackTrait::prepare), and only when
-//! something changed. The live GPU/CPU switch swaps who fills the vertex buffers and textures:
+//! something changed: a frame without changes writes nothing. The live GPU/CPU switch swaps who fills the vertex buffers and textures:
 //! compute shaders, or the same kernels in Rust followed by an upload. Drawing never knows.
 
 pub mod curves;

@@ -100,6 +100,9 @@ pub enum Test {
 /// `range` the larger `max - min` of the nearest non-empty buckets on either side, so a spike
 /// cannot raise its own bar. The first bucket has no left neighbour and never contains a spike,
 /// which keeps the initial loss drop from counting as one.
+///
+/// In `all_attempts`, samples the lineage shows are compared with the lineage, and abandoned ones
+/// with their own attempt. It therefore reports every spike `lineage` does, plus those left behind.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spike {

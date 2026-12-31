@@ -48,6 +48,9 @@ impl SegmentIo for ObjectIo {
     fn sync(&self, _: &[&str]) -> Result<()> {
         Err(unavailable())
     }
+    fn remove(&self, _: &[String]) -> Result<()> {
+        Err(unavailable())
+    }
     fn list(&self, _: &str) -> Result<Vec<(String, u64, i64)>> {
         Err(unavailable())
     }

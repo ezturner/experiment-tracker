@@ -17,8 +17,9 @@ use trk_viz_scene::{
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Frames the footer's time stands for.
-const FRAMES: usize = 120;
+/// What the footer's times stand for: the last two seconds, and no more frames than this.
+const FRAMES: usize = 240;
+const RECENT: f64 = 2.0;
 
 /// Everything a screen may read and change while drawing one frame.
 pub struct Cx<'a> {
@@ -77,12 +78,23 @@ pub struct Local {
     pub provenance: bool,
     pub toast: Option<(String, f64)>,
     pub fps: Option<f64>,
-    /// What the latest frames cost, in milliseconds, whether or not a kernel ran in them.
-    pub frames: VecDeque<f64>,
+    /// What the latest frames cost, whether or not a kernel ran in them.
+    pub frames: VecDeque<Cost>,
     /// Reading a data directory without a server.
     pub direct: bool,
     /// Turns a link into something that can be pasted elsewhere.
     pub link: Box<dyn Fn(&Link) -> String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Cost {
+    /// Seconds since the start.
+    pub at: f64,
+    /// Seconds since the frame before, if that one was followed right away.
+    pub gap: Option<f64>,
+    pub frame_ms: f64,
+    pub upload_us: f64,
+    pub draw_us: f64,
 }
 
 /// How the app was started.
@@ -106,15 +118,19 @@ pub struct App {
     themed: Option<Theme>,
     frame: u64,
     start: Instant,
-    /// When the frame before this one began, and the smoothed time between frames.
+    /// When the frame before this one began.
     last_frame: f64,
-    apart: Option<f64>,
     /// GPU time per run of the kernels, in microseconds.
     kernel_us: Option<f64>,
     /// When kernels last ran without a usable GPU time.
     unmeasured: Option<f64>,
     waiting: bool,
+    /// A link asked for a sweep: frames since everything it will draw has been here.
+    settled: Option<u32>,
 }
+
+/// Frames without news before a link's sweep begins, so it measures the view and not its loading.
+const SETTLE: u32 = 20;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Result<Self, String> {
@@ -123,6 +139,7 @@ impl App {
         theme::install_fonts(&cc.egui_ctx);
         // The browser's and the desktop's zoom are enough.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let settled = (launch.link.sweep && gpu.compute).then_some(0);
         let mut scene = Scene::open(launch.link);
         scene.gpu_available = gpu.compute;
         Ok(Self {
@@ -158,10 +175,10 @@ impl App {
             frame: 0,
             start: Instant::now(),
             last_frame: 0.0,
-            apart: None,
             kernel_us: None,
             unmeasured: None,
             waiting: false,
+            settled,
         })
     }
 
@@ -171,11 +188,17 @@ impl App {
         let total_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1e3);
         let extra = reading.repeats_us / 1e3;
         let frame_ms = total_ms.map(|t| (t - extra).max(0.0));
+        // Only frames that follow each other closely say anything about the rate.
+        let gap = Some(now - self.last_frame).filter(|g| *g > 0.0 && *g < 0.1);
+        self.last_frame = now;
         if let Some(ms) = frame_ms {
-            if self.local.frames.len() == FRAMES {
+            // By time as well: at one frame a second, what a drag cost would linger for minutes.
+            let old = |c: &Cost| now - c.at > RECENT;
+            while self.local.frames.len() == FRAMES || self.local.frames.front().is_some_and(old) {
                 self.local.frames.pop_front();
             }
-            self.local.frames.push_back(ms);
+            let (upload_us, draw_us) = (reading.upload_us, reading.draw_us);
+            self.local.frames.push_back(Cost { at: now, gap, frame_ms: ms, upload_us, draw_us });
         }
         if let Some((n, compute, sample)) = reading.frame {
             self.scene.record(n, compute, Sample { frame_ms, ..sample });
@@ -190,13 +213,9 @@ impl App {
         }
         self.waiting = reading.waiting;
 
-        // Only frames that follow each other closely say anything about the rate.
-        let gap = now - self.last_frame;
-        self.last_frame = now;
-        if gap > 0.0 && gap < 0.1 {
-            let smooth = self.apart.map_or(gap, |a| a + (gap - a) * 0.1);
-            self.apart = Some(smooth);
-            self.local.fps = Some(1.0 / smooth);
+        let gaps: Vec<f64> = self.local.frames.iter().filter_map(|c| c.gap).collect();
+        if gaps.len() >= 5 {
+            self.local.fps = Some(gaps.len() as f64 / gaps.iter().sum::<f64>());
         }
     }
 
@@ -316,6 +335,11 @@ impl eframe::App for App {
         let mut keys = self.keyboard(&ctx);
         let wake = self.session.update(&mut self.scene, time);
 
+        if let Some(n) = self.settled {
+            let here = self.session.is_settled(&self.scene) && !self.waiting;
+            self.settled = Some(if here { n + 1 } else { 0 }).filter(|n| *n <= SETTLE);
+            self.local.start_sweep |= self.settled.is_none();
+        }
         if std::mem::take(&mut self.local.start_sweep)
             && let Some(d) = self.session.detail().cloned()
         {
@@ -376,7 +400,13 @@ impl eframe::App for App {
         // One new step a second: often enough for ages and stale marks.
         ctx.request_repaint_after(Duration::from_secs_f64(wake.clamp(0.001, 1.0)));
         let sweeping = self.scene.sweep_progress().is_some();
-        if sweeping || self.waiting || self.local.start_sweep || self.unmeasured.is_some() || self.frame < 3 {
+        if sweeping
+            || self.waiting
+            || self.settled.is_some()
+            || self.local.start_sweep
+            || self.unmeasured.is_some()
+            || self.frame < 3
+        {
             ctx.request_repaint();
         }
         let link = self.scene.link().write();

@@ -683,6 +683,11 @@ impl Session {
     pub fn snapshot(&self, scene: &Scene) -> Option<i64> {
         scene.snap.or(self.head)
     }
+    /// Whether everything the run's screen draws is here and nothing more is on its way.
+    pub fn is_settled(&self, scene: &Scene) -> bool {
+        let layers = scene.group.is_none() || !scene.heatmap || self.grid.have.is_some();
+        self.run.have.is_some() && self.bands.have.is_some() && self.hits_loaded() && layers && !self.is_loading()
+    }
     pub fn panels(&self) -> Arc<Vec<Panel>> {
         self.panels.clone()
     }

@@ -54,6 +54,7 @@ enum Command {
 #[derive(Subcommand)]
 enum Bench {
     /// Fill the project `east` with a run shaped like Marin's 535B, its relatives and small sweeps.
+    /// Run it again to replace them with fresh ones.
     SeedMarin {
         #[command(flatten)]
         store: StoreArgs,
@@ -143,20 +144,19 @@ async fn run(cli: Cli) -> Result<bool> {
             let store = Store::open(cfg).await?;
             let s = seed::marin(&store, seed::SeedConfig { runs, steps }).await?;
             store.close().await?;
-            if s.skipped {
-                say!("project '{}' is already seeded in {}; nothing changed", seed::PROJECT, data.display());
-            } else {
-                say!(
-                    "seeded project '{}': {} runs, {:.1} M points, {} segments, {} in {:.2} s",
-                    seed::PROJECT,
-                    s.runs,
-                    s.rows as f64 / 1e6,
-                    s.segments,
-                    mib(s.bytes),
-                    s.took.as_secs_f64()
-                );
-                say!("next: trk serve --mode {} --data {}", mode.as_str(), data.display());
+            say!(
+                "seeded project '{}': {} runs, {:.1} M points, {} segments, {} in {:.2} s",
+                seed::PROJECT,
+                s.runs,
+                s.rows as f64 / 1e6,
+                s.segments,
+                mib(s.bytes),
+                s.took.as_secs_f64()
+            );
+            if s.replaced > 0 {
+                say!("replaced the {} runs of the previous sample", s.replaced);
             }
+            say!("next: trk serve --mode {} --data {}", mode.as_str(), data.display());
         }
         Command::Store { what: StoreCommand::Check { store, rounds } } => return check_store(&store, rounds).await,
         Command::Store { what: StoreCommand::Gc { store, dry_run, grace } } => {

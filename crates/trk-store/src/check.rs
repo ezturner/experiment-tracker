@@ -786,9 +786,9 @@ impl Bench<'_> {
                         Some(Test::Nan) => samples.iter().filter(|s| s.value.is_nan()).collect(),
                         Some(Test::Above { value }) => samples.iter().filter(|s| s.value > value).collect(),
                         Some(Test::Below { value }) => samples.iter().filter(|s| s.value < value).collect(),
-                        Some(Test::Spike(t)) => self.spikes(*metric, samples, t, split),
+                        Some(Test::Spike(t)) => self.spikes(*metric, samples, t, scope),
                         Some(Test::Anomaly(t)) => {
-                            let mut hits = self.spikes(*metric, samples, t, split);
+                            let mut hits = self.spikes(*metric, samples, t, scope);
                             hits.extend(samples.iter().filter(|s| s.value.is_nan()));
                             hits
                         }
@@ -858,21 +858,41 @@ impl Bench<'_> {
         }
     }
 
-    fn spikes<'s>(&self, metric: i32, samples: &'s [Sample], t: Spike, split: bool) -> Vec<&'s Sample> {
+    /// Every sample against the history it belongs to: what `lineage` shows against `lineage`, the
+    /// rest against its own attempt.
+    fn spikes<'s>(&self, metric: i32, samples: &'s [Sample], t: Spike, scope: &QueryScope) -> Vec<&'s Sample> {
         if self.reference.clocks[&metric] != Clock::Step {
             return vec![];
         }
-        let buckets = Reference::buckets(samples, 256, split);
-        let filled: Vec<(&i64, &Bucket)> = buckets.iter().filter(|(_, b)| b.max.is_some()).collect();
-        let mut out = vec![];
-        for i in 1..filled.len() {
-            let near: Vec<&Bucket> =
-                [Some(filled[i - 1]), filled.get(i + 1).copied()].into_iter().flatten().map(|n| n.1).collect();
-            let baseline = near.iter().map(|n| n.median()).fold(f64::NAN, f64::max);
-            let range = near.iter().map(|n| n.max.map_or(0.0, |m| m.0) - n.min.unwrap_or(0.0)).fold(0.0, f64::max);
-            let bar = (t.ratio * baseline.abs()).max(baseline + t.spread * range);
-            out.extend(samples.iter().filter(|s| floor_to(s.at, 256) == *filled[i].0 && s.value > bar));
+        if scope.view != ViewMode::AllAttempts {
+            return above_neighbours(samples.iter().collect(), t);
+        }
+        let shown = |s: &Sample| {
+            let mut pieces = scope.lineage.iter().filter(|p| p.attempt.0 == s.attempt);
+            pieces.any(|p| p.step_range.as_ref().is_none_or(|r| r.contains(&s.at)))
+        };
+        let mut out = above_neighbours(samples.iter().filter(|s| shown(s)).collect(), t);
+        for piece in 0..scope.pieces.len() {
+            let own = above_neighbours(samples.iter().filter(|s| s.piece == piece).collect(), t);
+            out.extend(own.into_iter().filter(|s| !shown(s)));
         }
         out
     }
+}
+
+/// Samples that break out of the filled buckets on both sides of their own.
+fn above_neighbours(samples: Vec<&Sample>, t: Spike) -> Vec<&Sample> {
+    let copies: Vec<Sample> = samples.iter().map(|s| **s).collect();
+    let buckets = Reference::buckets(&copies, 256, false);
+    let filled: Vec<(&i64, &Bucket)> = buckets.iter().filter(|(_, b)| b.max.is_some()).collect();
+    let mut out = vec![];
+    for i in 1..filled.len() {
+        let near: Vec<&Bucket> =
+            [Some(filled[i - 1]), filled.get(i + 1).copied()].into_iter().flatten().map(|n| n.1).collect();
+        let baseline = near.iter().map(|n| n.median()).fold(f64::NAN, f64::max);
+        let range = near.iter().map(|n| n.max.map_or(0.0, |m| m.0) - n.min.unwrap_or(0.0)).fold(0.0, f64::max);
+        let bar = (t.ratio * baseline.abs()).max(baseline + t.spread * range);
+        out.extend(samples.iter().filter(|s| floor_to(s.at, 256) == *filled[i].0 && s.value > bar));
+    }
+    out
 }

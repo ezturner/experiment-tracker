@@ -30,6 +30,9 @@ struct State {
 pub struct Reading {
     /// The frame, if it ran kernels.
     pub frame: Option<(u64, Compute, Sample)>,
+    /// What any frame costs, with or without them.
+    pub upload_us: f64,
+    pub draw_us: f64,
     /// `(frame, microseconds)` of GPU time, which arrives a few frames late.
     pub gpu: Vec<(u64, f64)>,
     /// Time to leave out of the frame's total: it went into repeating kernels for the clock.
@@ -55,6 +58,8 @@ impl Meter {
     pub fn read(&self) -> Reading {
         self.with(|s| Reading {
             frame: std::mem::take(&mut s.ran).then_some((s.frame, s.compute, s.sample)),
+            upload_us: s.sample.upload_us,
+            draw_us: s.sample.draw_us,
             gpu: std::mem::take(&mut s.gpu),
             repeats_us: s.repeats_us,
             waiting: s.waiting > 0,

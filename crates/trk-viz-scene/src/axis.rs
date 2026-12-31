@@ -96,7 +96,13 @@ pub fn tick_label(v: f64, step: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
+    let needed =
+        |most: i32| (0..=most).find(|d| ((step * 10f64.powi(*d)).round() / 10f64.powi(*d) - step).abs() < step * 1e-6);
     if step < 0.99e-3 {
+        // `0.6195` is shorter than `6.195e-1` and easier to compare.
+        if let Some(decimals) = needed(5).filter(|_| (0.01..10.0).contains(&v.abs())) {
+            return format!("{v:.0$}", decimals as usize);
+        }
         let exponent = v.abs().log10().floor();
         let decimals = (exponent - step.log10().floor()).clamp(0.0, 3.0) as usize;
         return format!("{v:.decimals$e}");
@@ -105,8 +111,7 @@ pub fn tick_label(v: f64, step: f64) -> String {
         let k = v / 1000.0;
         return if k.fract().abs() < 1e-9 { format!("{k:.0}k") } else { format!("{k:.1}k") };
     }
-    let decimals = (0..4).find(|d| ((step * 10f64.powi(*d)).round() / 10f64.powi(*d) - step).abs() < step * 1e-6);
-    format!("{v:.0$}", decimals.unwrap_or(4) as usize)
+    format!("{v:.0$}", needed(3).unwrap_or(4) as usize)
 }
 
 #[cfg(test)]
@@ -156,6 +161,8 @@ mod tests {
         assert_eq!(labels, ["1.80", "1.85", "1.90", "1.95"]);
         assert_eq!(tick_label(3e-4, 1e-4), "3e-4");
         assert_eq!(tick_label(2.5e-4, 5e-5), "2.5e-4");
+        assert_eq!([tick_label(0.6195, 3e-4), tick_label(0.0175, 5e-4)], ["0.6195", "0.0175"]);
+        assert_eq!([tick_label(1.5e-3, 5e-4), tick_label(0.61951, 1e-5)], ["1.5e-3", "0.61951"]);
         assert_eq!([tick_label(0.0, 0.5), tick_label(20_000.0, 5_000.0)], ["0", "20k"]);
         assert_eq!(step_ticks(Viewport::new(10.2, 13.5), 5), [11, 12, 13]);
         assert!(ticks(1.0, 1.0, 4).0.is_empty() && ticks(f64::NAN, 1.0, 4).0.is_empty());

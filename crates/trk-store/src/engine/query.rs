@@ -163,6 +163,7 @@ pub(super) struct Part {
 }
 
 /// The parts of one writer inside one piece. Only these can hold the same step twice.
+#[derive(Clone)]
 pub(super) struct WriterParts {
     pub writer: i32,
     pub piece: usize,
@@ -737,8 +738,8 @@ impl Plan {
         Ok((cells.into_iter().filter(|c| !c.2.is_empty()).map(|c| (c.0, c.1, c.2)).collect(), mix))
     }
 
-    /// The cross-writer band of one metric. `pieces` selects attempts; `split` counts each
-    /// attempt's writers as separate contributors.
+    /// The cross-writer band of one metric. `split` counts each attempt's writers as separate
+    /// contributors.
     pub(super) fn band(&self, src: &Sources, width: i64, split: bool) -> Result<(Tiles, Mix)> {
         let bucket = |at: i64| floor_to(at, width);
         // Extents per segment and per live piece, as whole buckets.
