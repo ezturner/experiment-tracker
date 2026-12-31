@@ -117,6 +117,8 @@ pub struct RenderStyleUniforms {
 }
 
 #[inline]
+// Kept explicit to mirror the rust-gpu kernel.
+#[allow(clippy::manual_clamp)]
 fn clamp01(x: f32) -> f32 {
     if x < 0.0 {
         0.0
@@ -214,6 +216,7 @@ pub fn run_band_vertex_gen_cpu(
 }
 
 /// CPU/WASM execution of `decimate_buckets_cs` — identical algorithm to the `rust-gpu` shader.
+#[allow(clippy::needless_range_loop)]
 pub fn run_decimate_cpu(u: &DecimateUniforms, src: &[BandBucketGpu], dst: &mut [BandBucketGpu]) {
     let n_in = (u.n_input as usize).min(src.len());
     let n_out = (u.n_output as usize).min(dst.len());

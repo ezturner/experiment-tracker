@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy workspace
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy web UI (wasm32)
+        run: cargo clippy --locked -p trk-ui --target wasm32-unknown-unknown -- -D warnings
+
+  test:
+    name: Test workspace and services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-release
+          cache-on-failure: true
+
+      - name: Start PostgreSQL and RustFS
+        run: |
+          docker compose --profile cluster up -d --wait
+          timeout 30 bash -c 'until curl -fsS http://127.0.0.1:9000/health >/dev/null; do sleep 1; done'
+
+      - name: Run workspace tests (file, local, cluster, compat)
+        env:
+          TRK_REQUIRE_PG: "1"
+          TRK_REQUIRE_CLUSTER: "1"
+        run: cargo test --release --locked --workspace --all-features
+
+      - name: Run store-interface conformance tests
+        run: cargo test --release --manifest-path tools/store-interface/Cargo.toml
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: docker compose --profile cluster logs --tail=100
+
+      - name: Stop services
+        if: always()
+        run: docker compose --profile cluster down -v
+
+  chart:
+    name: Helm chart contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+
+      - name: Install PyYAML
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+
+      - name: Run chart contract tests
+        run: python3 deploy/test_chart.py
+
+  docker:
+    name: Docker image smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build server image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: experiment-tracker:ci
+          cache-from: type=gha,scope=docker
+          cache-to: type=gha,mode=max,scope=docker
+
+      - name: Smoke test container
+        run: |
+          TRK_TOKEN="$(openssl rand -hex 32)"
+          export TRK_TOKEN
+          trap 'status=$?; [ "$status" -eq 0 ] || docker logs tracker-ci || true; docker rm -f tracker-ci >/dev/null 2>&1 || true' EXIT
+          docker run --name tracker-ci --stop-timeout 30 -d \
+            -p 127.0.0.1:8080:8080 \
+            -e TRK_TOKEN \
+            experiment-tracker:ci
+          timeout 30 bash -c 'until curl -fsS http://127.0.0.1:8080/readyz >/dev/null; do sleep 1; done'
+          TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
+          docker stop tracker-ci
