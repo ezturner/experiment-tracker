@@ -6,6 +6,7 @@
 pub mod anomaly;
 pub mod axis;
 pub mod compare;
+pub mod fleet;
 pub mod format;
 pub mod heat;
 pub mod ledger;
@@ -17,6 +18,7 @@ pub mod rollouts;
 pub mod router;
 pub mod scene;
 pub mod session;
+pub mod theme;
 pub mod timing;
 pub mod traces;
 pub mod tree;

@@ -37,6 +37,7 @@ pub struct Scene {
     pub filter: String,
     pub sort: Sort,
     pub checked: Vec<i64>,
+    pub fleet: bool,
 
     // Screen 2
     pub view: ViewName,
@@ -148,6 +149,7 @@ impl Default for Scene {
             filter: String::new(),
             sort: Sort::default(),
             checked: vec![],
+            fleet: false,
             view: ViewName::Lineage,
             band: BandMode::Bands,
             zoom: None,
@@ -205,6 +207,7 @@ impl Scene {
             run: link.run,
             theme: link.theme.unwrap_or_default(),
             sort: link.sort.as_ref().map_or(d.sort, |s| Sort::parse(s)),
+            fleet: link.fleet,
             view: link.view.unwrap_or_default(),
             band: link.band.unwrap_or_default(),
             tree: link.tree.unwrap_or(true),
@@ -250,6 +253,12 @@ impl Scene {
             Screen::Rollouts => &mut s.rollouts.filter,
             _ => &mut s.filter,
         } = link.filter.unwrap_or_default();
+        if s.fleet && !s.filter.split_whitespace().any(|w| w.starts_with("state:")) {
+            if !s.filter.is_empty() {
+                s.filter.push(' ');
+            }
+            s.filter.push_str("state:run,stale");
+        }
         for name in &link.runs {
             s.compare.add(name);
         }
@@ -315,6 +324,7 @@ impl Scene {
                 Screen::Rollouts if r.sort != d.rollouts.sort => Some(sort_word(r.sort)),
                 _ => None,
             },
+            fleet: self.fleet && self.screen == Screen::Runs,
             trace_step: t.step.filter(|_| on_traces),
             target: (on_traces && t.target != Pick::Slowest).then_some(t.target),
             reference: (on_traces && t.reference != Pick::Median).then_some(t.reference),
@@ -336,6 +346,16 @@ impl Scene {
     }
 
     // ------------------------------------------------------------------------------- navigation
+
+    /// Toggles the Screen 1 `[Active Fleet]` triage preset without clobbering other filter terms.
+    pub fn toggle_fleet(&mut self) {
+        self.fleet = !self.fleet;
+        let mut words: Vec<&str> = self.filter.split_whitespace().filter(|w| !w.starts_with("state:")).collect();
+        if self.fleet {
+            words.push("state:run,stale");
+        }
+        self.filter = words.join(" ");
+    }
 
     /// Forgets everything that only made sense for the previous run.
     pub fn select_run(&mut self, name: &str) {
@@ -997,6 +1017,22 @@ mod tests {
         s.select_run("b");
         s.point_at(None);
         assert_eq!(s.cursor, None);
+    }
+
+    #[test]
+    fn active_fleet_toggles_filter_and_survives_link_round_trip() {
+        let mut s = Scene { filter: "moe loss < 2.2".into(), ..Scene::default() };
+        s.toggle_fleet();
+        assert!(s.fleet);
+        assert_eq!(s.filter, "moe loss < 2.2 state:run,stale");
+        let link = s.link();
+        assert!(link.fleet);
+        let reopened = Scene::open(Link::parse(&link.write()));
+        assert!(reopened.fleet);
+        assert_eq!(reopened.filter, "moe loss < 2.2 state:run,stale");
+        s.toggle_fleet();
+        assert!(!s.fleet);
+        assert_eq!(s.filter, "moe loss < 2.2");
     }
 
     #[test]

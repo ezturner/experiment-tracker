@@ -158,6 +158,8 @@ pub struct Link {
     pub snap: Option<i64>,
     pub filter: Option<String>,
     pub sort: Option<String>,
+    /// Active Fleet morning-coffee triage preset on Screen 1.
+    pub fleet: bool,
     /// Runs to compare, the baseline first.
     pub runs: Vec<String>,
     pub align: Option<Align>,
@@ -292,6 +294,7 @@ impl Link {
                 "snap" => l.snap = v.parse().ok(),
                 "q" => l.filter = text(),
                 "sort" => l.sort = text(),
+                "fleet" => l.fleet = flag(&v) == Some(true),
                 // Split first: a comma inside a name is written `%2C`.
                 "runs" => l.runs = raw.split(',').map(decode).filter(|r| !r.is_empty()).collect(),
                 "align" => l.align = Align::ALL.into_iter().find(|a| a.word() == v),
@@ -401,6 +404,9 @@ impl Link {
                 put(k, v);
             }
         }
+        if self.fleet {
+            put("fleet", "1");
+        }
         if let Some(v) = self.align {
             put("align", v.word());
         }
@@ -497,6 +503,7 @@ mod tests {
             snap: Some(1428),
             filter: Some("lr <= 3e-4 loss < 2.2".into()),
             sort: Some("loss_lst:asc".into()),
+            fleet: true,
             runs: vec!["a,b".into(), "c d".into()],
             align: Some(Align::Tokens),
             all_keys: Some(true),
