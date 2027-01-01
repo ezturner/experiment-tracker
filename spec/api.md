@@ -10,8 +10,8 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 - Use `Authorization: Bearer <token>` for authenticated requests. The server requires a token for non-loopback listeners. Project scopes are proposed for shared deployments.
 - **Standard response headers on queries:**
   - `X-Trk-Snapshot`: pinned monotonic run revision (`i64`)
-  - `X-Trk-Lineage-Epoch`: increments on any rewind/fork change (clients invalidate cached buckets when changed)
-  - `X-Trk-Truncate-From`: optional step cutoff when a rewind masked earlier cached buckets
+  - `X-Trk-Lineage-Epoch`: increments on any rewind/fork change, including the first step sample of an attempt that declared no `resume_step` (clients invalidate cached buckets when changed)
+  - `X-Trk-Truncate-From`: present on a `since_snapshot` query when some attempt took over, or moved back where it takes over, after that snapshot. The answer is then a full one, and clients replace every cached bucket from this step on
   - `X-Trk-Path`: `live_ring | pyramid_band | pyramid_writer | byte_range_exact | mixed | cache`
   - `X-Trk-Width`: chosen power-of-two bucket width (`i64`)
   - `X-Trk-Rows`: returned Arrow row count

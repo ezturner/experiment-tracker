@@ -29,7 +29,7 @@ use io::SegmentIo;
 use mem::{LiveCounts, LiveScalars, MemTable};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-use segment::{Segment, TileCache};
+use segment::{End, Segment, TileCache};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -93,6 +93,26 @@ struct Sealing {
     parts: Option<Vec<SegmentPart>>,
 }
 
+/// Steps an attempt has logged, and the revision since which each end is where it is.
+#[derive(Clone, Copy)]
+struct Extent {
+    steps: [i64; 2],
+    since: [i64; 2],
+}
+
+impl Extent {
+    /// Adds steps that were all visible at `rev`. Of the revisions that reach an end, the lowest counts.
+    fn widen(of: &mut BTreeMap<i32, Self>, attempt: i32, [lo, hi]: [i64; 2], rev: i64) {
+        let x = of.entry(attempt).or_insert(Self { steps: [lo, hi], since: [rev; 2] });
+        if (lo, rev) < (x.steps[0], x.since[0]) {
+            (x.steps[0], x.since[0]) = (lo, rev);
+        }
+        if (-hi, rev) < (-x.steps[1], x.since[1]) {
+            (x.steps[1], x.since[1]) = (hi, rev);
+        }
+    }
+}
+
 struct HotState {
     /// Newest visible revision.
     head: i64,
@@ -107,7 +127,7 @@ struct HotState {
     applied: i64,
     receipts: FxHashMap<(i32, i32), WriterReceipts>,
     /// Step extent per attempt.
-    steps: BTreeMap<i32, [i64; 2]>,
+    steps: BTreeMap<i32, Extent>,
 }
 
 /// One run held in memory.
@@ -136,6 +156,23 @@ pub struct View {
     pub segments: Arc<Vec<Arc<Segment>>>,
     /// Frozen first, then active.
     pub tables: Vec<Arc<RwLock<MemTable>>>,
+}
+
+impl View {
+    fn edge(&self, attempt: GlobalAttemptId, snapshot: i64, end: End) -> Result<Option<i64>> {
+        let live = self.tables.iter().filter_map(|t| t.read().steps(attempt.0, snapshot));
+        let parts = self.segments.iter().filter(|s| s.part.attempt == attempt && s.part.rev_lo <= snapshot);
+        let (whole, mixed): (Vec<_>, Vec<_>) = parts.partition(|s| s.part.rev_hi <= snapshot);
+        let known = live.chain(whole.iter().filter_map(|s| s.part.steps)).map(|s| s[end as usize]);
+        let mut best = known.fold(None, |best, at| end.further(best, at));
+        for s in mixed {
+            // Only a segment that reaches further than what is known can change it.
+            if s.part.steps.is_some_and(|s| end.further(best, s[end as usize]) != best) {
+                best = s.edge(snapshot, end, best)?;
+            }
+        }
+        Ok(best)
+    }
 }
 
 /// Facts about a batch that has just become durable.
@@ -174,7 +211,7 @@ impl Hot {
     fn watermarks(&self) -> Watermarks {
         // Received, durable and visible are one moment here: a batch is published right after its
         // sync, and acknowledged after that.
-        let step = self.state.read().steps.last_key_value().map(|(_, s)| s[1]);
+        let step = self.state.read().steps.last_key_value().map(|(_, x)| x.steps[1]);
         Watermarks { received_step: step, durable_step: step, visible_step: step, remote_step: None }
     }
 
@@ -197,9 +234,8 @@ impl Hot {
             }
         }
         f.counts.series.iter().flat_map(|c| &c.steps).for_each(|step| widen(*step));
-        if let Some([lo, hi]) = steps {
-            let s = s.steps.entry(f.key.attempt).or_insert([lo, hi]);
-            *s = [s[0].min(lo), s[1].max(hi)];
+        if let Some(steps) = steps {
+            Extent::widen(&mut s.steps, f.key.attempt, steps, p.revision);
         }
         let mut table = s.active.write();
         table.pending(p.received_ms);
@@ -238,6 +274,8 @@ pub struct Engine {
     node: Option<Arc<Node>>,
     counters: Arc<Counters>,
     cache: TileCache,
+    /// Ends of attempts as older snapshots saw them, which takes a look at rows to find out.
+    edges: moka::sync::Cache<(GlobalAttemptId, i64, End), Option<i64>>,
     options: EngineOptions,
     seals: AtomicU64,
     compactions: AtomicU64,
@@ -307,6 +345,7 @@ impl Engine {
                 .max_capacity(options.tile_cache_bytes)
                 .weigher(|_, t: &Arc<sidecar::Tiles>| t.weight().min(u32::MAX as usize) as u32)
                 .build(),
+            edges: moka::sync::Cache::new(1 << 16),
             options,
             seals: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
@@ -584,11 +623,10 @@ impl Engine {
             let r = WriterReceipts { min_retained_seq: b.min_retained_seq, by_seq };
             receipts.insert((b.attempt.0, b.writer.0), r);
         }
-        let mut steps: BTreeMap<i32, [i64; 2]> = BTreeMap::new();
+        let mut steps = BTreeMap::new();
         for p in &parts {
-            if let Some([lo, hi]) = p.steps {
-                let s = steps.entry(p.attempt.0).or_insert([lo, hi]);
-                *s = [s[0].min(lo), s[1].max(hi)];
+            if let Some(s) = p.steps {
+                Extent::widen(&mut steps, p.attempt.0, s, p.rev_hi);
             }
         }
         let hot = Arc::new(Hot {
@@ -842,6 +880,24 @@ impl Engine {
         .await
     }
 
+    /// Where an attempt began or had got to by `snapshot`. Rows know the revision they came with, so
+    /// this needs nothing recorded; only a snapshot older than the end it asks for has to look at them.
+    async fn edge(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64, end: End) -> Result<Option<i64>> {
+        let hot = self.hot(run).await?;
+        let Some(x) = hot.state.read().steps.get(&attempt.0).copied() else { return Ok(None) };
+        let i = end as usize;
+        if snapshot >= x.since[i] {
+            return Ok(Some(x.steps[i]));
+        }
+        if let Some(found) = self.edges.get(&(attempt, snapshot, end)) {
+            return Ok(found);
+        }
+        let view = hot.view();
+        let found = blocking(move || view.edge(attempt, snapshot, end)).await?;
+        self.edges.insert((attempt, snapshot, end), found);
+        Ok(found)
+    }
+
     fn retire_wal(&self) {
         // A shared log forgets sealed batches in the same transaction that commits the segments.
         if let Some(Log::Local(wal)) = &self.log {
@@ -958,7 +1014,7 @@ impl Hot {
         let (tables, last_step) = {
             let s = self.state.read();
             let tables: Vec<_> = s.sealing.iter().map(|s| s.table.clone()).chain([s.active.clone()]).collect();
-            (tables, s.steps.last_key_value().map(|(_, s)| s[1]))
+            (tables, s.steps.last_key_value().map(|(_, x)| x.steps[1]))
         };
         let dict = self.dict.read().clone();
         let mut newest: FxHashMap<i32, (i32, i64, i32, f64)> = FxHashMap::default();
@@ -1159,8 +1215,13 @@ impl MetricStoreV4 for Engine {
         blocking(move || plan.contents()).await
     }
 
-    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId) -> Result<Option<[i64; 2]>> {
-        Ok(self.hot(run).await?.state.read().steps.get(&attempt.0).copied())
+    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<[i64; 2]>> {
+        let first = self.edge(run, attempt, snapshot, End::First).await?;
+        let last = if first.is_some() { self.edge(run, attempt, snapshot, End::Last).await? } else { None };
+        Ok(first.zip(last).map(|(a, b)| [a, b]))
+    }
+    async fn first_step(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<i64>> {
+        self.edge(run, attempt, snapshot, End::First).await
     }
     async fn head(&self, run: RunId) -> Result<i64> {
         Ok(self.hot(run).await?.head())
@@ -1209,9 +1270,8 @@ impl MetricStoreV4 for Engine {
         let mut segments = (*s.segments).clone();
         for p in &seal.parts {
             segments.push(Arc::new(Segment::new(p.clone(), self.io.clone())));
-            if let Some([lo, hi]) = p.steps {
-                let e = s.steps.entry(p.attempt.0).or_insert([lo, hi]);
-                *e = [e[0].min(lo), e[1].max(hi)];
+            if let Some(steps) = p.steps {
+                Extent::widen(&mut s.steps, p.attempt.0, steps, p.rev_hi);
             }
         }
         s.segments = Arc::new(segments);

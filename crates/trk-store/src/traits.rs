@@ -200,8 +200,10 @@ pub trait MetricStoreV4: Send + Sync {
 
     /// Metrics with data in the scope.
     async fn contents(&self, scope: &QueryScope) -> Result<Vec<MetricInfo>>;
-    /// First and last step logged by an attempt.
-    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId) -> Result<Option<[i64; 2]>>;
+    /// First and last step an attempt had logged by `snapshot`.
+    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<[i64; 2]>>;
+    /// The first of them alone, which every read of a restarted run needs.
+    async fn first_step(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<i64>>;
     /// Newest visible revision.
     async fn head(&self, run: RunId) -> Result<i64>;
     async fn watermarks(&self, run: RunId) -> Result<Watermarks>;

@@ -7,7 +7,7 @@ use crate::{
     cluster::{self, Node, ObjectIo, S3Config},
     engine::{Engine, EngineOptions, Unsealed, io::LocalIo, io::SegmentIo},
     io_err,
-    lineage::{Lineage, Link},
+    lineage::Lineage,
     log, now_ms,
     summary::headline_metrics,
     traits::*,
@@ -498,7 +498,7 @@ impl Store {
         }
         let mut last = None;
         for a in graph.attempts.iter().filter(|a| !a.deleted) {
-            last = last.max(self.metrics.attempt_steps(run, a.id).await?.map(|s| s[1]));
+            last = last.max(self.metrics.attempt_steps(run, a.id, i64::MAX).await?.map(|s| s[1]));
         }
         // The revision comes from the WAL, so the attempt has a place among the batches: snapshots
         // taken before it keep reading the old lineage.
@@ -585,24 +585,7 @@ impl Store {
 
     /// The run's ancestry as of `snapshot` of the run itself.
     pub async fn lineage(&self, run: RunId, snapshot: i64) -> Result<Lineage> {
-        let mut links = vec![];
-        let (mut next, mut end) = (Some((run, snapshot)), None);
-        while let Some((run, snapshot)) = next {
-            let graph = self.runs.graph(run).await?;
-            let mut first_steps = Vec::with_capacity(graph.attempts.len());
-            for a in &graph.attempts {
-                first_steps.push(self.metrics.attempt_steps(run, a.id).await?.map(|s| s[0]));
-            }
-            let parent = graph.parent;
-            links.push(Link { graph, snapshot, end, first_steps });
-            end = parent.map(|p| p.parent_end());
-            next = parent.map(|p| (p.parent_run, p.pinned_snapshot));
-            if links.len() > 1000 {
-                return Err(Error::Corrupt("the fork chain never ends".into()));
-            }
-        }
-        links.reverse();
-        Ok(Lineage { links })
+        Lineage::at(&*self.runs, &*self.metrics, run, snapshot).await
     }
 
     fn scope(&self, project: ProjectId, run: RunId, snapshot: i64, view: ViewMode, l: &Lineage) -> Result<QueryScope> {
@@ -633,7 +616,10 @@ impl Store {
         scope.writers = q.writers.as_ref().map(|w| w.iter().map(|w| WriterId(*w)).collect());
         (scope.step_range, scope.time_range_ms) = (range(q.step_range), range(q.time_range_ms));
         scope.precision = q.precision;
-        let truncate_from = q.since_snapshot.and_then(|since| lineage.truncate_from(since));
+        let truncate_from = match q.since_snapshot {
+            Some(since) => lineage.truncate_from(&lineage.before(&*self.metrics, since).await?),
+            None => None,
+        };
         // A lineage change moves samples between attempts, so a delta would not cover it.
         scope.since_snapshot = q.since_snapshot.filter(|_| truncate_from.is_none());
         let mut metrics = vec![];
@@ -780,7 +766,7 @@ impl Store {
         for l in &lineage.links {
             let inherited = l.graph.run != run;
             for a in l.graph.attempts.iter().filter(|a| a.created_rev <= l.snapshot && !a.deleted) {
-                let steps = self.metrics.attempt_steps(l.graph.run, a.id).await?;
+                let steps = self.metrics.attempt_steps(l.graph.run, a.id, l.snapshot).await?;
                 let shown = pieces.iter().find(|p| p.attempt == a.id).and_then(|p| p.step_range.clone());
                 // A fork point hides steps too, but those belong to the parent's own history.
                 let end = l.end.unwrap_or(i64::MAX);

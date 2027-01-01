@@ -1,17 +1,21 @@
 //! Turns forks, restarts and rewinds into the disjoint pieces a query reads.
 
-use crate::catalog::RunGraph;
+use crate::{
+    catalog::RunGraph,
+    traits::{MetricStoreV4, RunStoreV4},
+};
 use std::{ops::Range, sync::Arc};
-use trk_core::{AttemptRecord, Error, GlobalAttemptId, PieceV4, Result, ViewMode};
+use trk_core::{AttemptRecord, Error, GlobalAttemptId, PieceV4, Result, RunId, ViewMode};
 
 /// A run on the path from the oldest ancestor to the queried run.
 pub struct Link {
     pub graph: Arc<RunGraph>,
     /// Own snapshot for the queried run, `pinned_snapshot` for ancestors.
     pub snapshot: i64,
-    /// Exclusive end of what the next run inherits: `fork_step + 1`.
+    /// Exclusive end of what the queried run inherits: the lowest `fork_step + 1` on the way to it.
     pub end: Option<i64>,
-    /// First step each attempt logged, parallel to `graph.attempts`.
+    /// First step that each attempt without a resume step had logged by `snapshot`, parallel to
+    /// `graph.attempts`.
     pub first_steps: Vec<Option<i64>>,
 }
 
@@ -23,6 +27,15 @@ pub struct Lineage {
 const END: i64 = i64::MAX;
 
 impl Link {
+    async fn at(metrics: &dyn MetricStoreV4, graph: Arc<RunGraph>, snapshot: i64, end: Option<i64>) -> Result<Self> {
+        let mut first_steps = Vec::with_capacity(graph.attempts.len());
+        for (i, a) in graph.attempts.iter().enumerate() {
+            let asked = i > 0 && a.resume_step.is_none() && a.created_rev <= snapshot && !a.deleted;
+            first_steps.push(if asked { metrics.first_step(graph.run, a.id, snapshot).await? } else { None });
+        }
+        Ok(Self { graph, snapshot, end, first_steps })
+    }
+
     fn base(&self) -> i64 {
         self.graph.parent.map_or(0, |p| p.parent_end())
     }
@@ -43,6 +56,30 @@ impl Link {
 }
 
 impl Lineage {
+    /// The ancestry of `run` as of `snapshot` of the run itself.
+    pub async fn at(runs: &dyn RunStoreV4, metrics: &dyn MetricStoreV4, run: RunId, snapshot: i64) -> Result<Self> {
+        let mut links = vec![];
+        let (mut next, mut end) = (Some((run, snapshot)), None);
+        while let Some((run, snapshot)) = next {
+            let graph = runs.graph(run).await?;
+            let parent = graph.parent;
+            links.push(Link::at(metrics, graph, snapshot, end).await?);
+            // A fork below its parent's own fork point inherits only up to itself.
+            end = parent.map(|p| end.map_or(p.parent_end(), |e: i64| e.min(p.parent_end())));
+            next = parent.map(|p| (p.parent_run, p.pinned_snapshot));
+            if links.len() > 1000 {
+                return Err(Error::Corrupt("the fork chain never ends".into()));
+            }
+        }
+        links.reverse();
+        Ok(Self { links })
+    }
+
+    /// The queried run alone, as it was at `snapshot`.
+    pub async fn before(&self, metrics: &dyn MetricStoreV4, snapshot: i64) -> Result<Link> {
+        Link::at(metrics, self.own().graph.clone(), snapshot, None).await
+    }
+
     fn own(&self) -> &Link {
         // `links` is built from the queried run outwards, so the last one always exists.
         &self.links[self.links.len() - 1]
@@ -50,13 +87,20 @@ impl Lineage {
 
     /// Changes whenever a rewind, fork or deletion changes which samples `lineage` shows.
     pub fn epoch(&self) -> i64 {
-        let seen = self.links.iter().flat_map(|l| l.graph.attempts.iter().map(move |a| (l, a)));
-        seen.filter(|(l, a)| a.created_rev <= l.snapshot).map(|(_, a)| 1 + i64::from(a.deleted)).sum()
+        let attempts = |l: &Link| -> i64 {
+            let seen = l.graph.attempts.iter().zip(&l.first_steps).filter(|(a, _)| a.created_rev <= l.snapshot);
+            // Goes up when an attempt appears, when it takes over without a resume step, and when it
+            // is deleted.
+            seen.map(|(a, first)| if a.deleted { 3 } else { 1 + i64::from(first.is_some()) }).sum()
+        };
+        self.links.iter().map(attempts).sum()
     }
 
-    /// First step that changed meaning after `since`, because a newer attempt took over from there.
-    pub fn truncate_from(&self, since: i64) -> Option<i64> {
-        self.own().visible().filter(|(a, _)| a.created_rev > since).filter_map(|(_, start)| start).min()
+    /// First step that changed meaning since `before`, because an attempt took over from there.
+    pub fn truncate_from(&self, before: &Link) -> Option<i64> {
+        let known: Vec<_> = before.visible().map(|(a, start)| (a.id, start)).collect();
+        let moved = self.own().visible().filter(|(a, start)| !known.contains(&(a.id, *start)));
+        moved.filter_map(|(_, start)| start).min()
     }
 
     pub fn latest_attempt(&self) -> Option<GlobalAttemptId> {
@@ -152,7 +196,8 @@ mod tests {
                 .collect(),
             ..RunGraph::default()
         };
-        Link { graph: Arc::new(graph), snapshot, end: None, first_steps: attempts.iter().map(|a| a.3).collect() }
+        let first_steps = attempts.iter().enumerate().map(|(i, a)| a.3.filter(|_| i > 0 && a.2.is_none())).collect();
+        Link { graph: Arc::new(graph), snapshot, end: None, first_steps }
     }
 
     fn steps(pieces: &[PieceV4]) -> Vec<(i32, i64, i64)> {
@@ -207,13 +252,23 @@ mod tests {
         let old = Lineage { links: vec![link(1, None, 9, &attempts)] };
         assert_eq!(steps(&new.pieces(ViewMode::Lineage).unwrap()), [(1, 0, 500), (2, 500, END)]);
         assert_eq!(steps(&old.pieces(ViewMode::Lineage).unwrap()), [(1, 0, END)]);
-        assert_eq!((new.truncate_from(9), new.truncate_from(10)), (Some(500), None));
+        assert_eq!([&old, &new].map(|l| new.truncate_from(l.own())), [Some(500), None]);
         assert!(new.epoch() > old.epoch());
     }
 
     #[test]
-    fn an_attempt_without_data_or_resume_step_hides_nothing() {
-        let l = Lineage { links: vec![link(1, None, 10, &[(1, 1, None, Some(0)), (2, 2, None, None)])] };
-        assert_eq!(steps(&l.pieces(ViewMode::Lineage).unwrap()), [(1, 0, END)]);
+    fn an_attempt_without_a_resume_step_takes_over_with_its_first_sample() {
+        // Before it logged anything, at its first sample, and after an earlier one arrived late.
+        let at = |first| Lineage { links: vec![link(1, None, 10, &[(1, 1, None, None), (2, 2, None, first)])] };
+        let [silent, started, moved] = [None, Some(50), Some(40)].map(at);
+        assert_eq!(steps(&silent.pieces(ViewMode::Lineage).unwrap()), [(1, 0, END)]);
+        assert_eq!(steps(&started.pieces(ViewMode::Lineage).unwrap()), [(1, 0, 50), (2, 50, END)]);
+        // Both attempts existed all along, so their creation alone says nothing about the boundary.
+        assert_eq!(started.truncate_from(silent.own()), Some(50));
+        assert_eq!(moved.truncate_from(started.own()), Some(40));
+        assert_eq!(moved.truncate_from(moved.own()), None);
+        let mut gone = at(None);
+        Arc::get_mut(&mut gone.links[0].graph).unwrap().attempts[1].deleted = true;
+        assert!(silent.epoch() < started.epoch() && started.epoch() < gone.epoch());
     }
 }

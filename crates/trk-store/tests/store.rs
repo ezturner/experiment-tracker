@@ -718,6 +718,97 @@ every_mode!(reading_a_run_does_not_put_off_its_seal, env, {
     assert!(lab.store.engine().due().is_empty());
 });
 
+every_mode!(an_undeclared_restart_takes_over_at_its_first_sample, env, {
+    let mut lab = Lab::new(env.open().await, 1).await;
+    let (a1, schema) = (lab.attempt, SchemaOrPlacementSpec::Routing { experts: 2 });
+    let schema_id = lab.store.runs.register_schema(lab.run, &schema).await.unwrap();
+    let routed = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe")]).await.unwrap()[0].id.0;
+    lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
+    lab.attempt = lab.attempt(lab.run, None).await;
+    // Readable from here on, and the child is pinned to it.
+    let created = lab.store.metrics.head(lab.run).await.unwrap();
+    let child = lab.child("child", Some(("base", 99))).await;
+    lab.attempt(child, None).await;
+    let first = lab.log(lab.key(0, 2), line(50..60, 2.0)).await.unwrap();
+    // Late samples move the boundary back.
+    let moved = lab.log(lab.key(0, 3), [(40, 3.0)]).await.unwrap();
+    // The third attempt begins with counts alone.
+    let a3 = lab.attempt(lab.run, None).await;
+    let counts = FixedCountsBatch {
+        series: vec![FixedCountsSeries {
+            metric: routed,
+            schema_id,
+            placement_id: 0,
+            width: 2,
+            steps: vec![55],
+            times_ms: vec![NULL],
+            counts: Counts::U32(vec![1, 2]),
+        }],
+    };
+    let key = Key { attempt: a3, ..lab.key(0, 4) };
+    let last = lab.store.append_columns(lab.project, lab.run, key, ScalarColumns::default(), counts).await.unwrap();
+
+    let once = [line(0..50, 1.0), line(50..60, 2.0)].concat();
+    let twice = [line(0..40, 1.0), line(40..41, 3.0), line(50..60, 2.0)].concat();
+    let thrice = twice[..46].to_vec();
+    let want = [(created, line(0..100, 1.0)), (first, once), (moved, twice), (last.snapshot, thrice)];
+    let check = async |lab: &Lab, stage: &str| {
+        for (snapshot, want) in &want {
+            let got = lab.samples(lab.run, ViewName::Lineage, None, Some(*snapshot)).await;
+            assert_eq!(&got, want, "{stage}, snapshot {snapshot}");
+        }
+        assert_eq!(lab.lineage(child).await, line(0..100, 1.0), "{stage}");
+        // A delta names the step from which the client has to start over.
+        let cut = async |since| {
+            let q = QueryRequest { since_snapshot: Some(since), ..lab.request(QueryKind::Bands) };
+            let r = lab.store.resolve(lab.run, &q).await.unwrap();
+            assert_eq!(r.scope.since_snapshot.is_none(), r.truncate_from.is_some());
+            r.truncate_from
+        };
+        let cuts = [cut(created).await, cut(first).await, cut(moved).await, cut(last.snapshot).await];
+        assert_eq!(cuts, [Some(40), Some(40), Some(55), None], "{stage}");
+        // Attempts are described as they were, and every boundary passed changes the epoch.
+        let then = async |snapshot| {
+            let d = lab.store.run_detail_at(lab.run, Some(snapshot)).await.unwrap();
+            (d.attempts.iter().map(|a| (a.steps, a.abandoned_from)).collect::<Vec<_>>(), d.lineage_epoch)
+        };
+        let whole = (Some([0, 99]), None);
+        assert_eq!(then(created).await, (vec![whole, (None, None)], 2), "{stage}");
+        assert_eq!(then(first).await, (vec![(whole.0, Some(50)), (Some([50, 59]), None)], 3), "{stage}");
+        assert_eq!(then(moved).await, (vec![(whole.0, Some(40)), (Some([40, 59]), None)], 3), "{stage}");
+        assert_eq!(then(last.snapshot).await.1, 5, "{stage}");
+        assert_eq!(lab.samples(lab.run, ViewName::Execution, Some(a1), None).await, line(0..100, 1.0));
+    };
+    check(&lab, "live").await;
+    lab.store.seal(lab.run).await.unwrap();
+    check(&lab, "sealed").await;
+    lab.store.metrics.compact(lab.run, 1).await.unwrap();
+    check(&lab, "compacted").await;
+    lab.store.close().await.unwrap();
+    let Lab { store, project, run, attempt, ranks, loss } = lab;
+    drop(store);
+    check(&Lab { store: env.open().await, project, run, attempt, ranks, loss }, "reopened").await;
+});
+
+every_mode!(a_fork_below_its_parents_fork_point_reads_the_grandparent, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
+    let child = lab.child("child", Some(("base", 80))).await;
+    let (attempt, writer) = (lab.attempt(child, None).await, lab.writers(child, 1).await[0]);
+    lab.log_to(child, Key { attempt, writer, seq: 1 }, line(81..100, 2.0)).await.unwrap();
+    let grandchild = lab.child("grandchild", Some(("child", 40))).await;
+    let (attempt, writer) = (lab.attempt(grandchild, None).await, lab.writers(grandchild, 1).await[0]);
+    lab.log_to(grandchild, Key { attempt, writer, seq: 1 }, line(41..50, 3.0)).await.unwrap();
+    let want = [line(0..41, 1.0), line(41..50, 3.0)].concat();
+    for stage in ["live", "sealed"] {
+        assert_eq!(lab.lineage(grandchild).await, want, "{stage}");
+        assert_eq!(lab.samples(grandchild, ViewName::AllAttempts, None, None).await, want, "{stage}");
+        for run in [lab.run, child, grandchild] {
+            lab.store.seal(run).await.unwrap();
+        }
+    }
+});
+
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     let lab = Lab::new(env.open().await, 2).await;
     let runs = &lab.store.runs;

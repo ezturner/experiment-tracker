@@ -1,6 +1,6 @@
 //! `trk store check`: segment integrity, and a conformance suite against a naive reference.
 //!
-//! The suite writes a randomized history through the public API (restarts, a rewind, a fork, late
+//! The suite writes a randomized history through the public API (restarts, a rewind, nested forks, late
 //! corrections, NaNs, infinities), keeps every row in a plain list, and answers each query from that
 //! list the slow and obvious way. Live, sealed, compacted, reopened and replayed data must all agree
 //! with it. Which attempt owns which steps is the store's own word; `tests/conformance.rs` checks that.
@@ -475,14 +475,33 @@ pub async fn conformance(cfg: &StoreConfig, seed: u64, rounds: usize) -> Result<
     b.log(child, a3, &mut child_ranks, 4900, 5100, true).await?;
     b.verify(child, rounds, "live after compaction").await?;
 
+    // A restart that names no step takes over where its samples begin, and the earliest come last.
+    let a4 = store.create_attempt(child, AttemptSpec::default()).await?.attempt_id;
+    b.verify(child, rounds, "undeclared restart before data").await?;
+    b.log(child, a4, &mut child_ranks, 4600, 4800, false).await?;
+    b.log(child, a4, &mut child_ranks, 4500, 4600, true).await?;
+    b.verify(child, rounds, "undeclared restart").await?;
+    store.metrics.seal(child).await?;
+    b.verify(child, rounds, "sealed undeclared restart").await?;
+
+    // A fork of the fork, from a step that the child itself inherited.
+    let history_parent =
+        Some(ForkSpec { parent_run: "child".into(), fork_step_inclusive: 3000, pinned_snapshot: None });
+    let new = CreateRun { name: "grandchild".into(), history_parent, ..CreateRun::default() };
+    let grandchild = RunId(store.create_run(project, new).await?.run_id);
+    let mut ranks = b.register(grandchild, &[1, 9, 0]).await?;
+    let a5 = store.create_attempt(grandchild, AttemptSpec::default()).await?.attempt_id;
+    b.log(grandchild, a5, &mut ranks, 3001, 3600, false).await?;
+    b.verify(grandchild, rounds, "nested fork").await?;
+
     // Everything from the files alone. Only one store may have them open.
     store.close().await?;
     drop((store, b.store));
     b.store = Store::open(cfg.clone()).await?;
-    for run in [parent, child] {
+    for run in [parent, child, grandchild] {
         b.verify(run, rounds, "reopened").await?;
     }
-    b.log(child, a3, &mut child_ranks, 5000, 5200, true).await?;
+    b.log(child, a4, &mut child_ranks, 4700, 4900, true).await?;
     drop(b.store);
     b.store = Store::open(cfg.clone()).await?;
     b.verify(child, rounds, "reopened after a crash").await?;
@@ -632,6 +651,10 @@ impl Bench {
         let attempts: Vec<i32> = detail.attempts.iter().map(|a| a.record.id.0).collect();
         let head = detail.snapshot;
         let floor = self.store.runs.run_head(run).await?.snapshot_floor;
+        for _ in 0..rounds.div_ceil(10) {
+            let snapshot = floor + self.rng.below((head - floor + 1) as u64) as i64;
+            self.check_lineage(stage, run, snapshot).await?;
+        }
         for round in 0..rounds {
             let kinds = [
                 QueryKind::Bands,
@@ -702,6 +725,34 @@ impl Bench {
         }
     }
 
+    /// Where undeclared restarts begin and forks end, from the rows alone.
+    async fn check_lineage(&mut self, stage: &str, run: RunId, snapshot: i64) -> Result<()> {
+        let lineage = self.store.lineage(run, snapshot).await?;
+        for l in &lineage.links {
+            for (a, first) in l.graph.attempts.iter().zip(&l.first_steps).skip(1) {
+                if a.resume_step.is_some() || a.created_rev > l.snapshot {
+                    continue;
+                }
+                let own = |attempt, rev| attempt == a.id.0 && rev <= l.snapshot;
+                let r = &self.reference;
+                let scalars = r.rows.iter().filter(|x| own(x.attempt, x.rev) && r.clocks[&x.metric] == Clock::Step);
+                let counts = r.counts.iter().filter(|x| own(x.attempt, x.rev)).map(|x| x.at);
+                let want = scalars.map(|x| x.at).chain(counts).min();
+                if *first != want {
+                    let what = format!("{stage}, run {run}, snapshot {snapshot}: attempt {}", a.id);
+                    return Err(Error::Corrupt(format!("{what} begins at {first:?}, expected {want:?}")));
+                }
+            }
+            let fork = l.graph.parent.map_or(0, |p| p.parent_end());
+            let older = lineage.links.iter().take_while(|o| o.graph.run != l.graph.run);
+            if older.into_iter().any(|o| o.end.is_none_or(|end| end > fork)) {
+                return Err(Error::Corrupt(format!("{stage}: run {run} inherits steps past {fork}")));
+            }
+        }
+        self.comparisons += 1;
+        Ok(())
+    }
+
     /// A delta must agree with the full answer and contain every bucket that changed.
     async fn check_delta(&mut self, what: &str, run: RunId, q: &QueryRequest, since: i64, full: &Answer) -> Result<()> {
         let since = since.abs();
@@ -712,7 +763,7 @@ impl Bench {
         let old = QueryRequest { snapshot: Some(since), ..q.clone() };
         let old = self.store.query(run, &old).await?.1;
         let delta = QueryRequest { since_snapshot: Some(since), ..q.clone() };
-        let delta = self.store.query(run, &delta).await?.1;
+        let (resolved, delta) = self.store.query(run, &delta).await?;
         // Wall-time buckets have their own width, which no step range fixes.
         if (old.width, &old.metadata) != (full.width, &full.metadata) {
             return Ok(());
@@ -738,6 +789,15 @@ impl Bench {
         for f in full.iter().filter(|f| !known.contains(&key(f))) {
             if !sent.contains(&key(f)) {
                 return Err(Error::Corrupt(format!("{what}: changed row {f:?} is missing after snapshot {since}")));
+            }
+        }
+        // What a client still holds afterwards is either right or was replaced, bucket by bucket.
+        let place =
+            |l: &Line| (l.0[0], l.0[1], if q.kind == QueryKind::Chart { l.0[5] } else { 0 }, l.0.get(6).copied());
+        let replaced: HashSet<_> = delta.iter().map(place).collect();
+        for o in old.iter().filter(|o| resolved.truncate_from.is_none() && !all.contains(&key(o))) {
+            if !replaced.contains(&place(o)) {
+                return Err(Error::Corrupt(format!("{what}: nothing replaces {o:?} after snapshot {since}")));
             }
         }
         self.comparisons += 1;

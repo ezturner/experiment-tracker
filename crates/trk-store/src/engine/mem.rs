@@ -162,6 +162,27 @@ impl MemTable {
         out
     }
 
+    /// Smallest and largest step an attempt had logged here by `snapshot`.
+    pub fn steps(&self, attempt: i32, snapshot: i64) -> Option<[i64; 2]> {
+        let mut out: Option<[i64; 2]> = None;
+        let mut widen = |lo: i64, hi: i64| out = Some(out.map_or([lo, hi], |[a, b]| [a.min(lo), b.max(hi)]));
+        let scalars = self.scalars.iter().filter(|((a, _), (clock, _))| *a == attempt && *clock == Clock::Step);
+        for s in scalars.flat_map(|(_, (_, writers))| writers.values()) {
+            // Rows are in arrival order, so the visible ones come first.
+            let n = s.rows.rev.partition_point(|rev| *rev <= snapshot);
+            if n == s.rows.len() {
+                widen(s.first, s.last);
+            } else {
+                s.rows.at[..n].iter().for_each(|at| widen(*at, *at));
+            }
+        }
+        let counts = self.counts.iter().filter(|((a, _), _)| *a == attempt).flat_map(|(_, writers)| writers.values());
+        for r in counts.flat_map(|rows| rows.iter().take_while(|r| r.rev <= snapshot)) {
+            widen(r.at, r.at);
+        }
+        out
+    }
+
     pub fn attempts(&self) -> Vec<i32> {
         let mut ids: Vec<i32> = self.scalars.keys().chain(self.counts.keys()).map(|k| k.0).collect();
         ids.sort_unstable();
