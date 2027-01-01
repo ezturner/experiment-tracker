@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
     api::{CreateRun, PatchRun},
+    float::Float,
 };
 
 #[derive(Deserialize)]
@@ -165,7 +166,7 @@ impl Adapter {
         let events = self.line_count(r.id, &system_writer()).await?;
         let runtime = r.summary.get("_runtime").and_then(|s| s.sum).unwrap_or(0.0);
         let mut summary: Map<String, Value> =
-            r.summary.iter().filter_map(|(k, v)| Some((k.clone(), v.sum.or(v.lst)?.into()))).collect();
+            r.summary.iter().filter_map(|(k, v)| Some((k.clone(), json!(Float(v.sum.or(v.lst)?))))).collect();
         // The runs table lags behind the data by a moment, and a quick restart must not.
         let last_step = self.store.metrics.watermarks(r.id).await?.visible_step.or(r.last_step);
         let mut tail = vec![];

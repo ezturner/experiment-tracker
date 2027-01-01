@@ -84,7 +84,7 @@ both_modes!(a_run_from_start_to_finish, env, {
     let event = json!({"system.gpu.0.gpu": 97, "_timestamp": 1700000000.5, "_runtime": 1, (wire::INTERNAL): true});
     post["files"][wire::EVENTS] = json!({ "offset": 0, "content": [event.to_string()] });
     post["files"][wire::SUMMARY] =
-        json!({ "offset": 0, "content": [r#"{"loss":NaN,"best":{"acc":0.5},"_runtime":12.5}"#] });
+        json!({ "offset": 0, "content": [r#"{"loss":NaN,"low":-Infinity,"best":{"acc":0.5},"_runtime":12.5}"#] });
     assert!(api.post(STREAM, post).await.ok().json().get("limits").is_some());
 
     // The first two lines arrived, but the answer was lost: they come again with a third.
@@ -124,6 +124,12 @@ both_modes!(a_run_from_start_to_finish, env, {
     // Resuming continues the line numbers and the steps, as a second attempt.
     let b = gql(&api, &resume, missing).await["model"]["bucket"].clone();
     assert_eq!(b["historyLineCount"], 3);
+    let summary: Value = serde_json::from_str(b["summaryMetrics"].as_str().unwrap()).unwrap();
+    // The newest logged values join what was sent here at the next refresh of the runs table.
+    let want = json!({ "loss": "NaN", "low": "-Infinity", "best.acc": 0.5, "_runtime": 12.5, "_step": 2 });
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&summary[key], value, "{key}: what is no number is named, not dropped: {summary}");
+    }
     let tail: Vec<String> = serde_json::from_str(b["historyTail"].as_str().unwrap()).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&tail[0]).unwrap()["_step"], 2);
     assert_eq!(serde_json::from_str::<Value>(b["config"].as_str().unwrap()).unwrap()["lr"]["value"], 3e-4);
