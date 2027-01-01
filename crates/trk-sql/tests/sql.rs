@@ -358,3 +358,18 @@ async fn routing_counts_experts_and_keeps_groups_apart() {
     let q = "SELECT count(DISTINCT metric_group) AS g, sum(share_pct) AS s FROM routing WHERE layer = 0";
     assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "g": 2, "s": 200.0 })]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_byte_limit_measures_the_rows_of_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let sql = Sql::with_limits(store, Limits { bytes: 40 << 10, ..Limits::default() });
+    // 24 kB in two batches, both of which share the buffers of the whole table.
+    let b = table(&sql, "SELECT samples FROM metrics LIMIT 3000").await;
+    assert_eq!(b.num_rows(), 3000);
+    assert!(b.get_array_memory_size() < 40 << 10, "{} bytes are kept", b.get_array_memory_size());
+    let few = table(&sql, "SELECT name, samples FROM metrics LIMIT 2").await;
+    assert!(few.get_array_memory_size() < 2 << 10, "{} bytes are kept", few.get_array_memory_size());
+    let e = sql.query(&ask("SELECT samples, samples + 1 AS more FROM metrics LIMIT 3000")).await.unwrap_err();
+    assert!(matches!(&e, Error::TooLarge(m) if m.contains("the result is larger than")), "{e}");
+}

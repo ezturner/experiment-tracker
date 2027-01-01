@@ -103,6 +103,13 @@ pub fn tsv(b: &RecordBatch) -> String {
     out
 }
 
+/// Bytes the rows of `b` take up. Arrays often share larger buffers with others, which
+/// [`RecordBatch::get_array_memory_size`] counts in full for every one of them.
+pub fn data_size(b: &RecordBatch) -> usize {
+    let size = |c: &dyn Array| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size());
+    b.columns().iter().map(|c| size(c)).sum()
+}
+
 /// What the columns are called where names must differ, as in a JSON object: the second `name` is
 /// `name_2`.
 pub fn labels(schema: &Schema) -> Vec<String> {
@@ -176,6 +183,17 @@ mod tests {
         assert_eq!(rows[0]["f"], "NaN");
         assert_eq!(rows[0]["s"], 0.1);
         assert_eq!((&rows[1]["n"], &rows[1]["s"]), (&Value::Null, &json!("Infinity")));
+    }
+
+    #[test]
+    fn rows_are_measured_without_the_buffers_behind_them() {
+        let n: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8000));
+        let s: ArrayRef = Arc::new(StringArray::from_iter_values((0..8000).map(|i| format!("{i:04}"))));
+        let all = RecordBatch::try_from_iter([("n", n.clone()), ("m", n), ("s", s)]).unwrap();
+        // Two numbers, four letters and where they end.
+        for (b, rows) in [(all.clone(), 8000), (all.slice(4000, 10), 10)] {
+            assert!((rows * 24..=rows * 24 + 4).contains(&data_size(&b)), "{rows} rows, {} bytes", data_size(&b));
+        }
     }
 
     #[test]

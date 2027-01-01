@@ -48,7 +48,7 @@ use tokio::sync::{Semaphore, oneshot};
 use trk_core::{
     Error, Result,
     api::{MAX_SQL_ROWS, SqlRequest},
-    table::is_plain,
+    table::{data_size, is_plain},
 };
 use trk_store::Store;
 
@@ -58,7 +58,7 @@ pub use trk_core::api::SQL_PRESETS as PRESETS;
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub rows: usize,
-    /// Size of the result in memory.
+    /// Size of the rows of the result.
     pub bytes: usize,
     /// Working memory of sorts, joins and aggregates.
     pub memory: usize,
@@ -245,7 +245,7 @@ async fn execute(
         }
         rows += b.num_rows();
         let b = simplify(&b)?;
-        bytes += b.get_array_memory_size();
+        bytes += data_size(&b);
         if bytes > limits.bytes {
             return Err(Error::TooLarge(format!("the result is larger than {} MiB", limits.bytes >> 20)));
         }
@@ -254,8 +254,9 @@ async fn execute(
             break;
         }
     }
-    let batch = match batches.first() {
-        Some(first) => arrow_select::concat::concat_batches(&first.schema(), &batches)?,
+    let batch = match batches.first().map(|b| b.slice(0, 0)) {
+        // Nothing would be copied out of a single batch, and it may be a small part of a table.
+        Some(none) => arrow_select::concat::concat_batches(&none.schema(), batches.iter().chain([&none]))?,
         None => simplify(&RecordBatch::new_empty(schema))?,
     };
     Ok((batch, truncated))
