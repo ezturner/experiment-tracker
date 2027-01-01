@@ -193,18 +193,34 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     // Anti-cherry-picking checkpoint eval scorecard across all domains.
     let v = a.tool("eval_matrix", json!({ "runs": [PARENT, HERO, FORK], "baseline": PARENT }));
     assert_eq!(v["baseline"]["run"], PARENT);
+    assert!(v["baseline"]["snapshot"].as_i64().is_some(), "{v}");
     assert!(v["evals"].as_u64().unwrap() >= 30, "{v}");
     let compared = v["compared"].as_array().unwrap();
     assert_eq!(compared.len(), 2);
+    assert!(compared.iter().all(|c| c["snapshot"].as_i64().is_some()), "{v}");
     let fork_sum = &compared[1]["summary"];
     assert!(fork_sum["wins"].as_u64().unwrap() > fork_sum["losses"].as_u64().unwrap(), "{v}");
     assert!(fork_sum["losses"].as_u64().unwrap() >= 2, "{v}");
+    assert_eq!(fork_sum["missing"], 0, "{v}");
     assert_eq!(fork_sum["hash_drifts"], 1, "{v}");
-    assert_eq!(fork_sum["heldout_ok"], true, "{v}");
+    assert_eq!(fork_sum["heldout"], "ok", "{v}");
     let regs = v["top_regressions"].as_array().unwrap();
     assert!(regs.iter().any(|r| r[1] == "humaneval_plus" && r.get(5) == Some(&json!("drift"))), "{regs:?}");
-    let pinned_eval = a.tool("eval_matrix", json!({ "runs": [PARENT, FORK], "snapshot": v["snapshot"] }));
-    assert_eq!(pinned_eval["snapshot"], v["snapshot"]);
+
+    // Pinning @step selects the exact baseline step and never reads later samples.
+    let at_pair = a.tool(
+        "eval_matrix",
+        json!({ "runs": [format!("{HERO}@4000"), format!("{HERO}@3000")], "baseline": format!("{HERO}@3000") }),
+    );
+    assert_eq!(at_pair["baseline"]["step"], 3000, "{at_pair}");
+    assert_eq!(at_pair["compared"][0]["step"], 4000, "{at_pair}");
+
+    // Snapshot pinning pins every column to that snapshot and reports per-column snapshots.
+    let snap = compared[1]["snapshot"].as_i64().unwrap();
+    let pinned_eval = a.tool("eval_matrix", json!({ "runs": [PARENT, FORK], "snapshot": snap }));
+    assert_eq!(pinned_eval["snapshot"], snap);
+    assert_eq!(pinned_eval["baseline"]["snapshot"], snap);
+    assert_eq!(pinned_eval["compared"][0]["snapshot"], snap);
     a.end();
 }
 
@@ -255,6 +271,10 @@ fn sql_only_reads_and_long_answers_have_to_be_asked_for() {
     assert!(e["message"].as_str().unwrap().contains("same run"), "{e}");
     let e = a.mistake("eval_matrix", json!({ "runs": [HERO] }));
     assert!(e["message"].as_str().unwrap().contains("at least two"), "{e}");
+    let e = a.mistake("eval_matrix", json!({ "runs": [format!("{HERO}@oops"), FORK] }));
+    assert!(e["message"].as_str().unwrap().contains("invalid run@step"), "{e}");
+    let e = a.mistake("eval_matrix", json!({ "runs": [format!("{HERO}@99999999"), FORK] }));
+    assert!(e["message"].as_str().unwrap().contains("past the end"), "{e}");
     a.end();
 }
 

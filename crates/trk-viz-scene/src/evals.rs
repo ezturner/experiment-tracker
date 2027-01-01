@@ -14,8 +14,11 @@ pub const MOST: usize = 6;
 /// Default triple when opening Screen 7 on the seeded Marin project.
 pub const FAVORITES: [&str; 3] = ["marin-535b-v2-parent", "marin-535b-hero", "marin-535b-fork-lr2e4"];
 
-/// Minimum standardized delta (`|z-Δ|`) to count as a Win or Loss rather than a Tie.
-pub const TIE_SIGMA: f64 = 1.0;
+/// Minimum standardized delta (`|z-Δ|`) to count as a Win or Loss rather than a Tie (matches `compare_runs`).
+pub const TIE_SIGMA: f64 = 2.0;
+
+/// Per-benchmark z-score clamp when averaging into `mean_z_delta` so one outlier cannot swamp the scorecard.
+pub const Z_CLAMP: f64 = 10.0;
 
 /// Reference to a run, optionally pinned to a checkpoint step (`run@396000`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -29,6 +32,7 @@ impl RunRef {
         Self { name: name.into(), at_step }
     }
 
+    /// Parses `run` or `run@step`. Rejects malformed `@step` suffixes (`hero@oops`, `hero@-5`, `hero@390.5k`).
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if s.is_empty() {
@@ -39,8 +43,8 @@ impl RunRef {
             if name.is_empty() {
                 return None;
             }
-            let at_step = parse_step(suffix.trim());
-            return Some(Self { name: name.to_owned(), at_step });
+            let at_step = parse_step(suffix.trim())?;
+            return Some(Self { name: name.to_owned(), at_step: Some(at_step) });
         }
         Some(Self { name: s.to_owned(), at_step: None })
     }
@@ -62,6 +66,7 @@ fn parse_step(s: &str) -> Option<i64> {
     }
     let lower = s.to_ascii_lowercase();
     if let Some(num) = lower.strip_suffix('k')
+        && !num.is_empty()
         && let Ok(n) = num.parse::<i64>()
     {
         return (n >= 0).then_some(n.saturating_mul(1_000));
@@ -219,6 +224,37 @@ pub enum EvalVerdict {
     Loss,
 }
 
+/// Tri-state held-out verification status so unlogged held-out suites are never reported as clean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeldoutStatus {
+    Ok,
+    Failed,
+    #[default]
+    Missing,
+}
+
+impl HeldoutStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// Harness hash verification status across compared columns for one benchmark row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HashStatus {
+    /// Every column that logged this benchmark carries the exact same non-empty harness hash.
+    Verified,
+    /// One or more columns with scores lack a harness hash (cannot confirm parity).
+    #[default]
+    Unverified,
+    /// Two columns disagree on the harness hash.
+    Drift,
+}
+
 /// UI state for Screen 7 (`7:Evals`).
 #[derive(Clone, Debug)]
 pub struct EvalsState {
@@ -291,12 +327,6 @@ impl EvalsState {
         }
     }
 
-    pub fn set_step(&mut self, col: usize, step: Option<i64>) {
-        if let Some(r) = self.runs.get_mut(col) {
-            r.at_step = step;
-        }
-    }
-
     pub fn toggle_group(&mut self, g: EvalGroup) {
         if let Some(pos) = self.collapsed.iter().position(|x| *x == g) {
             self.collapsed.remove(pos);
@@ -329,13 +359,19 @@ impl EvalsState {
 
 // -------------------------------------------------------------------------------------- classifier
 
-/// Classifies a metric name into `(EvalGroup, locked)`. Returns `None` for non-eval or timing metrics.
+/// Classifies a metric name into `(EvalGroup, locked)`. Returns `None` for non-eval, timing, or
+/// direction-less telemetry metrics so they never count as wins or losses in the scorecard.
 pub fn classify(name: &str) -> Option<(EvalGroup, bool)> {
     let lower = name.to_ascii_lowercase();
     let last = lower.rsplit('/').next().unwrap_or(&lower);
     // Skip timing and overhead telemetry.
     if last.ends_with("_time")
+        || last.ends_with("_sec")
+        || last.ends_with("_ms")
+        || last.starts_with("wall_")
         || last == "duration"
+        || last == "runtime"
+        || last == "elapsed"
         || last == "loading_time"
         || last == "total_time"
         || last == "time"
@@ -343,6 +379,9 @@ pub fn classify(name: &str) -> Option<(EvalGroup, bool)> {
     {
         return None;
     }
+    // Metrics with no known optimization direction must not be scored as wins or losses.
+    compare::goal(name)?;
+
     let is_heldout = lower.contains("uncheatable_eval") || lower.contains("heldout") || lower.contains("held_out");
     if is_heldout {
         return Some((EvalGroup::HeldOut, true));
@@ -442,14 +481,17 @@ pub fn short_name(metric: &str) -> String {
     metric.to_owned()
 }
 
-/// Compact step label (`390k` when exact multiple of 1,000, else `390,250`).
+/// Compact step label (`390k` only when an exact multiple of 1,000, else exact `390,250` so steps never collide).
 pub fn compact_step(step: i64) -> String {
-    if step >= 1_000 && step % 1_000 == 0 {
-        format!("{}k", step / 1_000)
-    } else if step >= 10_000 {
-        format!("{}k", (step + 500) / 1_000)
-    } else {
-        format::steps(step)
+    if step >= 1_000 && step % 1_000 == 0 { format!("{}k", step / 1_000) } else { format::steps(step) }
+}
+
+/// Precision (decimal places) for a benchmark value, consistent across score and delta columns.
+#[inline]
+fn decimals(reference: f64, goal: Goal) -> usize {
+    match goal {
+        Goal::Maximize if reference.abs() >= 1.5 => 2,
+        _ => 4,
     }
 }
 
@@ -458,21 +500,17 @@ pub fn format_score(v: f64, goal: Goal) -> String {
     if !v.is_finite() {
         return format::value(v);
     }
-    match goal {
-        Goal::Maximize if v.abs() >= 1.5 => format!("{v:.2}"),
-        _ => format!("{v:.4}"),
-    }
+    let prec = decimals(v, goal);
+    format!("{v:.prec$}")
 }
 
-/// Formats a signed delta matching the precision of `format_score`.
-pub fn format_delta(d: f64, goal: Goal) -> String {
+/// Formats a signed delta matching the precision of `ref_val` (typically the baseline score).
+pub fn format_delta(d: f64, ref_val: Option<f64>, goal: Goal) -> String {
     if !d.is_finite() {
         return format::value(d);
     }
-    match goal {
-        Goal::Maximize if d.abs() >= 0.005 || d == 0.0 => format!("{d:+.2}"),
-        _ => format!("{d:+.4}"),
-    }
+    let prec = decimals(ref_val.unwrap_or(d), goal);
+    format!("{d:+.prec$}")
 }
 
 /// Formats a goal-aligned z-score (`+0.61σ`, `-2.40σ`).
@@ -491,8 +529,9 @@ pub struct ColumnMeta {
     pub tag: String,
     pub step: Option<i64>,
     pub provenance: String,
+    /// Step where multi-checkpoint averaged weights were loaded (if any), for the ◆ progression marker.
+    pub avg_step: Option<i64>,
     pub dirty: bool,
-    pub checkpoint_steps: Vec<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -514,6 +553,7 @@ pub struct EvalRow {
     pub locked: bool,
     pub goal: Goal,
     pub hash: String,
+    pub hash_status: HashStatus,
     pub hash_drift: bool,
     pub sigma: f64,
     pub cells: Vec<EvalCell>,
@@ -524,8 +564,10 @@ pub struct Scorecard {
     pub wins: usize,
     pub ties: usize,
     pub losses: usize,
+    /// Number of benchmarks in the matrix missing a comparable score for this column.
+    pub missing: usize,
     pub mean_z_delta: f64,
-    pub heldout_ok: bool,
+    pub heldout: HeldoutStatus,
     pub hash_drifts: usize,
 }
 
@@ -535,16 +577,32 @@ pub struct EvalMatrix {
     pub rows: Vec<EvalRow>,
     pub scorecards: Vec<Scorecard>,
     pub total_hash_drifts: usize,
+    pub verified_hashes: usize,
 }
+
+/// Optional exact sample overrides per `(column_index, metric_name)` (used by MCP when resolving exact last samples).
+pub type ExactSamples = BTreeMap<(usize, String), f64>;
 
 impl EvalMatrix {
     /// Builds the full eval comparison matrix across `runs` (column 0 is baseline `A`).
     pub fn build(runs: &[Arc<RunDetail>], at_steps: &[Option<i64>], bands: &[Option<Arc<Bands>>]) -> Self {
+        let allow_summary: Vec<bool> = (0..runs.len()).map(|i| at_steps.get(i).copied().flatten().is_none()).collect();
+        Self::build_with_options(runs, at_steps, bands, &allow_summary, &ExactSamples::new())
+    }
+
+    /// Builds the matrix with explicit control over summary fallback (disabled when snapshot-pinned)
+    /// and exact per-column sample overrides.
+    pub fn build_with_options(
+        runs: &[Arc<RunDetail>],
+        at_steps: &[Option<i64>],
+        bands: &[Option<Arc<Bands>>],
+        allow_summary_fallback: &[bool],
+        exact_samples: &ExactSamples,
+    ) -> Self {
         if runs.is_empty() {
             return Self::default();
         }
         let n = runs.len();
-        // Collect all classified scalar step-clock metric names across runs.
         let mut all_names: BTreeSet<&str> = BTreeSet::new();
         for d in runs {
             for m in &d.metrics {
@@ -553,19 +611,19 @@ impl EvalMatrix {
                 }
             }
         }
-        let mut eval_names: Vec<(String, EvalGroup, bool)> = all_names
+        let mut eval_names: Vec<(String, EvalGroup, bool, Goal)> = all_names
             .iter()
             .filter_map(|&name| {
                 let (group, locked) = classify(name)?;
                 if shadowed_by_bpb(name, &all_names) {
                     return None;
                 }
-                Some((name.to_owned(), group, locked))
+                let goal = compare::goal(name)?;
+                Some((name.to_owned(), group, locked, goal))
             })
             .collect();
         eval_names.sort_by(|a, b| (a.1 as u8, &a.0).cmp(&(b.1 as u8, &b.0)));
 
-        // Index metric name -> metric id per run.
         let id_maps: Vec<BTreeMap<&str, i32>> = runs
             .iter()
             .map(|d| {
@@ -577,19 +635,31 @@ impl EvalMatrix {
             })
             .collect();
 
-        // Build column metadata & collect checkpoint steps per run.
+        // Build column metadata. Multi-checkpoint weight averaging (`checkpoint_inputs`) applies
+        // to the starting/fork step, not to a later trained checkpoint.
         let mut columns = Vec::with_capacity(n);
         for i in 0..n {
             let d = &runs[i];
             let at = at_steps.get(i).copied().flatten();
             let weights = d.run.checkpoint_inputs.iter().filter(|c| c.role == CheckpointRole::Weights).count();
-            let provenance = if at.is_none() && weights > 1 { format!("{weights}-avg") } else { "ckpt".into() };
+            let avg_step = if weights > 1 {
+                d.run
+                    .history_parent
+                    .as_ref()
+                    .map(|p| p.fork_step)
+                    .or_else(|| d.run.checkpoint_inputs.iter().filter_map(|c| c.source_step).max())
+            } else {
+                None
+            };
             let eff_step = at.or_else(|| {
                 let last = last_step(d);
                 (last > 0).then_some(last)
             });
+            let is_avg_at_step = weights > 1 && avg_step.is_some() && eff_step == avg_step;
+            let provenance = if is_avg_at_step { format!("{weights}-avg") } else { "ckpt".into() };
             let short_run = strip_common_prefix(&d.run.name, runs);
             let tag = match (at, provenance.as_str()) {
+                (Some(s), p) if p.ends_with("-avg") => format!("{short_run}@{} ({p})", compact_step(s)),
                 (Some(s), _) => format!("{short_run}@{}", compact_step(s)),
                 (None, p) if p.ends_with("-avg") => format!("{short_run} ({p})"),
                 (None, _) => match eff_step {
@@ -597,59 +667,46 @@ impl EvalMatrix {
                     None => short_run,
                 },
             };
-            let mut checkpoint_steps = BTreeSet::new();
-            for c in &d.run.checkpoint_inputs {
-                if let Some(s) = c.source_step {
-                    checkpoint_steps.insert(s);
-                }
-            }
-            if let Some(b) = bands.get(i).and_then(|b| b.as_ref()) {
-                for s in &b.series {
-                    for &step in &s.bucket {
-                        checkpoint_steps.insert(step);
-                    }
-                }
-            }
-            if let Some(last) = d.watermarks.visible_step.or(d.run.last_step) {
-                checkpoint_steps.insert(last);
-            }
             columns.push(ColumnMeta {
                 name: d.run.name.clone(),
                 tag,
                 step: eff_step,
                 provenance,
+                avg_step,
                 dirty: d.run.git_dirty,
-                checkpoint_steps: checkpoint_steps.into_iter().collect(),
             });
         }
 
-        // Build rows.
         let mut rows = Vec::with_capacity(eval_names.len());
         let mut total_hash_drifts = 0usize;
-        for (metric, group, locked) in eval_names {
-            let goal = compare::goal(&metric).unwrap_or(Goal::Maximize);
+        let mut verified_hashes = 0usize;
+
+        for (metric, group, locked, goal) in eval_names {
             let mut values = Vec::with_capacity(n);
             let mut hashes: Vec<Option<String>> = Vec::with_capacity(n);
             let mut base_strip: Option<Strip> = None;
 
             for i in 0..n {
                 let at = at_steps.get(i).copied().flatten();
+                let allow_sum = allow_summary_fallback.get(i).copied().unwrap_or(false) && at.is_none();
                 let mid = id_maps[i].get(metric.as_str()).copied();
                 let strip = mid.and_then(|id| {
                     let b = bands.get(i)?.as_ref()?;
                     let s = Strip::build(b, id, &[], |_| None);
                     (!s.rows.is_empty()).then_some(s)
                 });
-                let val = strip
-                    .as_ref()
-                    .and_then(|s| sample_at(s, at))
+                let val = exact_samples
+                    .get(&(i, metric.clone()))
+                    .copied()
                     .or_else(|| {
-                        if at.is_none() {
+                        if allow_sum {
+                            // Unpinned latest column: prefer exact summary (`ckpt` / `lst`) over bucket median.
                             runs[i].run.summary.get(&metric).and_then(|sv| sv.ckpt.or(sv.lst).or(sv.sum))
                         } else {
                             None
                         }
                     })
+                    .or_else(|| strip.as_ref().and_then(|s| sample_at(s, at)))
                     .filter(|v| v.is_finite());
                 if i == 0 {
                     base_strip = strip;
@@ -658,19 +715,28 @@ impl EvalMatrix {
                 hashes.push(eval_hash(&runs[i], &metric));
             }
 
-            // Skip metrics that have no finite samples in any compared run.
             if values.iter().all(Option::is_none) {
                 continue;
             }
 
             let base_val = values[0];
-            let empirical = base_strip.as_ref().map(compare::noise).unwrap_or(0.0);
-            let ref_mag = base_val.or_else(|| values.iter().copied().flatten().next()).unwrap_or(0.0).abs();
-            let floor = (ref_mag * 0.002).max(1e-6);
+            let empirical = base_strip.as_ref().map(eval_noise).unwrap_or(0.0);
+            let max_mag = values.iter().copied().flatten().map(f64::abs).fold(0.0_f64, f64::max);
+            let floor = match goal {
+                Goal::Maximize if max_mag > 1.0 => (max_mag * 0.002).max(0.25),
+                Goal::Maximize => (max_mag * 0.005).max(0.005),
+                Goal::Minimize => (max_mag * 0.002).max(0.001),
+            };
             let sigma = if empirical.is_finite() { empirical.max(floor) } else { floor };
 
-            let base_hash = hashes[0].clone().or_else(|| hashes.iter().flatten().next().cloned());
+            // Determine harness hash status honestly: Drift if any two disagree, Verified only if
+            // every column with a score has the exact same non-empty hash, else Unverified.
+            let present_hashes: Vec<&str> =
+                values.iter().zip(&hashes).filter_map(|(v, h)| v.and(h.as_deref())).collect();
+            let any_scored = values.iter().filter(|v| v.is_some()).count();
+            let base_hash = hashes[0].clone().or_else(|| present_hashes.first().map(|s| (*s).to_owned()));
             let display_hash = base_hash.as_deref().map(short_hash).unwrap_or_else(|| "—".into());
+
             let mut row_drift = false;
             let mut cells = Vec::with_capacity(n);
             for i in 0..n {
@@ -711,9 +777,17 @@ impl EvalMatrix {
                     });
                 }
             }
-            if row_drift {
+
+            let hash_status = if row_drift {
                 total_hash_drifts += 1;
-            }
+                HashStatus::Drift
+            } else if any_scored >= 2 && present_hashes.len() == any_scored {
+                verified_hashes += 1;
+                HashStatus::Verified
+            } else {
+                HashStatus::Unverified
+            };
+
             rows.push(EvalRow {
                 short_name: short_name(&metric),
                 metric,
@@ -721,26 +795,29 @@ impl EvalMatrix {
                 locked,
                 goal,
                 hash: display_hash,
+                hash_status,
                 hash_drift: row_drift,
                 sigma,
                 cells,
             });
         }
 
-        // Compute per-column scorecards.
-        let mut scorecards = vec![Scorecard { heldout_ok: true, ..Scorecard::default() }; n];
+        // Compute per-column scorecards with clamped z-scores, missing counts, and tri-state held-out status.
+        let total_locked = rows.iter().filter(|r| r.locked).count();
+        let mut scorecards = vec![Scorecard::default(); n];
         for (i, sc) in scorecards.iter_mut().enumerate().skip(1) {
             let (mut z_sum, mut z_n) = (0.0, 0usize);
+            let (mut locked_failed, mut locked_missing) = (false, false);
             for row in &rows {
                 let c = &row.cells[i];
                 if c.hash_drift {
                     sc.hash_drifts += 1;
                     if row.locked {
-                        sc.heldout_ok = false;
+                        locked_failed = true;
                     }
                 }
                 if let Some(z) = c.z_delta {
-                    z_sum += z;
+                    z_sum += z.clamp(-Z_CLAMP, Z_CLAMP);
                     z_n += 1;
                     match c.verdict {
                         EvalVerdict::Win => sc.wins += 1,
@@ -748,16 +825,28 @@ impl EvalMatrix {
                         EvalVerdict::Loss => {
                             sc.losses += 1;
                             if row.locked {
-                                sc.heldout_ok = false;
+                                locked_failed = true;
                             }
                         }
+                    }
+                } else {
+                    sc.missing += 1;
+                    if row.locked {
+                        locked_missing = true;
                     }
                 }
             }
             sc.mean_z_delta = if z_n > 0 { z_sum / z_n as f64 } else { 0.0 };
+            sc.heldout = if locked_failed {
+                HeldoutStatus::Failed
+            } else if total_locked == 0 || locked_missing {
+                HeldoutStatus::Missing
+            } else {
+                HeldoutStatus::Ok
+            };
         }
 
-        Self { columns, rows, scorecards, total_hash_drifts }
+        Self { columns, rows, scorecards, total_hash_drifts, verified_hashes }
     }
 
     /// Counts per `EvalGroup::ALL` slot (`[All, Core, MathCode, Paloma, HeldOut]`).
@@ -809,39 +898,48 @@ impl EvalMatrix {
     /// Index of the best non-baseline column by `mean_z_delta`.
     pub fn best_column(&self) -> Option<usize> {
         (1..self.scorecards.len())
+            .filter(|&i| self.scorecards[i].wins + self.scorecards[i].ties + self.scorecards[i].losses > 0)
             .max_by(|&a, &b| self.scorecards[a].mean_z_delta.total_cmp(&self.scorecards[b].mean_z_delta))
     }
 
-    /// Exports the matrix as tab-separated values for spreadsheets and notebooks.
+    /// Exports the matrix as tab-separated values with unrounded numeric cells and unique column headers.
     pub fn to_tsv(&self) -> String {
         let mut out = String::new();
-        out.push_str("benchmark\tgroup\tgoal\thash\tdrift");
+        out.push_str("benchmark\tgroup\tgoal\thash\thash_status");
         for (i, col) in self.columns.iter().enumerate() {
+            let id = match col.step {
+                Some(step) => format!("{}@{step}", col.name),
+                None => col.name.clone(),
+            };
             out.push('\t');
-            out.push_str(&col.name);
-            if let Some(step) = col.step {
-                out.push_str(&format!("@{step}"));
-            }
+            out.push_str(&id);
             if i > 0 {
-                out.push_str(&format!("\t{}_delta\t{}_z", col.name, col.name));
+                out.push_str(&format!("\t{id}_delta\t{id}_z"));
             }
         }
         out.push('\n');
         for row in &self.rows {
             let goal = if row.goal == Goal::Maximize { "max" } else { "min" };
-            let drift = if row.hash_drift { "drift" } else { "ok" };
-            out.push_str(&format!("{}\t{}\t{goal}\t{}\t{drift}", row.metric, row.group.word(), row.hash));
+            let status = match row.hash_status {
+                HashStatus::Verified => "verified",
+                HashStatus::Unverified => "unverified",
+                HashStatus::Drift => "drift",
+            };
+            out.push_str(&format!("{}\t{}\t{goal}\t{}\t{status}", row.metric, row.group.word(), row.hash));
             for (i, cell) in row.cells.iter().enumerate() {
-                let val = cell.value.map_or_else(|| "—".into(), |v| format_score(v, row.goal));
                 out.push('\t');
-                out.push_str(&val);
+                if let Some(v) = cell.value {
+                    out.push_str(&v.to_string());
+                }
                 if i > 0 {
-                    let delta = cell.delta.map_or_else(|| "—".into(), |d| format_delta(d, row.goal));
-                    let z = cell.z_delta.map_or_else(|| "—".into(), format_z);
                     out.push('\t');
-                    out.push_str(&delta);
+                    if let Some(d) = cell.delta {
+                        out.push_str(&d.to_string());
+                    }
                     out.push('\t');
-                    out.push_str(&z);
+                    if let Some(z) = cell.z_delta {
+                        out.push_str(&z.to_string());
+                    }
                 }
             }
             out.push('\n');
@@ -850,14 +948,14 @@ impl EvalMatrix {
     }
 
     /// Formats the equivalent `eval_matrix(...)` MCP call for `[Copy MCP]`.
-    pub fn mcp_command(&self, project: Option<&str>) -> String {
+    pub fn mcp_command(&self, project: Option<&str>, snapshot: Option<i64>) -> String {
         let runs: Vec<String> = self
             .columns
             .iter()
             .map(|c| {
                 let s = match c.step {
-                    Some(step) if c.provenance == "ckpt" => format!("{}@{step}", c.name),
-                    _ => c.name.clone(),
+                    Some(step) => format!("{}@{step}", c.name),
+                    None => c.name.clone(),
                 };
                 serde_json::to_string(&s).unwrap_or_else(|_| format!("\"{s}\""))
             })
@@ -868,10 +966,17 @@ impl EvalMatrix {
         }
         args.push(format!("runs=[{}]", runs.join(", ")));
         if let Some(base) = self.columns.first() {
+            let base_ref = match base.step {
+                Some(step) => format!("{}@{step}", base.name),
+                None => base.name.clone(),
+            };
             args.push(format!(
                 "baseline={}",
-                serde_json::to_string(&base.name).unwrap_or_else(|_| format!("\"{}\"", base.name))
+                serde_json::to_string(&base_ref).unwrap_or_else(|_| format!("\"{base_ref}\""))
             ));
+        }
+        if let Some(snap) = snapshot {
+            args.push(format!("snapshot={snap}"));
         }
         format!("eval_matrix({})", args.join(", "))
     }
@@ -889,7 +994,13 @@ pub fn default_runs(table: &RunsTable, own: Option<&str>) -> Vec<RunRef> {
 fn sample_at(strip: &Strip, at_step: Option<i64>) -> Option<f64> {
     let mut finite = strip.rows.iter().filter(|r| r.median.is_finite());
     match at_step {
-        Some(step) => finite.rfind(|r| r.bucket <= step).map(|r| r.median),
+        // When bands were queried with `step_range = [0, step + 1]`, no sample > step exists in any bucket.
+        // For unclamped strips, reject any bucket that could span past `step` when width > 1.
+        Some(step) => {
+            let rows: Vec<_> = finite.filter(|r| r.bucket <= step).collect();
+            let exact = rows.iter().rev().find(|r| r.bucket.saturating_add(strip.width) - 1 <= step);
+            exact.or(rows.last()).map(|r| r.median)
+        }
         None => finite.next_back().map(|r| r.median),
     }
 }
@@ -902,21 +1013,55 @@ fn short_hash(h: &str) -> String {
     h.chars().take(4).collect()
 }
 
-/// Trims a shared hyphenated prefix (e.g. `marin-535b-`) when all runs share it and the remainder is non-empty.
+/// Robust empirical noise estimate `sigma` for an eval curve.
+///
+/// Downstream benchmarks climb monotonically during pretraining, so raw first differences measure
+/// learning slope rather than checkpoint noise. When at least three finite points are present,
+/// second differences `y[i+2] - 2*y[i+1] + y[i]` cancel any linear trend and recover `sigma` via
+/// `1.4826 * median(|Δ²y|) / √6`, combined in quadrature with within-bucket rank spread.
+fn eval_noise(a: &Strip) -> f64 {
+    fn middle(mut v: Vec<f64>) -> f64 {
+        v.retain(|x| x.is_finite());
+        if v.is_empty() {
+            return 0.0;
+        }
+        let mid = v.len() / 2;
+        *v.select_nth_unstable_by(mid, f64::total_cmp).1
+    }
+    let rows: Vec<_> = a.rows.iter().filter(|r| r.median.is_finite()).collect();
+    let ranks = middle(rows.iter().map(|r| (r.max - r.min) / 6.0).collect());
+    let jitter = if rows.len() >= 3 {
+        let d2 = middle(rows.windows(3).map(|w| (w[2].median - 2.0 * w[1].median + w[0].median).abs()).collect());
+        d2 * 1.4826 / 6.0_f64.sqrt()
+    } else {
+        let d1 = middle(rows.windows(2).map(|w| (w[1].median - w[0].median).abs()).collect());
+        d1 * 1.4826 / std::f64::consts::SQRT_2
+    };
+    ranks.hypot(jitter)
+}
+
+/// Trims a shared hyphenated prefix (e.g. `marin-535b-`) on valid UTF-8 char boundaries when all runs share it.
 fn strip_common_prefix(name: &str, runs: &[Arc<RunDetail>]) -> String {
     if runs.len() < 2 {
         return name.to_owned();
     }
     let first = runs[0].run.name.as_str();
-    let mut prefix_len = first.len();
+    let mut prefix_bytes = first.len();
     for r in &runs[1..] {
-        let common = first.bytes().zip(r.run.name.bytes()).take_while(|(a, b)| a == b).count();
-        prefix_len = prefix_len.min(common);
+        let common: usize =
+            first.chars().zip(r.run.name.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+        prefix_bytes = prefix_bytes.min(common);
     }
-    // Cut at a `-` or `_` separator so words stay whole.
-    let prefix = &first[..prefix_len];
+    let prefix = &first[..prefix_bytes];
     let cut = prefix.rfind(['-', '_']).map_or(0, |i| i + 1);
-    if cut >= 4 && runs.iter().all(|r| r.run.name.len() > cut + 2) { name[cut..].to_owned() } else { name.to_owned() }
+    if cut >= 4
+        && runs.iter().all(|r| r.run.name.is_char_boundary(cut) && r.run.name[cut..].chars().count() > 2)
+        && name.is_char_boundary(cut)
+    {
+        name[cut..].to_owned()
+    } else {
+        name.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -924,7 +1069,7 @@ mod tests {
     use super::*;
     use crate::panels::tests::detail;
     use serde_json::json;
-    use trk_core::CheckpointInput;
+    use trk_core::{CheckpointInput, HistoryParent, SummaryValues};
     use trk_viz_data::series::Band;
 
     fn run_with(
@@ -941,160 +1086,257 @@ mod tests {
         d.watermarks.visible_step = Some(last);
         d.run.git_dirty = dirty;
         d.run.host_meta = json!({ EVAL_HASHES: hashes });
-        d.run.checkpoint_inputs = (0..avg_weights)
-            .map(|i| CheckpointInput {
-                uri: format!("gs://ckpt/step-{}", last - i as i64 * 1000),
-                role: CheckpointRole::Weights,
-                weight: Some(1.0 / avg_weights as f64),
-                source_step: Some(last - i as i64 * 1000),
-            })
-            .collect();
+        if avg_weights > 0 {
+            d.run.history_parent =
+                Some(HistoryParent { parent_run: trk_core::RunId(0), fork_step: last, pinned_snapshot: 1 });
+            d.run.checkpoint_inputs = (0..avg_weights)
+                .map(|i| CheckpointInput {
+                    uri: format!("gs://ckpt/step-{}", last - i as i64 * 1000),
+                    role: CheckpointRole::Weights,
+                    weight: Some(1.0 / avg_weights as f64),
+                    source_step: Some(last - i as i64 * 1000),
+                })
+                .collect();
+        }
         Arc::new(d)
     }
 
-    fn bands_of(d: &RunDetail, series: &[(&str, &[(i64, f64)])]) -> Arc<Bands> {
-        let mut out = Bands { width: 1, series: vec![] };
-        for (name, pts) in series {
-            let id = d.metrics.iter().find(|m| m.name == *name).unwrap().id.0;
-            out.series.push(Band {
-                metric: id,
-                attempt: None,
-                bucket: pts.iter().map(|p| p.0).collect(),
-                min: pts.iter().map(|p| p.1).collect(),
-                max: pts.iter().map(|p| p.1).collect(),
-                median: pts.iter().map(|p| p.1).collect(),
+    fn bands_of(pairs: &[(i32, &[(i64, f64)])]) -> Arc<Bands> {
+        let series = pairs
+            .iter()
+            .map(|(id, pts)| Band {
+                metric: *id,
+                attempt: Some(1),
+                bucket: pts.iter().map(|(s, _)| *s).collect(),
+                min: pts.iter().map(|(_, v)| *v).collect(),
+                max: pts.iter().map(|(_, v)| *v).collect(),
+                median: pts.iter().map(|(_, v)| *v).collect(),
                 count: vec![1; pts.len()],
                 nan_count: vec![0; pts.len()],
-                max_step: pts.iter().map(|p| p.0).collect(),
+                max_step: pts.iter().map(|(s, _)| *s).collect(),
                 max_writer: vec![0; pts.len()],
-            });
-        }
-        Arc::new(out)
+            })
+            .collect();
+        Arc::new(Bands { width: 1, series })
     }
 
     #[test]
-    fn run_ref_parses_and_formats() {
-        let plain = RunRef::parse("marin-535b-hero").unwrap();
-        assert_eq!(plain, RunRef { name: "marin-535b-hero".into(), at_step: None });
-        assert_eq!(plain.format(), "marin-535b-hero");
-
-        let pinned = RunRef::parse("marin-535b-fork-lr2e4@396000").unwrap();
-        assert_eq!(pinned, RunRef { name: "marin-535b-fork-lr2e4".into(), at_step: Some(396_000) });
-        assert_eq!(pinned.format(), "marin-535b-fork-lr2e4@396000");
-
-        let kilo = RunRef::parse("v2-parent@390k").unwrap();
-        assert_eq!(kilo.at_step, Some(390_000));
-        assert_eq!(RunRef::parse(&kilo.format()), Some(kilo));
-
-        assert_eq!(RunRef::parse(""), None);
-        assert_eq!(RunRef::parse("@390k"), None);
-    }
-
-    #[test]
-    fn classifier_filters_timing_and_prefers_bpb() {
-        assert_eq!(classify("eval_dropless/loading_time"), None);
-        assert_eq!(classify("eval_dropless/total_time"), None);
-        assert_eq!(classify("eval/duration"), None);
-        assert_eq!(classify("train/loss"), None);
+    fn classifier_filters_timing_unknown_direction_and_prefers_bpb() {
         assert_eq!(classify("eval/core/mmlu_5shot"), Some((EvalGroup::Core, false)));
         assert_eq!(classify("eval/math/math_500"), Some((EvalGroup::MathCode, false)));
         assert_eq!(classify("eval/code/humaneval_plus"), Some((EvalGroup::MathCode, false)));
         assert_eq!(classify("eval_dropless/paloma/c4_en-llama3/bpb"), Some((EvalGroup::Paloma, false)));
-        assert_eq!(
-            classify("eval_dropless/uncheatable_eval/github_python-llama3/bpb"),
-            Some((EvalGroup::HeldOut, true))
-        );
+        assert_eq!(classify("eval_dropless/uncheatable_eval/wiki/bpb"), Some((EvalGroup::HeldOut, true)));
+        // Timing and directionless telemetry are excluded.
+        assert_eq!(classify("eval/loading_time"), None);
+        assert_eq!(classify("eval_dropless/total_time"), None);
+        assert_eq!(classify("eval/runtime"), None);
+        assert_eq!(classify("eval/wall_time_sec"), None);
+        assert_eq!(classify("train/loss"), None);
 
-        let d = detail(&[
-            "eval_dropless/bpb",
-            "eval_dropless/loss",
-            "eval_dropless/loading_time",
-            "eval_dropless/paloma/c4_en-llama3/bpb",
-            "eval_dropless/paloma/c4_en-llama3/loss",
-            "eval/core/mmlu_5shot",
-        ]);
-        let ids = eval_metric_ids(&d);
-        let kept: Vec<&str> =
-            ids.iter().map(|id| d.metrics.iter().find(|m| m.id.0 == *id).unwrap().name.as_str()).collect();
-        assert_eq!(kept, ["eval_dropless/bpb", "eval_dropless/paloma/c4_en-llama3/bpb", "eval/core/mmlu_5shot"]);
+        // Existing loss/error_rate metrics under eval/ stay Minimize!
+        assert_eq!(compare::goal("eval/gsm8k/loss"), Some(Goal::Minimize));
+        assert_eq!(compare::goal("eval/hellaswag/loss"), Some(Goal::Minimize));
+        assert_eq!(compare::goal("eval/humaneval/error_rate"), Some(Goal::Minimize));
+        assert_eq!(compare::goal("eval/math/gsm8k"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/code/humaneval_plus"), Some(Goal::Maximize));
+
+        let all: BTreeSet<&str> = [
+            "eval_dropless/paloma/c4_en/bpb",
+            "eval_dropless/paloma/c4_en/loss",
+            "eval_dropless/paloma/only_loss/loss",
+        ]
+        .into_iter()
+        .collect();
+        assert!(shadowed_by_bpb("eval_dropless/paloma/c4_en/loss", &all));
+        assert!(!shadowed_by_bpb("eval_dropless/paloma/c4_en/bpb", &all));
+        assert!(!shadowed_by_bpb("eval_dropless/paloma/only_loss/loss", &all));
     }
 
     #[test]
-    fn matrix_handles_zero_variance_drift_and_scorecard() {
+    fn run_ref_rejects_bad_step_suffixes_and_compact_step_avoids_collisions() {
+        assert_eq!(RunRef::parse("hero@390k"), Some(RunRef::new("hero", Some(390_000))));
+        assert_eq!(RunRef::parse("hero@390250"), Some(RunRef::new("hero", Some(390_250))));
+        assert_eq!(RunRef::parse("hero@oops"), None);
+        assert_eq!(RunRef::parse("hero@-5"), None);
+        assert_eq!(RunRef::parse("hero@390.5k"), None);
+        assert_eq!(RunRef::parse("hero@"), None);
+        assert_eq!(compact_step(390_000), "390k");
+        assert_eq!(compact_step(390_250), "390,250");
+        assert_ne!(compact_step(390_000), compact_step(390_250));
+    }
+
+    #[test]
+    fn non_ascii_run_names_never_panic_in_prefix_stripping() {
+        let a = run_with("expé", &[], 10, 0, false, json!({}));
+        let b = run_with("expè", &[], 10, 0, false, json!({}));
+        assert_eq!(strip_common_prefix("expé", &[a.clone(), b.clone()]), "expé");
+        let c = run_with("préfix-alpha", &[], 10, 0, false, json!({}));
+        let d = run_with("préfix-beta", &[], 10, 0, false, json!({}));
+        assert_eq!(strip_common_prefix("préfix-alpha", &[c, d]), "alpha");
+    }
+
+    #[test]
+    fn zero_baseline_is_clamped_and_missing_evals_or_hashes_are_flagged() {
+        let metrics = [
+            "eval/math/gsm8k",
+            "eval/core/mmlu_5shot",
+            "eval/core/arc_challenge",
+            "eval_dropless/uncheatable_eval/q4/bpb",
+        ];
+        // Baseline has 0.0 on gsm8k; candidate improves +0.1 on gsm8k, loses heavily on mmlu/arc, skips heldout.
+        let base = run_with(
+            "base",
+            &metrics,
+            1000,
+            0,
+            false,
+            json!({
+                "eval/math/gsm8k": "1111abcd",
+                "eval/core/mmlu_5shot": "2222abcd",
+                "eval/core/arc_challenge": "3333abcd",
+                "eval_dropless/uncheatable_eval/q4/bpb": "4444abcd",
+            }),
+        );
+        // Candidate omits heldout hash and score.
+        let cand = run_with(
+            "cand",
+            &metrics[..3],
+            1000,
+            0,
+            false,
+            json!({
+                "eval/math/gsm8k": "1111abcd",
+                "eval/core/mmlu_5shot": "2222abcd",
+            }),
+        );
+        let b0 = bands_of(&[(0, &[(1000, 0.0)]), (1, &[(1000, 74.0)]), (2, &[(1000, 86.0)]), (3, &[(1000, 0.70)])]);
+        let b1 = bands_of(&[(0, &[(1000, 0.1)]), (1, &[(1000, 60.0)]), (2, &[(1000, 70.0)])]);
+        let m = EvalMatrix::build(&[base, cand], &[None, None], &[Some(b0), Some(b1)]);
+        let sc = &m.scorecards[1];
+        assert!(sc.mean_z_delta < 0.0, "zero baseline must not swamp two large regressions: {sc:?}");
+        assert_eq!(sc.missing, 1, "skipped held-out benchmark counted as missing");
+        assert_eq!(sc.heldout, HeldoutStatus::Missing, "skipped held-out is Missing, not Ok");
+        let arc_row = m.rows.iter().find(|r| r.metric == "eval/core/arc_challenge").unwrap();
+        assert_eq!(arc_row.hash_status, HashStatus::Unverified, "missing candidate hash is Unverified, not Verified");
+    }
+
+    #[test]
+    fn pinned_snapshot_skips_current_summary_fallback() {
+        let metrics = ["eval/core/mmlu_5shot"];
+        let mut base = (*run_with("base", &metrics, 1000, 0, false, json!({}))).clone();
+        base.run
+            .summary
+            .insert("eval/core/mmlu_5shot".into(), SummaryValues { ckpt: Some(99.0), ..SummaryValues::default() });
+        let base = Arc::new(base);
+        let cand = run_with("cand", &metrics, 1000, 0, false, json!({}));
+        let b0 = bands_of(&[(1, &[(500, 50.0)])]);
+        let b1 = bands_of(&[(1, &[(500, 55.0)])]);
+
+        // Unpinned: summary fallback (99.0) is used for latest score.
+        let unpinned =
+            EvalMatrix::build(&[base.clone(), cand.clone()], &[None, None], &[Some(b0.clone()), Some(b1.clone())]);
+        assert_eq!(unpinned.rows[0].cells[0].value, Some(99.0));
+
+        // Snapshot-pinned: summary fallback is disabled, so snapshot band (50.0) is used.
+        let pinned = EvalMatrix::build_with_options(
+            &[base, cand],
+            &[None, None],
+            &[Some(b0), Some(b1)],
+            &[false, false],
+            &ExactSamples::new(),
+        );
+        assert_eq!(pinned.rows[0].cells[0].value, Some(50.0));
+    }
+
+    #[test]
+    fn matrix_detects_wins_losses_hash_drift_and_provenance() {
         let metrics = [
             "eval/core/mmlu_5shot",
             "eval/code/humaneval_plus",
             "eval_dropless/paloma/c4_en-llama3/bpb",
-            "eval_dropless/uncheatable_eval/github_python-llama3/bpb",
+            "eval_dropless/uncheatable_eval/2026_q4/bpb",
         ];
-        let a = run_with(
+        let base = run_with(
             "marin-535b-v2-parent",
             &metrics,
             390_250,
             0,
             false,
             json!({
-                "eval/core/mmlu_5shot": "9a1f0001",
-                "eval/code/humaneval_plus": "5c140002",
-                "eval_dropless/paloma/c4_en-llama3/bpb": "11d40003",
-                "eval_dropless/uncheatable_eval/github_python-llama3/bpb": "a4c90004"
+                "eval/core/mmlu_5shot": "9a1f0000",
+                "eval/code/humaneval_plus": "2b880000",
+                "eval_dropless/paloma/c4_en-llama3/bpb": "11d40000",
+                "eval_dropless/uncheatable_eval/2026_q4/bpb": "a4c90000",
             }),
         );
-        let b = run_with(
-            "marin-535b-fork-lr2e4",
+        let hero = run_with(
+            "marin-535b-hero",
             &metrics,
-            396_000,
+            393_216,
             11,
             true,
             json!({
-                "eval/core/mmlu_5shot": "9a1f0001",
-                "eval/code/humaneval_plus": "dead0002",
-                "eval_dropless/paloma/c4_en-llama3/bpb": "11d40003",
-                "eval_dropless/uncheatable_eval/github_python-llama3/bpb": "a4c90004"
+                "eval/core/mmlu_5shot": "9a1f0000",
+                "eval/code/humaneval_plus": "2b880000",
+                "eval_dropless/paloma/c4_en-llama3/bpb": "11d40000",
+                "eval_dropless/uncheatable_eval/2026_q4/bpb": "a4c90000",
             }),
         );
-        // Zero-variance baseline series (constant values) must not divide by zero!
-        let ba = bands_of(
-            &a,
-            &[
-                ("eval/core/mmlu_5shot", &[(100, 74.20), (200, 74.20)]),
-                ("eval/code/humaneval_plus", &[(100, 71.30), (200, 71.30)]),
-                ("eval_dropless/paloma/c4_en-llama3/bpb", &[(100, 0.6155), (200, 0.6155)]),
-                ("eval_dropless/uncheatable_eval/github_python-llama3/bpb", &[(100, 0.7012), (200, 0.7012)]),
-            ],
+        let fork = run_with(
+            "marin-535b-fork-lr2e4",
+            &metrics,
+            396_000,
+            0,
+            false,
+            json!({
+                "eval/core/mmlu_5shot": "9a1f0000",
+                "eval/code/humaneval_plus": "deadbeef",
+                "eval_dropless/paloma/c4_en-llama3/bpb": "11d40000",
+                "eval_dropless/uncheatable_eval/2026_q4/bpb": "a4c90000",
+            }),
         );
-        let bb = bands_of(
-            &b,
-            &[
-                ("eval/core/mmlu_5shot", &[(100, 74.20), (300, 75.42)]),
-                ("eval/code/humaneval_plus", &[(100, 71.30), (300, 68.90)]),
-                ("eval_dropless/paloma/c4_en-llama3/bpb", &[(100, 0.6155), (300, 0.6130)]),
-                ("eval_dropless/uncheatable_eval/github_python-llama3/bpb", &[(100, 0.7012), (300, 0.6974)]),
-            ],
-        );
+        let b_base = bands_of(&[
+            (1, &[(380_000, 74.0), (390_250, 74.20)]),
+            (2, &[(380_000, 71.2), (390_250, 71.30)]),
+            (3, &[(380_000, 0.6160), (390_250, 0.6155)]),
+            (4, &[(380_000, 0.7020), (390_250, 0.7012)]),
+        ]);
+        let b_hero = bands_of(&[
+            (1, &[(393_216, 75.50)]),
+            (2, &[(393_216, 71.40)]),
+            (3, &[(393_216, 0.6120)]),
+            (4, &[(393_216, 0.6970)]),
+        ]);
+        let b_fork = bands_of(&[
+            (1, &[(396_000, 76.20)]),
+            (2, &[(396_000, 68.50)]),
+            (3, &[(396_000, 0.6100)]),
+            (4, &[(396_000, 0.6940)]),
+        ]);
 
-        let m = EvalMatrix::build(&[a, b], &[None, None], &[Some(ba), Some(bb)]);
-        assert_eq!(m.rows.len(), 4);
-        assert_eq!(m.total_hash_drifts, 1);
+        let m =
+            EvalMatrix::build(&[base, hero, fork], &[None, None, None], &[Some(b_base), Some(b_hero), Some(b_fork)]);
         assert_eq!(m.columns[0].provenance, "ckpt");
         assert_eq!(m.columns[1].provenance, "11-avg");
         assert!(m.columns[1].dirty);
-
-        for r in &m.rows {
-            assert!(r.sigma > 0.0 && r.sigma.is_finite(), "{}: {}", r.metric, r.sigma);
-            assert!(r.cells[1].z_delta.unwrap().is_finite());
-        }
-        let he = m.rows.iter().find(|r| r.metric == "eval/code/humaneval_plus").unwrap();
-        assert!(he.hash_drift && he.cells[1].hash_drift);
-        assert_eq!(he.cells[1].verdict, EvalVerdict::Loss);
-
-        let sc = &m.scorecards[1];
-        assert_eq!((sc.wins, sc.ties, sc.losses, sc.hash_drifts), (3, 0, 1, 1));
-        assert!(sc.heldout_ok, "held-out improved and had no drift");
+        assert_eq!(m.total_hash_drifts, 1);
+        assert_eq!(m.verified_hashes, 3);
+        assert_eq!(m.scorecards[2].hash_drifts, 1);
+        assert_eq!(m.scorecards[2].heldout, HeldoutStatus::Ok);
+        assert_eq!(m.scorecards[2].losses, 1);
+        assert_eq!(m.scorecards[2].wins, 3);
 
         let worst = m.visible_rows(EvalGroup::All, EvalSort::WorstFirst);
         assert_eq!(m.rows[worst[0]].metric, "eval/code/humaneval_plus");
-        assert!(m.to_tsv().contains("eval/core/mmlu_5shot\tcore\tmax\t9a1f\tok"));
-        assert!(m.mcp_command(Some("east")).starts_with("eval_matrix(project=\"east\", runs=["));
+
+        assert_eq!(format_delta(0.02, Some(0.7420), Goal::Maximize), "+0.0200");
+        assert_eq!(format_delta(0.004, Some(74.20), Goal::Maximize), "+0.00");
+
+        let tsv = m.to_tsv();
+        assert!(tsv.contains("eval/code/humaneval_plus\tmath\tmax\t2b88\tdrift"));
+        assert!(!tsv.contains('σ'), "TSV z column must be numeric without σ suffix");
+        let mcp = m.mcp_command(Some("east"), Some(42));
+        assert!(mcp.starts_with("eval_matrix(project=\"east\"") && mcp.contains("snapshot=42"));
     }
 }

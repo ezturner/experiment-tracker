@@ -201,16 +201,17 @@ impl Default for Scene {
 impl Scene {
     pub fn open(link: Link) -> Self {
         let d = Self::default();
+        let screen = link.screen.unwrap_or(match () {
+            _ if link.eval_mode.is_some() || link.bench.is_some() || link.base.is_some() => Screen::Evals,
+            _ if !link.runs.is_empty() => Screen::Compare,
+            _ if link.trace_step.is_some() => Screen::Traces,
+            _ if link.status.is_some() || link.episode.is_some() => Screen::Rollouts,
+            _ if link.run.is_some() || link.sweep => Screen::Run,
+            _ => Screen::Runs,
+        });
         let mut s = Self {
             // A link to a run means that run, not the table.
-            screen: link.screen.unwrap_or(match () {
-                _ if link.eval_mode.is_some() || link.bench.is_some() || link.base.is_some() => Screen::Evals,
-                _ if !link.runs.is_empty() => Screen::Compare,
-                _ if link.trace_step.is_some() => Screen::Traces,
-                _ if link.status.is_some() || link.episode.is_some() => Screen::Rollouts,
-                _ if link.run.is_some() || link.sweep => Screen::Run,
-                _ => Screen::Runs,
-            }),
+            screen,
             project: link.project,
             run: link.run,
             theme: link.theme.unwrap_or_default(),
@@ -220,7 +221,7 @@ impl Scene {
             band: link.band.unwrap_or_default(),
             tree: link.tree.unwrap_or(true),
             heatmap: link.heatmap.unwrap_or(true),
-            group: link.group.clone(),
+            group: (screen == Screen::Run).then(|| link.group.clone()).flatten(),
             layer: link.layer,
             kinds: link.kinds.unwrap_or_default(),
             colormap: link.colormap.unwrap_or_default(),
@@ -254,7 +255,11 @@ impl Scene {
                 ..Rollouts::default()
             },
             evals: EvalsState {
-                runs: link.runs.iter().filter_map(|r| RunRef::parse(r)).take(crate::evals::MOST).collect(),
+                runs: if screen == Screen::Evals {
+                    link.runs.iter().filter_map(|r| RunRef::parse(r)).take(crate::evals::MOST).collect()
+                } else {
+                    vec![]
+                },
                 base: link.base.unwrap_or(0),
                 group: link.group.as_deref().and_then(EvalGroup::parse).unwrap_or_default(),
                 mode: link.eval_mode.unwrap_or_default(),
@@ -283,8 +288,10 @@ impl Scene {
             s.filter.push_str("state:run,stale");
         }
         s.sync_fleet_from_filter();
-        for name in &link.runs {
-            s.compare.add(name);
+        if s.screen != Screen::Evals {
+            for name in &link.runs {
+                s.compare.add(name);
+            }
         }
         match link.sql_preset {
             Some(i) => s.sql.choose(i),

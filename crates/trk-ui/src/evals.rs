@@ -20,8 +20,8 @@ use trk_viz_scene::{
     axis::tick_label,
     compare::{self, Axis, letter},
     evals::{
-        self, ColumnMeta, EvalGroup, EvalMatrix, EvalMode, EvalRow, EvalSort, EvalVerdict, MOST, RunRef, format_delta,
-        format_score, format_z,
+        self, ColumnMeta, EvalGroup, EvalMatrix, EvalMode, EvalRow, EvalSort, HashStatus, HeldoutStatus, MOST, RunRef,
+        format_delta, format_score, format_z,
     },
     link::{Align, Screen},
     panels::{Strip, YRange, center},
@@ -73,6 +73,21 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
             place(ui.painter(), line, Align2::LEFT_CENTER, Spans::new(note, font::mono(), t.ink_muted));
             return;
         };
+
+        if m.columns.len() < 2 {
+            let line = Rect::from_min_size(rest.min + vec2(size::PAD, 4.0), vec2(rest.width(), ROW_H));
+            place(
+                ui.painter(),
+                line,
+                Align2::LEFT_CENTER,
+                Spans::new(
+                    "eval matrix needs at least two runs to compare — use [+Ckpt] to add another",
+                    font::mono(),
+                    t.ink_muted,
+                ),
+            );
+            return;
+        }
 
         if m.rows.is_empty() {
             let line = Rect::from_min_size(rest.min + vec2(size::PAD, 4.0), vec2(rest.width(), ROW_H));
@@ -498,6 +513,7 @@ fn draw_matrix(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, r: Rect) {
                         );
                         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                             cx.scene.evals.selected = Some(row.metric.clone());
+                            cx.scene.evals.drawer = true;
                         }
                         alt += 1;
                     }
@@ -555,11 +571,13 @@ fn draw_scorecard(ui: &Ui, t: &WireframeTheme, m: &EvalMatrix, layout: &Layout, 
 
     let c1 = layout.col_rect(r.left(), r.top(), r.height(), 1);
     vline(p, c1.left(), r.top()..=r.bottom(), t.hairline);
-    let clean = m.rows.len().saturating_sub(m.total_hash_drifts);
+    let total = m.rows.len();
     let hash_span = if m.total_hash_drifts > 0 {
         Spans::new(format!("⚠ {} drift", m.total_hash_drifts), font::footer(), t.nan_vermilion)
+    } else if total > 0 && m.verified_hashes == total {
+        Spans::new(format!("{}/{total} ✓", m.verified_hashes), font::footer(), t.healthy_green)
     } else {
-        Spans::new(format!("{clean}/{} ✓", m.rows.len()), font::footer(), t.healthy_green)
+        Spans::new(format!("{}/{total} ?", m.verified_hashes), font::footer(), t.spike_amber)
     };
     place(p, pad(c1), Align2::LEFT_CENTER, hash_span);
 
@@ -580,12 +598,24 @@ fn draw_scorecard(ui: &Ui, t: &WireframeTheme, m: &EvalMatrix, layout: &Layout, 
             t.ink_secondary
         };
         let loss_color = if sc.losses > 0 { t.nan_vermilion } else { t.ink_muted };
-        let spans = Spans::new(format!("{}W", sc.wins), font::footer(), t.healthy_green)
+        let (ho_str, ho_color) = match sc.heldout {
+            HeldoutStatus::Ok => (" HO✓", t.healthy_green),
+            HeldoutStatus::Failed => (" HO✗", t.nan_vermilion),
+            HeldoutStatus::Missing => (" HO?", t.spike_amber),
+        };
+        let mut spans = Spans::new(format!("{}W", sc.wins), font::footer(), t.healthy_green)
             .then("·", font::footer(), t.ink_muted)
             .then(format!("{}T", sc.ties), font::footer(), t.ink_muted)
             .then("·", font::footer(), t.ink_muted)
-            .then(format!("{}L", sc.losses), font::footer(), loss_color)
-            .then(format!("  {}", format_z(sc.mean_z_delta)), font::footer(), z_color);
+            .then(format!("{}L", sc.losses), font::footer(), loss_color);
+        if sc.missing > 0 {
+            spans = spans.then(format!("·{}?", sc.missing), font::footer(), t.spike_amber);
+        }
+        spans = spans.then(format!(" {}", format_z(sc.mean_z_delta)), font::footer(), z_color).then(
+            ho_str,
+            font::footer(),
+            ho_color,
+        );
         place(p, pad(cell), Align2::RIGHT_CENTER, spans);
     }
 }
@@ -639,27 +669,37 @@ fn draw_bench_row(
     // Col 1: HASH
     let c1 = layout.col_rect(r.left(), r.top(), r.height(), 1);
     vline(p, c1.left(), r.top()..=r.bottom(), t.hairline);
-    if row.hash_drift {
-        place(p, pad(c1), Align2::LEFT_CENTER, Spans::new("⚠ drift", font::mono(), t.nan_vermilion));
-        let detail = columns
-            .iter()
-            .zip(&row.cells)
-            .map(|(col, cell)| format!("{}: {}", col.name, cell.hash.as_deref().unwrap_or("—")))
-            .collect::<Vec<_>>()
-            .join("\n");
-        ui.interact(c1, ui.scope_id().with(("drift_tip", &row.metric)), Sense::hover())
-            .on_hover_text(format!("Eval harness hash mismatch:\n{detail}"));
-    } else if row.locked {
-        paint::lock(p, pos2(c1.left() + size::PAD + 4.0, c1.center().y), 8.5, t.annotation_cyan);
-        let text_r = Rect::from_min_max(pos2(c1.left() + size::PAD + 13.0, c1.top()), c1.max - vec2(size::PAD, 0.0));
-        place(p, text_r, Align2::LEFT_CENTER, Spans::new(&row.hash, font::mono(), t.ink_muted));
-    } else {
-        let prefix = if row.hash == "—" { "" } else { "✓ " };
-        place(p, pad(c1), Align2::LEFT_CENTER, Spans::new(format!("{prefix}{}", row.hash), font::mono(), t.ink_muted));
+    match row.hash_status {
+        HashStatus::Drift => {
+            place(p, pad(c1), Align2::LEFT_CENTER, Spans::new("⚠ drift", font::mono(), t.nan_vermilion));
+            let detail = columns
+                .iter()
+                .zip(&row.cells)
+                .map(|(col, cell)| format!("{}: {}", col.name, cell.hash.as_deref().unwrap_or("—")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.interact(c1, ui.scope_id().with(("drift_tip", &row.metric)), Sense::hover())
+                .on_hover_text(format!("Eval harness hash mismatch:\n{detail}"));
+        }
+        HashStatus::Verified if row.locked => {
+            paint::lock(p, pos2(c1.left() + size::PAD + 4.0, c1.center().y), 8.5, t.annotation_cyan);
+            let text_r =
+                Rect::from_min_max(pos2(c1.left() + size::PAD + 13.0, c1.top()), c1.max - vec2(size::PAD, 0.0));
+            place(p, text_r, Align2::LEFT_CENTER, Spans::new(&row.hash, font::mono(), t.ink_muted));
+        }
+        HashStatus::Verified => {
+            place(p, pad(c1), Align2::LEFT_CENTER, Spans::new(format!("✓ {}", row.hash), font::mono(), t.ink_muted));
+        }
+        HashStatus::Unverified => {
+            place(p, pad(c1), Align2::LEFT_CENTER, Spans::new(format!("? {}", row.hash), font::mono(), t.spike_amber));
+            ui.interact(c1, ui.scope_id().with(("unver_tip", &row.metric)), Sense::hover())
+                .on_hover_text("One or more compared runs did not record an eval harness hash");
+        }
     }
 
     // Col 2..: Baseline & Compared Columns
     let mode = cx.scene.evals.mode;
+    let base_val = row.cells.first().and_then(|c| c.value);
     for (i, cell) in row.cells.iter().enumerate() {
         let rect = layout.col_rect(r.left(), r.top(), r.height(), i + 2);
         vline(p, rect.left(), r.top()..=r.bottom(), t.hairline);
@@ -680,11 +720,7 @@ fn draw_bench_row(
         }
 
         let val_str = cell.value.map_or_else(|| "—".into(), |v| format_score(v, row.goal));
-        let delta_ink = match cell.verdict {
-            EvalVerdict::Win => t.healthy_green,
-            EvalVerdict::Loss => t.nan_vermilion,
-            EvalVerdict::Tie => t.ink_muted,
-        };
+        let delta_ink = t.eval_delta_ink(cell.verdict);
 
         let inner = pad(rect);
         match mode {
@@ -700,7 +736,7 @@ fn draw_bench_row(
                 let val_ink = if mode == EvalMode::Delta { t.ink_primary } else { t.ink_secondary };
                 place(p, left_slot, Align2::RIGHT_CENTER, Spans::new(val_str, font::mono(), val_ink));
                 let diff_str = match mode {
-                    EvalMode::Delta => cell.delta.map_or_else(|| "—".into(), |d| format_delta(d, row.goal)),
+                    EvalMode::Delta => cell.delta.map_or_else(|| "—".into(), |d| format_delta(d, base_val, row.goal)),
                     EvalMode::ZScore => cell.z_delta.map_or_else(|| "—".into(), format_z),
                     EvalMode::Raw => unreachable!(),
                 };
@@ -727,7 +763,16 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
         .or_else(|| m.rows.first());
     let Some(row) = selected_row else { return };
 
-    let has_rollouts = !cx.session.runs_with(Screen::Rollouts).is_empty();
+    let env_filter = rollout_env_filter(&row.metric);
+    let rollout_target = (!env_filter.is_empty())
+        .then(|| {
+            cx.session
+                .runs_with(Screen::Rollouts)
+                .iter()
+                .find(|entry| m.columns.iter().any(|c| c.name == entry.run))
+                .cloned()
+        })
+        .flatten();
 
     let mut bar = Bar::new(ui, t, head);
     let goal_str = if row.goal == Goal::Maximize { "(↑)" } else { "(↓)" };
@@ -781,7 +826,7 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
         cx.go(Screen::Compare);
         return;
     }
-    if has_rollouts {
+    if let Some(rl) = rollout_target {
         bar.gap(Side::Right, 6.0);
         if bar
             .button(
@@ -791,16 +836,12 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
             )
             .is_some_and(|b| b.clicked())
         {
-            if let Some(rl) = cx.session.runs_with(Screen::Rollouts).first() {
-                let run_name = rl.run.clone();
-                let step = rl.steps.last().copied();
-                cx.scene.select_run(&run_name);
-                if let Some(s) = step {
-                    cx.scene.rollouts.open(s);
-                }
+            cx.scene.select_run(&rl.run);
+            if let Some(s) = rl.steps.last().copied() {
+                cx.scene.rollouts.open(s);
             }
             cx.scene.rollouts.filter_by(Some(Status::Fail));
-            cx.scene.rollouts.filter = rollout_env_filter(&row.metric).to_owned();
+            cx.scene.rollouts.filter = env_filter.to_owned();
             cx.go(Screen::Rollouts);
             return;
         }
@@ -930,12 +971,11 @@ fn draw_progression_plot(
             }
         }
         if let Some(col) = m.columns.get(i)
-            && col.provenance.ends_with("-avg")
-            && let Some(step) = col.step
-            && view.contains(axis.place(i, step as f64))
-            && let Some(val) = row.cells[i].value
+            && let Some(avg_step) = col.avg_step
+            && view.contains(axis.place(i, avg_step as f64))
+            && let Some(val) = s.at(avg_step as f64).map(|r| r.median).filter(|v| v.is_finite())
         {
-            let px = axes.x(axis.place(i, step as f64));
+            let px = axes.x(axis.place(i, avg_step as f64));
             let py = y(val);
             paint::diamond(&plot_p, pos2(px, py), 8.0, t.annotation_cyan);
         }
@@ -973,7 +1013,7 @@ fn draw_progression_plot(
                 Some(false) => t.nan_vermilion,
                 None => t.ink_secondary,
             };
-            let txt = format_delta(d, row.goal);
+            let txt = format_delta(d, Some(*a), row.goal);
             slots.push(Slot { label: "B−A ", chars: txt.len().max(6), text: txt, color: ink, swatch: None });
         }
     }
@@ -1032,7 +1072,7 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
         .button(Side::Left, "copy_eval_mcp", Spans::new("[Copy MCP]", font::footer(), t.ink_secondary))
         .is_some_and(|b| b.clicked())
     {
-        bar.ui.ctx().copy_text(m.mcp_command(cx.scene.project.as_deref()));
+        bar.ui.ctx().copy_text(m.mcp_command(cx.scene.project.as_deref(), cx.session.snapshot(cx.scene)));
         cx.local.toast = Some(("MCP call copied".into(), cx.time + 1.5));
     }
 }

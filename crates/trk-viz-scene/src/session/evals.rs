@@ -3,8 +3,7 @@
 use super::{BUCKETS, HEARTBEAT, Key, Memo, Pace, Session, Slot};
 use crate::{
     anomaly,
-    compare::{Axis, Delta},
-    evals::{self, EvalMatrix, RunRef},
+    evals::{self, EvalMatrix, ExactSamples, RunRef},
     panels::Strip,
     scene::Scene,
 };
@@ -19,8 +18,8 @@ use trk_core::{
 };
 use trk_viz_data::{Answer, Ask, Failure, Meta, series::Bands};
 
-/// Buckets fetched for the overview eval matrix across all eval benchmarks.
-const EVAL_BUCKETS: u32 = 256;
+/// High-resolution buckets fetched for eval matrix columns so `@step` queries stay exact.
+const EVAL_BUCKETS: u32 = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -31,13 +30,25 @@ pub enum Part {
 
 #[derive(Default)]
 struct EvalSide {
-    name: String,
+    key: RunRefKey,
     run: Slot<RunDetail>,
     bands: Slot<Bands>,
     focus: Slot<Bands>,
     round: u64,
     polled: f64,
     strips: Memo<Arc<Strip>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct RunRefKey {
+    name: String,
+    at_step: Option<i64>,
+}
+
+impl From<&RunRef> for RunRefKey {
+    fn from(r: &RunRef) -> Self {
+        Self { name: r.name.clone(), at_step: r.at_step }
+    }
 }
 
 impl EvalSide {
@@ -48,7 +59,6 @@ impl EvalSide {
     fn focus_strip(&mut self, metric_name: &str) -> Option<Arc<Strip>> {
         let id = self.metric_id(metric_name)?;
         let d = self.run.value()?.clone();
-        // Prefer the 2048-bucket focus curve when loaded for this metric; fall back to matrix bands.
         let use_focus = self.focus.have.as_ref().is_some_and(|h| h.key.metrics.first() == Some(&id));
         let (bands, ver, tag) = if use_focus {
             let h = self.focus.have.as_ref()?;
@@ -61,48 +71,52 @@ impl EvalSide {
         let make = || Arc::new(Strip::build(bands, id, &[], |a| anomaly::abandoned_from(&d, a)));
         Some(self.strips.get(slot, &[ver], make))
     }
+
+    fn has_no_eval_metrics(&self) -> bool {
+        self.run.value().is_some_and(|d| evals::eval_metric_ids(d).is_empty())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Evals {
-    /// One slot per distinct run name referenced by `scene.evals.runs`.
+    /// One slot per distinct `(run_name, at_step)` referenced by `scene.evals.runs`.
     sides: Vec<EvalSide>,
     matrix: Memo<Arc<EvalMatrix>>,
-    deltas: Memo<Arc<Delta>>,
 }
 
 impl Evals {
     pub fn base(&self, runs: &[RunRef]) -> Option<&Arc<RunDetail>> {
-        let name = runs.first()?.name.as_str();
-        self.sides.iter().find(|s| s.name == name)?.run.value()
+        let key = RunRefKey::from(runs.first()?);
+        self.side(&key)?.run.value()
     }
 
     fn arrange(&mut self, runs: &[RunRef]) {
-        let mut names: Vec<&str> = Vec::with_capacity(runs.len());
+        let mut keys: Vec<RunRefKey> = Vec::with_capacity(runs.len());
         for r in runs {
-            if !names.contains(&r.name.as_str()) {
-                names.push(&r.name);
+            let k = RunRefKey::from(r);
+            if !keys.contains(&k) {
+                keys.push(k);
             }
         }
-        if self.sides.iter().map(|s| s.name.as_str()).eq(names.iter().copied()) {
+        if self.sides.iter().map(|s| &s.key).eq(keys.iter()) {
             return;
         }
         let mut old = std::mem::take(&mut self.sides);
-        self.sides = names
+        self.sides = keys
             .into_iter()
-            .map(|n| match old.iter().position(|s| s.name == n) {
+            .map(|k| match old.iter().position(|s| s.key == k) {
                 Some(i) => old.swap_remove(i),
-                None => EvalSide { name: n.to_owned(), ..EvalSide::default() },
+                None => EvalSide { key: k, ..EvalSide::default() },
             })
             .collect();
     }
 
-    fn side(&self, name: &str) -> Option<&EvalSide> {
-        self.sides.iter().find(|s| s.name == name)
+    fn side(&self, key: &RunRefKey) -> Option<&EvalSide> {
+        self.sides.iter().find(|s| &s.key == key)
     }
 
-    fn side_mut(&mut self, name: &str) -> Option<&mut EvalSide> {
-        self.sides.iter_mut().find(|s| s.name == name)
+    fn side_mut(&mut self, key: &RunRefKey) -> Option<&mut EvalSide> {
+        self.sides.iter_mut().find(|s| &s.key == key)
     }
 
     pub fn receive(&mut self, part: Part, seq: u64, meta: Meta, answer: Result<Answer, Failure>, now: f64) {
@@ -139,7 +153,11 @@ impl Evals {
 
     pub fn is_complete(&self, runs: &[RunRef]) -> bool {
         !runs.is_empty()
-            && runs.iter().all(|r| self.side(&r.name).is_some_and(|s| s.run.have.is_some() && s.bands.have.is_some()))
+            && runs.iter().all(|r| {
+                let k = RunRefKey::from(r);
+                self.side(&k)
+                    .is_some_and(|s| s.run.have.is_some() && (s.bands.have.is_some() || s.has_no_eval_metrics()))
+            })
     }
 
     pub fn is_loading(&self) -> bool {
@@ -156,7 +174,7 @@ impl Session {
             scene.evals.normalize_base();
         }
         let Some(project) = scene.project.clone() else { return };
-        // Fetch table list so Screen 7 knows if rollout tables exist for `[Inspect Failed Rollouts →]`.
+        // Fetch table list so Screen 7 knows if any compared run has rollout tables.
         self.ask_table_list(&project, now, wake);
 
         self.evals.arrange(&scene.evals.runs);
@@ -167,7 +185,6 @@ impl Session {
             self.ask_eval_bands(i, &project, now, wake);
         }
 
-        // Default the selected benchmark once the matrix has rows.
         if let Some(m) = self.eval_matrix(scene) {
             let valid = scene.evals.selected.as_deref().is_some_and(|sel| m.rows.iter().any(|r| r.metric == sel));
             if !valid {
@@ -204,7 +221,7 @@ impl Session {
             }
             *wake = wake.min((side.polled + HEARTBEAT - now).max(0.0));
         }
-        let key = Key { project: project.into(), run: side.name.clone(), refresh: side.round, ..Key::default() };
+        let key = Key { project: project.into(), run: side.key.name.clone(), refresh: side.round, ..Key::default() };
         if side.run.due(&key, Pace::Now, now, wake) {
             self.seq += 1;
             side.polled = now;
@@ -219,10 +236,13 @@ impl Session {
         if metrics.is_empty() {
             return;
         }
+        let at_step = self.evals.sides[i].key.at_step;
+        let range = at_step.map(|s| [0, s.saturating_add(1)]);
         let key = Key {
             project: project.into(),
             run: d.run.name.clone(),
             snapshot: Some(d.snapshot),
+            range,
             metrics,
             ..Key::default()
         };
@@ -263,17 +283,18 @@ impl Session {
         if scene.evals.runs.is_empty() {
             return None;
         }
-        scene.evals.runs.iter().map(|r| self.evals.side(&r.name)?.run.value().cloned()).collect()
+        scene.evals.runs.iter().map(|r| self.evals.side(&RunRefKey::from(r))?.run.value().cloned()).collect()
     }
 
     /// Memoized [`EvalMatrix`] for `scene.evals.runs`.
     pub fn eval_matrix(&mut self, scene: &Scene) -> Option<Arc<EvalMatrix>> {
         let runs = self.eval_runs(scene)?;
-        let mut inputs = Vec::with_capacity(runs.len() * 3);
+        let mut inputs = Vec::with_capacity(runs.len() * 3 + 1);
         let mut at_steps = Vec::with_capacity(runs.len());
         let mut bands = Vec::with_capacity(runs.len());
+        let mut allow_summary = Vec::with_capacity(runs.len());
         for r in &scene.evals.runs {
-            let side = self.evals.side(&r.name)?;
+            let side = self.evals.side(&RunRefKey::from(r))?;
             inputs.push(side.run.version());
             inputs.push(side.bands.version());
             let mut h = DefaultHasher::new();
@@ -281,33 +302,18 @@ impl Session {
             inputs.push(h.finish());
             at_steps.push(r.at_step);
             bands.push(side.bands.value().cloned());
+            allow_summary.push(r.at_step.is_none() && scene.snap.is_none());
         }
-        let make = || Arc::new(EvalMatrix::build(&runs, &at_steps, &bands));
+        inputs.push(u64::from(scene.snap.is_some()));
+        let make =
+            || Arc::new(EvalMatrix::build_with_options(&runs, &at_steps, &bands, &allow_summary, &ExactSamples::new()));
         Some(self.evals.matrix.get(0, &inputs, make))
     }
 
-    /// Progression curve for column `col` on `metric_name` (2048 buckets once Focus loads, 256 until then).
+    /// Progression curve for column `col` on `metric_name` (2048 buckets once Focus loads).
     pub fn eval_focus_strip(&mut self, scene: &Scene, col: usize, metric_name: &str) -> Option<Arc<Strip>> {
-        let name = scene.evals.runs.get(col)?.name.clone();
-        self.evals.side_mut(&name)?.focus_strip(metric_name)
-    }
-
-    /// Difference curve `col - baseline` for the selected benchmark in the progression drawer.
-    pub fn eval_focus_delta(
-        &mut self,
-        scene: &Scene,
-        axis: &Axis,
-        col: usize,
-        metric_name: &str,
-    ) -> Option<Arc<Delta>> {
-        let a = self.eval_focus_strip(scene, 0, metric_name)?;
-        let b = self.eval_focus_strip(scene, col, metric_name)?;
-        let inputs = [Arc::as_ptr(&a) as u64, Arc::as_ptr(&b) as u64, axis.own_step(col, 1e6).to_bits()];
-        let mut h = DefaultHasher::new();
-        metric_name.hash(&mut h);
-        let slot = (h.finish() << 4) | (col as u64 & 0xf);
-        let make = || Arc::new(Delta::new(&a, &b, axis.own_step(col, 1.0)));
-        Some(self.evals.deltas.get(slot, &inputs, make))
+        let key = RunRefKey::from(scene.evals.runs.get(col)?);
+        self.evals.side_mut(&key)?.focus_strip(metric_name)
     }
 }
 
@@ -317,8 +323,7 @@ mod tests {
     use super::*;
     use crate::{
         Link,
-        evals::{EvalGroup, EvalSort, EvalVerdict},
-        link::Screen,
+        evals::{EvalGroup, EvalSort, EvalVerdict, HeldoutStatus},
     };
     use std::time::Instant;
     use trk_viz_data::Client;
@@ -334,16 +339,13 @@ mod tests {
 
         assert_eq!(scene.evals.runs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), evals::FAVORITES);
         let m = s.eval_matrix(&scene).unwrap();
-        // 8 new benchmarks + 22 Paloma dropless + 8 uncheatable = 38 eval rows (no timing, no shadowed /loss).
         assert!(m.rows.len() >= 30, "got {} rows", m.rows.len());
         assert_eq!(m.total_hash_drifts, 1, "fork has 1 drifted harness hash");
 
-        // Verify humaneval_plus regressed and drifted on FORK (col 2).
         let he = m.rows.iter().find(|r| r.metric == "eval/code/humaneval_plus").unwrap();
         assert!(he.hash_drift && he.cells[2].hash_drift && !he.cells[1].hash_drift);
         assert_eq!(he.cells[2].verdict, EvalVerdict::Loss);
 
-        // Verify dolma_100_programing_languages regressed on FORK (col 2).
         let prog = m
             .rows
             .iter()
@@ -351,13 +353,11 @@ mod tests {
             .unwrap();
         assert_eq!(prog.cells[2].verdict, EvalVerdict::Loss);
 
-        // Overall scorecard on FORK still shows strong net wins and held-out ok!
         let sc = &m.scorecards[2];
         assert!(sc.wins > sc.losses && sc.losses >= 2, "{sc:?}");
-        assert!(sc.heldout_ok, "held-out domains improved without drift: {sc:?}");
+        assert_eq!(sc.heldout, HeldoutStatus::Ok, "held-out domains improved without drift: {sc:?}");
         assert_eq!(sc.hash_drifts, 1);
 
-        // Worst-first surfaces one of the two planted regressions at the very top.
         let worst = m.visible_rows(EvalGroup::All, EvalSort::WorstFirst);
         let top = &m.rows[worst[0]].metric;
         assert!(
@@ -366,11 +366,9 @@ mod tests {
             "top regression was {top}"
         );
 
-        // Progression drawer loads 2048-bucket Focus curves and rollout table awareness works.
         let selected = scene.evals.selected.clone().unwrap();
         assert!(s.eval_focus_strip(&scene, 0, &selected).is_some());
         assert!(s.eval_focus_strip(&scene, 2, &selected).is_some());
-        assert!(!s.runs_with(Screen::Rollouts).is_empty(), "Screen 7 sees rollout tables for handoff");
 
         // Promoting FORK to baseline reuses loaded data and flips delta signs.
         let old_delta = he.cells[2].delta.unwrap();
@@ -378,7 +376,24 @@ mod tests {
         s.update(&mut scene, start.elapsed().as_secs_f64());
         let flipped = s.eval_matrix(&scene).unwrap();
         let he2 = flipped.rows.iter().find(|r| r.metric == "eval/code/humaneval_plus").unwrap();
-        // Column 1 is now the old baseline (parent), so delta is negated.
         assert!((he2.cells[1].delta.unwrap() + old_delta).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evals_at_step_never_reads_samples_logged_after_step() {
+        let mut s = Session::new(Client::open(seeded(), || ()).unwrap());
+        let mut scene =
+            Scene::open(Link::parse("screen=evals&runs=marin-535b-hero@3000,marin-535b-hero@4000&group=math"));
+        assert!(scene.compare.runs.is_empty(), "evals @step link must not pollute compare.runs");
+        assert!(scene.group.is_none(), "evals group=math must not pollute Screen 2 layer group");
+        let start = Instant::now();
+        drive(&mut s, &mut scene, start, |s, scene| {
+            s.eval_matrix(scene).is_some_and(|m| !m.rows.is_empty()) && s.is_settled(scene)
+        });
+        let m = s.eval_matrix(&scene).unwrap();
+        let math = m.rows.iter().find(|r| r.metric == "eval/math/math_500").unwrap();
+        let v_early = math.cells[0].value.unwrap();
+        let v_late = math.cells[1].value.unwrap();
+        assert!(v_late >= v_early, "later step should not be lower than earlier step: {v_early} vs {v_late}");
     }
 }

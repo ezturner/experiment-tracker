@@ -148,6 +148,28 @@ impl WireframeTheme {
         Some(self.alpha(c, share))
     }
 
+    /// High-contrast ink for Screen 7 signed delta / z-score text over tinted cells (>= 7:1 WCAG AAA).
+    pub fn eval_delta_ink(&self, verdict: trk_viz_scene::evals::EvalVerdict) -> Color32 {
+        let dark = self.bg_canvas.r() < 128;
+        match verdict {
+            trk_viz_scene::evals::EvalVerdict::Win => {
+                if dark {
+                    Color32::from_rgb(0x86, 0xEF, 0xAC)
+                } else {
+                    Color32::from_rgb(0x08, 0x3D, 0x22)
+                }
+            }
+            trk_viz_scene::evals::EvalVerdict::Loss => {
+                if dark {
+                    Color32::from_rgb(0xFD, 0xB4, 0xB4)
+                } else {
+                    Color32::from_rgb(0x6B, 0x10, 0x16)
+                }
+            }
+            trk_viz_scene::evals::EvalVerdict::Tie => self.ink_secondary,
+        }
+    }
+
     /// `wide` for a band that takes most of its plot.
     pub fn band_fill(&self, series: usize, wide: bool) -> Color32 {
         self.faded(self.series[series % 8], if wide { self.band_wide_alpha } else { self.band_fill_alpha })
@@ -270,18 +292,24 @@ mod tests {
 
     #[test]
     fn eval_heatmap_cells_stay_readable_at_max_tint() {
+        use trk_viz_scene::evals::EvalVerdict;
         let over = |c: Color32, bg: Color32| {
             let mix =
                 |c: u8, bg: u8, a: u8| (f64::from(c) + f64::from(bg) * (1.0 - f64::from(a) / 255.0)).round() as u8;
             Color32::from_rgb(mix(c.r(), bg.r(), c.a()), mix(c.g(), bg.g(), c.a()), mix(c.b(), bg.b(), c.a()))
         };
         for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
-            for z in [10.0, -10.0] {
-                let tint = t.eval_tint(z).unwrap();
-                assert!(f32::from(tint.a()) / 255.0 <= WireframeTheme::EVAL_TINT_MAX + 0.01);
-                let fill = over(tint, t.bg_canvas);
-                let got = contrast(rgba(t.ink_primary), rgba(fill));
-                assert!(got >= 7.0, "contrast {got:.2} below 7:1 for z={z} over {:?}", t.bg_canvas);
+            for bg in [t.bg_canvas, t.bg_hover] {
+                for (z, verdict) in [(10.0, EvalVerdict::Win), (-10.0, EvalVerdict::Loss)] {
+                    let tint = t.eval_tint(z).unwrap();
+                    assert!(f32::from(tint.a()) / 255.0 <= WireframeTheme::EVAL_TINT_MAX + 0.01);
+                    let fill = over(tint, bg);
+                    let val_ratio = contrast(rgba(t.ink_primary), rgba(fill));
+                    assert!(val_ratio >= 7.0, "primary contrast {val_ratio:.2} < 7:1 for z={z} over {bg:?}");
+                    let delta_ink = t.eval_delta_ink(verdict);
+                    let delta_ratio = contrast(rgba(delta_ink), rgba(fill));
+                    assert!(delta_ratio >= 7.0, "delta contrast {delta_ratio:.2} < 7:1 for z={z} over {bg:?}");
+                }
             }
         }
     }

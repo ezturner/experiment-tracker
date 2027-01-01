@@ -333,11 +333,18 @@ pub fn goal(name: &str) -> Option<Goal> {
     let name = name.to_lowercase();
     let last = name.rsplit('/').next().unwrap_or_default();
     // Short words only on their own: `kl` is not in `weekly`.
-    let has = |w: &str| if w.len() < 4 { last.split(['_', '.', '-']).any(|p| p == w) } else { name.contains(w) };
-    if MORE.iter().any(|w| has(w)) {
-        Some(Goal::Maximize)
-    } else if LESS.iter().any(|w| has(w)) {
+    let has_in = |text: &str, w: &str| {
+        if w.len() < 4 { text.split(['_', '.', '-']).any(|p| p == w) } else { text.contains(w) }
+    };
+    // Check the leaf segment first so `eval/gsm8k/loss` or `eval/humaneval/error_rate` stays Minimize.
+    if LESS.iter().any(|w| has_in(last, w)) {
         Some(Goal::Minimize)
+    } else if MORE.iter().any(|w| has_in(last, w)) {
+        Some(Goal::Maximize)
+    } else if LESS.iter().any(|w| has_in(&name, w)) {
+        Some(Goal::Minimize)
+    } else if MORE.iter().any(|w| has_in(&name, w)) {
+        Some(Goal::Maximize)
     } else {
         None
     }
