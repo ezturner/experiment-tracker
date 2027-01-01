@@ -30,7 +30,6 @@ pub struct WireframeTheme {
     pub hairline: Color32,
     pub hairline_strong: Color32,
     pub grid_subtle: Color32,
-    pub crosshair: Color32,
 
     pub ink_primary: Color32,
     pub ink_secondary: Color32,
@@ -96,7 +95,6 @@ impl WireframeTheme {
             hairline: c32(p.hairline),
             hairline_strong: c32(p.hairline_strong),
             grid_subtle: c32(p.grid_subtle),
-            crosshair: c32(p.crosshair),
             ink_primary: c32(p.ink_primary),
             ink_secondary: c32(p.ink_secondary),
             ink_muted: c32(p.ink_muted),

@@ -131,6 +131,7 @@ jobs:
             -e TRK_TOKEN \
             experiment-tracker:ci
           timeout 30 bash -c 'until curl -fsS http://127.0.0.1:8080/readyz >/dev/null; do sleep 1; done'
+          curl -fsS http://127.0.0.1:8080/ | grep -q '<canvas id="trk"'
           TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
           docker stop tracker-ci
 

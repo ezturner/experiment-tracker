@@ -1007,7 +1007,6 @@ fn draw_progression_plot(
         }
     }
 
-    plot::crosshair(cx, &plot_p, axes);
     plot::draw_brush(cx, &plot_p, axes, resp.dragged());
 
     // Header readout with A/B/C values + B−A delta.

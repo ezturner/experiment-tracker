@@ -610,7 +610,6 @@ fn spark(cx: &mut Cx<'_>, ui: &mut Ui, e: &Episode, r: Rect) {
     let wide = (kl.len() as f32 / bars.len().max(1) as f32).ceil() as usize;
     let near = token.saturating_sub(wide)..(token + wide + 1).min(kl.len());
     let token = near.max_by(|a, b| kl[*a].total_cmp(&kl[*b])).unwrap_or(0);
-    paint::vline(ui.painter(), at.x, plot.y_range().into(), t.crosshair);
     let tip = format!("tok {} · kl {:.3}", format::steps(token as i64), kl[token]);
     paint::popover(
         ui,
