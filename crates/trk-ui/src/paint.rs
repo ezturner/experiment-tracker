@@ -113,12 +113,6 @@ pub fn half_disc(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     painter.circle_stroke(center, radius, Stroke::new(1.0, color));
 }
 
-/// The dark theme's glyph: a crescent, for the same reason.
-pub fn moon(painter: &Painter, center: Pos2, radius: f32, color: Color32, background: Color32) {
-    painter.circle_filled(center, radius, color);
-    painter.circle_filled(center + vec2(radius * 0.55, -radius * 0.35), radius * 0.85, background);
-}
-
 /// Geometric padlock icon (bundled fonts omit emoji `🔒`).
 pub fn lock(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let body_w = (size * 0.72).max(5.0);

@@ -156,11 +156,11 @@ The browser's address always holds the current view, and the desktop app takes t
 | `sweep` | `1` opens the profiler and runs the A/B sweep once the run is on screen |
 | `q`, `sort` | the runs filter, and a column as in `loss:asc` |
 | `snap` | a pinned snapshot, so every number stays the same |
-| `theme`, `compute`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `webgl2` to try the fallback |
+| `theme`, `compute`, `telemetry`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `1` shows the developer render telemetry footer; `webgl2` to try the fallback |
 
-`?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
+`?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `,` / `Ctrl+,` for Settings (theme, heatmap palette, compute backend, snapshot pin, developer telemetry footer), `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
 the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on `Auto`, the GPU or the CPU, `Shift+P` for
-the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
+the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else. The intended UI layout and design tokens are tracked in OpenPencil at [`design/trk-ui.fig`](../design/trk-ui.fig) ([`design/DESIGN.md`](../design/DESIGN.md)).
 
 To compare runs, check them in the table and press `4`. Runs that share history are lined up at their fork, where
 `Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. `div@` marks where B
@@ -193,9 +193,9 @@ in Rust. The same kernels also run on the CPU. `Auto` picks one of them for ever
 | Curves only, desktop | from 4,096 points | below 2,048 |
 | Curves only, browser | from 512 points | below 256 |
 
-In between it stays where it was, so zooming does not flicker. The footer shows the choice, as in `Auto→GPU`, and the
+In between it stays where it was, so zooming does not flicker. The opt-in render telemetry footer (enable in **Settings → Developer** via `,` / `Ctrl+,`, or pass `?telemetry=1`) shows the choice, as in `Auto→GPU`, and the
 profiler (`Shift+P`) the reason, as in `Auto→GPU (47,830 pts >= 4k)`. Its A/B sweep times both on the screen you are on: one
-run, or a comparison. Without WebGPU everything runs on the CPU and the page says so.
+run, or a comparison. Without WebGPU everything runs on the CPU and Settings says so.
 
 The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,

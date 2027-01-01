@@ -1,7 +1,7 @@
-//! Screen 2: metric tree, trust strip, six overview panels and the docked layer heatmap.
+//! Screen 2: metric tree, run context bar, six overview panels and the docked layer heatmap.
 
 use crate::{
-    app::Cx,
+    app::{Cx, Menu},
     brush, dock,
     paint::{self, Bar, Side, Spans, place, vline},
     plot::{self, MarkKind},
@@ -12,8 +12,9 @@ use eframe::egui::{
 };
 use trk_core::{CheckpointRole, RunState, api::RunDetail, rollout::Status, trace::gpu};
 use trk_viz_scene::{
-    anomaly, format, ledger,
-    link::{BandMode, Kinds, Screen},
+    anomaly, format,
+    ledger::{self, Tone},
+    link::{Kinds, Screen},
     traces,
     tree::{self, Flags, Row},
 };
@@ -37,14 +38,13 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     }
     eframe::egui::CentralPanel::default().frame(Frame::new().fill(t.bg_canvas)).show(ui, |ui| {
         let all = ui.max_rect();
-        let strip = Rect::from_min_size(all.min, vec2(all.width(), size::SCRUBBER + size::TRUST));
+        // Unified `28 px` context bar (replaces stacked Scrubber + Trust strips; Bands/Heatmap live in Display ▾).
+        let strip = Rect::from_min_size(all.min, vec2(all.width(), size::SCRUBBER));
         ui.painter().rect_filled(strip, 0.0, t.bg_panel);
         let marks = plot::marks(&d);
-        scrubber(cx, ui, &d, &marks, Rect::from_min_size(strip.min, vec2(strip.width(), size::SCRUBBER)));
-        let row = Rect::from_min_size(strip.min + vec2(0.0, size::SCRUBBER), vec2(strip.width(), size::TRUST));
-        let anchor = trust(cx, ui, &d, &marks, row);
+        let (anchor, _) = scrubber(cx, ui, &d, &marks, strip);
         if cx.scene.ledger {
-            crate::ledger::show(cx, ui, &d, pos2(anchor, row.bottom() + 4.0));
+            crate::ledger::show(cx, ui, &d, pos2(anchor, strip.bottom() + 4.0));
         }
         paint::hline(ui.painter(), all.left()..=all.right(), strip.bottom() - 1.0, t.hairline);
 
@@ -110,48 +110,167 @@ pub fn cell(grid: Rect, i: usize) -> Rect {
 
 // ------------------------------------------------------------------------------------- trust strip
 
-fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) {
+/// Minimum width reserved for the interactive scrubber track before optional chips are placed.
+const MIN_TRACK: f32 = 110.0;
+
+/// Unified `28 px` run context bar: sidebar toggle, interactive scrubber, and clickable trust/ledger pill.
+/// Returns the x-anchor for the integrity ledger drawer and the laid-out scrubber track rect (if any).
+fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) -> (f32, Option<Rect>) {
     let t = cx.t;
     let full = cx.scene.full(d);
     let v = cx.scene.viewport(d);
     let mut bar = Bar::new(ui, t, r);
     let mono = |s: String, c| Spans::new(s, font::tick(), c);
-    if cx.scene.is_zoomed() {
-        if bar.button(Side::Right, "reset zoom", mono("[0:Reset]".into(), t.ink_primary)).is_some_and(|r| r.clicked()) {
-            cx.scene.reset_zoom();
-        }
-        let live = d.run.state == RunState::Running && cx.scene.snap.is_none() && v.end < full.end;
-        if live && bar.button(Side::Right, "live", mono("[Live →]".into(), t.ink_primary)).is_some_and(|r| r.clicked())
-        {
-            let span = v.span();
-            cx.scene.zoom_to(trk_viz_scene::Viewport::new(full.end - span, full.end), d);
-        }
+
+    // Priority 1 (Left): Tree toggle + step start / active zoom window.
+    let tree_lbl = if cx.scene.tree { "◧ Tree" } else { "▢ Tree" };
+    if bar
+        .button(Side::Left, "toggle_tree", Spans::new(tree_lbl, font::tick(), t.ink_secondary))
+        .is_some_and(|b| b.on_hover_text("Toggle metric tree sidebar ([)").clicked())
+    {
+        cx.scene.tree = !cx.scene.tree;
     }
-    bar.text(Side::Right, mono("step".into(), t.ink_muted));
-    if let Some(n) = cx.session.delta_bytes {
-        bar.separator(Side::Right);
-        bar.text(Side::Right, mono(format!("Δ {}", format::bytes(n)), t.ink_secondary));
-    }
-    bar.gap(Side::Right, 8.0);
-    bar.text(Side::Right, mono(format::steps(full.end as i64 - 1), t.ink_muted));
-    bar.gap(Side::Right, 6.0);
+    bar.separator(Side::Left);
     // As wide as the longest step, so the track holds still.
     let digits = format::steps(full.end as i64).len() as f32 * 6.3;
     let window = format!("{} .. {}", format::steps(v.start.round() as i64), format::steps(v.end.round() as i64));
     if cx.scene.is_zoomed() {
         bar.fixed(Side::Left, digits * 2.0 + 26.0, Align2::LEFT_CENTER, mono(window, t.ink_primary));
     } else {
-        bar.fixed(
-            Side::Left,
-            size::GUTTER_LEFT - size::PAD - 5.0,
-            Align2::RIGHT_CENTER,
-            mono(format::steps(full.start as i64), t.ink_muted),
-        );
-        bar.gap(Side::Left, 5.0);
+        bar.text(Side::Left, mono(format::steps(full.start as i64), t.ink_muted));
+        bar.gap(Side::Left, 6.0);
     }
+
+    // Priority 1 (Right): clickable Trust / Ledger pill (derived strictly from `Health::verdict` + loaded hits),
+    // plus `Reset` / `Live →` when zoomed.
+    let (_, spikes, nans) = anomaly::counts(cx.session.hits());
+    let hits_loaded = cx.session.hits_loaded();
+    let health_arg = match cx.session.health() {
+        Ok(h) => Ok(h.map(std::sync::Arc::as_ref)),
+        Err(_) => Err(()),
+    };
+    let pill = ledger::trust_pill(d, health_arg, hits_loaded, spikes, nans, cx.now_ms);
+    let pill_ink = match pill.tone {
+        Tone::Good => t.healthy_green,
+        Tone::Warn => t.spike_amber,
+        Tone::Bad => t.nan_vermilion,
+        Tone::Plain => t.ink_secondary,
+        Tone::Quiet => t.ink_muted,
+    };
+    let mut tip = String::from("Click for Integrity Ledger (i)");
+    if let Some(sha) = &d.run.git_sha {
+        let short: String = sha.chars().take(7).collect();
+        let dirty = if d.run.git_dirty { "*" } else { "" };
+        tip.push_str(&format!("\ngit: {short}{dirty}"));
+    }
+    if let (Some(live), all) = ledger::alive(d, cx.now_ms) {
+        tip.push_str(&format!(" · writers: {live}/{all} alive"));
+    }
+    let mut anchor = (r.right() - 360.0).max(r.left() + size::PAD);
+    if let Some(btn) = bar.button(Side::Right, "trust_ledger", Spans::new(&pill.label, font::mono(), pill_ink)) {
+        anchor = (btn.rect.right() - 360.0).max(r.left() + size::PAD);
+        if btn.on_hover_text(tip).clicked() {
+            cx.scene.ledger = !cx.scene.ledger;
+        }
+    }
+    if cx.scene.is_zoomed() {
+        bar.separator(Side::Right);
+        if bar.button(Side::Right, "reset zoom", mono("Reset".into(), t.ink_primary)).is_some_and(|r| r.clicked()) {
+            cx.scene.reset_zoom();
+        }
+        let live = d.run.state == RunState::Running && cx.scene.snap.is_none() && v.end < full.end;
+        if live && bar.button(Side::Right, "live", mono("Live →".into(), t.ink_primary)).is_some_and(|r| r.clicked())
+        {
+            let span = v.span();
+            cx.scene.zoom_to(trk_viz_scene::Viewport::new(full.end - span, full.end), d);
+        }
+    }
+
+    // Reserve guaranteed room for `end_lbl` + at least `MIN_TRACK` pixels before placing optional chips.
+    let end_lbl = mono(format::steps(full.end as i64 - 1), t.ink_muted);
+    let end_w = end_lbl.clone().galley(bar.ui.painter()).size().x.ceil() + 14.0;
+    let min_keep = MIN_TRACK + end_w;
+    let fits = |bar: &Bar<'_>, label: &Spans| {
+        let w = label.clone().galley(bar.ui.painter()).size().x.ceil() + 20.0;
+        bar.room() >= w + min_keep
+    };
+
+    // Priority 2 (Right, optional): clickable anomaly counts jumping straight to filtered Screen 3.
+    if hits_loaded && (spikes > 0 || nans > 0) {
+        let more = if spikes + nans >= anomaly::LIMIT { "+" } else { "" };
+        for (glyph, n, unit, kinds, color) in
+            [("⚠", nans, "NaN", Kinds::Nans, t.nan_vermilion), ("▲", spikes, "spike", Kinds::Spikes, t.spike_amber)]
+        {
+            if n == 0 {
+                continue;
+            }
+            let plural = if n == 1 { "" } else { "s" };
+            let spans =
+                Spans::new(format!("{glyph} {}{more} {unit}{plural}", format::steps(n as i64)), font::mono(), color);
+            if !fits(&bar, &spans) {
+                continue;
+            }
+            bar.separator(Side::Right);
+            if bar
+                .button(Side::Right, ("anom_jump", unit), spans)
+                .is_some_and(|b| b.on_hover_text("Open filtered anomaly table (3)").clicked())
+            {
+                cx.scene.kinds = kinds;
+                cx.scene.anomaly_filter.clear();
+                cx.scene.go(Screen::Routing);
+            }
+        }
+    }
+
+    // Priority 3 (Right, optional): collapsed rewind control + fork chip (never pushes scrubber off-bar).
+    let rewinds: Vec<&plot::Mark> = marks.iter().filter(|m| !matches!(m.kind, MarkKind::Fork)).collect();
+    let mut open_rewinds = None;
+    if rewinds.len() == 1 {
+        let m = rewinds[0];
+        let spans = Spans::new(&m.label, font::mono(), t.spike_amber);
+        if fits(&bar, &spans) {
+            bar.separator(Side::Right);
+            if bar
+                .button(Side::Right, ("mark", m.step), spans)
+                .is_some_and(|b| b.on_hover_text("Show the abandoned attempt around this rewind").clicked())
+            {
+                cx.scene.open_rewind(m.step, d);
+            }
+        }
+    } else if rewinds.len() > 1 {
+        let spans = Spans::new(format!("{} rewinds ▾", rewinds.len()), font::mono(), t.spike_amber);
+        if fits(&bar, &spans) {
+            bar.separator(Side::Right);
+            if let Some(btn) = bar.button(Side::Right, "rewinds_menu", spans) {
+                let at = btn.rect.left_bottom();
+                if btn.on_hover_text("Choose a rewind step to inspect its abandoned attempt").clicked() {
+                    open_rewinds = Some(at);
+                }
+            }
+        }
+    }
+    if let Some(fork) = marks.iter().find(|m| matches!(m.kind, MarkKind::Fork)) {
+        let spans = Spans::new(&fork.label, font::mono(), t.annotation_cyan);
+        if fits(&bar, &spans) {
+            bar.separator(Side::Right);
+            if let Some(btn) = bar.button(Side::Right, ("mark", fork.step), spans) {
+                if btn.hovered() || cx.local.provenance {
+                    provenance(cx, bar.ui, d, btn.rect.left_bottom() + vec2(0.0, 2.0));
+                }
+                if btn.clicked() {
+                    cx.scene.zoom_to(trk_viz_scene::Viewport::around(fork.step, 200), d);
+                }
+            }
+        }
+    }
+
+    bar.gap(Side::Right, 8.0);
+    bar.text(Side::Right, end_lbl);
+    bar.gap(Side::Right, 6.0);
+
     let room = bar.room();
-    let Some(track) = bar.take(Side::Left, room) else { return };
-    let track = Rect::from_min_max(pos2(track.left(), r.top() + 6.0), pos2(track.right(), r.bottom() - 6.0));
+    let Some(track) = bar.take(Side::Left, room) else { return (anchor, None) };
+    let track = Rect::from_min_max(pos2(track.left(), r.top() + 8.0), pos2(track.right(), r.bottom() - 8.0));
     ui.painter().rect_filled(track, 0.0, t.bg_input);
     ui.painter().rect_stroke(track, 0.0, (1.0, t.hairline), eframe::egui::StrokeKind::Outside);
     let hits = cx.session.hits();
@@ -167,21 +286,43 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
         }
     }
     for m in marks {
-        brush::event(ui, track, full, m.step, t.annotation_cyan);
+        let col = match m.kind {
+            MarkKind::Fork => t.annotation_cyan,
+            _ => t.ghost_attempt,
+        };
+        brush::event(ui, track, full, m.step, col);
     }
     let logged = logged(d);
     for l in &logged {
-        brush::event(ui, track, full, l.step, t.annotation_cyan);
+        let col = if l.odd { t.spike_amber } else { t.accent_active };
+        brush::event(ui, track, full, l.step, col);
     }
     let id = ui.scope_id().with("scrubber");
     let (moved, reset) = brush::show(ui, t, id, track, full, [v.start, v.end]);
     // On top of the brush, which still gets every drag.
+    let logged_xs: Vec<f32> =
+        logged.iter().map(|l| track.left() + full.fraction(l.step as f64) as f32 * track.width()).collect();
     for (i, l) in logged.iter().enumerate() {
-        let x = track.left() + full.fraction(l.step as f64) as f32 * track.width();
+        let x = logged_xs[i];
         let near = Rect::from_center_size(pos2(x, track.center().y), vec2(9.0, track.height() + 6.0));
         let hit = ui.interact(near.intersect(track.expand(6.0)), id.with(i), Sense::click());
         if hit.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(l.tip.as_str()).clicked() {
             l.open(cx);
+        }
+    }
+    for (i, m) in rewinds.iter().enumerate() {
+        let x = track.left() + full.fraction(m.step as f64) as f32 * track.width();
+        if logged_xs.iter().any(|lx| (lx - x).abs() < 5.0) {
+            continue;
+        }
+        let near = Rect::from_center_size(pos2(x, track.center().y), vec2(9.0, track.height() + 6.0));
+        let hit = ui.interact(near.intersect(track.expand(6.0)), id.with(("rew", i)), Sense::click());
+        if hit
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("{} · show abandoned attempt", m.label))
+            .clicked()
+        {
+            cx.scene.open_rewind(m.step, d);
         }
     }
     if let Some([a, b]) = moved.filter(|_| cx.scene.sweep_progress().is_none()) {
@@ -190,13 +331,25 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
     if reset {
         cx.scene.reset_zoom();
     }
+    if let Some(at) = open_rewinds {
+        cx.local.open_menu(Menu::Rewinds, at);
+    }
+    if let Some((Menu::Rewinds, at)) = cx.local.menu
+        && !rewinds.is_empty()
+    {
+        let items: Vec<(String, String)> =
+            rewinds.iter().map(|m| (m.label.clone(), "abandoned attempt".to_owned())).collect();
+        if let Some(idx) = cx.menu(ui, at, 190.0, &items) {
+            cx.scene.open_rewind(rewinds[idx].step, d);
+        }
+    }
+    (anchor, Some(track))
 }
 
 /// A step with a profile or with episodes: a way from the curves to what is behind them.
 struct Logged {
     step: i64,
     rollouts: bool,
-    label: String,
     /// Something stands out there.
     odd: bool,
     tip: String,
@@ -220,7 +373,6 @@ fn logged(d: &RunDetail) -> Vec<Logged> {
         Logged {
             step: i.step,
             rollouts: false,
-            label: format!("trace@{step}"),
             odd,
             tip: format!("profile of step {step}: {rank} {:+.1}% against the median · open (5)", traces::spread(i)),
         }
@@ -234,143 +386,11 @@ fn logged(d: &RunDetail) -> Vec<Logged> {
         Logged {
             step: r.step,
             rollouts: true,
-            label: format!("rollouts@{step}"),
             odd: pass < 0.8 * best,
             tip: format!("{} episodes at step {step}: {pass:.1}% pass, {} truncated · open (6)", c.all, c.trunc),
         }
     });
     traces.chain(rollouts).collect()
-}
-
-/// Returns where its own ledger hangs from: the left edge of `git:`.
-fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) -> f32 {
-    let t = cx.t;
-    let mono = |s: &str, c| Spans::new(s, font::mono(), c);
-    let mut bar = Bar::new(ui, t, r);
-
-    // The right side first: the toggles must stay reachable when space runs out.
-    let h = if cx.scene.heatmap && cx.scene.group.is_some() { t.ink_primary } else { t.ink_muted };
-    let label = mono("[h] ", t.ink_muted).then("Heatmap", font::ui(), h);
-    if bar.button(Side::Right, "toggle heatmap", label).is_some_and(|r| r.clicked()) {
-        cx.scene.heatmap = !cx.scene.heatmap;
-    }
-    bar.separator(Side::Right);
-    let ranks = cx.scene.band == BandMode::Ranks;
-    let ink = |on: bool| if on { t.ink_primary } else { t.ink_muted };
-    let label = mono("[b] ", t.ink_muted)
-        .then("Bands", font::ui(), ink(!ranks))
-        .then(" / ", font::ui(), t.ink_muted)
-        .then("Top-5 Ranks", font::ui(), ink(ranks));
-    if bar.button(Side::Right, "toggle ranks", label).is_some_and(|r| r.clicked()) {
-        cx.scene.toggle_band();
-    }
-
-    let mut first = true;
-    for m in marks {
-        if !std::mem::take(&mut first) {
-            bar.separator(Side::Left);
-        }
-        let Some(r) = bar.button(
-            Side::Left,
-            ("mark", m.step),
-            mono("┆ ", t.annotation_cyan).then(&m.label, font::mono(), t.annotation_cyan),
-        ) else {
-            continue;
-        };
-        match m.kind {
-            MarkKind::Fork => {
-                // `ProvenancePopover`: a link or test can hold it open.
-                if r.hovered() || cx.local.provenance {
-                    provenance(cx, bar.ui, d, r.rect.left_bottom() + vec2(0.0, 2.0));
-                }
-                if r.clicked() {
-                    cx.scene.zoom_to(trk_viz_scene::Viewport::around(m.step, 200), d);
-                }
-            }
-            _ => {
-                if r.on_hover_text("show the abandoned attempt around this rewind").clicked() {
-                    cx.scene.open_rewind(m.step, d);
-                }
-            }
-        }
-    }
-    // Of each kind the newest, and before it the newest that stands out.
-    let logged = logged(d);
-    for rollouts in [false, true] {
-        let mut of = logged.iter().filter(|l| l.rollouts == rollouts).rev();
-        let newest = of.next();
-        let odd = of.find(|l| l.odd).filter(|_| newest.is_some_and(|l| !l.odd));
-        for l in [odd, newest].into_iter().flatten() {
-            if !std::mem::take(&mut first) {
-                bar.separator(Side::Left);
-            }
-            let mut label = mono("┆ ", t.annotation_cyan).then(&l.label, font::mono(), t.annotation_cyan);
-            if l.odd {
-                label = label.then(" ▲", font::mono(), t.spike_amber);
-            }
-            let button = bar.button(Side::Left, ("logged", rollouts, l.step), label);
-            if button.is_some_and(|r| r.on_hover_text(l.tip.as_str()).clicked()) {
-                l.open(cx);
-            }
-        }
-    }
-    let (_, spikes, nans) = anomaly::counts(cx.session.hits());
-    let limit = spikes + nans >= anomaly::LIMIT;
-    for (glyph, n, unit, kinds, color) in
-        [("▲", spikes, "spike", Kinds::Spikes, t.spike_amber), ("⚠", nans, "NaN", Kinds::Nans, t.nan_vermilion)]
-    {
-        if !std::mem::take(&mut first) {
-            bar.separator(Side::Left);
-        }
-        let plural = if n == 1 { "" } else { "s" };
-        let more = if limit { "+" } else { "" };
-        let text = if cx.session.hits_loaded() {
-            format!("{glyph} {}{more} {unit}{plural}", format::steps(n as i64))
-        } else {
-            format!("{glyph} …")
-        };
-        let label = mono(&text, if n > 0 { color } else { t.ink_muted });
-        if bar.button(Side::Left, unit, label).is_some_and(|r| r.on_hover_text("open the anomaly table").clicked()) {
-            cx.scene.kinds = kinds;
-            cx.scene.anomaly_filter.clear();
-            cx.scene.go(Screen::Routing);
-        }
-    }
-    let mut anchor = r.left() + size::PAD;
-    let mut ledger = false;
-    const OPEN: &str = "click for the integrity ledger (i)";
-    if let Some(sha) = &d.run.git_sha {
-        bar.separator(Side::Left);
-        let short: String = sha.chars().take(7).collect();
-        let mut label = mono("git:", t.ink_muted).then(short, font::mono(), t.ink_secondary);
-        if d.run.git_dirty {
-            label = label.then("*", font::mono(), t.spike_amber);
-        }
-        let state = if d.run.git_dirty { "uncommitted changes at launch" } else { "clean tree" };
-        if let Some(r) = bar.button(Side::Left, "git", label) {
-            anchor = r.rect.left();
-            ledger |= r.on_hover_text(format!("{sha}\n{state}\n{OPEN}")).clicked();
-        }
-    }
-    bar.separator(Side::Left);
-    let text = mono("writers:", t.ink_muted);
-    let (text, tip) = match ledger::alive(d, cx.now_ms) {
-        (Some(live), all) => {
-            let color = if live == all { t.healthy_green } else { t.spike_amber };
-            let seconds = ledger::SILENT_AFTER_MS / 1000;
-            let tip = format!("{live} of {all} ranks sent a heartbeat in the last {seconds} s\n{OPEN}");
-            (text.then(format!("{live}/{all}"), font::mono(), color), tip)
-        }
-        // A client may log without ever sending heartbeats. That says nothing about its ranks.
-        (None, all) => (text.then(all.to_string(), font::mono(), t.ink_secondary), OPEN.to_owned()),
-    };
-    if let Some(r) = bar.button(Side::Left, "writers", text) {
-        ledger |= r.on_hover_text(tip).clicked();
-    }
-    if ledger {
-        cx.scene.ledger = !cx.scene.ledger;
-    }
-    anchor
 }
 
 /// Where the weights came from: parent run, fork point, and every blended checkpoint.
@@ -624,5 +644,99 @@ mod tests {
             assert!((0..i).all(|j| !cell(grid, j).shrink(0.1).intersects(c)));
             assert_eq!((c.min.x.fract(), c.max.y.fract()), (0.0, 0.0));
         }
+    }
+
+    #[test]
+    fn scrubber_preserves_tree_reset_and_track_at_960px_with_many_rewinds() {
+        use crate::{app::Local, gpu::Gpu};
+        use eframe::egui;
+        use std::sync::Arc;
+        use trk_core::{
+            AttemptRecord, GlobalAttemptId, RunId, RunRecordV4, Watermarks,
+            api::{AttemptInfo, RunDetail},
+        };
+        use trk_viz_data::Client;
+        use trk_viz_scene::{Link, Scene, Session, Viewport};
+
+        let ctx = egui::Context::default();
+        let mut detail = RunDetail {
+            run: RunRecordV4 { name: "many-rewinds".into(), last_step: Some(120_000), ..RunRecordV4::default() },
+            snapshot: 1,
+            lineage_epoch: 1,
+            watermarks: Watermarks::default(),
+            parent: None,
+            attempts: Vec::new(),
+            writers: Vec::new(),
+            pieces: Vec::new(),
+            metrics: Vec::new(),
+            groups: Vec::new(),
+            schemas: Vec::new(),
+            events: Vec::new(),
+            traces: Vec::new(),
+            rollouts: Vec::new(),
+        };
+        for i in 1..=12i64 {
+            detail.attempts.push(AttemptInfo {
+                record: AttemptRecord {
+                    id: GlobalAttemptId(i as i32),
+                    run: RunId(1),
+                    number: i as i32,
+                    client_token: None,
+                    resume_step: Some(i * 5_000),
+                    created_rev: i,
+                    started_at: 0,
+                    ended_at: None,
+                    exit_reason: None,
+                    deleted: false,
+                    checkpoint_inputs: Vec::new(),
+                },
+                run_name: "many-rewinds".into(),
+                inherited: false,
+                steps: Some([i * 5_000, i * 5_000 + 200]),
+                abandoned_from: Some(i * 5_000),
+            });
+        }
+        let mut marks = plot::marks(&detail);
+        marks.push(plot::Mark { step: 50_000, label: "fork@50,000".into(), kind: MarkKind::Fork });
+
+        let mut scene = Scene::open(Link::parse("run=many-rewinds"));
+        scene.tree = true;
+        scene.zoom_to(Viewport::new(58_520.0, 58_920.0), &detail);
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut local = Local::for_test();
+
+        // 720 px workspace = 960 px minimum window minus 240 px metric tree sidebar.
+        let strip = Rect::from_min_size(pos2(240.0, 32.0), vec2(720.0, size::SCRUBBER));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0))),
+            ..Default::default()
+        };
+        let mut track_out = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut cx = Cx {
+                t: &crate::theme::WireframeTheme::DARK,
+                scene: &mut scene,
+                session: &mut session,
+                gpu: &gpu,
+                local: &mut local,
+                keys: Default::default(),
+                frame: 1,
+                repeat: None,
+                now_ms: 0,
+                time: 0.0,
+            };
+            let (_, track) = scrubber(&mut cx, ui, &detail, &marks, strip);
+            track_out = track;
+        });
+        out.textures_delta.clear();
+        let track = track_out.expect("scrubber track must remain visible at 960 px even zoomed with 12 rewinds");
+        assert!(track.width() >= MIN_TRACK - 1.0, "track too narrow: {} px", track.width());
     }
 }
