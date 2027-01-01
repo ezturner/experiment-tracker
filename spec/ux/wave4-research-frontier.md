@@ -80,7 +80,7 @@ All colors inherit strictly from [wireframe-tokens.md](wireframe-tokens.md) (`Wi
 Instead of creating a redundant "Fleet Dashboard" screen, add 3 surgical elements directly to **Screen 1 (`1:Runs`)**:
 1. **Filter Preset Chip (`26 px` filter bar):** 1-click **`[Active Fleet]`** toggle (`state:run,stale`, sorted by anomaly severity → staleness → MFU drop).
 2. **Inline `20 px` Fleet Triage Strip (visible only when `[Active Fleet]` active):**
-   `FLEET: 14 active · ● 12 healthy · ◐ 2 stale (>30s) · ▲ 1 spike · ⚠ 1 NaN · avg MFU 46.8% (-1.4% vs 24h)`
+   `FLEET: 14 active · ● 12 healthy · ◐ 2 stale (>30s) · ▲ 1 spike · ⚠ 1 NaN · avg MFU 46.8% (-1.4 pp vs peak)`
 3. **Two Compact Tabular Columns (opt-in or auto-shown in Fleet mode):** `MFU` (`64 px` R, `48.2%`, amber if dropped `>10%` vs run peak) and `HB AGE` (`64 px` R, `1.2s` green / `42s` amber).
 
 ---

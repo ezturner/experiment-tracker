@@ -139,32 +139,39 @@ pub fn number(value: &str) -> Option<f64> {
     float::parse_name(value).or_else(|| value.replace('_', "").parse().ok())
 }
 
-/// Which states `state:<value>` accepts: a prefix of a state's name, or `stale`.
+/// Which states `state:<value>` accepts: comma-separated prefixes of state names, or `stale`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StateTest {
+pub struct StateTest {
     /// Bit `i` stands for `RunState::ALL[i]`.
-    Any(u8),
-    Stale,
+    mask: u8,
+    stale: bool,
 }
 
 impl StateTest {
     pub fn parse(value: &str) -> Result<Self> {
-        let value = value.to_lowercase();
-        if value == "stale" {
-            return Ok(Self::Stale);
+        let mut mask = 0u8;
+        let mut stale = false;
+        for part in value.split(',') {
+            let part = part.trim().to_lowercase();
+            if part.is_empty() {
+                return Err(Error::Invalid(format!("unknown state '{value}'")));
+            }
+            if part == "stale" {
+                stale = true;
+                continue;
+            }
+            let bits = RunState::ALL.iter().enumerate().filter(|(_, s)| s.as_str().starts_with(&part));
+            let m = bits.fold(0u8, |acc, (i, _)| acc | (1u8 << i));
+            if m == 0 {
+                return Err(Error::Invalid(format!("unknown state '{part}'")));
+            }
+            mask |= m;
         }
-        let bits = RunState::ALL.iter().enumerate().filter(|(_, s)| s.as_str().starts_with(&value));
-        match bits.fold(0, |m, (i, _)| m | 1u8 << i) {
-            0 => Err(Error::Invalid(format!("unknown state '{value}'"))),
-            mask => Ok(Self::Any(mask)),
-        }
+        Ok(Self { mask, stale })
     }
     #[inline]
     pub fn holds(self, state: RunState, last_visible_ms: Option<i64>, now_ms: i64) -> bool {
-        match self {
-            Self::Any(mask) => mask & (1 << state as u8) != 0,
-            Self::Stale => is_stale(state, last_visible_ms, now_ms),
-        }
+        (self.mask & (1 << state as u8) != 0) || (self.stale && is_stale(state, last_visible_ms, now_ms))
     }
 }
 
@@ -190,7 +197,15 @@ mod tests {
         assert!(test("stale", RunState::Running, Some(69_999)));
         assert!(!test("stale", RunState::Running, Some(70_000)));
         assert!(!test("stale", RunState::Finished, Some(0)));
+        assert!(test("run,stale", RunState::Running, Some(99_000)));
+        assert!(test("run,stale", RunState::Running, Some(10_000)));
+        assert!(!test("run,stale", RunState::Finished, Some(10_000)));
+        assert!(test("fail,crash", RunState::Failed, None));
+        assert!(test("fail,crash", RunState::Crashed, None));
+        assert!(!test("fail,crash", RunState::Running, None));
         assert!(StateTest::parse("nope").is_err());
+        assert!(StateTest::parse("run,nope").is_err());
+        assert!(StateTest::parse("run,").is_err());
     }
 
     #[test]

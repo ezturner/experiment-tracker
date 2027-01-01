@@ -11,16 +11,28 @@ use trk_core::{
 };
 
 /// Columns the table always asks for, after the ones every response has.
-pub const COLUMNS: [&str; 9] =
-    ["last_visible_ms", "updated_at", "group", "tags", "parent", "loss_lst", "bpb_ckpt", "grad_max", "lr"];
+pub const COLUMNS: [&str; 11] = [
+    "last_visible_ms",
+    "updated_at",
+    "group",
+    "tags",
+    "parent",
+    "loss_lst",
+    "bpb_ckpt",
+    "grad_max",
+    "mfu",
+    "mfu_max",
+    "lr",
+];
 
 /// Other names for loaded columns, as the server would resolve them.
-const ALIASES: [(&str, &str); 10] = [
+const ALIASES: [(&str, &str); 11] = [
     ("loss", "loss_lst"),
     ("bpb", "bpb_ckpt"),
     ("eval_bpb", "bpb_ckpt"),
     ("grad", "grad_max"),
     ("grad_norm", "grad_max"),
+    ("mfu_lst", "mfu"),
     ("spikes", "spike_count"),
     ("nans", "nan_count"),
     ("anomalies", "spike_count"),
@@ -216,6 +228,17 @@ impl RunsTable {
         match (sort.column.as_str(), self.resolve(&sort.column)) {
             ("state", _) => self.state.iter().for_each(|s| push(0, *s as u64 ^ flip)),
             ("name" | "run", _) => self.name_rank.iter().for_each(|r| push(0, u64::from(*r) ^ flip)),
+            // Older heartbeat = larger age; invert last_visible_ms so hb_age:desc puts stalest first.
+            ("hb_age", _) => {
+                let age_flip = if sort.descending { 0 } else { u64::MAX };
+                for &seen in &self.last_visible_ms {
+                    if seen == NULL {
+                        push(2, 0);
+                    } else {
+                        push(0, ordered_bits(seen as f64) ^ age_flip);
+                    }
+                }
+            }
             (_, Some(Column::Numbers(c))) => {
                 for (v, missing) in c.values.iter().zip(&c.missing) {
                     match (missing, v.is_nan()) {
@@ -428,6 +451,8 @@ mod tests {
         check("state:crash", &|r| r % 5 == 3);
         check("state:pre", &|r| r % 5 == 4);
         check("state:stale", &|r| r % 5 == 0 && r % 2 == 0);
+        check("state:run,stale", &|r| r % 5 == 0);
+        check("state:fail,crash", &|r| r % 5 == 2 || r % 5 == 3);
         check("spikes = 3 step > 100", &|r| r % 4 == 3 && r > 10);
         check("MOE", &|r| r % 3 == 0);
         check("t6", &|r| r % 7 == 6);
@@ -466,6 +491,10 @@ mod tests {
         assert_eq!(by_name, (0..300).rev().collect::<Vec<u32>>());
         let by_group = t.order(&Sort::parse("group:asc")).unwrap();
         assert_eq!(t.text("group", by_group[0] as usize), Some("MoE"));
+        let by_hb_desc = t.order(&Sort::parse("hb_age:desc")).unwrap();
+        assert_eq!(t.last_visible_ms[by_hb_desc[0] as usize], 0);
+        let by_hb_asc = t.order(&Sort::parse("hb_age:asc")).unwrap();
+        assert_eq!(t.last_visible_ms[by_hb_asc[0] as usize], NOW);
         assert!(t.order(&Sort::parse("nope:asc")).is_err());
     }
 

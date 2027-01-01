@@ -39,7 +39,7 @@ const MAX_LIMIT: usize = 200_000;
 const DEFAULT_LIMIT: usize = 10_000;
 
 /// `(alias, candidates)`: the vocabulary of Marin, OLMo, prime-rl and TorchTitan.
-const ALIASES: [(&str, &[&str]); 13] = [
+const ALIASES: [(&str, &[&str]); 14] = [
     ("loss", &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"]),
     ("loss_lst", &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"]),
     ("bpb", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt", "eval_dropless/bpb:lst", "eval/bpb:lst"]),
@@ -50,6 +50,7 @@ const ALIASES: [(&str, &[&str]); 13] = [
     ("grad_max", &["train/grad_norm:max", "grad_norm:max"]),
     ("lr", &["config.optim.learning_rate", "config.lr", "config.learning_rate", "optim/learning_rate:lst", "lr:lst"]),
     ("mfu", &["throughput/mfu:lst", "mfu:lst"]),
+    ("mfu_max", &["throughput/mfu:max", "mfu:max"]),
     ("reward", &["reward:lst"]),
     ("spikes", &["spike_count"]),
     ("nans", &["nan_count"]),

@@ -9,10 +9,10 @@ use crate::{
 use eframe::egui::{self, Align2, CursorIcon, Frame, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use egui_extras::{Column, TableBuilder};
 use std::sync::Arc;
-use trk_core::{NULL, RunState};
-use trk_viz_data::{Filter, RunsTable};
+use trk_core::{NULL, RunState, filter::STALE_AFTER_MS};
+use trk_viz_data::{Filter, RunsTable, Sort};
 use trk_viz_scene::{
-    format,
+    fleet, format,
     link::{Kinds, Screen},
     scene::FAVORITE_RUN,
 };
@@ -23,8 +23,9 @@ use web_time::Instant;
 pub struct RunsView {
     order_key: Option<(u64, String)>,
     order: Vec<u32>,
-    shown_key: Option<(String, Vec<i64>, i64)>,
+    shown_key: Option<(String, Vec<i64>, i64, bool, bool)>,
     pub shown: Arc<Vec<u32>>,
+    pub fleet: Option<fleet::FleetSummary>,
     /// Time the last filter or sort took: what a keystroke or a click on a column costs.
     pub filter_us: f64,
     error: Option<String>,
@@ -45,24 +46,30 @@ impl RunsView {
             self.order_key = Some(order_key);
             self.shown_key = None;
         }
-        // Runs turn stale by the clock alone.
-        let clock = if cx.scene.filter.contains("stale") { cx.now_ms / 1000 } else { 0 };
+        // Runs turn stale by the clock alone; fleet triage also shows live HB age.
+        let fleet_triage = cx.scene.fleet && cx.scene.sort == Sort::default();
+        let clock = if cx.scene.fleet || cx.scene.filter.contains("stale") { cx.now_ms / 1000 } else { 0 };
         let only = if cx.local.only_checked { cx.scene.checked.clone() } else { vec![] };
-        let key = (cx.scene.filter.clone(), only, clock);
+        let key = (cx.scene.filter.clone(), only, clock, cx.scene.fleet, fleet_triage);
         if self.shown_key.as_ref() == Some(&key) {
             return;
         }
         let result = Filter::parse(&cx.scene.filter).and_then(|f| table.filter(&f, &self.order, cx.now_ms));
-        let took = start.elapsed().as_secs_f64() * 1e6;
         match result {
             Ok(mut rows) => {
                 if !key.1.is_empty() {
                     rows.retain(|r| key.1.contains(&table.id[*r as usize]));
                 }
-                // The favorite leads whatever the order, as long as it matches.
-                if let Some(i) = rows.iter().position(|r| table.name(*r as usize) == FAVORITE_RUN) {
+                if fleet_triage {
+                    fleet::triage_sort(table, &mut rows, cx.now_ms);
+                } else if !cx.scene.fleet
+                    && let Some(i) = rows.iter().position(|r| table.name(*r as usize) == FAVORITE_RUN)
+                {
+                    // The favorite leads whatever the order, as long as it matches.
                     rows[..=i].rotate_right(1);
                 }
+                let took = start.elapsed().as_secs_f64() * 1e6;
+                self.fleet = cx.scene.fleet.then(|| fleet::summarize(table, &rows, cx.now_ms));
                 (self.shown, self.filter_us, self.error) = (Arc::new(rows), took, None);
             }
             // Half-typed filters keep the last good rows.
@@ -86,7 +93,17 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         ui.painter().rect_filled(bar, 0.0, t.bg_panel);
         paint::hline(ui.painter(), all.left()..=all.right(), bar.bottom() - 1.0, t.hairline);
         toolbar(cx, ui, table.as_deref(), bar);
-        let body = Rect::from_min_max(pos2(all.left(), bar.bottom()), all.max);
+        let mut top = bar.bottom();
+        if cx.scene.fleet
+            && let Some(summary) = cx.local.runs.fleet.as_ref()
+        {
+            let strip = Rect::from_min_size(pos2(all.left(), top), vec2(all.width(), size::FLEET_STRIP));
+            ui.painter().rect_filled(strip, 0.0, t.bg_panel);
+            paint::hline(ui.painter(), all.left()..=all.right(), strip.bottom() - 1.0, t.hairline);
+            fleet_strip(cx.t, ui, summary, strip);
+            top = strip.bottom();
+        }
+        let body = Rect::from_min_max(pos2(all.left(), top), all.max);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
         match table {
             Some(table) => rows(cx, &mut inner, &table, body),
@@ -110,6 +127,7 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
     let id = egui::Id::unique("runs filter");
     let hint = "lr <= 3e-4 loss < 2.2 state:run";
     if bar.input(Side::Left, id, 360.0, &mut cx.scene.filter, hint, focus).is_some_and(|r| r.changed()) {
+        cx.scene.sync_fleet_from_filter();
         cx.local.runs_row = None;
     }
     bar.gap(Side::Left, 8.0);
@@ -148,13 +166,24 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
         bar.text(Side::Left, spans);
     }
     bar.gap(Side::Left, 8.0);
+    let fleet_ink = if cx.scene.fleet { t.ink_primary } else { t.ink_secondary };
+    if let Some(r) = bar.button(Side::Left, "active_fleet", Spans::new("[Active Fleet]", font::ui(), fleet_ink)) {
+        if cx.scene.fleet {
+            paint::hline(bar.ui.painter(), r.rect.left()..=r.rect.right(), rect.bottom() - 1.0, t.accent_active);
+        }
+        if r.on_hover_text("Filter live & stale jobs, sorted by anomalies, staleness and MFU drop").clicked() {
+            cx.scene.toggle_fleet();
+            cx.local.runs_row = None;
+        }
+    }
+    bar.gap(Side::Left, 6.0);
     let current = cx.scene.filter.split_whitespace().find_map(|w| w.strip_prefix("state:")).unwrap_or("All").to_owned();
     let states = Spans::new(format!("[State: {current} ▾]"), font::ui(), t.ink_secondary);
     let states = bar.button(Side::Left, "states", states);
-    if !cx.scene.filter.is_empty() {
+    if !cx.scene.filter.is_empty() || cx.scene.fleet || cx.scene.sort != Sort::default() {
         let reset = bar.button(Side::Left, "reset", Spans::new("[Reset (Esc)]", font::ui(), t.ink_primary));
         if reset.is_some_and(|r| r.clicked()) {
-            cx.scene.filter.clear();
+            cx.scene.reset_runs_view();
         }
     }
     let Some(button) = states else { return };
@@ -185,6 +214,7 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
                 words.push(&items[i].0);
             }
             cx.scene.filter = words.join(" ");
+            cx.scene.sync_fleet_from_filter();
         }
         if picked.is_some() || (close && !button.clicked()) {
             cx.local.state_menu = false;
@@ -239,13 +269,17 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
         .max_scroll_height(paint::whole_rows(body.height() - size::TABLE_HEADER))
         .column(Column::exact(26.0))
         .column(Column::remainder().at_least(200.0).clip(true));
-    for (.., width) in COLUMNS {
-        builder = builder.column(Column::exact(width));
+    for (.., width) in &COLUMNS[..6] {
+        builder = builder.column(Column::exact(*width));
     }
+    if cx.scene.fleet {
+        builder = builder.column(Column::exact(64.0)).column(Column::exact(64.0));
+    }
+    builder = builder.column(Column::exact(COLUMNS[6].3));
     if let Some(i) = cx.local.scroll_to.take() {
         builder = builder.scroll_to_row(i, None);
     }
-    let pinned = shown.first().is_some_and(|r| table.name(*r as usize) == FAVORITE_RUN);
+    let pinned = !cx.scene.fleet && shown.first().is_some_and(|r| table.name(*r as usize) == FAVORITE_RUN);
     let mut pin = None;
     builder
         .header(size::TABLE_HEADER, |mut row| {
@@ -254,9 +288,15 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
                 paint::hline(ui.painter(), body.left()..=body.right(), ui.max_rect().bottom() - 1.0, t.hairline);
             });
             row.col(|ui| title(cx, ui, ("name", "RUN", ""), false));
-            for (i, (key, name, source, _)) in COLUMNS.into_iter().enumerate() {
+            for (i, (key, name, source, _)) in COLUMNS[..6].iter().copied().enumerate() {
                 row.col(|ui| title(cx, ui, (key, name, source), i > 0));
             }
+            if cx.scene.fleet {
+                row.col(|ui| title(cx, ui, ("mfu", "MFU", ""), true));
+                row.col(|ui| title(cx, ui, ("hb_age", "HB AGE", ""), true));
+            }
+            let (key, name, source, _) = COLUMNS[6];
+            row.col(|ui| title(cx, ui, (key, name, source), true));
         })
         .body(|b| {
             b.rows(size::TABLE_ROW, shown.len(), |mut row| {
@@ -272,6 +312,10 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
                 open |= row.col(|ui| step(ui, t, table, r)).1.clicked();
                 for (key, _, _, _) in &COLUMNS[2..6] {
                     open |= row.col(|ui| number(ui, t, table, key, r)).1.clicked();
+                }
+                if cx.scene.fleet {
+                    open |= row.col(|ui| mfu_cell(ui, t, table, r)).1.clicked();
+                    open |= row.col(|ui| hb_age_cell(ui, t, table, r, cx.now_ms)).1.clicked();
                 }
                 let (cell, response) = row.col(|ui| anomalies(ui, t, table, r));
                 if response.clicked() {
@@ -324,7 +368,7 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
             let reset =
                 bar.button(Side::Left, "reset empty", Spans::new("[Reset Filter (Esc)]", font::ui(), t.ink_primary));
             if reset.is_some_and(|r| r.clicked()) {
-                cx.scene.filter.clear();
+                cx.scene.reset_runs_view();
                 cx.local.only_checked = false;
             }
         }
@@ -341,7 +385,11 @@ fn toggle(checked: &mut Vec<i64>, id: i64) {
 fn title(cx: &mut Cx<'_>, ui: &mut Ui, (key, name, source): (&str, &str, &str), right: bool) {
     let t = cx.t;
     let r = ui.max_rect();
-    let response = ui.interact(r, ui.scope_id().with("sort"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let mut response =
+        ui.interact(r, ui.scope_id().with("sort"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    if key == "hb_age" {
+        response = response.on_hover_text("Time since data was last visible (matches stale >30s rule)");
+    }
     let sorted = cx.scene.sort.column == key;
     let ink = if sorted || response.hovered() { t.ink_primary } else { t.ink_secondary };
     let mut spans = Spans::new(name, font::small(), ink);
@@ -434,6 +482,73 @@ fn number(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, key: &str, r: usiz
             (format::fixed(v, 3), if table.spikes[r] > 0 { t.spike_amber } else { t.ink_primary })
         }
         Some(v) => (format::fixed(v, 4), t.ink_primary),
+    };
+    place(ui.painter(), inner(ui.max_rect()), Align2::RIGHT_CENTER, Spans::new(text, font::mono(), ink));
+}
+
+fn fleet_strip(t: &WireframeTheme, ui: &mut Ui, s: &fleet::FleetSummary, rect: Rect) {
+    let p = ui.painter();
+    let mut x = rect.left() + size::PAD;
+    let y_mid = rect.center().y;
+    let put = |x: &mut f32, spans: Spans| {
+        let r = Rect::from_min_max(pos2(*x, rect.top()), rect.max);
+        *x += place(p, r, Align2::LEFT_CENTER, spans).width();
+    };
+    let sep = |x: &mut f32| put(x, Spans::new(" · ", font::mono(), t.ink_muted));
+
+    put(&mut x, Spans::new(format!("FLEET: {} active", s.active), font::mono(), t.ink_primary));
+    sep(&mut x);
+    put(
+        &mut x,
+        Spans::new("● ", font::mono(), t.healthy_green).then(
+            format!("{} healthy", s.healthy),
+            font::mono(),
+            t.ink_secondary,
+        ),
+    );
+    sep(&mut x);
+    let stale_ink = if s.stale > 0 { t.spike_amber } else { t.ink_muted };
+    paint::half_disc(p, pos2(x + 4.0, y_mid), 3.5, stale_ink);
+    x += 12.0;
+    put(&mut x, Spans::new(format!("{} stale (>30s)", s.stale), font::mono(), stale_ink));
+    sep(&mut x);
+    let spike_ink = if s.with_spikes > 0 { t.spike_amber } else { t.ink_muted };
+    put(&mut x, Spans::new(format!("▲ {} spike", s.with_spikes), font::mono(), spike_ink));
+    sep(&mut x);
+    let nan_ink = if s.with_nans > 0 { t.nan_vermilion } else { t.ink_muted };
+    put(&mut x, Spans::new(format!("⚠ {} NaN", s.with_nans), font::mono(), nan_ink));
+    if let Some(avg) = s.avg_mfu {
+        sep(&mut x);
+        let mut mfu = Spans::new(format!("avg MFU {avg:.1}%"), font::mono(), t.ink_secondary);
+        if let Some(delta) = s.delta_vs_peak_pp {
+            let ink = if delta < -2.0 { t.spike_amber } else { t.ink_muted };
+            mfu = mfu.then(format!(" ({delta:+.1} pp vs peak)"), font::mono(), ink);
+        }
+        put(&mut x, mfu);
+    }
+}
+
+fn mfu_cell(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize) {
+    let (text, ink) = match table.number("mfu", r) {
+        None => ("—".into(), t.ink_muted),
+        Some(v) if v.is_nan() => ("NaN".into(), t.nan_vermilion),
+        Some(_) => {
+            let pct = fleet::mfu_percent(table, r).unwrap_or(0.0);
+            let dropped = fleet::mfu_drop_pct(table, r).is_some_and(|d| d > fleet::MFU_DROP_WARN);
+            (format!("{pct:.1}%"), if dropped { t.spike_amber } else { t.ink_primary })
+        }
+    };
+    place(ui.painter(), inner(ui.max_rect()), Align2::RIGHT_CENTER, Spans::new(text, font::mono(), ink));
+}
+
+fn hb_age_cell(ui: &mut Ui, t: &WireframeTheme, table: &RunsTable, r: usize, now_ms: i64) {
+    let (text, ink) = match fleet::hb_age_ms(table, r, now_ms) {
+        None => ("—".into(), t.ink_muted),
+        Some(age_ms) => {
+            let label = if age_ms < 10_000 { format!("{:.1}s", age_ms as f64 / 1000.0) } else { format::age(age_ms) };
+            let ink = if age_ms > STALE_AFTER_MS { t.spike_amber } else { t.healthy_green };
+            (label, ink)
+        }
     };
     place(ui.painter(), inner(ui.max_rect()), Align2::RIGHT_CENTER, Spans::new(text, font::mono(), ink));
 }

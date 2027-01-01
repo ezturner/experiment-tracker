@@ -9,9 +9,9 @@ pub fn floor_to(at: i64, width: i64) -> i64 {
 
 /// Narrowest power-of-two width whose zero-aligned buckets cover `lo..=hi` within `max_buckets`.
 pub fn width_for(lo: i64, hi: i64, max_buckets: u32) -> i64 {
-    let max = i64::from(max_buckets.max(1));
+    let max = i128::from(max_buckets.max(1));
     let mut shift = 0;
-    while shift < 62 && (hi >> shift) - (lo >> shift) >= max {
+    while shift < 62 && i128::from(hi >> shift) - i128::from(lo >> shift) >= max {
         shift += 1;
     }
     1 << shift
@@ -43,6 +43,10 @@ mod tests {
         }
         // Two buckets can always be needed when the span straddles zero; the loop still ends.
         assert_eq!(width_for(-1, 1, 1), 1 << 62);
+        // Full i64 range must never overflow even with debug overflow checks enabled.
+        assert_eq!(width_for(i64::MIN, i64::MAX, 1024), 1 << 54);
+        assert_eq!(width_for(i64::MIN, i64::MAX - 1, 1), 1 << 62);
+        assert_eq!(width_for(10, 5, 10), 1);
     }
 
     #[test]
