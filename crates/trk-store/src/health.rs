@@ -14,8 +14,8 @@ use std::{
 use trk_core::{
     Clock, Error, MetricId, MetricKind, Result, RunId, ViewMode,
     api::{
-        FROZEN_STEPS, Health, LayerCheck, LossCheck, MAX_FIND, MetricInfo, NanCheck, QueryKind, QueryRequest,
-        RunDetail, Spike, SpikeCheck, Test, TopSpike,
+        FROZEN_STEPS, Health, LayerCheck, LossCheck, MetricInfo, NanCheck, QueryKind, QueryRequest, RunDetail,
+        SpikeCheck, TopSpike,
     },
     fold::GroupKind,
     ingest::MetricRef,
@@ -131,21 +131,15 @@ impl Store {
     }
 
     async fn anomalies(&self, d: &RunDetail, out: &mut Health) -> Result<()> {
-        let mut q = question(d, QueryKind::Find, vec![]);
-        q.test = Some(Test::Anomaly(Spike::default()));
-        q.limit = Some(MAX_FIND);
-        let t = Table(self.query(d.run.id, &q).await?.1.batch);
-        let nan = t.get("is_nan")?.as_boolean_opt().ok_or_else(|| Error::Corrupt("'is_nan' is not a flag".into()))?;
-        let (metric, step, attempt, value) = (t.i32("metric")?, t.i64("step")?, t.i32("attempt")?, t.f64("value")?);
+        let t = self.tally(d.run.id, Some(d.snapshot)).await?;
         let number: HashMap<i32, i32> = d.attempts.iter().map(|a| (a.record.id.0, a.record.number)).collect();
-        let (nans, spikes): (Vec<usize>, Vec<usize>) = (0..step.len()).partition(|i| nan.value(*i));
-        let attempts: BTreeSet<i32> = nans.iter().filter_map(|i| number.get(&attempt[*i]).copied()).collect();
-        out.nans = NanCheck { count: nans.len(), attempts: attempts.into_iter().collect() };
-        let top = spikes.iter().copied().max_by(|a, b| value[*a].total_cmp(&value[*b])).and_then(|i| {
-            let m = d.metrics.iter().find(|m| m.id.0 == metric[i])?;
-            Some(TopSpike { metric: m.name.clone(), step: step[i], value: value[i] })
+        let attempts: BTreeSet<i32> = t.nan_attempts.iter().filter_map(|a| number.get(a).copied()).collect();
+        out.nans = NanCheck { count: t.nans as usize, attempts: attempts.into_iter().collect() };
+        let top = t.top.and_then(|s| {
+            let m = d.metrics.iter().find(|m| m.id.0 == s.metric)?;
+            Some(TopSpike { metric: m.name.clone(), step: s.step, value: s.value })
         });
-        out.spikes = SpikeCheck { count: spikes.len(), top };
+        out.spikes = SpikeCheck { count: t.spikes as usize, top };
         Ok(())
     }
 

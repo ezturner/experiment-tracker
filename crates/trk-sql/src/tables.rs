@@ -12,7 +12,7 @@ use std::{
 };
 use trk_core::{
     Clock, Error, MetricId, MetricKind, Result, RunId,
-    api::{DEAD_BELOW, MAX_FIND, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
+    api::{DEAD_BELOW, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
     rollout::Rollout,
 };
 use trk_store::Store;
@@ -164,15 +164,22 @@ fn writers(d: &RunDetail) -> HashMap<i32, String> {
     d.writers.iter().map(|w| (w.record.id.0, w.record.spec.label.clone())).collect()
 }
 
-/// Spikes and NaNs the lineage shows.
+/// Most spikes and NaNs of a run that fit in a table, at some 150 bytes each.
+const MAX_ANOMALIES: usize = 500_000;
+
+/// Every spike and NaN the lineage shows. Sums over a part of them would be wrong without a sign of
+/// it, so a run with too many has no such table.
 async fn anomalies(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
-    let q = QueryRequest {
-        snapshot: Some(d.snapshot),
-        test: Some(Test::Anomaly(Spike::default())),
-        limit: Some(MAX_FIND),
-        ..QueryRequest::new(QueryKind::Find)
-    };
-    let b = store.query(d.run.id, &q).await?.1.batch;
+    let test = Test::Anomaly(Spike::default());
+    let q = QueryRequest { snapshot: Some(d.snapshot), test: Some(test), ..QueryRequest::new(QueryKind::Find) };
+    let scope = store.resolve(d.run.id, &q).await?.scope;
+    let b = store.metrics.find(&scope, test, MAX_ANOMALIES + 1).await?.batch;
+    if b.num_rows() > MAX_ANOMALIES {
+        return Err(Error::TooLarge(format!(
+            "the run has more than {MAX_ANOMALIES} spikes and NaNs, too many for the table 'anomalies'; \
+             'runs' counts them, and 'metrics' counts the NaNs of every metric"
+        )));
+    }
     let bad = || Error::Corrupt("unexpected columns in a find result".into());
     let get = |n: &str| b.column_by_name(n).ok_or_else(bad);
     let small = |n: &str| -> Result<Vec<i32>> {

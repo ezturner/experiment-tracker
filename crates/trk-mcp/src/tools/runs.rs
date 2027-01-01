@@ -11,7 +11,7 @@ use trk_core::{
     ingest::MetricRef,
     table::{Cell, cell},
 };
-use trk_store::now_ms;
+use trk_store::{Spot, Tally, now_ms};
 use trk_viz_data::{Bands, Hit, Meta};
 use trk_viz_scene::{
     anomaly::{self, Row},
@@ -73,11 +73,12 @@ pub async fn list(s: &Scope<'_>) -> Result<String> {
     Ok(out.finish(most))
 }
 
-/// Every spike and NaN of the lineage, in the order they happened.
-async fn hits(s: &Scope<'_>, d: &RunDetail) -> Result<Vec<Row>> {
+/// Spikes and NaNs of the lineage that pass `test`, in the order they happened. A query gives no more
+/// than [`MAX_FIND`]; the rest of a longer list belongs to other metrics or later steps.
+async fn hits(s: &Scope<'_>, d: &RunDetail, test: Test) -> Result<Vec<Row>> {
     let q = QueryRequest {
         snapshot: Some(d.snapshot),
-        test: Some(Test::Anomaly(Spike::default())),
+        test: Some(test),
         limit: Some(MAX_FIND),
         ..QueryRequest::new(QueryKind::Find)
     };
@@ -88,8 +89,9 @@ async fn hits(s: &Scope<'_>, d: &RunDetail) -> Result<Vec<Row>> {
 }
 
 /// `[step, writer, metric, value]`
-fn place(r: &Row) -> Value {
-    json!([r.hit.step, r.writer, r.metric, exact(r.hit.value)])
+fn place(d: &RunDetail, s: Spot) -> Value {
+    let metric = d.metrics.iter().find(|m| m.id.0 == s.metric).map(|m| &m.name);
+    json!([s.step, anomaly::writer_label(d, s.writer), metric, exact(s.value)])
 }
 
 async fn detail_and_health(s: &Scope<'_>, run: RunId) -> Result<(RunDetail, Health)> {
@@ -103,9 +105,10 @@ pub async fn health(s: &Scope<'_>) -> Result<String> {
     let (d, h) = detail_and_health(s, s.run("run").await?).await?;
     let now = now_ms();
     let (verdict, findings) = h.verdict(&d.run, now);
-    let rows = if h.nans.count + h.spikes.count > 0 { hits(s, &d).await? } else { vec![] };
-    let first_nan = rows.iter().find(|r| r.hit.is_nan);
-    let top = rows.iter().filter(|r| !r.hit.is_nan).max_by(|a, b| a.hit.value.abs().total_cmp(&b.hit.value.abs()));
+    let all = match h.nans.count + h.spikes.count {
+        0 => Tally::default(),
+        _ => s.open.store.tally(d.run.id, Some(d.snapshot)).await?,
+    };
 
     let name = json!(d.run.name);
     let mut out = Answer::default();
@@ -130,12 +133,12 @@ pub async fn health(s: &Scope<'_>) -> Result<String> {
     }
     let check = |bad: bool, status: &str| json!({ "status": if bad { status } else { "pass" } });
     let mut nans = check(h.nans.count > 0, "fail");
-    if let Some(r) = first_nan {
-        (nans["count"], nans["attempts"], nans["first"]) = (json!(h.nans.count), json!(h.nans.attempts), place(r));
+    if let Some(r) = all.first_nan {
+        (nans["count"], nans["attempts"], nans["first"]) = (json!(h.nans.count), json!(h.nans.attempts), place(&d, r));
     }
     let mut spikes = check(h.spikes.count > 0, "warn");
-    if let Some(r) = top {
-        (spikes["count"], spikes["largest"]) = (json!(h.spikes.count), place(r));
+    if let Some(r) = all.top {
+        (spikes["count"], spikes["largest"]) = (json!(h.spikes.count), place(&d, r));
     }
     let loss = h.loss.as_ref().map_or(json!({ "status": "not_logged" }), |l| {
         let mut c = check(l.frozen, "fail");
@@ -173,23 +176,32 @@ pub async fn health(s: &Scope<'_>) -> Result<String> {
 
 pub async fn anomalies(s: &Scope<'_>) -> Result<String> {
     let (d, h) = detail_and_health(s, s.run("run").await?).await?;
-    let all = hits(s, &d).await?;
-    let nans = all.iter().filter(|r| r.hit.is_nan).count();
+    let (nans, spikes) = (h.nans.count, h.spikes.count);
     let kind = s.args.text("kind").unwrap_or("all");
-    let rows: Vec<&Row> = all.iter().filter(|r| kind == "all" || (kind == "nan") == r.hit.is_nan).collect();
+    let (test, total) = match kind {
+        "nan" => (Test::Nan, nans),
+        "spike" => (Test::Spike(Spike::default()), spikes),
+        _ => (Test::Anomaly(Spike::default()), nans + spikes),
+    };
+    let rows = hits(s, &d, test).await?;
     let (limit, most) = s.args.limit(20);
 
     let name = json!(d.run.name);
     let mut out = Answer::default();
     out.put("project", s.slug.clone()).put("run", name.clone()).put("snapshot", d.snapshot);
     out.put("verdict", word(h.verdict(&d.run, now_ms()).0));
-    out.put("counts", json!({ "nan": nans, "spike": all.len() - nans }));
-    let line = |r: &&Row| {
+    out.put("counts", json!({ "nan": nans, "spike": spikes }));
+    if rows.len() < total {
+        let known =
+            format!("rows and groups come from {} of {total}, metric by metric; counts are complete", rows.len());
+        out.put("partial", known);
+    }
+    let line = |r: &Row| {
         let kind = if r.hit.is_nan { "nan" } else { "spike" };
         vec![json!(r.hit.step), json!(r.writer), json!(r.metric), exact(r.hit.value), json!(kind), json!(r.attempt)]
     };
     let shown = rows.iter().take(limit).map(line).collect();
-    out.table(&["step", "writer", "metric", "value", "kind", "attempt"], shown, rows.len());
+    out.table(&["step", "writer", "metric", "value", "kind", "attempt"], shown, total);
     let at = ("snapshot", json!(d.snapshot));
     if out.is_cut(most) {
         // Where the rest is, without the rest.

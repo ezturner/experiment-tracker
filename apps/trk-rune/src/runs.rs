@@ -53,7 +53,11 @@ fn toolbar(s: &AppState, c: &Colors) -> El {
         } else {
             format!("{:.2} ms", s.derived.runs.filter_us / 1e3)
         };
-        text(format!("{shown} / {total} runs ({ms})")).font(font::MONO).color(c.ink_secondary)
+        let partial = match table.is_complete() {
+            true => String::new(),
+            false => format!(" · only {} loaded", format::steps(table.id.len() as i64)),
+        };
+        text(format!("{shown} / {total} runs ({ms}){partial}")).font(font::MONO).color(c.ink_secondary)
     } else {
         text(if s.derived.status.is_loading { "fetching runs…" } else { "no runs" }).font(font::MONO).color(c.ink_muted)
     };

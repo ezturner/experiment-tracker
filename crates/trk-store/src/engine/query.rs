@@ -702,7 +702,7 @@ impl Plan {
     }
 
     /// Per-writer cells over `windows`. With `split`, attempts stay separate.
-    fn writer_cells(
+    pub(super) fn writer_cells(
         &self,
         src: &Sources,
         windows: &[(i64, i64)],

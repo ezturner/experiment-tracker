@@ -6,8 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 use trk_core::{
-    Error,
-    api::{Health, SqlRequest},
+    AttemptSpec, Error, FixedCountsBatch, FixedCountsSeries, MetricSpec, ProjectId, RunId, ScalarColumns, WriterSpec,
+    api::{CreateRun, Health, SqlRequest},
+    frame::Key,
     table::{Cell, cell, is_plain, json},
 };
 use trk_sql::{Limits, PRESETS, Sql};
@@ -232,4 +233,96 @@ async fn queries_at_once_answer_for_their_own_run() {
             assert_eq!(got, alone[i]);
         }
     }
+}
+
+/// A store with the run `alpha`, an attempt and a writer.
+struct Lab {
+    store: Arc<Store>,
+    project: ProjectId,
+    run: RunId,
+    key: Key,
+}
+
+impl Lab {
+    async fn new(dir: &std::path::Path) -> Self {
+        let store = Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) }).await.unwrap();
+        let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+        let new = CreateRun { name: "alpha".into(), ..CreateRun::default() };
+        let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+        let attempt = store.create_attempt(run, AttemptSpec::default()).await.unwrap().attempt_id;
+        let spec = WriterSpec { label: "r0".into(), ..WriterSpec::default() };
+        let writer = store.runs.register_writer(run, &spec).await.unwrap().id.0;
+        Self { store, project, run, key: Key { attempt, writer, seq: 0 } }
+    }
+    async fn log(&mut self, scalars: ScalarColumns, counts: Vec<FixedCountsSeries>) {
+        self.key.seq += 1;
+        let counts = FixedCountsBatch { series: counts };
+        self.store.append_columns(self.project, self.run, self.key, scalars, counts).await.unwrap();
+    }
+    async fn metrics(&self, specs: &[MetricSpec]) -> Vec<i32> {
+        self.store.runs.intern_metrics(self.project, specs).await.unwrap().iter().map(|m| m.id.0).collect()
+    }
+    async fn ask(&self, q: &str) -> trk_core::Result<Vec<serde_json::Value>> {
+        let q = SqlRequest { sql: q.into(), run: Some("alpha".into()), ..SqlRequest::default() };
+        Ok(json(&Sql::new(self.store.clone()).query(&q).await?.batch))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_anomaly_is_in_the_table_or_the_table_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(dir.path()).await;
+    let ids = lab.metrics(&["a", "z"].map(MetricSpec::scalar)).await;
+    let (batch, mut step) = (50_000, 0);
+    let mut nans = async |lab: &mut Lab, batches: i64| {
+        for _ in 0..batches {
+            let mut c = ScalarColumns::default();
+            for s in step..step + batch {
+                c.push(ids[0], Some(s), None, None, f64::NAN);
+                if s < 2048 {
+                    c.push(ids[1], Some(s), None, None, if s == 1000 { 50.0 } else { 1.0 });
+                }
+            }
+            step += batch;
+            lab.log(c, vec![]).await;
+        }
+    };
+    nans(&mut lab, 3).await;
+    let kinds = "SELECT kind, metric, count(*) AS n FROM anomalies GROUP BY 1, 2 ORDER BY 1";
+    let want = [
+        serde_json::json!({ "kind": "nan", "metric": "a", "n": 150_000 }),
+        serde_json::json!({ "kind": "spike", "metric": "z", "n": 1 }),
+    ];
+    assert_eq!(lab.ask(kinds).await.unwrap(), want);
+    nans(&mut lab, 8).await;
+    let e = lab.ask(kinds).await.unwrap_err();
+    assert!(matches!(&e, Error::TooLarge(m) if m.contains("more than 500000 spikes and NaNs")), "{e}");
+    let n = lab.ask("SELECT nan_count AS n FROM metrics WHERE name = 'a'").await.unwrap();
+    assert_eq!(n, [serde_json::json!({ "n": 550_000 })]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_run_is_left_out_of_a_large_project() {
+    use trk_core::{RunRecordV4, RunState};
+    let dir = tempfile::tempdir().unwrap();
+    let lab = Lab::new(dir.path()).await;
+    let n = 200_001_i64;
+    let first = lab.store.runs.reserve(trk_store::IdKind::Run, n as i32).await.unwrap();
+    let op = |i: i64| {
+        let state = if i == n - 1 { RunState::Running } else { RunState::Finished };
+        let (id, name) = (RunId(first + i), format!("r{i}"));
+        trk_store::catalog::Op::Run(Box::new(RunRecordV4 {
+            id,
+            project: lab.project,
+            name,
+            state,
+            version: 1,
+            ..RunRecordV4::default()
+        }))
+    };
+    lab.store.runs.import((0..n).map(op).collect()).await.unwrap();
+    let q = "SELECT count(*) AS n FROM runs WHERE name <> 'alpha'";
+    assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "n": n })]);
+    let q = "SELECT name FROM runs WHERE state = 'running' AND name <> 'alpha'";
+    assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "name": format!("r{}", n - 1) })]);
 }

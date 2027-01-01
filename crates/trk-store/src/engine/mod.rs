@@ -42,7 +42,7 @@ use tokio::sync::{Notify, oneshot};
 use trk_core::{
     BatchV4, Clock, Error, GlobalAttemptId, MetricId, MetricKind, NULL, Receipt, Result, RunId, ScalarColumns,
     ScalarView, SchemaOrPlacementSpec, ViewMode, Watermarks, WriterId,
-    api::{MetricInfo, Test},
+    api::{MetricInfo, Spike, Test},
     check_step,
     frame::{self, Frame, Key},
 };
@@ -1125,6 +1125,10 @@ impl MetricStoreV4 for Engine {
             None
         };
         blocking(move || plan.find(test, limit, lineage.as_ref())).await
+    }
+    async fn tally(&self, scope: &QueryScope, spike: Spike) -> Result<Tally> {
+        let plan = self.plan(scope).await?;
+        blocking(move || plan.tally(spike)).await
     }
     async fn routing_sum(&self, scope: &QueryScope, layers: &[Layer]) -> Result<Answer> {
         let mut scope = scope.clone();

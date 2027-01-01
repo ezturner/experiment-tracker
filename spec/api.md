@@ -34,7 +34,7 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `GET /v1/projects/{project}/runs/{run}` | — / `json` | Run metadata, attempts, writers, lineage DAG, checkpoint provenance, visibility `watermarks`, metric dictionary |
 | `PATCH /v1/projects/{project}/runs/{run}` | `json` / `json` | Optimistic-versioned state/config/summary/tag update (`If-Match: <version>`) |
 | `DELETE /v1/projects/{project}/runs/{run}` | — / `json` | Soft-delete run (`409 Conflict` while live child forks depend on it unless `?force=detach`) |
-| `GET /v1/projects/{project}/runs/columns` | — / `arrow` | Columnar summary slice for 10k–127k runs table (`?filter=...&sort=...&limit=...&cursor=...&cols=...`) |
+| `GET /v1/projects/{project}/runs/columns` | — / `arrow` | Columnar summary slice for 10k–127k runs table (`?filter=...&sort=...&limit=...&cursor=...&cols=...`). A page has at most 200,000 rows; `x-trk-total`, `x-trk-matched` and `x-trk-next-cursor` tell whether there are more. A cursor is an offset, so runs deleted between two pages shift the rest. To read every run, sort by `run_id:asc`, continue with `filter=run_id>{last}` and compare the number of rows with `x-trk-total` |
 | `GET /v1/projects/{project}/runs/{run}/events` | — / `json` | Lifecycle events (restarts, forks, checkpoints, alerts, notes, traces); `POST` appends an event |
 
 ### Ingestion (Binary Columnar Primary + JSON Fallback)

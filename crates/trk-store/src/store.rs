@@ -704,6 +704,13 @@ impl Store {
         Ok((r, a))
     }
 
+    /// How many spikes and NaNs the `lineage` view shows at `snapshot`, or now. A `find` stops at its
+    /// limit, so what it returns is no total.
+    pub async fn tally(&self, run: RunId, snapshot: Option<i64>) -> Result<Tally> {
+        let r = self.resolve(run, &QueryRequest { snapshot, ..QueryRequest::new(QueryKind::Summary) }).await?;
+        self.metrics.tally(&r.scope, Spike::default()).await
+    }
+
     pub async fn scan(&self, scope: QueryScope, projection: Vec<ColumnId>, budget: usize) -> Result<Vec<RecordBatch>> {
         let deadline = Duration::from_secs(60);
         let req = ColumnarScanRequest { scope, projection, ordered: true, memory_budget_bytes: budget, deadline };
@@ -836,16 +843,10 @@ impl Store {
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
         let counted_rev = self.metrics.head(run).await?;
-        let ask = |kind| QueryRequest { snapshot: Some(counted_rev), ..QueryRequest::new(kind) };
-        let mut q = ask(QueryKind::Find);
-        q.limit = Some(MAX_FIND);
-        let mut counts = [0, 0];
-        for (n, test) in counts.iter_mut().zip([Test::Spike(Spike::default()), Test::Nan]) {
-            q.test = Some(test);
-            *n = self.query(run, &q).await?.1.batch.num_rows() as i32;
-        }
+        let all = self.tally(run, Some(counted_rev)).await?;
+        let counts = [all.spikes, all.nans].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
         let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;
-        let mut q = ask(QueryKind::Summary);
+        let mut q = QueryRequest { snapshot: Some(counted_rev), ..QueryRequest::new(QueryKind::Summary) };
         let known = headline_metrics().into_iter().filter_map(|m| dict.by_name.get(m));
         let scalar = known.filter(|m| dict.by_id.get(*m).is_some_and(|d| d.spec.kind == MetricKind::Scalar));
         q.metrics = scalar.map(|m| MetricRef::Id(m.0)).collect();

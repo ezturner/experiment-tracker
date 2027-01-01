@@ -124,6 +124,8 @@ impl Default for Spike {
 pub const DEFAULT_BUCKETS: u32 = 1024;
 pub const MAX_BUCKETS: u32 = 16_384;
 pub const MAX_FIND: usize = 100_000;
+/// Most runs on one page of `/runs/columns`.
+pub const MAX_RUNS: usize = 200_000;
 
 fn default_buckets() -> u32 {
     DEFAULT_BUCKETS

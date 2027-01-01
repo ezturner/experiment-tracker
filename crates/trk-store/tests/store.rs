@@ -742,6 +742,28 @@ every_mode!(ten_thousand_runs_filter_and_sort_from_memory, env, {
     assert!(took[10].as_millis() < if cfg!(debug_assertions) { 500 } else { 50 }, "{:?}", took[10]);
 });
 
+every_mode!(totals_count_past_the_limit_of_a_find, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let last = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("z")]).await.unwrap()[0].id.0;
+    let n = MAX_FIND as i64 + 50_000;
+    for seq in 1..=5 {
+        let mut c = ScalarColumns::default();
+        for step in (seq - 1) * n / 5..seq * n / 5 {
+            c.push(lab.loss, Some(step), None, None, f64::NAN);
+            c.push(last, Some(step), None, None, if step == n - 300 { 50.0 } else { 1.0 });
+        }
+        let none = FixedCountsBatch::default();
+        lab.store.append_columns(lab.project, lab.run, lab.key(0, seq), c, none).await.unwrap();
+    }
+    lab.store.recount(lab.run).await.unwrap();
+    let run = lab.store.runs.get_run_by_id(lab.run).await.unwrap();
+    assert_eq!((run.nan_count, run.spike_count), (n as i32, 1));
+    let health = lab.store.health(lab.run, None).await.unwrap();
+    let top = health.spikes.top.as_ref().map(|t| (t.metric.as_str(), t.step, t.value));
+    assert_eq!((health.nans.count as i64, health.nans.attempts, health.spikes.count), (n, vec![1], 1));
+    assert_eq!(top, Some(("z", n - 300, 50.0)));
+});
+
 /// `ranks` profiles with one kernel call per layer; rank 2 is slow in the collective.
 fn profile(step: i64, ranks: i32, layers: i64) -> TraceUpload {
     let rank = |rank: i32| {

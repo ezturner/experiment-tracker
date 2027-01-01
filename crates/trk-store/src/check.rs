@@ -640,7 +640,35 @@ impl Bench<'_> {
                 self.check_delta(&what, run, &q, floor + self.rng.0 as i64 % (head - floor).max(1), &a).await?;
             }
         }
-        Ok(())
+        self.check_tally(run, head, stage).await
+    }
+
+    /// Totals must agree with the list of everything they count.
+    async fn check_tally(&mut self, run: RunId, head: i64, stage: &str) -> Result<()> {
+        let all = self.store.tally(run, Some(head)).await?;
+        let mut found = vec![];
+        for test in [Test::Nan, Test::Spike(Spike::default())] {
+            let q = QueryRequest {
+                snapshot: Some(head),
+                test: Some(test),
+                limit: Some(MAX_FIND),
+                ..QueryRequest::new(QueryKind::Find)
+            };
+            let b = self.store.query(run, &q).await?.1.batch;
+            found.push(lines(&b, &["metric", "step", "writer", "attempt"], &["value"])?);
+        }
+        let attempts: BTreeSet<i64> = found[0].iter().map(|l| l.0[3]).collect();
+        let first = found[0].iter().map(|l| l.0[1]).min();
+        let top = found[1].iter().map(|l| l.1[0]).max_by(f64::total_cmp);
+        let want = (found[0].len() as u64, found[1].len() as u64, attempts.into_iter().collect(), first, top);
+        let listed = all.nan_attempts.iter().map(|a| i64::from(*a)).collect::<Vec<_>>();
+        let got = (all.nans, all.spikes, listed, all.first_nan.map(|s| s.step), all.top.map(|s| s.value));
+        self.comparisons += 1;
+        if got == want {
+            Ok(())
+        } else {
+            Err(Error::Corrupt(format!("{stage}, run {run}: {got:?}, expected {want:?}")))
+        }
     }
 
     /// A delta must agree with the full answer and contain every bucket that changed.

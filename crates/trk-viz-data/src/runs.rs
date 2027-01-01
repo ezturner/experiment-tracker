@@ -46,7 +46,7 @@ struct Numbers {
     missing: Vec<bool>,
 }
 
-/// One page of runs, in run id order.
+/// The runs of a project, in run id order.
 #[derive(Clone, Debug, Default)]
 pub struct RunsTable {
     pub id: Vec<i64>,
@@ -135,6 +135,10 @@ enum Column<'a> {
 }
 
 impl RunsTable {
+    /// Whether these are all the runs of the project, and no others.
+    pub fn is_complete(&self) -> bool {
+        self.id.len() == self.total
+    }
     pub fn decode(batch: &RecordBatch, total: usize) -> Result<Self> {
         // Rows in id order make the row number the tie-breaker of every sort.
         let ids = Columns(batch).i64("run_id")?;

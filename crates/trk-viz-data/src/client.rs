@@ -1,21 +1,25 @@
 //! Asks a server, or a data directory on native, and delivers decoded answers in the background.
 
 use crate::{
+    columns::Columns,
     runs::{COLUMNS, RunsTable},
     series::{Bands, Hit, LayerGrid, Ranks, Routing},
 };
+use arrow_array::RecordBatch;
 use std::sync::{Arc, mpsc};
 use trk_core::{
     Error, Result,
-    api::{ErrorBody, Health, ProjectList, QueryKind, QueryRequest, RunDetail, SqlRequest, TableList, headers},
+    api::{
+        ErrorBody, Health, MAX_RUNS, ProjectList, QueryKind, QueryRequest, RunDetail, SqlRequest, TableList, headers,
+    },
     ipc,
     rollout::{self, Healthy, RolloutPage, RolloutQuery},
     trace::{self, Flame, Pick, TraceSummary},
 };
 use web_time::Instant;
 
-/// Large enough for the biggest page the server gives.
-const ALL_RUNS: usize = 200_000;
+/// How often the runs are read again because some were deleted meanwhile.
+const RETRIES: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub enum Ask {
@@ -283,6 +287,9 @@ impl<T: Send + 'static> Client<T> {
             wake();
         };
         match &self.source {
+            Source::Http { base, token } if matches!(ask, Ask::Runs { .. }) => {
+                fetch_runs(base.clone(), token.clone(), ask, Pages::default(), deliver);
+            }
             Source::Http { base, token } => {
                 let request = request(base, token.as_deref(), &ask);
                 // On native this closure runs on ehttp's thread, which keeps decoding off the UI's.
@@ -300,6 +307,75 @@ impl<T: Send + 'static> Client<T> {
     }
 }
 
+type Outcome = std::result::Result<Answer, Failure>;
+
+/// The runs of a project, a page at a time. Each page starts after the last run of the one before,
+/// so runs that come and go meanwhile do not shift the others.
+#[derive(Default)]
+struct Pages {
+    found: Vec<RecordBatch>,
+    last: Option<i64>,
+    retries: u32,
+    bytes: usize,
+    server_us: Option<u64>,
+}
+
+impl Pages {
+    fn request(&self, base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
+        let mut r = request(base, token, ask);
+        if let Some(last) = self.last {
+            r.url += &format!("&filter={}", encode(&format!("run_id>{last}")));
+        }
+        r
+    }
+
+    /// The answer once every page is there, `None` while there is more to ask for.
+    fn take(&mut self, response: ehttp::Result<ehttp::Response>) -> Option<(Meta, Outcome)> {
+        let (mut meta, r) = open(response);
+        self.bytes += meta.bytes;
+        self.server_us = meta.server_us.map(|us| us + self.server_us.unwrap_or(0)).or(self.server_us);
+        (meta.bytes, meta.server_us) = (self.bytes, self.server_us);
+        let answer = match r {
+            Ok(r) => self.add(&r).map_err(|e| Failure { status: r.status, message: e.to_string() }).transpose()?,
+            Err(e) => Err(e),
+        };
+        Some((meta, answer))
+    }
+
+    fn add(&mut self, r: &ehttp::Response) -> Result<Option<Answer>> {
+        let (batch, _) = ipc::read_file(&r.bytes)?;
+        let total = r.headers.get(headers::TOTAL).and_then(|v| v.trim().parse().ok());
+        let same = self.found.first().is_none_or(|f| f.schema() == batch.schema());
+        self.last = Columns(&batch).i64("run_id")?.last().copied();
+        self.found.push(batch);
+        if same && self.last.is_some() && r.headers.get(headers::NEXT_CURSOR).is_some() {
+            return Ok(None);
+        }
+        let rows = self.found.iter().map(RecordBatch::num_rows).sum();
+        let total = total.unwrap_or(rows);
+        // Some of them have been deleted since, or a column got its first value.
+        if !(same && rows == total) && self.found.len() > 1 && self.retries < RETRIES {
+            (self.found, self.last, self.retries) = (vec![], None, self.retries + 1);
+            return Ok(None);
+        }
+        let all = arrow_select::concat::concat_batches(&self.found[0].schema(), &self.found)?;
+        Ok(Some(Answer::Runs(Box::new(RunsTable::decode(&all, total)?))))
+    }
+}
+
+fn fetch_runs(
+    base: String,
+    token: Option<String>,
+    ask: Ask,
+    mut pages: Pages,
+    deliver: impl FnOnce(Meta, Outcome) + Send + 'static,
+) {
+    ehttp::fetch(pages.request(&base, token.as_deref(), &ask), move |response| match pages.take(response) {
+        Some((meta, answer)) => deliver(meta, answer),
+        None => fetch_runs(base, token, ask, pages, deliver),
+    });
+}
+
 fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
     let project = |p: &str| format!("{base}/v1/projects/{}", encode(p));
     let headers = || ehttp::Headers::new(&[("Content-Type", "application/json"), ("Accept", ipc::FILE_TYPE)]);
@@ -307,7 +383,7 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
         Ask::Projects => ehttp::Request::get(format!("{base}/v1/projects")),
         Ask::Runs { project: p, more } => {
             let cols = columns(more).iter().map(|c| encode(c)).collect::<Vec<_>>().join(",");
-            ehttp::Request::get(format!("{}/runs/columns?sort=run_id:asc&limit={ALL_RUNS}&cols={cols}", project(p)))
+            ehttp::Request::get(format!("{}/runs/columns?sort=run_id:asc&limit={MAX_RUNS}&cols={cols}", project(p)))
         }
         Ask::Run { project: p, run } => ehttp::Request::get(format!("{}/runs/{}", project(p), encode(run))),
         Ask::Query { project: p, run, query } => {
@@ -355,7 +431,8 @@ pub fn encode(s: &str) -> String {
     out
 }
 
-fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, std::result::Result<Answer, Failure>) {
+/// What the headers say, and the response unless it is an error.
+fn open(response: ehttp::Result<ehttp::Response>) -> (Meta, std::result::Result<ehttp::Response, Failure>) {
     let r = match response {
         Ok(r) => r,
         Err(message) => return (Meta::default(), Err(Failure { status: 0, message: message.to_string() })),
@@ -378,13 +455,21 @@ fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, std::resu
         };
         return (meta, Err(Failure { status: r.status, message }));
     }
-    let total = number(headers::TOTAL).map(|v| v.max(0) as usize);
+    (meta, Ok(r))
+}
+
+fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, Outcome) {
+    let (meta, r) = open(response);
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => return (meta, Err(e)),
+    };
     if let Ask::Sql(_) = ask {
         let truncated = r.headers.get(headers::TRUNCATED).is_some();
         let rows = ipc::read_file(&r.bytes).map(|(batch, _)| Answer::Sql(Rows { batch, truncated }));
         return (meta, rows.map_err(|e| Failure { status: r.status, message: e.to_string() }));
     }
-    let answer = parse(ask, &r.bytes, &meta, total).map_err(|e| Failure { status: r.status, message: e.to_string() });
+    let answer = parse(ask, &r.bytes, &meta).map_err(|e| Failure { status: r.status, message: e.to_string() });
     (meta, answer)
 }
 
@@ -392,14 +477,11 @@ fn json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(|e| Error::Corrupt(format!("unreadable answer: {e}")))
 }
 
-fn parse(ask: &Ask, data: &[u8], meta: &Meta, total: Option<usize>) -> Result<Answer> {
+fn parse(ask: &Ask, data: &[u8], meta: &Meta) -> Result<Answer> {
     Ok(match ask {
         Ask::Projects => Answer::Projects(json(data)?),
         Ask::Run { .. } => Answer::Run(json(data)?),
-        Ask::Runs { .. } => {
-            let (batch, _) = ipc::read_file(data)?;
-            Answer::Runs(Box::new(RunsTable::decode(&batch, total.unwrap_or(batch.num_rows()))?))
-        }
+        Ask::Runs { .. } => return Err(Error::invalid("read a page at a time")),
         Ask::Query { query, .. } => {
             let (batch, metadata) = ipc::read_file(data)?;
             decode(query.kind, &batch, meta, &metadata)?
@@ -502,9 +584,73 @@ mod tests {
         }
     }
 
+    /// What a server that gives `most` runs per page answers.
+    fn page(runs: &trk_store::summary::SummaryCache, url: &str, most: usize) -> ehttp::Response {
+        let filter = url.split_once("&filter=run_id%3E").map_or(String::new(), |(_, id)| format!("run_id>{id}"));
+        let q = trk_core::api::RunsTableQuery {
+            filter,
+            sort: Some("run_id:asc".into()),
+            limit: Some(most),
+            ..Default::default()
+        };
+        let p = runs.query(&q).unwrap();
+        let total = p.total.to_string();
+        let mut headers = vec![(headers::TOTAL, total.as_str()), (headers::SERVER_US, "5")];
+        headers.extend(p.next_cursor.as_deref().map(|c| (headers::NEXT_CURSOR, c)));
+        response(200, &ipc::write_file(&p.batch, ipc::Compression::None, &[]).unwrap(), &headers)
+    }
+
+    #[test]
+    fn runs_are_read_to_the_last_page_whatever_happens_meanwhile() {
+        use trk_core::{RunId, RunRecordV4};
+        let run = |id| RunRecordV4 { id: RunId(id), name: format!("r{id}"), ..RunRecordV4::default() };
+        let ask = Ask::Runs { project: "p".into(), more: vec![] };
+        // Before which request a run is deleted, which one, and whether another one is created.
+        for (at, gone, new) in [(9, 0, false), (1, 1, false), (1, 1, true), (1, 9, true), (2, 4, false)] {
+            let mut runs = trk_store::summary::SummaryCache::default();
+            (1..=10).for_each(|id| runs.upsert(&run(id)));
+            let (mut pages, mut asked) = (Pages::default(), 0);
+            let (meta, answer) = loop {
+                if asked == at {
+                    runs.remove(RunId(gone));
+                    if new {
+                        runs.upsert(&run(11));
+                    }
+                }
+                let r = pages.request("", None, &ask);
+                asked += 1;
+                if let Some(done) = pages.take(Ok(page(&runs, &r.url, 4))) {
+                    break done;
+                }
+            };
+            let Ok(Answer::Runs(t)) = answer else { panic!("{answer:?}") };
+            let want: Vec<i64> = (1..=10 + i64::from(new)).filter(|id| *id != gone).collect();
+            assert_eq!((&t.id, t.is_complete(), meta.server_us), (&want, true, Some(5 * asked)), "{gone} at {at}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_never_settles_is_marked() {
+        let mut runs = trk_store::summary::SummaryCache::default();
+        let run = |id| trk_core::RunRecordV4 { id: trk_core::RunId(id), ..Default::default() };
+        (1..=50).for_each(|id| runs.upsert(&run(id)));
+        let (mut pages, ask) = (Pages::default(), Ask::Runs { project: "p".into(), more: vec![] });
+        let mut first = 1;
+        let answer = loop {
+            let r = pages.request("", None, &ask);
+            if let Some(done) = pages.take(Ok(page(&runs, &r.url, 20))) {
+                break done.1;
+            }
+            runs.remove(trk_core::RunId(first));
+            first += 1;
+        };
+        let Ok(Answer::Runs(t)) = answer else { panic!("{answer:?}") };
+        assert!(!t.is_complete() && t.id.len() > t.total);
+    }
+
     #[test]
     fn rows_come_with_whether_there_were_more() {
-        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+        use arrow_array::{ArrayRef, Int32Array};
         let one: ArrayRef = std::sync::Arc::new(Int32Array::from(vec![1, 2]));
         let batch = RecordBatch::try_from_iter([("n", one)]).unwrap();
         let body = ipc::write_file(&batch, ipc::Compression::None, &[]).unwrap();

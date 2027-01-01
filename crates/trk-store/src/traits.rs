@@ -11,7 +11,7 @@ use trk_core::{
     AttemptRecord, BatchV4, Event, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4, ProjectId, ProjectRecord,
     Receipt, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId,
     WriterRecord, WriterSpec,
-    api::{MetricInfo, PatchRun, RunsTableQuery, Test},
+    api::{MetricInfo, PatchRun, RunsTableQuery, Spike, Test},
     schema::PrecisionMode,
 };
 
@@ -71,6 +71,29 @@ pub struct Answer {
     pub width: i64,
     /// Extra facts for the IPC footer, e.g. `missing_layers`.
     pub metadata: Vec<(String, String)>,
+}
+
+/// Where one sample was logged.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    pub metric: i32,
+    pub step: i64,
+    pub writer: i32,
+    pub attempt: i32,
+    pub value: f64,
+}
+
+/// What the spikes and NaNs of a scope add up to, over all of them.
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub nans: u64,
+    pub spikes: u64,
+    /// Attempts that logged a NaN, ascending.
+    pub nan_attempts: Vec<i32>,
+    /// The NaN at the lowest step.
+    pub first_nan: Option<Spot>,
+    /// The largest spike.
+    pub top: Option<Spot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +192,9 @@ pub trait MetricStoreV4: Send + Sync {
     async fn summary(&self, scope: &QueryScope) -> Result<Answer>;
     /// The first `limit` winning hits, ordered `metric, step, writer`.
     async fn find(&self, scope: &QueryScope, test: Test, limit: usize) -> Result<Answer>;
+    /// Counts what [`find`](Self::find) lists, without its limit. Spikes are judged by what the
+    /// scope itself shows.
+    async fn tally(&self, scope: &QueryScope, spike: Spike) -> Result<Tally>;
     /// Exact totals per logical expert.
     async fn routing_sum(&self, scope: &QueryScope, layers: &[Layer]) -> Result<Answer>;
 

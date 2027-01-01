@@ -76,6 +76,9 @@ answer is an Arrow file, or JSON for `accept: application/json`. In JSON the sec
 | `metrics` | metric of the run | `name`, `kind`, `samples`, `nan_count`, `first_step`, `last_step` |
 | `rollouts` | episode of the run | `step`, `episode_id`, `prompt_hash`, `env_id`, `reward`, `kl_mean`, `tokens`, `status`, `verifier` |
 
+A table always holds all of its rows. A run with more than 500,000 spikes and NaNs has no table `anomalies`, and asking
+for it is an error; `runs` and `metrics` still count them.
+
 All of them are read at one snapshot, the run's newest unless you name another. Only a single `SELECT` or `WITH`
 runs. Anything that writes, sets or reads files is refused with 403. An answer has at most 10,000 rows, and a query
 that takes too long or too much memory is stopped. `trk query` does not need the server and may run beside it.

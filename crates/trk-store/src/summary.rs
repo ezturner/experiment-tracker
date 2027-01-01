@@ -35,7 +35,6 @@ pub const FIXED: [&str; 12] = [
 ];
 /// Returned when a request names no columns.
 pub const DEFAULT_COLS: &str = "last_visible_ms,updated_at,group,loss_lst,bpb_ckpt,grad_max,lr";
-const MAX_LIMIT: usize = 200_000;
 const DEFAULT_LIMIT: usize = 10_000;
 
 /// `(alias, candidates)`: the vocabulary of Marin, OLMo, prime-rl and TorchTitan.
@@ -271,7 +270,7 @@ impl SummaryCache {
     }
 
     pub fn query(&self, q: &RunsTableQuery) -> Result<RunsPage> {
-        let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+        let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
         let offset = match q.cursor.as_deref() {
             None | Some("") => 0,
             Some(c) => c.parse::<usize>().map_err(|_| Error::invalid("bad cursor"))?,
@@ -281,8 +280,9 @@ impl SummaryCache {
             self.retain(&mut rows, &term)?;
         }
         let matched = rows.len();
-        self.sort(&mut rows, q.sort.as_deref().filter(|s| !s.is_empty()).unwrap_or("updated_at:desc"), offset + limit)?;
-        let page = &rows[offset.min(matched)..offset.saturating_add(limit).min(matched)];
+        let end = offset.saturating_add(limit);
+        self.sort(&mut rows, q.sort.as_deref().filter(|s| !s.is_empty()).unwrap_or("updated_at:desc"), end)?;
+        let page = &rows[offset.min(matched)..end.min(matched)];
 
         let mut fields = schema::runs_fields();
         let pick = |v: &[i64]| Int64Array::from_iter(page.iter().map(|r| not_null(v[*r as usize])));
@@ -307,7 +307,6 @@ impl SummaryCache {
             columns.push(array);
         }
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
-        let end = offset.saturating_add(limit);
         let next_cursor = (end < matched).then(|| end.to_string());
         Ok(RunsPage { batch, total: self.count, matched, next_cursor })
     }
@@ -578,6 +577,18 @@ mod tests {
 
         c.remove(RunId(4));
         assert_eq!(ids(&c, "", "run_id:asc"), [1, 2, 3]);
+    }
+
+    #[test]
+    fn who_asks_for_every_run_gets_every_run() {
+        let mut c = SummaryCache::default();
+        let n = trk_core::api::MAX_RUNS as i64 + 2;
+        for id in 0..n {
+            c.upsert(&RunRecordV4 { id: RunId(id), ..RunRecordV4::default() });
+        }
+        let all = RunsTableQuery { limit: Some(usize::MAX), cursor: Some("1".into()), ..RunsTableQuery::default() };
+        let p = c.query(&all).unwrap();
+        assert_eq!((p.batch.num_rows() as i64, p.total as i64, p.next_cursor), (n - 1, n, None));
     }
 
     #[test]

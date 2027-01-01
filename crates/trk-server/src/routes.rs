@@ -395,6 +395,7 @@ async fn columns(
     let start = Instant::now();
     let compression = query::compression(&request)?;
     let project = app.store.project(&project).await?.id;
+    let q = RunsTableQuery { limit: q.limit.map(|n| n.min(MAX_RUNS)), ..q };
     let page = app.store.runs.query_runs_columns(project, &q).await?;
     let mut response = query::arrow(ipc::write_file(&page.batch, compression, &[])?)?;
     let h = response.headers_mut();
