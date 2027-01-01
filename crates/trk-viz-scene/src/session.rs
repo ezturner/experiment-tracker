@@ -1301,6 +1301,8 @@ mod tests {
         }
         assert_eq!(s.strip(1, v).unwrap().rows.iter().map(|r| r.count).sum::<i64>(), 5050);
         drop(s);
+        // The directory is not free while somebody else has the store.
+        drop(store);
         rt.block_on(running.stop()).unwrap();
     }
 }

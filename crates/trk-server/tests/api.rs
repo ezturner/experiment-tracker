@@ -795,3 +795,38 @@ both_modes!(profiles_and_rollouts_go_in_and_come_out, env, {
     );
     assert_eq!(api.get("/v1/projects/nope/tables").await.status, 404);
 });
+
+/// An upload that stalls while the server stops is cut off, and the caller hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_cuts_off_a_request_says_so() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let points = json!({ "attempt": ids.attempt, "writer": ids.writers[0], "seq": 1,
+        "points": [{ "metric": "loss", "step": 1, "value": 1.0 }] })
+    .to_string();
+    let mut tcp = tokio::net::TcpStream::connect(api.server.addr).await.unwrap();
+    let head = format!(
+        "POST {RUN}/batches HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        points.len()
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut accepted = [0; 25];
+    tcp.read_exact(&mut accepted).await.unwrap();
+    assert_eq!(&accepted, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    let stopped = api.server.stop().await;
+    assert!(matches!(stopped, Err(trk_core::Error::Unavailable(_))), "{stopped:?}");
+    // Even so the directory is free, and the rest of the upload changes nothing.
+    let store = trk_store::Store::open(env.config()).await.unwrap();
+    let run = store.run("demo", "r1").await.unwrap().id;
+    let head = store.metrics.head(run).await.unwrap();
+    let _ = tcp.write_all(points.as_bytes()).await;
+    let mut late = vec![];
+    let _ = tcp.read_to_end(&mut late).await;
+    assert!(late.is_empty(), "{}", String::from_utf8_lossy(&late));
+    assert_eq!(store.metrics.head(run).await.unwrap(), head);
+    store.close().await.unwrap();
+}

@@ -51,6 +51,10 @@ Compose uses your exported `TRK_TOKEN` if set and otherwise defaults to
 `trk-local-dev-token`, which is only for loopback use. Remove the `trk_token`
 entry when you are done.
 
+A server that is stopped finishes open requests first. One that takes longer than
+five seconds is cut off without an answer, so its client sends it again. The
+server then still seals what it has and exits with status 1.
+
 The named volume survives the container. The image and chart default to `file`.
 The standalone CLI defaults to `local`. Set `TRK_MODE` and supply the variables
 [below](#storage-and-credentials) to use another mode. Use addresses reachable

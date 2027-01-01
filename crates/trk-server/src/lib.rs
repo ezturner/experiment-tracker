@@ -1,5 +1,6 @@
 //! The native HTTP API, optional client adapter and web UI share one store.
 
+mod conn;
 mod error;
 mod guard;
 mod query;
@@ -136,25 +137,39 @@ pub struct Running {
     pub addr: SocketAddr,
     pub store: Arc<Store>,
     stop: tokio::sync::oneshot::Sender<()>,
+    cut: conn::Cut,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl Running {
     /// Finishes open requests, seals every live tail and frees the data directory.
+    ///
+    /// Requests that take longer than five seconds are cut off. That is an error, although the store
+    /// is closed like after any other stop: their clients got no answer and have to ask again. It is
+    /// an error as well if something still uses the store, for then the directory stays locked.
     pub async fn stop(self) -> Result<()> {
-        let _ = self.stop.send(());
-        // Idle keep-alive connections would hold a graceful shutdown open forever.
-        let mut task = self.task;
-        if tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err() {
-            task.abort();
+        let Self { store, stop, cut, mut task, .. } = self;
+        let _ = stop.send(());
+        let late = tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err();
+        if late {
+            cut.cut();
+            if tokio::time::timeout(Duration::from_secs(1), &mut task).await.is_err() {
+                task.abort();
+            }
         }
-        self.store.close().await?;
-        // The directory stays locked until the last query or compaction lets go of the store.
+        store.close().await?;
+        // A query or compaction that is under way lets go of the store when it is done.
         for _ in 0..500 {
-            if Arc::strong_count(&self.store) == 1 {
+            if Arc::strong_count(&store) == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if Arc::strong_count(&store) > 1 {
+            return Err(Error::Unavailable("the store is closed but still in use; its directory stays locked".into()));
+        }
+        if late {
+            return Err(Error::Unavailable("requests that did not finish in time were cut off".into()));
         }
         Ok(())
     }
@@ -187,13 +202,14 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         // Small responses must not wait for more data.
         let _ = tcp.set_nodelay(true);
     });
+    let (listener, cut) = conn::Cuttable::new(listener);
     let task = tokio::spawn(async move {
         let stopped = async move {
             let _ = stopped.await;
         };
         axum::serve(listener, service).with_graceful_shutdown(stopped).await
     });
-    Ok(Running { addr, store, stop, task })
+    Ok(Running { addr, store, stop, cut, task })
 }
 
 /// Serves until interrupted, then seals what is still in memory.
