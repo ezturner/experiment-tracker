@@ -2,14 +2,14 @@
 
 use crate::{
     catalog::RunGraph,
-    traits::{MetricStoreV4, RunStoreV4},
+    traits::{MetricStoreV4, QueryScope, RunStoreV4},
 };
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
     sync::Arc,
 };
-use trk_core::{AttemptRecord, Error, GlobalAttemptId, PieceV4, Result, RunId, ViewMode};
+use trk_core::{AttemptRecord, Error, GlobalAttemptId, PieceV4, Result, RunId, ViewMode, schema::PrecisionMode};
 
 /// A run on the path from the oldest ancestor to the queried run.
 pub struct Link {
@@ -114,6 +114,26 @@ impl Lineage {
         let writers = self.links.iter().rev().flat_map(|l| &l.graph.writers);
         let known = writers.map(|w| (w.id.0, *names.entry(w.logical_slot).or_insert(w.id.0)));
         known.filter(|(raw, id)| raw != id).collect()
+    }
+
+    /// A read of everything the view shows, for a query to narrow down.
+    pub fn scope(&self, view: ViewMode) -> Result<QueryScope> {
+        let own = self.own();
+        Ok(QueryScope {
+            project: own.graph.project,
+            run: own.graph.run,
+            snapshot: own.snapshot,
+            view,
+            pieces: self.pieces(view)?,
+            lineage: self.pieces(ViewMode::Lineage)?,
+            renamed: Arc::new(self.renamed()),
+            metrics: None,
+            writers: None,
+            step_range: None,
+            time_range_ms: None,
+            since_snapshot: None,
+            precision: PrecisionMode::Exact,
+        })
     }
 
     pub fn latest_attempt(&self) -> Option<GlobalAttemptId> {

@@ -68,7 +68,7 @@ Scalar tables cannot efficiently store Marin's 48 layers × 384 experts (`18,432
 
 A run carries three distinct summary concepts that must never be silently conflated:
 
-1. **`latest_sample`**: The winning sample at the highest step (lowest `writer_id` breaks ties).
+1. **`latest_sample`**: The winning sample at the highest step of the current lineage (lowest `writer_id` breaks ties). A backfill of earlier steps does not change it. A rewind does: the value goes back to the newest sample that is still visible, and is empty if none is.
 2. **`explicit_summary`**: Values supplied by the user or explicitly aggregated by the client.
 3. **`checkpoint_score`**: Evaluation metrics explicitly bound to a saved checkpoint artifact.
 

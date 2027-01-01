@@ -505,6 +505,7 @@ impl Store {
         let created_rev = self.metrics.bump_revision(run).await?;
         let new = NewAttempt { spec, created_rev, previous_last_step: last };
         let a = self.runs.create_or_join_attempt(run, &new).await?;
+        self.engine.lineage_changed(run);
         Ok(AttemptCreated { attempt_id: a.id.0, attempt_number: a.number, snapshot: created_rev })
     }
 
@@ -588,31 +589,13 @@ impl Store {
         Lineage::at(&*self.runs, &*self.metrics, run, snapshot).await
     }
 
-    fn scope(&self, project: ProjectId, run: RunId, snapshot: i64, view: ViewMode, l: &Lineage) -> Result<QueryScope> {
-        Ok(QueryScope {
-            project,
-            run,
-            snapshot,
-            view,
-            pieces: l.pieces(view)?,
-            lineage: l.pieces(ViewMode::Lineage)?,
-            renamed: Arc::new(l.renamed()),
-            metrics: None,
-            writers: None,
-            step_range: None,
-            time_range_ms: None,
-            since_snapshot: None,
-            precision: trk_core::schema::PrecisionMode::Exact,
-        })
-    }
-
     pub async fn resolve(&self, run: RunId, q: &QueryRequest) -> Result<Resolved> {
         q.check()?;
         let graph = self.runs.graph(run).await?;
         let snapshot = self.metrics.pin(run, q.snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
         let view = q.view_mode(lineage.latest_attempt())?;
-        let mut scope = self.scope(graph.project, run, snapshot, view, &lineage)?;
+        let mut scope = lineage.scope(view)?;
         scope.writers = q.writers.as_ref().map(|w| w.iter().map(|w| WriterId(*w)).collect());
         (scope.step_range, scope.time_range_ms) = (range(q.step_range), range(q.time_range_ms));
         scope.precision = q.precision;
@@ -636,7 +619,7 @@ impl Store {
             // The groups are those of the run's description, which does not depend on the request. What a
             // rewind hides of them is then empty rather than unknown.
             let view = if let ViewMode::Execution(_) = view { view } else { ViewMode::AllAttempts };
-            let all = self.scope(graph.project, run, snapshot, view, &lineage)?;
+            let all = lineage.scope(view)?;
             let contents = self.contents(&all, lineage.epoch()).await?;
             for key in &q.groups {
                 // Folding sorts by key.
@@ -748,7 +731,7 @@ impl Store {
         }
         let snapshot = self.metrics.pin(run, snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
-        let all = self.scope(record.project, run, snapshot, ViewMode::AllAttempts, &lineage)?;
+        let all = lineage.scope(ViewMode::AllAttempts)?;
         let pieces = lineage.pieces(ViewMode::Lineage)?;
         let contents = self.contents(&all, lineage.epoch()).await?;
         let metrics = &contents.metrics;

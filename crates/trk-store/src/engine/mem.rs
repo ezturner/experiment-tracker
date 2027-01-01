@@ -28,15 +28,16 @@ pub struct LiveSeries {
 }
 
 impl LiveSeries {
-    /// Sample at the highest step; the highest `seq` if it was corrected.
-    pub fn latest(&self) -> Option<(i64, f64)> {
+    /// `(at, seq, value)` of the sample at the highest step in `clip`; the highest `seq` if it was
+    /// corrected.
+    pub fn latest(&self, clip: Range<i64>) -> Option<(i64, i64, f64)> {
         let r = &self.rows;
         let i = if self.sorted {
-            r.len().checked_sub(1)?
+            r.at.partition_point(|at| *at < clip.end).checked_sub(1).filter(|i| r.at[*i] >= clip.start)?
         } else {
-            (0..r.len()).max_by_key(|i| (r.at[*i], r.seq[*i], *i))?
+            (0..r.len()).filter(|i| clip.contains(&r.at[*i])).max_by_key(|i| (r.at[*i], r.seq[*i], *i))?
         };
-        Some((r.at[i], r.val[i]))
+        Some((r.at[i], r.seq[i], r.val[i]))
     }
 
     /// The part that `clip` and `snapshot` show, unless telling takes a sort.

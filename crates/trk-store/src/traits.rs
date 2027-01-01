@@ -297,6 +297,8 @@ pub struct LiveSummary {
     pub nan_count: Option<i32>,
     /// Latest sample per metric name.
     pub latest: Vec<(String, f64)>,
+    /// Metrics the run has logged, but of which nothing is visible any more.
+    pub gone: Vec<String>,
     /// Smallest and largest number per metric name, for the metrics the runs table shows.
     pub extremes: Vec<(String, [f64; 2])>,
 }

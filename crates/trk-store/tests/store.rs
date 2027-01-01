@@ -653,6 +653,43 @@ every_mode!(an_interrupted_seal_publishes_its_rows_once, env, {
     assert_eq!((garbage.orphans.len(), garbage.retired.len()), (0, 0));
 });
 
+every_mode!(an_interrupted_seal_still_clears_what_a_rewind_hides, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let other = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("other")]).await.unwrap()[0].id.0;
+    for polls in 1.. {
+        let run = lab.child(&format!("run-{polls}"), None).await;
+        let writer = lab.writers(run, 1).await[0];
+        let key = Key { attempt: lab.attempt(run, None).await, writer, seq: 1 };
+        lab.log_to(run, key, line(5..10, 1.0)).await.unwrap();
+        lab.store.seal(run).await.unwrap();
+        // The new attempt hides all of it, and its own samples do not say so.
+        let key = Key { attempt: lab.attempt(run, Some(2)).await, writer, seq: 1 };
+        let mut c = ScalarColumns::default();
+        c.push(other, Some(2), None, None, 3.0);
+        lab.store.append_columns(lab.project, run, key, c, FixedCountsBatch::default()).await.unwrap();
+
+        let mut seal = lab.store.metrics.seal(run);
+        let mut left = polls;
+        let done = std::future::poll_fn(|cx| {
+            left -= 1;
+            match seal.poll_unpin(cx) {
+                Poll::Ready(r) => Poll::Ready(Some(r)),
+                Poll::Pending if left == 0 => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        drop(seal);
+        lab.store.seal(run).await.unwrap();
+        let r = lab.store.runs.get_run_by_id(run).await.unwrap();
+        let newest = ["loss", "other"].map(|m| r.summary.get(m).and_then(|s| s.lst));
+        assert_eq!(newest, [None, Some(3.0)], "interrupted after {polls} polls");
+        if done.is_some() {
+            break;
+        }
+    }
+});
+
 every_mode!(an_interrupted_seal_does_not_bring_back_a_deleted_attempt, env, {
     let lab = Lab::new(env.open().await, 1).await;
     lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
@@ -903,6 +940,78 @@ every_mode!(a_run_is_described_as_it_was, env, {
             _ => drop(lab.store.metrics.compact(lab.run, 2).await.unwrap()),
         }
     }
+});
+
+every_mode!(the_runs_table_shows_the_newest_visible_values, env, {
+    let mut lab = Lab::new(env.open().await, 2).await;
+    let (a1, run) = (lab.attempt, lab.run);
+    let lr = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("lr")]).await.unwrap()[0].id.0;
+    // Both as the record has them and as the table does, before and after sealing.
+    let newest = async |lab: &Lab| {
+        let mut seen = vec![];
+        for sealed in [false, true] {
+            if sealed {
+                lab.store.seal(run).await.unwrap();
+            } else {
+                lab.store.engine().refresh_live().await.unwrap();
+            }
+            let r = lab.store.runs.get_run_by_id(run).await.unwrap();
+            let q = RunsTableQuery { cols: Some("loss:lst,lr:lst".into()), ..RunsTableQuery::default() };
+            let b = lab.store.runs.query_runs_columns(lab.project, &q).await.unwrap().batch;
+            for (name, metric) in [("loss:lst", "loss"), ("lr:lst", "lr")] {
+                let c = b.column_by_name(name).and_then(|c| c.as_primitive_opt::<Float64Type>());
+                let shown = c.filter(|c| c.is_valid(0)).map(|c| c.value(0));
+                assert_eq!(r.summary.get(metric).and_then(|s| s.lst), shown, "{name}, sealed {sealed}");
+                seen.push(shown);
+            }
+        }
+        assert_eq!(seen[..2], seen[2..], "live and sealed");
+        (seen[0], seen[1])
+    };
+    let log_lr = async |lab: &Lab, seq: i64, step: i64, value: f64| {
+        let mut c = ScalarColumns::default();
+        c.push(lr, Some(step), None, None, value);
+        lab.store.append_columns(lab.project, run, lab.key(0, seq), c, FixedCountsBatch::default()).await.unwrap();
+    };
+    let reopened = async |lab: Lab| {
+        lab.store.close().await.unwrap();
+        let Lab { store, project, run, attempt, ranks, loss } = lab;
+        drop(store);
+        Lab { store: env.open().await, project, run, attempt, ranks, loss }
+    };
+    lab.log(lab.key(1, 1), [(10, 0.5)]).await.unwrap();
+    lab.log(lab.key(0, 10), [(10, 0.25)]).await.unwrap();
+    log_lr(&lab, 11, 8, 0.1).await;
+    assert_eq!(newest(&lab).await, (Some(0.25), Some(0.1)), "the lower writer wins a tie");
+    lab.log(lab.key(1, 2), [(10, 9.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(0.25), "also over one that comes later");
+    lab.log(lab.key(0, 12), [(5, 7.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(0.25), "a backfill is not the newest");
+    lab.log(lab.key(0, 3), [(10, 8.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(0.25), "a lower seq corrects nothing");
+    lab.log(lab.key(0, 13), [(10, 1.5)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(1.5), "a higher one does");
+    lab.log(lab.key(1, 3), [(11, 2.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(2.0), "a later step wins from any writer");
+
+    // A rewind hides steps before it has any of its own, and with them all there is of `lr`.
+    lab.attempt = lab.attempt(run, Some(6)).await;
+    assert_eq!(newest(&lab).await, (Some(7.0), None));
+    log_lr(&lab, 1, 6, 0.2).await;
+    assert_eq!(newest(&lab).await, (Some(7.0), Some(0.2)));
+    // What the old attempt still sends is hidden as well.
+    lab.log(Key { attempt: a1, ..lab.key(0, 14) }, [(12, 3.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await, (Some(7.0), Some(0.2)));
+
+    lab = reopened(lab).await;
+    assert_eq!(newest(&lab).await, (Some(7.0), Some(0.2)));
+    lab.log(Key { attempt: a1, ..lab.key(0, 15) }, [(4, 6.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(7.0));
+    // Without the rewind, the first attempt counts again. That is kept although nothing is left to seal.
+    lab.store.metrics.delete_attempt(run, GlobalAttemptId(lab.attempt)).await.unwrap();
+    assert_eq!(newest(&lab).await, (Some(3.0), Some(0.1)));
+    lab = reopened(lab).await;
+    assert_eq!(newest(&lab).await, (Some(3.0), Some(0.1)));
 });
 
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {

@@ -7,6 +7,7 @@ pub mod compact;
 pub mod counts;
 pub mod find;
 pub mod io;
+mod latest;
 pub mod mem;
 pub mod query;
 pub mod routing;
@@ -136,6 +137,7 @@ pub struct Hot {
     state: RwLock<HotState>,
     /// Clocks of the metrics seen so far.
     dict: RwLock<Arc<MetricDict>>,
+    latest: tokio::sync::Mutex<latest::Latest>,
     /// Serializes sealing, compaction and attempt deletion.
     maintenance: tokio::sync::Mutex<()>,
     dirty: AtomicBool,
@@ -643,6 +645,7 @@ impl Engine {
                 steps,
             }),
             dict: RwLock::new(self.runs.metrics(graph.project).await?),
+            latest: tokio::sync::Mutex::default(),
             maintenance: tokio::sync::Mutex::default(),
             dirty: AtomicBool::new(false),
             used: AtomicI64::new(crate::now_ms()),
@@ -779,7 +782,7 @@ impl Engine {
         let dirty: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| h.dirty.swap(false, Relaxed)).cloned().collect();
         let mut told = vec![];
         for h in dirty {
-            let live = h.live_summary();
+            let live = self.live_summary(&h, false).await;
             self.runs.update_live(h.run, &live).await?;
             told.push((h.run, live));
         }
@@ -799,7 +802,8 @@ impl Engine {
     /// the seal names the same files, which changes nothing if they have been published already.
     async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
         let graph = self.runs.graph(hot.run).await?;
-        let mut live = hot.live_summary();
+        // A seal that was interrupted has used up what had changed, so this one repeats it.
+        let mut live = self.live_summary(hot, true).await;
         let mut parts = match parts {
             Some(parts) => parts,
             None => {
@@ -1015,48 +1019,6 @@ impl Hot {
         }
         out
     }
-
-    /// Newest sample of every metric in the live tail: highest step of the newest attempt, lowest
-    /// writer on ties.
-    fn live_summary(&self) -> LiveSummary {
-        let (tables, last_step) = {
-            let s = self.state.read();
-            let tables: Vec<_> = s.sealing.iter().map(|s| s.table.clone()).chain([s.active.clone()]).collect();
-            (tables, s.steps.last_key_value().map(|(_, x)| x.steps[1]))
-        };
-        let dict = self.dict.read().clone();
-        let mut newest: FxHashMap<i32, (i32, i64, i32, f64)> = FxHashMap::default();
-        let mut any = false;
-        for t in tables {
-            let t = t.read();
-            any |= !t.is_empty();
-            for ((attempt, metric), (_, writers)) in &t.scalars {
-                for (writer, s) in writers {
-                    let Some((at, v)) = s.latest() else { continue };
-                    let key = (*attempt, at, -*writer);
-                    match newest.get_mut(metric) {
-                        Some(old) if (old.0, old.1, -old.2) >= key => {}
-                        slot => {
-                            let new = (*attempt, at, *writer, v);
-                            match slot {
-                                Some(old) => *old = new,
-                                None => drop(newest.insert(*metric, new)),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let name = |m: i32| dict.by_id.get(&MetricId(m)).map(|d| d.spec.name.clone());
-        LiveSummary {
-            last_step,
-            last_visible_ms: any.then(crate::now_ms),
-            spike_count: None,
-            nan_count: None,
-            latest: newest.into_iter().filter_map(|(m, (_, _, _, v))| name(m).map(|n| (n, v))).collect(),
-            ..LiveSummary::default()
-        }
-    }
 }
 
 fn check_scalars(dict: &MetricDict, c: &ScalarColumns) -> Result<()> {
@@ -1267,6 +1229,7 @@ impl MetricStoreV4 for Engine {
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
         s.steps.remove(&attempt.0);
+        hot.dirty.store(true, Relaxed);
         // Accounting stays as it was; the next seal releases the table's bytes as a whole.
         s.active.write().remove_attempt(attempt.0);
         if let Some(s) = &s.sealing {
@@ -1283,6 +1246,8 @@ impl MetricStoreV4 for Engine {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
         self.lost(seal.run, self.runs.commit_seal(&seal).await)?;
+        // These samples never were in the tail.
+        *hot.latest.lock().await = latest::Latest::default();
         let mut s = hot.state.write();
         let mut segments = (*s.segments).clone();
         for p in &seal.parts {

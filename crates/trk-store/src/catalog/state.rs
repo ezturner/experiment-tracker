@@ -1103,6 +1103,11 @@ fn merge_live(record: &mut RunRecordV4, live: &LiveSummary) {
     for (name, value) in &live.latest {
         record.summary.entry(name.clone()).or_default().lst = Some(*value);
     }
+    for name in &live.gone {
+        if let Some(s) = record.summary.get_mut(name) {
+            (s.lst, s.min, s.max) = (None, None, None);
+        }
+    }
     for (name, [min, max]) in &live.extremes {
         let s = record.summary.entry(name.clone()).or_default();
         (s.min, s.max) = (Some(*min), Some(*max));

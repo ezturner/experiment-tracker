@@ -98,6 +98,8 @@ struct Live {
     step: Option<i64>,
     ms: Option<i64>,
     latest: Vec<(String, Float)>,
+    #[serde(default)]
+    gone: Vec<String>,
 }
 
 fn ids(runs: impl IntoIterator<Item = RunId>) -> Vec<i64> {
@@ -240,7 +242,7 @@ impl Node {
                 .into_iter()
                 .map(|(run, l)| {
                     let latest = l.latest.into_iter().map(|(name, v)| (name, Float(v))).collect();
-                    let live = Live { step: l.last_step, ms: l.last_visible_ms, latest };
+                    let live = Live { step: l.last_step, ms: l.last_visible_ms, latest, gone: l.gone };
                     (run.0, serde_json::to_string(&live).unwrap_or_default())
                 })
                 .unzip();
@@ -268,7 +270,8 @@ impl Node {
             self.live_ms.fetch_max(col(r, "updated_ms")?, Relaxed);
             let sqlx::types::Json(l) = col::<sqlx::types::Json<Live>>(r, "live")?;
             let latest = l.latest.into_iter().map(|(name, v)| (name, v.0)).collect();
-            let live = LiveSummary { last_step: l.step, last_visible_ms: l.ms, latest, ..LiveSummary::default() };
+            let (last_step, last_visible_ms, gone) = (l.step, l.ms, l.gone);
+            let live = LiveSummary { last_step, last_visible_ms, latest, gone, ..LiveSummary::default() };
             heard.push((RunId(col(r, "run_id")?), live));
         }
         Ok(heard)
@@ -634,6 +637,12 @@ where
 mod tests {
     use super::*;
     use crate::catalog::Next;
+
+    #[test]
+    fn a_node_that_does_not_know_of_cleared_metrics_reports_none() {
+        let l: Live = serde_json::from_str(r#"{"step":3,"ms":null,"latest":[["loss",0.5]]}"#).unwrap();
+        assert_eq!((l.step, l.latest.len(), l.gone.len()), (Some(3), 1, 0));
+    }
 
     #[test]
     fn catalog_entries_survive_the_log() {

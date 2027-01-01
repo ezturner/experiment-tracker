@@ -225,6 +225,11 @@ impl SummaryCache {
             }
             self.numbers.entry(key).or_default().set(row, Some(*value), rows);
         }
+        for (name, rule) in live.gone.iter().flat_map(|name| ["lst", "min", "max"].map(|rule| (name, rule))) {
+            if let Some(c) = self.numbers.get_mut(&format!("{name}:{rule}")) {
+                c.set(row, None, rows);
+            }
+        }
     }
 
     pub fn remove(&mut self, run: RunId) {
@@ -599,5 +604,10 @@ mod tests {
         c.update_live(&r, &LiveSummary { latest: vec![("train/loss".into(), 0.5)], ..LiveSummary::default() });
         assert_eq!(ids(&c, "loss < 1 step = 9", "run_id:asc"), [3]);
         assert_eq!(ids(&c, "optim.name:adamw", "run_id:asc"), [1, 3, 4]);
+        // Nothing is left of a metric whose samples were all hidden. One nobody has is no error.
+        let gone = vec!["train/loss".into(), "nope".into()];
+        c.update_live(&r, &LiveSummary { gone, ..LiveSummary::default() });
+        assert_eq!(ids(&c, "", "loss:asc"), [4, 1, 2, 3]);
+        assert_eq!(ids(&c, "loss < 1", "run_id:asc"), [] as [i64; 0]);
     }
 }
