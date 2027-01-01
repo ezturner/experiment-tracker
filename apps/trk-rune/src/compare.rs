@@ -306,11 +306,13 @@ fn compare_panel_card(
 ) -> El {
     let mut readouts = row().items_center().gap(6.0);
     for (i, v) in snap.latest_values.iter().take(2).enumerate() {
-        let txt = v.map_or("—".to_owned(), format::short);
+        // B has no sample of its own there, but one on either side.
+        let mark = if i == 1 && snap.latest.is_some_and(|s| s.interpolated) { "~" } else { "" };
+        let txt = v.map_or("—".to_owned(), |v| format!("{mark}{}", format::short(v)));
         readouts = readouts.child(text(format!("{}:{txt}", letter(i))).font(font::READOUT).color(c.series_color(i)));
     }
-    if let Some(d) = snap.latest_delta {
-        let beside = snap.latest_values.first().and_then(|v| *v).unwrap_or(1.0);
+    if let Some(s) = snap.latest {
+        let (d, beside) = (s.delta(), s.a);
         let d_col = match improves(snap.panel.goal, d) {
             Some(true) => c.healthy_green,
             Some(false) => c.nan_vermilion,

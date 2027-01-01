@@ -277,29 +277,31 @@ pub async fn compare(s: &Scope<'_>) -> Result<String> {
     let strip = |b: &Bands, metric: i32| Strip::build(b, metric, &[], |_| None);
 
     let mut rows = vec![];
+    let mut between = vec![];
     let mut first: Option<(i64, &str)> = None;
     for p in &panels {
         let (Some(x), Some(y)) = (p.metrics[0], p.metrics[1]) else { continue };
         let (a, b) = (strip(&left, x), strip(&right, y));
         let delta = Delta::new(&a, &b, axis.own_step(1, 1.0));
         let after = &delta.points[axis.fork.map_or(0, |f| delta.points.partition_point(|p| p.0 <= f as f64))..];
-        let known: Vec<f64> = after.iter().map(|p| p.1).filter(|v| !v.is_nan()).collect();
-        let Some((at, last)) = after.iter().rev().find(|p| !p.1.is_nan()) else { continue };
+        let Some(last) = after.last().and_then(|p| delta.at(p.0)) else { continue };
         let parted = axis.fork.and_then(|f| compare::divergence(&a, &b, f));
         if let Some(step) = parted.filter(|s| first.is_none_or(|f| *s < f.0)) {
             first = Some((step, &p.name));
         }
-        let mean = known.iter().sum::<f64>() / known.len() as f64;
+        let mean = after.iter().map(|p| p.1).sum::<f64>() / after.len() as f64;
         // Noise makes no run better.
         let real = if axis.fork.is_some() { parted.is_some() } else { mean.abs() > 2.0 * compare::noise(&a) };
         let better = compare::improves(p.goal, mean).filter(|_| real).map(|b| if b { "b" } else { "a" });
-        let of = |s: &Strip, at: f64| s.at(at).map_or(Value::Null, |r| rounded(r.median));
+        if last.interpolated {
+            between.push(p.name.as_str());
+        }
         rows.push(vec![
             json!(p.name),
-            json!(at.floor() as i64),
-            of(&a, *at),
-            of(&b, axis.own_step(1, *at)),
-            rounded(*last),
+            json!(last.step.floor() as i64),
+            rounded(last.a),
+            rounded(last.b),
+            rounded(last.delta()),
             rounded(mean),
             json!(better),
             json!(parted),
@@ -328,6 +330,10 @@ pub async fn compare(s: &Scope<'_>) -> Result<String> {
     out.put("bucket_steps", left.width.max(right.width));
     out.put("columns", json!(["metric", "step", "a", "b", "b_minus_a", "mean_after_fork", "better", "diverged_at"]));
     out.put("rows", rows.into_iter().map(Value::Array).collect::<Vec<_>>());
+    // B logged nothing at that step: its value is read between two that it did log.
+    if !between.is_empty() {
+        out.put("b_interpolated", between);
+    }
     let worse = usize::from(verdicts[1] != "VERIFIED" || verdicts[0] == "VERIFIED");
     let (name, snapshot) = (json!(runs[worse].run.name), json!(runs[worse].snapshot));
     out.put("next_hint", s.call("run_health", &[("run", name), ("snapshot", snapshot)]));

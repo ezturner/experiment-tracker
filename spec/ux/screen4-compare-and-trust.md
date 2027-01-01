@@ -69,7 +69,7 @@ Top bar stays **strictly `28.0 px` fixed, single row**:
    - Same 2×3 widescreen layout and `15%` Y-headroom as Screen 2, separated by `1px` `theme.hairline`.
    - **Inline Header (`18 px`, `font.mono` `11.0 px`):**
      - Left: metric name (`train/loss`).
-     - Right (synced hover or tail): `+180 │ A 1.8421 │ B 1.8394 │ Δ -0.0027` (`-0.0027` in `healthy_green` if moving in improvement direction per metric goal `minimize|maximize`, `nan_vermilion` if regressing, `ink_secondary` if neutral).
+     - Right (synced hover or tail): `+180 │ A 1.8421 │ B 1.8394 │ Δ -0.0027` (`-0.0027` in `healthy_green` if moving in improvement direction per metric goal `minimize|maximize`, `nan_vermilion` if regressing, `ink_secondary` if neutral). A, B and Δ come from one aligned sample: `B ~1.8394` if B is interpolated there, `Δ —` if either has no value.
    - **Primary Overlay Sub-Pane (`74%` of cell height, `egui_wgpu::Callback`):**
      - Draws Run A (`series[0]`, `1.5 px`) and Run B (`series[1]`, `1.5 px`) + optional subtle `10%` band fill; shared synced vertical crosshair (`theme.crosshair`) across all 6 overlays + all 6 delta strips.
      - **Alignment modes:**

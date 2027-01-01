@@ -395,14 +395,34 @@ pub fn improves(goal: Option<Goal>, delta: f64) -> Option<bool> {
 
 // ------------------------------------------------------------------------------------------- delta
 
+/// Two runs at one sample of the baseline. Whoever shows a difference takes its operands from here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aligned {
+    /// Of the baseline: the middle of its bucket.
+    pub step: f64,
+    pub a: f64,
+    pub b: f64,
+    /// The other run has no sample here; `b` lies between two that it has.
+    pub interpolated: bool,
+}
+
+impl Aligned {
+    pub fn delta(&self) -> f64 {
+        self.b - self.a
+    }
+}
+
 /// Another run minus the baseline, at the baseline's samples.
 #[derive(Debug, Default)]
 pub struct Delta {
     /// `(step of the baseline, difference)`
     pub points: Vec<(f64, f64)>,
-    /// `(step, baseline, other)` of every sample from the first point to the last. NaN where one of
-    /// the runs has no value.
-    samples: Vec<[f64; 3]>,
+    /// Every sample from the first point to the last. NaN where one of the runs has no value.
+    samples: Vec<Aligned>,
+    /// From the middle of a baseline bucket to its first step.
+    half: f64,
+    /// Where the baseline's next sample starts, which the other run has no value for.
+    end: f64,
     /// The samples in ever larger groups, made when first drawn.
     levels: [OnceLock<Arc<Pairs>>; LEVELS],
 }
@@ -425,15 +445,15 @@ pub struct Pairs {
 impl Pairs {
     /// The means of every `size` samples. Zero crossings get points of their own, so that the area
     /// changes sides exactly there.
-    fn new(samples: &[[f64; 3]], size: usize) -> Self {
+    fn new(samples: &[Aligned], size: usize) -> Self {
         let mut groups: Vec<[f64; 3]> = vec![];
         for group in samples.chunks(size) {
             let (mut sum, mut n) = ([0.0; 3], 0.0);
-            for s in group.iter().filter(|s| !(s[2] - s[1]).is_nan()) {
-                sum = [sum[0] + s[0], sum[1] + s[1], sum[2] + s[2]];
+            for s in group.iter().filter(|s| !s.delta().is_nan()) {
+                sum = [sum[0] + s.step, sum[1] + s.a, sum[2] + s.b];
                 n += 1.0;
             }
-            let next = if n > 0.0 { sum.map(|v| v / n) } else { [group[0][0], f64::NAN, f64::NAN] };
+            let next = if n > 0.0 { sum.map(|v| v / n) } else { [group[0].step, f64::NAN, f64::NAN] };
             if let Some([x, a, b]) = groups.last().copied() {
                 let (before, after) = (b - a, next[2] - next[1]);
                 if before * after < 0.0 {
@@ -486,7 +506,7 @@ struct Line<'a> {
 
 impl<'a> Line<'a> {
     fn new(s: &'a Strip) -> Self {
-        let rows: Vec<_> = s.rows.iter().filter(|r| !r.median.is_nan()).collect();
+        let rows: Vec<_> = s.rows.iter().collect();
         let mut apart: Vec<i64> = rows.windows(2).map(|w| w[1].bucket - w[0].bucket).collect();
         let mid = apart.len() / 2;
         let usual = if apart.is_empty() { s.width } else { *apart.select_nth_unstable(mid).1 };
@@ -495,16 +515,17 @@ impl<'a> Line<'a> {
     fn center(&self, i: usize) -> f64 {
         panels::center(self.rows[i].bucket, self.width)
     }
-    /// The value at `step`: a sample's own, or between two of them.
-    fn at(&self, step: f64) -> Option<f64> {
+    /// The value at `step`, and whether it is between two samples and not one's own. A NaN is a
+    /// sample: nothing is read across it.
+    fn at(&self, step: f64) -> Option<(f64, bool)> {
         let next = self.rows.partition_point(|r| panels::center(r.bucket, self.width) < step - 1e-6);
         let after = self.rows.get(next).map(|r| (self.center(next), r.median))?;
         if (after.0 - step).abs() <= 1e-6 {
-            return Some(after.1);
+            return Some((after.1, false));
         }
         let before = next.checked_sub(1).map(|i| (self.center(i), self.rows[i].median))?;
         let part = (step - before.0) / (after.0 - before.0);
-        (after.0 - before.0 <= self.reach).then_some(before.1 + (after.1 - before.1) * part)
+        (after.0 - before.0 <= self.reach).then_some((before.1 + (after.1 - before.1) * part, true))
     }
 }
 
@@ -513,29 +534,39 @@ impl Delta {
     pub fn new(a: &Strip, b: &Strip, ratio: f64) -> Self {
         let line = Line::new(b);
         let samples = a.rows.iter().map(|r| {
-            let at = panels::center(r.bucket, a.width);
-            [at, r.median, line.at(at * ratio).unwrap_or(f64::NAN)]
+            let step = panels::center(r.bucket, a.width);
+            let (b, interpolated) = line.at(step * ratio).unwrap_or((f64::NAN, false));
+            Aligned { step, a: r.median, b, interpolated }
         });
-        Self::of(samples.collect())
+        Self::of(samples.collect(), a.width)
     }
-    /// From `(step, baseline, other)`.
-    fn of(mut samples: Vec<[f64; 3]>) -> Self {
-        let whole = |s: &[f64; 3]| !(s[2] - s[1]).is_nan();
+    fn of(mut samples: Vec<Aligned>, width: i64) -> Self {
+        let half = (width - 1) as f64 / 2.0;
+        let whole = |s: &Aligned| !s.delta().is_nan();
         let from = samples.iter().position(whole).unwrap_or(samples.len());
-        samples.truncate(samples.iter().rposition(whole).map_or(0, |i| i + 1));
+        let to = samples.iter().rposition(whole).map_or(0, |i| i + 1);
+        let end = samples.get(to).map_or(f64::INFINITY, |s| s.step - half);
+        samples.truncate(to);
         samples.drain(..from.min(samples.len()));
-        let points = samples.iter().filter(|s| whole(s)).map(|s| (s[0], s[2] - s[1])).collect();
-        Self { points, samples, levels: Default::default() }
+        let points = samples.iter().filter(|s| whole(s)).map(|s| (s.step, s.delta())).collect();
+        Self { points, samples, half, end, levels: Default::default() }
     }
-    /// The difference at the last sample up to `step`.
-    pub fn at(&self, step: f64) -> Option<(f64, f64)> {
-        self.points.get(self.points.partition_point(|p| p.0 <= step + 0.5).checked_sub(1)?).copied()
+    /// Both runs at the sample of the baseline that [`Strip::at`] finds for `step`. `None` if the other
+    /// run has nothing to put beside it, however close its next sample is.
+    pub fn at(&self, step: f64) -> Option<Aligned> {
+        let i = self.samples.partition_point(|s| s.step - self.half <= step).checked_sub(1)?;
+        self.samples.get(i).filter(|s| step < self.end && !s.delta().is_nan()).copied()
+    }
+    /// Both runs at the last sample in `v` that they both have.
+    pub fn last(&self, v: Viewport) -> Option<Aligned> {
+        let shown = self.points.partition_point(|p| p.0 < v.end);
+        self.at(self.points[..shown].last().filter(|p| p.0 >= v.start)?.0)
     }
     /// What to draw on a plot `pixels` wide: one point per pixel, or up to two. The groups stand
     /// still while panning, so the curve does not flicker and nothing is uploaded again.
     pub fn pairs(&self, v: Viewport, pixels: usize) -> &Arc<Pairs> {
-        let from = self.samples.partition_point(|s| s[0] < v.start);
-        let shown = self.samples.partition_point(|s| s[0] < v.end).saturating_sub(from);
+        let from = self.samples.partition_point(|s| s.step < v.start);
+        let shown = self.samples.partition_point(|s| s.step < v.end).saturating_sub(from);
         let level = (shown / pixels.max(1)).max(1).ilog2().min(LEVELS as u32 - 1);
         self.levels[level as usize].get_or_init(|| Arc::new(Pairs::new(&self.samples, 1 << level)))
     }
@@ -913,10 +944,10 @@ mod tests {
         let b = strip(0, 4, &[0.0, 4.0, 8.0], 0.0);
         assert_eq!(Delta::new(&a, &b, 1.0).points[..2], [(2.5, -1.0), (4.5, 0.0)]);
         assert_eq!(Delta::new(&a, &b, 2.0).points[..2], [(2.5, 1.5), (4.5, 4.5)]);
-        assert_eq!(
-            (d.at(2.0), d.at(3.9), d.at(99.0), d.at(-1.0)),
-            (Some((2.5, 0.5)), Some((2.5, 0.5)), Some((4.5, -1.0)), None)
-        );
+        let at = |step: f64| d.at(step).map(|s| (s.step, s.a, s.b, s.interpolated));
+        assert_eq!((at(2.0), at(3.9)), (Some((2.5, 2.0, 2.5, false)), Some((2.5, 2.0, 2.5, false))));
+        // The baseline went on to a NaN and to 5.0, which the other run has nothing for.
+        assert_eq!((at(5.9), at(6.0), at(99.0), at(-1.0)), (Some((4.5, 3.0, 2.0, false)), None, None, None));
 
         // A hole is not bridged.
         let mut holed = strip(0, 1, &(0..100).map(f64::from).collect::<Vec<_>>(), 0.0);
@@ -932,8 +963,47 @@ mod tests {
     }
 
     #[test]
+    fn a_difference_and_its_operands_are_one_sample() {
+        let delta = |a: &Strip, b: &Strip| Delta::new(a, b, 1.0);
+        let at = |d: &Delta, step: f64| d.at(step).map(|s| (s.step, s.a, s.b, s.interpolated));
+        // The next sample starts half a step from where a link puts the crosshair.
+        let d = delta(&strip(10, 1, &[10.0, 10.0], 0.0), &strip(10, 1, &[9.0, 11.0], 0.0));
+        for step in [10.0, 10.49, 10.5, 10.99] {
+            assert_eq!(at(&d, step), Some((10.0, 10.0, 9.0, false)), "{step}");
+        }
+        assert_eq!((at(&d, 11.0), at(&d, 50.0)), (Some((11.0, 10.0, 11.0, false)), Some((11.0, 10.0, 11.0, false))));
+        // A wide bucket counts from its first step on, as it does in the plot.
+        let d = delta(&strip(4, 4, &[10.0, 10.0], 0.0), &strip(4, 4, &[11.0, 9.0], 0.0));
+        assert_eq!([7.9, 8.0, 8.5, 11.0].map(|s| d.at(s).unwrap().delta()), [1.0, -1.0, -1.0, -1.0]);
+        // Read between two samples, and said so.
+        let sparse = strip(0, 2, &[1.0, 5.0], 0.0);
+        let sparse = Strip { width: 1, ..sparse };
+        let d = delta(&strip(0, 1, &[2.0, 2.0], 0.0), &sparse);
+        assert_eq!((at(&d, 0.0), at(&d, 1.0)), (Some((0.0, 2.0, 1.0, false)), Some((1.0, 2.0, 3.0, true))));
+        assert_eq!(Delta::new(&strip(0, 1, &[2.0, 2.0], 0.0), &sparse, 2.0).at(1.0).map(|s| s.b), Some(5.0));
+        // Where the gap is too long to read across, an older difference does not stand in.
+        let pick = |values: f64, steps: &[i64]| {
+            let mut s = strip(0, 1, &[values; 21], 0.0);
+            s.rows.retain(|r| steps.contains(&r.bucket));
+            s
+        };
+        let d = delta(&pick(2.0, &[0, 1, 10, 19]), &pick(1.0, &[0, 1, 2, 19, 20]));
+        assert_eq!(d.points, [(0.0, -1.0), (1.0, -1.0), (19.0, -1.0)]);
+        assert_eq!((at(&d, 9.0), at(&d, 10.0), at(&d, 18.0)), (Some((1.0, 2.0, 1.0, false)), None, None));
+        assert_eq!(d.last(Viewport::new(0.0, 15.0)).map(|s| s.step), Some(1.0));
+        assert_eq!(
+            (d.last(Viewport::new(5.0, 15.0)), d.last(Viewport::new(0.0, 30.0)).map(|s| s.step)),
+            (None, Some(19.0))
+        );
+        // A NaN is what the run logged. Nothing is read across it either.
+        let d = delta(&strip(0, 1, &[2.0; 4], 0.0), &strip(0, 1, &[1.0, f64::NAN, 1.0, 1.0], 0.0));
+        assert_eq!((at(&d, 1.0), at(&d, 2.0)), (None, Some((2.0, 2.0, 1.0, false))));
+    }
+
+    #[test]
     fn a_wide_view_shows_means_and_a_narrow_one_every_sample() {
-        let many = Delta::of((0..1000).map(|i| [f64::from(i), 5.0, 7.0 + f64::from(i % 2)]).collect());
+        let one = |i: i32| Aligned { step: f64::from(i), a: 5.0, b: 7.0 + f64::from(i % 2), interpolated: false };
+        let many = Delta::of((0..1000).map(one).collect(), 1);
         let wide = many.pairs(Viewport::new(0.0, 1000.0), 100);
         assert_eq!((wide.points.len(), wide.points[0]), (125, (3.5, 2.5)), "eight at a time");
         assert!(Arc::ptr_eq(wide, many.pairs(Viewport::new(-100.0, 900.0), 100)), "the same after a pan");

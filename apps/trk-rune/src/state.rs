@@ -93,7 +93,8 @@ pub struct ComparePanelSnapshot {
     pub delta: Option<Arc<Delta>>,
     pub divergence: Option<i64>,
     pub latest_values: Vec<Option<f64>>,
-    pub latest_delta: Option<f64>,
+    /// A and B at the last sample in view that they share. Their `latest_values` are of it too.
+    pub latest: Option<compare::Aligned>,
 }
 
 #[derive(Default)]
@@ -935,7 +936,10 @@ impl AppState {
                     if let Some(dl) = &delta {
                         load.deltas += dl.points.len() as u64;
                     }
-                    let latest_delta = delta.as_ref().and_then(|dl| dl.points.last().map(|pt| pt.1));
+                    let latest = delta.as_ref().and_then(|dl| dl.last(vp));
+                    if let Some(s) = latest {
+                        latest_values.splice(..2, [Some(s.a), Some(s.b)]);
+                    }
                     let divergence = if v.runs.len() >= 2 { self.session.divergence(v, 1, p) } else { None };
                     cpanels.push(ComparePanelSnapshot {
                         panel: p.clone(),
@@ -944,7 +948,7 @@ impl AppState {
                         delta,
                         divergence,
                         latest_values,
-                        latest_delta,
+                        latest,
                     });
                 }
                 self.derived.compare.axis = Some(axis);

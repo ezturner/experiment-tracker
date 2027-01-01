@@ -113,7 +113,7 @@ Other clients take the same as JSON:
 | `list_runs(filter, sort, limit)` | runs, with the filter language of the table of runs |
 | `run_health(run)` | `VERIFIED`, `WARN` or `ANOMALY`, and the five checks for silent failures |
 | `find_anomalies(run, kind, limit)` | where each spike and NaN is |
-| `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
+| `compare_runs(run_a, run_b, align)` | configuration keys that differ, A, B and B − A at the last step they share after the fork, where they first diverge; `b_interpolated` names the metrics whose B is between two samples |
 | `straggler_summary(run, step)` | the GPU that took longest against p50 and p99, and the five spans it did most extra work in |
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
 | `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
@@ -180,7 +180,9 @@ the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity l
 the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
 
 To compare runs, check them in the table and press `4`. Runs that share history are lined up at their fork, where
-`Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. `div@` marks where B
+`Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. The numbers above it are
+of one sample of A: `~` before B's says that B logged nothing at that step and this is between its samples on either
+side, and without such samples close by there is no difference. `div@` marks where B
 leaves A for good: two stretches in a row whose means are more than two standard deviations of A's noise apart. It is
 worked out from a fixed window around the fork, so it does not move with the zoom.
 

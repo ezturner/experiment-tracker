@@ -720,7 +720,16 @@ fn readout(
     };
     let ends = |n| strips.iter().enumerate().take(n).filter_map(|(i, s)| end(i, s.as_deref()?)).reduce(f64::min);
     // The runs after B may have ended long before: they give way.
-    let Some(at) = cursor.or_else(|| ends(2)).or_else(|| ends(MOST)) else { return vec![] };
+    let Some(mut at) = cursor.or_else(|| ends(2)).or_else(|| ends(MOST)) else { return vec![] };
+    // A, B and the difference are of one sample. Where B has nothing to put beside A there is none.
+    let delta = deltas.first().and_then(|d| d.as_deref());
+    let mut pair = delta.and_then(|d| d.at(axis.own_step(0, at)));
+    if cursor.is_none()
+        && pair.is_none()
+        && let Some(s) = delta.and_then(|d| d.last(axis.own(0, view)))
+    {
+        (at, pair) = (axis.place(0, s.step), Some(s));
+    }
     let digits = [range.lo, range.hi].map(|v| format::value(v).len()).into_iter().max().unwrap_or(6).clamp(6, 9);
     let slot = |label, text: String, chars: usize, color, swatch| Slot {
         label,
@@ -739,28 +748,30 @@ fn readout(
             let sparse = s.rows.len() as i64 * s.width * 2 < s.rows.last()?.bucket - s.rows.first()?.bucket;
             (!done || sparse || cursor.is_none()).then_some(r.median)
         });
+        if i == 0 && row.is_none() {
+            pair = None;
+        }
+        let (row, mark) = match (i, pair) {
+            (0, Some(p)) => (Some(p.a), ""),
+            // Not a sample of B's own, but between two.
+            (1, Some(p)) => (Some(p.b), if p.interpolated { "~" } else { "" }),
+            _ => (row, ""),
+        };
         let (text, ink) = match row {
             Some(v) if v.is_nan() => ("NaN".into(), t.nan_vermilion),
-            Some(v) => (format::value(v), t.ink_primary),
+            Some(v) => (format!("{mark}{}", format::value(v)), t.ink_primary),
             None => ("—".into(), t.ink_muted),
         };
-        out.push(slot(["A ", "B ", "C ", "D ", "E "][i], text, digits, ink, Some(t.series[i])));
+        out.push(slot(["A ", "B ", "C ", "D ", "E "][i], text, digits + usize::from(i == 1), ink, Some(t.series[i])));
     }
-    let base = strips[0].as_deref().and_then(|s| s.at(axis.own_step(0, at))).map_or(f64::NAN, |r| r.median);
-    let gap = deltas.first().and_then(|d| d.as_deref()).and_then(|d| {
-        let last = d.points.last()?.0;
-        let (x, v) = d.at(at)?;
-        // Past the end of either run there is nothing to subtract.
-        (x < last || at <= last + strips[0].as_deref()?.width as f64).then_some(v)
-    });
-    let (text, ink) = match gap {
-        Some(v) => {
-            let ink = match compare::improves(p.goal, v) {
+    let (text, ink) = match pair {
+        Some(s) => {
+            let ink = match compare::improves(p.goal, s.delta()) {
                 Some(true) => t.healthy_green,
                 Some(false) => t.nan_vermilion,
                 None => t.ink_secondary,
             };
-            (format::difference(v, base), ink)
+            (format::difference(s.delta(), s.a), ink)
         }
         None => ("—".into(), t.ink_muted),
     };

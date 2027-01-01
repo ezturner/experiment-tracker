@@ -676,3 +676,71 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     server.kill().unwrap();
     server.wait().unwrap();
 }
+
+/// `trk serve` on a directory of its own, and what a run logs to it.
+struct Served {
+    child: Child,
+    runs: String,
+    http: reqwest::Client,
+}
+
+impl Served {
+    fn new(data: &Path) -> Self {
+        let mut child = trk(data).args(["serve", "--listen", "127.0.0.1:0"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap();
+        Self { child, runs: format!("{base}/v1/projects/p/runs"), http: reqwest::Client::new() }
+    }
+    async fn post(&self, path: &str, body: Value) -> Value {
+        let r = self.http.post(format!("{}{path}", self.runs)).json(&body).send().await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+        r.json().await.unwrap()
+    }
+    /// A run whose one writer logged `points`: metric, step and value.
+    async fn run(&self, name: &str, points: &[(&str, i64, f64)]) {
+        self.post("", json!({ "name": name })).await;
+        let attempt = self.post(&format!("/{name}/attempts"), json!({})).await["attempt_id"].clone();
+        let writers = format!("/{name}/attempts/{attempt}/writers");
+        let writer = self.post(&writers, json!({ "label": "w" })).await["writer_id"].clone();
+        let points: Vec<Value> = points
+            .iter()
+            .map(|(metric, step, value)| json!({ "metric": metric, "step": step, "value": value }))
+            .collect();
+        let batch = json!({ "attempt": attempt, "writer": writer, "seq": 1, "points": points });
+        self.post(&format!("/{name}/batches"), batch).await;
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn a_comparison_reports_the_operands_of_its_difference() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Served::new(dir.path());
+    let loss = |points: &[(i64, f64)]| points.iter().map(|(step, v)| ("train/loss", *step, *v)).collect::<Vec<_>>();
+    s.run("a", &loss(&[(0, 2.0), (1, 2.0)])).await;
+    s.run("dense", &loss(&[(0, 1.0), (1, 3.0), (2, 5.0)])).await;
+    s.run("sparse", &loss(&[(0, 1.0), (2, 5.0)])).await;
+    s.run("later", &loss(&[(50, 1.0), (51, 5.0)])).await;
+    let mut agent = Agent::greeted(dir.path());
+    // `sparse` logged nothing at step 1: 3 is halfway between its neighbours, and said to be.
+    for (b, between) in [("dense", Value::Null), ("sparse", json!(["train/loss"]))] {
+        let v = agent.tool("compare_runs", json!({ "run_a": "a", "run_b": b, "align": "step" }));
+        assert_eq!(
+            v["rows"][0].as_array().unwrap()[..5],
+            json!(["train/loss", 1, 2, 3, 1]).as_array().unwrap()[..],
+            "{v}"
+        );
+        assert_eq!(v["b_interpolated"], between, "{v}");
+    }
+    // Without a step in common there is no difference to report.
+    let v = agent.tool("compare_runs", json!({ "run_a": "a", "run_b": "later", "align": "step" }));
+    assert_eq!(v["rows"], json!([]), "{v}");
+    agent.end();
+}
