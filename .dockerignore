@@ -6,5 +6,8 @@
 !crates/*/src/**
 !crates/*/tests/**
 !crates/trk-shaders/generated/**
+!crates/trk-ui/Trunk.toml
+!crates/trk-ui/index.html
+!crates/trk-ui/fonts/**
 !compat/Cargo.toml
 !compat/src/**

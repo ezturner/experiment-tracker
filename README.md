@@ -29,7 +29,8 @@ also covers PostgreSQL, cluster storage, SQL, traces, rollouts and MCP.
 
 ## Deploy the server
 
-Build the [server image](Dockerfile) with `docker build -t experiment-tracker:0.1.0 .`.
+Build the [server and web UI image](Dockerfile) with `docker build -t experiment-tracker:0.1.0 .`
+(or run `docker compose --profile app up --build -d` to build and serve locally).
 The [deployment guide](docs/deployment.md) covers Docker, the [Helm chart](charts/experiment-tracker/)
 and [k3s profiles](deploy/k3s/). Start with a single volume, add a PostgreSQL
 catalog, or run multiple servers sharing PostgreSQL and S3-compatible storage.

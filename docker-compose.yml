@@ -1,3 +1,7 @@
+# Dockerized server + browser UI on http://127.0.0.1:8080:
+#   docker compose --profile app build
+#   docker compose --profile app run --rm tracker bench seed-marin
+#   docker compose --profile app up -d
 # Mode 2 (`trk serve --mode local`): Postgres 17 holds the catalog; `trk` itself runs on the host.
 #   docker compose up -d
 # Mode 3 (`trk serve --mode cluster`) also needs an S3 server; the `cluster` profile adds one:
@@ -6,6 +10,22 @@
 name: trk
 
 services:
+  tracker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      TRK_MODE: ${TRK_MODE:-file}
+      TRK_LISTEN: 0.0.0.0:8080
+      TRK_DATA: /var/lib/trk
+      TRK_WEB_DIR: /usr/share/trk/web
+      TRK_TOKEN: ${TRK_TOKEN:-trk-local-dev-token}
+    # Loopback only: the default development token must never be reachable from the network.
+    ports: ["127.0.0.1:${TRK_PORT:-8080}:8080"]
+    volumes: ["tracker-data:/var/lib/trk"]
+    stop_grace_period: 60s
+
   postgres:
     image: postgres:17-alpine
     environment:
@@ -37,3 +57,4 @@ services:
 volumes:
   postgres:
   objects:
+  tracker-data:
