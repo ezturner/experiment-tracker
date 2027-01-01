@@ -31,7 +31,7 @@ const MIGRATIONS: [(i32, &str); 5] = [
     (2, include_str!("schema2.sql")),
     (3, include_str!("schema3.sql")),
     (4, include_str!("schema4.sql")),
-    (8, include_str!("schema8.sql")),
+    (5, include_str!("schema5.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
