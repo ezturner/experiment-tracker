@@ -825,7 +825,8 @@ mod tests {
         let o = open(true).await.unwrap();
         assert_eq!(o.state.head(id).unwrap(), head);
         let c = Catalog::new(o.state, Box::new(PgJournal::take_over(o.pool, "store").await.unwrap()));
-        c.commit_seal(&seal).await.unwrap();
+        let part = SegmentPart { path: "q".into(), run: id, ..SegmentPart::default() };
+        c.commit_seal(&SealCommit { covered_rev: 3, parts: vec![part], ..seal }).await.unwrap();
         assert!(open(false).await.unwrap().state.head(id).unwrap().recount);
         drop(c);
         pg.close().await;

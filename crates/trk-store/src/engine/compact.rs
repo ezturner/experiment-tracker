@@ -199,6 +199,7 @@ impl Engine {
                 let _ = blocking(move || io.remove(&files.into_iter().flatten().collect::<Vec<_>>())).await;
             }
             self.lost(run, done)?;
+            self.changed(hot).await;
             let mut s = hot.state.write();
             let mut list: Vec<Arc<Segment>> =
                 s.segments.iter().filter(|x| !swap.retire.contains(&x.part.path)).cloned().collect();

@@ -341,11 +341,17 @@ pub struct TableFile {
     pub retired_at: Option<i64>,
 }
 
+/// The message of the [`Error::Conflict`] for a change to segments that are not as the caller thinks.
+pub const MOVED: &str = "the segments of this run have changed; retry";
+
 /// One atomic publication: segments, receipts and the revision they cover.
 #[derive(Clone, Debug, Default)]
 pub struct SealCommit {
     pub run: RunId,
     pub covered_rev: i64,
+    /// Set if `parts` have everything after this revision. They are refused if some of that is in
+    /// other segments by now.
+    pub from_rev: Option<i64>,
     pub parts: Vec<SegmentPart>,
     pub receipts: Vec<ReceiptBlock>,
     pub live: LiveSummary,

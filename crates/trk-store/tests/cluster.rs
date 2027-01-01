@@ -385,6 +385,78 @@ async fn an_overtaken_seal_leaves_only_orphans() {
     c.close().await;
 }
 
+/// What a run's segments are is settled once, although this node loads the run again after a failed
+/// write to the log while its own seal or merge is still on its way to the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_loaded_again_during_its_seal_is_published_once() {
+    let Some(c) = Cluster::new("reload").await else { return };
+    let a = c.node().await;
+    let db = sqlx::PgPool::connect(&c.pg.url).await.unwrap();
+    let schema = &c.pg.schema;
+    // The first revision is the attempt, two batches follow, and the next one fails.
+    let sql = format!("ALTER TABLE {schema}.trk_wal ADD CONSTRAINT broken CHECK (revision <> 4)");
+    sqlx::query(&sql).execute(&db).await.unwrap();
+    let mut runs = vec![];
+    for (merge, patient) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("merge: {merge}, patient: {patient}");
+        let t = target(&a, &format!("{merge}-{patient}")).await;
+        for seq in 1..3 {
+            log(&a, t, seq, seq as f64).await.unwrap();
+            if merge {
+                a.seal(t.run).await.unwrap();
+            }
+        }
+        // Commits of the catalog stop half-way for as long as this is held.
+        let mut gate = db.begin().await.unwrap();
+        sqlx::query(&format!("LOCK TABLE {schema}.trk_catalog_log IN SHARE MODE")).execute(&mut *gate).await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+        let store = a.clone();
+        let work = tokio::spawn(async move {
+            if merge { store.metrics.compact(t.run, 2).await } else { store.metrics.seal(t.run).await }
+        });
+        let waits = "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+        while sqlx::query_scalar::<_, i64>(waits).bind(pid).fetch_one(&db).await.unwrap() == 0 {
+            assert!(!work.is_finished(), "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let failed = log(&a, t, 9, 9.0).await;
+        assert!(matches!(failed, Err(Error::Unavailable(_))), "{what}: {failed:?}");
+        let store = a.clone();
+        let mut reader = tokio::spawn(async move { values(&store, t).await });
+        // It has read the catalog and the log by then, and may have to wait for the rest.
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut reader).await;
+        if patient {
+            gate.rollback().await.unwrap();
+            assert_eq!(work.await.unwrap().unwrap(), 1, "{what}");
+        } else {
+            // The commit goes on without the one who wanted it.
+            work.abort();
+            assert!(work.await.unwrap_err().is_cancelled(), "{what}");
+            gate.rollback().await.unwrap();
+        }
+        let read = if let Ok(r) = early { r } else { reader.await };
+        assert_eq!(read.unwrap(), tens(&[1.0, 2.0]), "{what}");
+
+        a.seal(t.run).await.unwrap();
+        a.metrics.compact(t.run, 2).await.unwrap();
+        let parts = a.runs.list_parts(t.run).await.unwrap();
+        assert_eq!(parts.iter().map(|p| p.rows).collect::<Vec<_>>(), [20], "{what}");
+        assert_eq!(values(&a, t).await, tens(&[1.0, 2.0]), "{what}");
+        assert_eq!(a.metrics.stats().live_bytes, 0, "{what}");
+        runs.push(t);
+    }
+    sqlx::query(&format!("ALTER TABLE {schema}.trk_wal DROP CONSTRAINT broken")).execute(&db).await.unwrap();
+    for t in runs {
+        assert!(!log(&a, t, 9, 9.0).await.unwrap().duplicate);
+        for store in [&a, &c.node().await] {
+            assert_eq!(values(store, t).await, tens(&[1.0, 2.0, 9.0]));
+        }
+    }
+    db.close().await;
+    drop(a);
+    c.close().await;
+}
+
 /// A cluster belongs to the bucket of its first start. Any other is refused by readers and writers
 /// alike, whatever the catalog holds, and nothing is left behind there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

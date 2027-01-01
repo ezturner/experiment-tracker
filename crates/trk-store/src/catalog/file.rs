@@ -286,8 +286,8 @@ mod tests {
     use crate::{
         catalog::{Catalog, RunHead},
         traits::{
-            IdKind, LiveSummary, NewAttempt, ReceiptBlock, ReceiptEntry, RunStoreV4, SealCommit, SegmentPart,
-            TableFile, TableKind,
+            CompactionSwap, IdKind, LiveSummary, MOVED, NewAttempt, ReceiptBlock, ReceiptEntry, RunStoreV4, SealCommit,
+            SegmentPart, TableFile, TableKind,
         },
     };
     use trk_core::{
@@ -443,6 +443,38 @@ mod tests {
         let c = open(dir.path(), 1);
         assert!(!c.run_head(id).await.unwrap().recount);
         assert_eq!(c.get_run_by_id(id).await.unwrap().nan_count, 6);
+    }
+
+    /// Two copies of a run in the memory of one node may both want to publish its newest rows.
+    #[tokio::test]
+    async fn revisions_go_into_segments_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path(), u64::MAX);
+        let p = c.ensure_project("local", "east").await.unwrap().id;
+        let run = RunRecordV4 { project: p, name: "r".into(), ..RunRecordV4::default() };
+        let run = c.put_run(&run, None).await.unwrap().0;
+        let part = |path: &str| SegmentPart { path: path.into(), run, ..SegmentPart::default() };
+        let seal = |from, covered_rev, path| SealCommit {
+            run,
+            from_rev: Some(from),
+            covered_rev,
+            parts: vec![part(path)],
+            ..SealCommit::default()
+        };
+        let moved = |r: Result<()>| matches!(r, Err(Error::Conflict(m)) if m == MOVED);
+        let paths = async || c.list_parts(run).await.unwrap().into_iter().map(|p| p.path).collect::<Vec<_>>();
+        c.commit_seal(&seal(0, 2, "a")).await.unwrap();
+        assert!(moved(c.commit_seal(&seal(0, 3, "b")).await));
+        // The same seal once more, because its reply got lost.
+        c.commit_seal(&seal(0, 2, "a")).await.unwrap();
+        assert_eq!((paths().await, c.run_head(run).await.unwrap().covered_rev), (vec!["a".to_owned()], 2));
+        c.commit_seal(&seal(2, 3, "b")).await.unwrap();
+
+        let swap = CompactionSwap { add: vec![part("ab")], retire: vec!["a".into(), "b".into()], snapshot_floor: 0 };
+        c.commit_compaction(run, &swap).await.unwrap();
+        assert!(moved(c.commit_compaction(run, &CompactionSwap { add: vec![part("ba")], ..swap }).await));
+        c.commit_seal(&seal(2, 3, "b")).await.unwrap();
+        assert_eq!(paths().await, ["ab"], "a repeated seal does not bring back what a merge has replaced");
     }
 
     /// Names of the projects a restart would find.

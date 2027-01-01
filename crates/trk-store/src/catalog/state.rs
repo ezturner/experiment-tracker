@@ -8,7 +8,7 @@ use crate::{
     now_ms,
     summary::SummaryCache,
     traits::{
-        CompactionSwap, LiveSummary, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
+        CompactionSwap, LiveSummary, MOVED, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
         SegmentPart, TableFile, TableKind,
     },
 };
@@ -989,14 +989,19 @@ impl State {
 
     pub fn plan_seal(&self, seal: &SealCommit) -> Result<Vec<Op>> {
         let entry = self.entry(seal.run)?;
+        // A seal whose reply got lost is repeated, and names the same files again.
+        let new: Vec<&SegmentPart> = seal.parts.iter().filter(|p| !entry.parts.contains_key(&p.path)).collect();
+        if !new.is_empty() && seal.from_rev.is_some_and(|rev| rev < entry.head.covered_rev) {
+            return Err(Error::Conflict(MOVED.into()));
+        }
         let covered = entry.head.covered_rev.max(seal.covered_rev);
         let recount = match seal.counted_rev {
             // Another seal came in between. Its own count is still to come.
             Some(rev) if rev < covered => return Ok(vec![]),
             Some(_) => false,
-            None => entry.head.recount || !seal.parts.is_empty(),
+            None => entry.head.recount || !new.is_empty(),
         };
-        let mut ops: Vec<Op> = seal.parts.iter().cloned().map(Op::Part).collect();
+        let mut ops: Vec<Op> = new.into_iter().cloned().map(Op::Part).collect();
         ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
         let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, recount, ..entry.head };
         ops.push(Op::Head { run: seal.run, head });
@@ -1032,7 +1037,7 @@ impl State {
                     ops.push(Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() }));
                 }
                 // Someone else replaced an input: publishing this result would duplicate its rows.
-                _ => return Err(Error::Conflict("a segment being compacted is already retired".into())),
+                _ => return Err(Error::Conflict(MOVED.into())),
             }
         }
         // A fork may have been made since the inputs were chosen, here or through another node.

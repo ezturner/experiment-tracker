@@ -129,6 +129,9 @@ struct HotState {
     receipts: FxHashMap<(i32, i32), WriterReceipts>,
     /// Step extent per attempt.
     steps: BTreeMap<i32, Extent>,
+    /// Set once what this holds is off the count of live bytes. Whoever needs the run from then on
+    /// loads another copy.
+    released: bool,
 }
 
 /// One run held in memory.
@@ -182,6 +185,11 @@ pub struct Published {
     pub digest: [u8; 32],
     pub revision: i64,
     pub received_ms: i64,
+}
+
+/// Whether the segments of a run are not what the copy in memory says.
+fn moved<T>(result: &Result<T>) -> bool {
+    matches!(result, Err(Error::Conflict(m)) if m == MOVED)
 }
 
 fn clock_of(dict: &MetricDict, metric: i32) -> Clock {
@@ -490,10 +498,32 @@ impl Engine {
     /// Takes what a run holds off the count. Batches still queued for it must not land in memory
     /// nobody looks at.
     fn release_memory(&self, hot: &Hot) {
-        let s = hot.state.write();
+        let mut s = hot.state.write();
         hot.stale.store(true, Relaxed);
-        let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
-        self.counters.live_bytes.fetch_sub(bytes, Relaxed);
+        if !std::mem::replace(&mut s.released, true) {
+            let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
+            self.counters.live_bytes.fetch_sub(bytes, Relaxed);
+        }
+    }
+
+    /// Has a run read from the catalog and the log again before it is used the next time. Only a
+    /// cluster can do that: elsewhere the newest batches are in memory alone.
+    fn reload(&self, run: RunId) {
+        if self.node.is_some()
+            && let Some(hot) = self.hot.read().get(&run)
+        {
+            hot.stale.store(true, Relaxed);
+        }
+    }
+
+    /// Follows every change to the segments of a run. Work on them goes on while a write to the log
+    /// fails, and then the run may have been loaded again without the change.
+    async fn changed(&self, hot: &Hot) {
+        if hot.state.read().released {
+            // Whoever is loading it may have read the catalog before the change.
+            let _guard = self.loading.lock().await;
+            self.reload(hot.run);
+        }
     }
 
     fn evict(&self, run: RunId) {
@@ -579,6 +609,9 @@ impl Engine {
             node.forget(run);
             self.evict(run);
         }
+        if moved(&result) {
+            self.reload(run);
+        }
         result
     }
 
@@ -643,6 +676,7 @@ impl Engine {
                 applied: head.covered_rev,
                 receipts,
                 steps,
+                released: false,
             }),
             dict: RwLock::new(self.runs.metrics(graph.project).await?),
             latest: tokio::sync::Mutex::default(),
@@ -796,6 +830,30 @@ impl Engine {
         Ok(())
     }
 
+    async fn seal_run(&self, run: RunId) -> Result<usize> {
+        let hot = self.own(run).await?;
+        let _guard = hot.maintenance.lock().await;
+        let mut sealed = 0;
+        // A table left over from a seal that failed goes first.
+        let stuck = hot.state.read().sealing.clone();
+        if let Some(stuck) = stuck {
+            sealed += self.flush(&hot, stuck).await?;
+        }
+        let taken = {
+            let mut s = hot.state.write();
+            let covered = s.head;
+            (covered > s.covered).then(|| {
+                let taken = Sealing { table: std::mem::take(&mut s.active), covered, parts: None };
+                s.sealing = Some(taken.clone());
+                taken
+            })
+        };
+        if let Some(taken) = taken {
+            sealed += self.flush(&hot, taken).await?;
+        }
+        Ok(sealed)
+    }
+
     /// Publishes the frozen table. The caller holds the maintenance lock.
     ///
     /// A commit goes on when its caller is cancelled, and its reply can get lost. So whoever repeats
@@ -820,16 +878,19 @@ impl Engine {
         if live.last_visible_ms.is_none() {
             live.last_visible_ms = Some(crate::now_ms());
         }
+        let from = hot.state.read().covered;
         let commit = SealCommit {
             run: hot.run,
             covered_rev: covered,
             parts: parts.clone(),
             receipts,
             live,
+            // Anywhere else there is one copy of a run, which cannot be loaded again.
+            from_rev: self.node.is_some().then_some(from),
             ..SealCommit::default()
         };
         self.lost(hot.run, self.runs.commit_seal(&commit).await)?;
-        let freed = table.read().bytes;
+        self.changed(hot).await;
         {
             let mut s = hot.state.write();
             let mut segments = (*s.segments).clone();
@@ -837,8 +898,10 @@ impl Engine {
             s.segments = Arc::new(segments);
             s.covered = covered;
             s.sealing = None;
+            if !s.released {
+                self.counters.live_bytes.fetch_sub(table.read().bytes, Relaxed);
+            }
         }
-        self.counters.live_bytes.fetch_sub(freed, Relaxed);
         self.seals.fetch_add(1, Relaxed);
         self.retire_wal();
         Ok(parts.len())
@@ -1105,31 +1168,13 @@ impl MetricStoreV4 for Engine {
     }
 
     async fn seal(&self, run: RunId) -> Result<usize> {
-        let hot = self.own(run).await?;
-        let _guard = hot.maintenance.lock().await;
-        let mut sealed = 0;
-        // A table left over from a seal that failed goes first.
-        let stuck = hot.state.read().sealing.clone();
-        if let Some(stuck) = stuck {
-            sealed += self.flush(&hot, stuck).await?;
-        }
-        let taken = {
-            let mut s = hot.state.write();
-            let covered = s.head;
-            (covered > s.covered).then(|| {
-                let taken = Sealing { table: std::mem::take(&mut s.active), covered, parts: None };
-                s.sealing = Some(taken.clone());
-                taken
-            })
-        };
-        if let Some(taken) = taken {
-            sealed += self.flush(&hot, taken).await?;
-        }
-        Ok(sealed)
+        let sealed = self.seal_run(run).await;
+        if moved(&sealed) { self.seal_run(run).await } else { sealed }
     }
 
     async fn compact(&self, run: RunId, min_parts: usize) -> Result<usize> {
-        self.compact_run(run, min_parts).await
+        let merged = self.compact_run(run, min_parts).await;
+        if moved(&merged) { self.compact_run(run, min_parts).await } else { merged }
     }
 
     fn scan_arrow(&self, req: ColumnarScanRequest) -> BoxStream<'_, Result<RecordBatch>> {
@@ -1226,6 +1271,7 @@ impl MetricStoreV4 for Engine {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
         self.lost(run, self.runs.delete_attempt(run, attempt).await)?;
+        self.changed(&hot).await;
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
         s.steps.remove(&attempt.0);
@@ -1235,7 +1281,9 @@ impl MetricStoreV4 for Engine {
         if let Some(s) = &s.sealing {
             freed += s.table.write().remove_attempt(attempt.0);
         }
-        self.counters.live_bytes.fetch_sub(freed, Relaxed);
+        if !s.released {
+            self.counters.live_bytes.fetch_sub(freed, Relaxed);
+        }
         Ok(())
     }
 
@@ -1247,6 +1295,7 @@ impl MetricStoreV4 for Engine {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
         self.lost(seal.run, self.runs.commit_seal(&seal).await)?;
+        self.changed(&hot).await;
         // These samples never were in the tail.
         *hot.latest.lock().await = latest::Latest::default();
         let mut s = hot.state.write();
