@@ -1,0 +1,35 @@
+    Finished `release` profile [optimized] target(s) in 0.14s
+== compare ==
+
+running 4 tests
+test integer_control_and_deep_link ... 
+thread 'integer_control_and_deep_link' (4182220) panicked at target/architecture-review-0af86bf/reviewers/evals/peer.rs:34:5:
+assertion `left == right` failed
+  left: Some((11.0, 1.0))
+ right: Some((10.0, -1.0))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test interpolated_operands_scale_with_ratio ... ok
+test no_observation_across_refused_interpolation ... 
+thread 'no_observation_across_refused_interpolation' (4182222) panicked at target/architecture-review-0af86bf/reviewers/evals/peer.rs:48:5:
+assertion `left == right` failed
+  left: Some((1.0, -1.0))
+ right: None
+FAILED
+test width_four_first_step ... 
+thread 'width_four_first_step' (4182223) panicked at target/architecture-review-0af86bf/reviewers/evals/peer.rs:40:5:
+assertion `left == right` failed
+  left: Some((5.5, 1.0))
+ right: Some((9.5, -1.0))
+FAILED
+
+failures:
+
+failures:
+    integer_control_and_deep_link
+    no_observation_across_refused_interpolation
+    width_four_first_step
+
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Suites with failing assertions: compare

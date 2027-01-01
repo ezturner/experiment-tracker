@@ -1,0 +1,26 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== budget ==
+
+running 2 tests
+test one_slot_limits_unfinished_work_after_cancellation ... next query before worker release=Ok(Ok(1)), reads after release=2
+
+thread 'one_slot_limits_unfinished_work_after_cancellation' (4154674) panicked at target/architecture-review-0af86bf/reviewers/sql/budget.rs:102:9:
+a read from the cancelled query ran after the next query finished
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test one_step_sql_cost_matches_one_step_read ... 1 steps (reads, bytes) direct=(2, 8402), SQL cold=(2, 8402), warm=(0, 0)
+16 steps (reads, bytes) direct=(2, 8402), SQL cold=(32, 134432), warm=(0, 0)
+
+thread 'one_step_sql_cost_matches_one_step_read' (4154766) panicked at target/architecture-review-0af86bf/reviewers/sql/budget.rs:68:9:
+assertion failed: results[0].0 <= meta.0
+FAILED
+
+failures:
+
+failures:
+    one_slot_limits_unfinished_work_after_cancellation
+    one_step_sql_cost_matches_one_step_read
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+Suites with failing assertions: budget

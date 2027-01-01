@@ -1,0 +1,42 @@
+    Finished `release` profile [optimized] target(s) in 0.15s
+== transcripts ==
+
+running 4 tests
+test rollout_delayed_reply_from_previous_run ... 
+thread 'rollout_delayed_reply_from_previous_run' (4191463) panicked at target/architecture-review-0af86bf/reviewers/client_state/rollout.rs:316:5:
+assertion `left == right` failed: a late tail text reply must leave branch intact
+  left: (1, "judge_LILAC", "ORCHID")
+ right: (1, "judge_LILAC", "LILAC")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test rollout_render_after_switch ... after switch ORCHID, repeat ORCHID, copied "LILAC", resized LILAC, fresh LILAC
+
+thread 'rollout_render_after_switch' (4191515) panicked at target/architecture-review-0af86bf/reviewers/client_state/rollout.rs:216:5:
+assertion `left == right` failed: display should match the selected run
+  left: "ORCHID"
+ right: "LILAC"
+FAILED
+test rollout_replace_new_count ... 
+thread 'rollout_replace_new_count' (4191530) panicked at target/architecture-review-0af86bf/reviewers/client_state/rollout.rs:247:5:
+assertion `left == right` failed: page size, verifier, and transcript after a natural heartbeat refresh
+  left: (2, "judge_LILAC", "ORCHID")
+ right: (2, "judge_LILAC", "LILAC")
+FAILED
+test rollout_replace_same_count ... 
+thread 'rollout_replace_same_count' (4191600) panicked at target/architecture-review-0af86bf/reviewers/client_state/rollout.rs:247:5:
+assertion `left == right` failed: page size, verifier, and transcript after a natural heartbeat refresh
+  left: (1, "judge_ORCHID", "ORCHID")
+ right: (1, "judge_LILAC", "LILAC")
+FAILED
+
+failures:
+
+failures:
+    rollout_delayed_reply_from_previous_run
+    rollout_render_after_switch
+    rollout_replace_new_count
+    rollout_replace_same_count
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.59s
+
+Suites with failing assertions: transcripts

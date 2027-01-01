@@ -1,0 +1,72 @@
+    Finished `release` profile [optimized] target(s) in 0.13s
+== ui ==
+
+running 11 tests
+test audit_compare_same_step ... 
+thread 'audit_compare_same_step' (4178182) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:278:5:
+step 10 readouts ["Δ Strip", "Δ +1.0000", "B 9.0000", "A 10.0000"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test audit_empty_heatmap_window ... 
+thread 'audit_empty_heatmap_window' (4178492) panicked at target/architecture-review-0af86bf/reviewers/ui/../../../../crates/trk-ui/src/dock.rs:75:7:
+index out of bounds: the len is 0 but the index is 0
+FAILED
+test audit_late_fraction ... 
+thread 'audit_late_fraction' (4178764) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:359:5:
+Copy TSV "200\t0.75", displayed ["200", "0"]
+FAILED
+test audit_native_resized_sql ... 
+thread 'audit_native_resized_sql' (4179017) panicked at ~/.rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/num/f32.rs:1605:9:
+min > max, or either was NaN. min = 114.0, max = 110.0
+FAILED
+test audit_palette_compare_reset ... palette screen=compare&project=lab&step=5..15&hover_step=10&align=step&runs=base,other versus 0 key screen=compare&project=lab&hover_step=10&align=step&runs=base,other
+
+thread 'audit_palette_compare_reset' (4179337) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:331:5:
+assertion `left == right` failed
+  left: "screen=compare&project=lab&step=5..15&hover_step=10&align=step&runs=base,other"
+ right: "screen=compare&project=lab&hover_step=10&align=step&runs=base,other"
+FAILED
+test audit_palette_pin_counts ... 
+thread 'audit_palette_pin_counts' (4179589) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:401:5:
+selected a listed command Some(("400 Bad Request — invalid: metric 'moe/layer_0/expert_counts' does not hold scalars (last good snap=2)", [357.9 40.5]))
+FAILED
+test audit_pinned_last_step ... snap 2 labels ["snap=2 [pinned · Resume Live]", "dur=119 · vis=119", "att#1", "med 59.0000"]
+
+thread 'audit_pinned_last_step' (4179802) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:305:5:
+original last recorded loss at step 99
+FAILED
+test audit_routing_gap ... 
+thread 'audit_routing_gap' (4180066) panicked at target/architecture-review-0af86bf/reviewers/ui/../../../../crates/trk-ui/src/dock.rs:75:7:
+index out of bounds: the len is 0 but the index is 0
+FAILED
+test audit_runs_tab_enter ... 
+thread 'audit_runs_tab_enter' (4180384) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:441:13:
+Tab to [SQL], Enter, from "screen=runs&project=lab" to "screen=run&project=lab&run=other"
+FAILED
+test audit_small_height_with_sql ... 
+thread 'audit_small_height_with_sql' (4180629) panicked at ~/.rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/num/f32.rs:1605:9:
+min > max, or either was NaN. min = 114.0, max = 107.0
+FAILED
+test audit_tree_count_group ... 
+thread 'audit_tree_count_group' (4180879) panicked at target/architecture-review-0af86bf/reviewers/ui/probe.rs:422:5:
+selected count group Some(("400 Bad Request — invalid: metric 'moe/layer_0/expert_counts' does not hold scalars (last good snap=2)", [357.9 40.5]))
+FAILED
+
+failures:
+
+failures:
+    audit_compare_same_step
+    audit_empty_heatmap_window
+    audit_late_fraction
+    audit_native_resized_sql
+    audit_palette_compare_reset
+    audit_palette_pin_counts
+    audit_pinned_last_step
+    audit_routing_gap
+    audit_runs_tab_enter
+    audit_small_height_with_sql
+    audit_tree_count_group
+
+test result: FAILED. 0 passed; 11 failed; 0 ignored; 0 measured; 15 filtered out; finished in 3.48s
+
+Suites with failing assertions: ui

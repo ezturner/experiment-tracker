@@ -1,0 +1,16 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== endpoint ==
+
+running 1 test
+test endpoints ... Bands [0, 1] [0, 16384] width=8 rows=2049 Arrow bytes=189292 LZ4 IPC bytes=43562 path=ByteRangeExact
+Scan [0, 1] [0, 16384] width=1 rows=65544 Arrow bytes=7890040 LZ4 IPC bytes=539378 path=ByteRangeExact
+Chart [0, 1] [0, 16384] width=16384 rows=8 Arrow bytes=1280 LZ4 IPC bytes=2346 path=PyramidWriter
+Scan [0] [16376, 16384] width=1 rows=32 Arrow bytes=3064 LZ4 IPC bytes=2930 path=ByteRangeExact
+Scan [1] [0, 8] width=1 rows=8 Arrow bytes=1624 LZ4 IPC bytes=2802 path=ByteRangeExact
+Chart [2] [0, 6] width=8 rows=1 Arrow bytes=1036 LZ4 IPC bytes=2346 path=PyramidWriter
+Scan [2] [0, 6] width=1 rows=2 Arrow bytes=1328 LZ4 IPC bytes=2802 path=ByteRangeExact
+NaN at tail, Chart=[Object {"bucket": Number(0), "count": Number(2), "last": String("NaN"), "last_step": Number(5), "max": Number(55.0), "metric": Number(3), "min": Number(55.0), "nan_count": Number(1), "writer": Number(1)}] Scan=[Object {"attempt": Number(1), "is_nan": Bool(false), "metric": Number(3), "revision": Number(2), "seq": Number(1), "source_step": Number(2), "step": Number(4), "time_ms": Null, "value": Number(55.0), "writer": Number(1)}, Object {"attempt": Number(1), "is_nan": Bool(true), "metric": Number(3), "revision": Number(2), "seq": Number(1), "source_step": Number(3), "step": Number(5), "time_ms": Null, "value": Null, "writer": Number(1)}]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+

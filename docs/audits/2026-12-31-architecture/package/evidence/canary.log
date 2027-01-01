@@ -1,0 +1,12 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== canary ==
+
+running 2 tests
+test cold_scan_after_explicit_seal ... pre-finish seal=200 OK
+cold scan path="byte_range_exact" rows="10"
+ok
+test seal_before_finish_rejects_a_bad_segment_store ... pre-finish seal=503 Service Unavailable
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+

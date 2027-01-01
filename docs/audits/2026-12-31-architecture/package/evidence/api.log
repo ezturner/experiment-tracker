@@ -1,0 +1,54 @@
+    Finished `release` profile [optimized] target(s) in 0.14s
+== api ==
+
+running 6 tests
+test cached_response_charge_covers_retained_capacity ... 100,000-row scan raw 6038584, LZ4 424050, cache weight 424306, retained capacity 6039608, ratio 14.23x
+
+thread 'cached_response_charge_covers_retained_capacity' (4133036) panicked at target/architecture-review-0af86bf/reviewers/api/probe.rs:173:5:
+cached bytes retain excess allocation
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test expired_snapshot_consistent_with_and_without_cache ... pin 2, expired 3, floor 4, scan 200 (path cache, same body true), plain scan 410, health 200, SQL 200
+same requests after reopening store [scan, health, SQL] [410, 410, 410]
+
+thread 'expired_snapshot_consistent_with_and_without_cache' (4133189) panicked at target/architecture-review-0af86bf/reviewers/api/probe.rs:138:5:
+assertion `left == right` failed
+  left: [200, 200, 200]
+ right: [410, 410, 410]
+FAILED
+test implicit_rewind_preserves_old_snapshot_and_invalidates_live_suffix ... pin 3, old rows before 100, warm 100, cold 50, truncate None, merged buckets 100, fresh 51
+
+thread 'implicit_rewind_preserves_old_snapshot_and_invalidates_live_suffix' (4133533) panicked at target/architecture-review-0af86bf/reviewers/api/probe.rs:210:5:
+assertion `left == right` failed
+  left: (100, 50, false)
+ right: (100, 100, true)
+FAILED
+test registering_child_writer_updates_cached_canonical_ids ... resolved labels warm trainer and cold replacement
+child snapshot 1, first writer 1, canonical after registration 2, warm 1, plain 2, epochs 2/2
+
+thread 'registering_child_writer_updates_cached_canonical_ids' (4133608) panicked at target/architecture-review-0af86bf/reviewers/api/probe.rs:259:5:
+assertion `left == right` failed
+  left: (1, 2)
+ right: (2, 2)
+FAILED
+test second_viewer_survives_first_viewer_disconnect ... leader disconnected, next viewer received the data, counters {"cache_bytes":0,"cached":1,"computed":1,"joined":1,"listed":0}
+ok
+test successful_stop_drains_the_last_request_and_releases_the_directory ... stop Ok(()) after 10.540087918s, reopen error Some("Conflict"), final status Some("HTTP/1.1 200 OK")
+late response snapshot 2, rows on restart 1, replayed live bytes 48
+
+thread 'successful_stop_drains_the_last_request_and_releases_the_directory' (4133687) panicked at target/architecture-review-0af86bf/reviewers/api/probe.rs:348:5:
+a successful stop leaves the store usable and no handlers running
+FAILED
+
+failures:
+
+failures:
+    cached_response_charge_covers_retained_capacity
+    expired_snapshot_consistent_with_and_without_cache
+    implicit_rewind_preserves_old_snapshot_and_invalidates_live_suffix
+    registering_child_writer_updates_cached_canonical_ids
+    successful_stop_drains_the_last_request_and_releases_the_directory
+
+test result: FAILED. 1 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.67s
+
+Suites with failing assertions: api

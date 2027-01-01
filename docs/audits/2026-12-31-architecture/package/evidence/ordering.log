@@ -1,0 +1,20 @@
+    Finished `release` profile [optimized] target(s) in 0.13s
+== ordering ==
+
+running 1 test
+test ready_reply_before_switch_back ... 
+thread 'ready_reply_before_switch_back' (4153194) panicked at target/architecture-review-0af86bf/reviewers/client_state/ordering.rs:27:5:
+assertion `left == right` failed: cached Lineage should survive an already queued Exec answer
+  left: (0, 119, 120, 0)
+ right: (60, 119, 60, 0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    ready_reply_before_switch_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.23s
+
+Suites with failing assertions: ordering

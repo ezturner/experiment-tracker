@@ -1,0 +1,22 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== recount ==
+
+running 1 test
+test a_retry_repairs_post_commit_recount_after_read_recovers ... seal=Err(Unavailable("storage failed to find segment")), segments=2, seals=1, due=[], retry=0, actual NaNs=1, summary NaNs=0
+summary after restart=0, after direct recount=1
+
+thread 'a_retry_repairs_post_commit_recount_after_read_recovers' (4158760) panicked at target/architecture-review-0af86bf/reviewers/operations/recount.rs:59:5:
+assertion `left == right` failed: retrying seal after recovery must repair stale anomaly counts
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    a_retry_repairs_post_commit_recount_after_read_recovers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+Suites with failing assertions: recount

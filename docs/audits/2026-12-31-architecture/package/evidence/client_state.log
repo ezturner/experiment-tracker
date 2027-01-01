@@ -1,0 +1,75 @@
+    Finished `release` profile [optimized] target(s) in 0.15s
+== client_state ==
+
+running 9 tests
+test created_run_discovers_first_attempt ... 
+thread 'created_run_discovers_first_attempt' (4137391) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:161:5:
+assertion `left == right` failed: state after 60 simulated seconds and then in fresh session
+  left: Created
+ right: Running
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test exec_waiting_for_first_restarted_batch ... 
+thread 'exec_waiting_for_first_restarted_batch' (4137476) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:284:5:
+assertion `left == right` failed: new execution with no samples yet
+  left: (0, 59, 60, 0)
+ right: (-1, -1, 0, 0)
+FAILED
+test fast_replies_still_throttle_routing_brush ... distinct routing replies over 48 simulated milliseconds: [7, 8, 9, 10]
+
+thread 'fast_replies_still_throttle_routing_brush' (4137529) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:322:5:
+assertion `left == right` failed: 60 ms brush throttle with a response between each frame
+  left: 4
+ right: 1
+FAILED
+test lineage_sees_implicit_rewind_after_polling_empty_attempt ... 
+thread 'lineage_sees_implicit_rewind_after_polling_empty_attempt' (4137581) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:268:5:
+assertion `left == right` failed: default Lineage after a restart without an initial resume_step
+  left: (0, 99, 100, 0)
+ right: (0, 59, 60, 0)
+FAILED
+test live_exec_matches_clean_load ... visible exec after poll (0, 99, 100, 0), after metadata (60, 119, 60, 0), clean (60, 119, 60, 0)
+
+thread 'live_exec_matches_clean_load' (4137669) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:115:5:
+assertion `left == right` failed: first visible step as soon as snapshot changes
+  left: 0
+ right: 60
+FAILED
+test live_lineage_control ... visible lineage after poll (0, 119, 120, 0), after metadata (0, 119, 120, 0), clean (0, 119, 120, 0)
+ok
+test local_pinned_detail_after_server_stop ... 
+thread 'local_pinned_detail_after_server_stop' (4137847) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:174:5:
+assertion `left == right` failed: local data directory opened only after shutdown
+  left: (0, 99, 100, 0)
+ right: (0, 59, 60, 1)
+FAILED
+test pinned_all_attempts_survives_head_rewind ... requested 2, detail 4, current head 4
+
+thread 'pinned_all_attempts_survives_head_rewind' (4137997) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:141:5:
+assertion `left == right` failed: (first step, last step, rows, ghosts) for the same pinned link
+  left: (0, 99, 100, 0)
+ right: (0, 59, 60, 1)
+FAILED
+test switch_back_while_exec_reply_in_flight ... lineage fetch count 2, failure Some(503)
+
+thread 'switch_back_while_exec_reply_in_flight' (4138079) panicked at target/architecture-review-0af86bf/reviewers/client_state/probe.rs:249:5:
+assertion `left == right` failed: last good Lineage curve after Lineage -> Exec -> Lineage
+  left: (60, 119, 60, 0)
+ right: (0, 119, 120, 0)
+FAILED
+
+failures:
+
+failures:
+    created_run_discovers_first_attempt
+    exec_waiting_for_first_restarted_batch
+    fast_replies_still_throttle_routing_brush
+    lineage_sees_implicit_rewind_after_polling_empty_attempt
+    live_exec_matches_clean_load
+    local_pinned_detail_after_server_stop
+    pinned_all_attempts_survives_head_rewind
+    switch_back_while_exec_reply_in_flight
+
+test result: FAILED. 1 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s
+
+Suites with failing assertions: client_state

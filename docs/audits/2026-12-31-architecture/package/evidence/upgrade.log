@@ -1,0 +1,33 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `release` profile [optimized] target(s) in 0.21s
+== upgrade ==
+
+running 4 tests
+test empty_snapshot_must_not_pass_as_an_empty_store ... After rotation {"generation":2}
+Snapshot before damage 1049181 bytes. Read-only startup succeeded with 0 projects
+
+thread 'empty_snapshot_must_not_pass_as_an_empty_store' (4155072) panicked at target/architecture-review-0af86bf/reviewers/durability/upgrade.rs:134:9:
+empty snapshot silently erased all projects from view
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test failed_open_must_preserve_both_logs ... Read only corrupt: WAL record: too large: frame is over 16 MiB. Writable corrupt: WAL record: too large: frame is over 16 MiB. Journal before/after failed open 1971 / 1764 bytes
+
+thread 'failed_open_must_preserve_both_logs' (4155167) panicked at target/architecture-review-0af86bf/reviewers/durability/upgrade.rs:88:5:
+writable open changed the catalog before reporting failure
+FAILED
+test prior_sealed_ack_must_stay_idempotent ... Same-key retry duplicate true revision 2, changed payload Err(Conflict("seq 1 was already used by this writer for different data"))
+ok
+test valid_legacy_snapshot_can_precede_creation_of_next_log ... After rotation {"generation":2}
+ok
+
+failures:
+
+failures:
+    empty_snapshot_must_not_pass_as_an_empty_store
+    failed_open_must_preserve_both_logs
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s
+
+Suites with failing assertions: upgrade

@@ -1,0 +1,72 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== catalog ==
+
+running 8 tests
+test fork_committed_during_compaction_keeps_its_original_value ... merge=Ok(1) pins=[2] floor=3 parent=[9.0] child=[]/[]
+
+thread 'fork_committed_during_compaction_keeps_its_original_value' (4160596) panicked at target/architecture-review-0af86bf/reviewers/catalog/probe.rs:179:5:
+assertion `left == right` failed
+  left: ([9.0], [], [])
+ right: ([9.0], [1.0], [1.0])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test interior_crc_failure_preserves_later_catalog_commits ... catalog reopened with [(ProjectRecord { id: ProjectId(1), org: "local", slug: "first", created_at: 1798765330913 }, 0)]
+three catalog frame ends 103/207/309 bytes, after reopening 103 bytes
+
+thread 'interior_crc_failure_preserves_later_catalog_commits' (4160732) panicked at target/architecture-review-0af86bf/reviewers/catalog/probe.rs:214:5:
+assertion failed: matches!(result, Err(trk_core::Error::Corrupt(_))) && bytes == after
+FAILED
+test nested_fork_respects_the_earliest_cut ... 
+thread 'nested_fork_respects_the_earliest_cut' (4160757) panicked at target/architecture-review-0af86bf/reviewers/catalog/probe.rs:147:5:
+assertion `left == right` failed
+  left: 80
+ right: 50
+FAILED
+test pin_before_compaction_keeps_its_original_value ... merge=Ok(0) pins=[2] floor=0 parent=[9.0] child=[1.0]/[1.0]
+ok
+test pinned_implicit_resume_survives_first_sample_and_reopen ... (historical parent, child) rows after first new sample (50, 50), after reopen (50, 50)
+
+thread 'pinned_implicit_resume_survives_first_sample_and_reopen' (4160864) panicked at target/architecture-review-0af86bf/reviewers/catalog/probe.rs:135:5:
+assertion `left == right` failed
+  left: [(50, 50), (50, 50)]
+ right: [(100, 100), (100, 100)]
+FAILED
+test protects_generated_looking_name_in_other_group ... group=my-study exit=Some(1) original(name,id,file)=(true, true, true)
+trk: conflict: project 'east' also holds 'lr-sweep-00008', which is not part of the sample; nothing was changed. Seed another store with --data
+
+ok
+test protects_genuine_sweep ... group=lr-sweep exit=Some(0) original(name,id,file)=(false, false, false)
+seeded project 'east': 6 runs, 0.9 M points, 17 segments, 4.4 MiB in 0.79 s
+replaced the 1 runs of the previous sample
+next: trk serve --mode file --data target/architecture-review-0af86bf/reviewers/catalog/.tmpQgz7Is
+
+
+thread 'protects_genuine_sweep' (4161042) panicked at target/architecture-review-0af86bf/reviewers/catalog/probe.rs:96:5:
+assertion `left == right` failed
+  left: (true, (false, false, false))
+ right: (false, (true, true, true))
+FAILED
+test routing_metrics_do_not_require_consecutive_ids ... preexisting layer 1=false setup=Ok(Seeded { runs: 6, replaced: 0, segments: 17, rows: 947840, bytes: 4621115, took: 262.096178ms })
+layer 1 rows = Ok(384), all layers = Ok(18432), integrity = []
+preexisting layer 1=true setup=Ok(Seeded { runs: 6, replaced: 0, segments: 17, rows: 947840, bytes: 4621256, took: 244.145362ms })
+layer 1 rows = Ok(0), all layers = Ok(18048), integrity = []
+
+thread 'routing_metrics_do_not_require_consecutive_ids' (4161109) panicked at target/architecture-review-0af86bf/reviewers/catalog/probe.rs:245:5:
+assertion `left == right` failed
+  left: [(Some(384), Some(18432)), (Some(0), Some(18048))]
+ right: [(Some(384), Some(18432)), (Some(384), Some(18432))]
+FAILED
+
+failures:
+
+failures:
+    fork_committed_during_compaction_keeps_its_original_value
+    interior_crc_failure_preserves_later_catalog_commits
+    nested_fork_respects_the_earliest_cut
+    pinned_implicit_resume_survives_first_sample_and_reopen
+    protects_genuine_sweep
+    routing_metrics_do_not_require_consecutive_ids
+
+test result: FAILED. 2 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.86s
+
+Suites with failing assertions: catalog

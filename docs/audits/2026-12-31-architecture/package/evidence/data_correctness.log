@@ -1,0 +1,45 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== data_correctness ==
+
+running 6 tests
+test clipped_bands_match_raw_oracle_under_correction ... stage 0 width 64 path LiveRing
+stage 1 width 64 path PyramidBand
+stage 2 width 64 path PyramidBand
+stage 3 width 64 path PyramidBand
+stage 4 width 64 path PyramidBand
+ok
+test corrected_routing_uses_logical_experts_and_distinct_steps ... ok
+test histogram_bins_are_not_experts ... 
+thread 'histogram_bins_are_not_experts' (4138491) panicked at target/architecture-review-0af86bf/reviewers/data_correctness/probe.rs:184:5:
+assertion `left == right` failed
+  left: [[(1, 1.0), (9, 9.0), (15, 15.0), (75, 75.0)], [(1, 1.0), (9, 9.0), (15, 15.0), (75, 75.0)]]
+ right: [[(1, 10.0), (9, 90.0)], [(1, 10.0), (9, 90.0)]]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test lower_and_tied_samples_cannot_replace_sealed_latest ... 
+thread 'lower_and_tied_samples_cannot_replace_sealed_latest' (4138500) panicked at target/architecture-review-0af86bf/reviewers/data_correctness/probe.rs:160:5:
+assertion `left == right` failed
+  left: [(Some(9.0), 9.0, Some(9.0)), (Some(9.0), 9.0, Some(9.0))]
+ right: [(Some(0.25), 0.25, Some(0.25)), (Some(0.25), 0.25, Some(0.25))]
+FAILED
+test recount_two_samples_should_not_allocate_by_gap ... 
+thread 'recount_two_samples_should_not_allocate_by_gap' (4138646) panicked at target/architecture-review-0af86bf/reviewers/data_correctness/probe.rs:393:5:
+allocations (step gap,sealed,bytes) [(16777216, false, 262148), (16777216, true, 262148), (67108864, false, 1048580), (67108864, true, 1048580)]
+FAILED
+test sealed_scans_respect_memory_budget ... Sealed 2048-byte cap, rows and Arrow bytes Ok([(4096, 248248)])
+
+thread 'sealed_scans_respect_memory_budget' (4138717) panicked at target/architecture-review-0af86bf/reviewers/data_correctness/probe.rs:122:5:
+assertion failed: matches!(sealed, Err(Error::TooLarge(_)))
+FAILED
+
+failures:
+
+failures:
+    histogram_bins_are_not_experts
+    lower_and_tied_samples_cannot_replace_sealed_latest
+    recount_two_samples_should_not_allocate_by_gap
+    sealed_scans_respect_memory_budget
+
+test result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+Suites with failing assertions: data_correctness

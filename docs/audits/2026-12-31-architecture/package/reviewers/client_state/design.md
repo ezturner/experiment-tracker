@@ -1,0 +1,11 @@
+# Give the scene control over which replies become visible
+
+A request sequence answers “which operation finished?” The current selection answers “may this result replace the chart?” The existing test sends a newer operation before the old reply arrives (`crates/trk-viz-scene/src/session.rs:1001-1008`). Returning to cached Lineage sends nothing. Clearing pending Exec on a cache hit would cover a late reply. It misses a reply already queued when the user switches back, because `Session::update` receives first (lines 312–315). With successful HTTP requests, `ordering.rs` saw 120 visible rows fall to 60 for one update before recovering.
+
+Start with whole-run bands. Introduce a typed request in `trk-viz-scene` containing project, run, view, live or pinned selection, metrics, range and resolution. Derive both the cache key and outgoing query from it. Track the concrete revision and lineage epoch on each accepted result. Separate dispatch time from request identity.
+
+Stage replies until the screen supplies its current request. Let a shared slot accept success or failure only when both sequence and desired key match. Apply deltas only to their recorded base revision. Clear completed work even when discarded. Keep a coarse curve visible while loading a finer window of the same history. The view buttons can change selection after session update (`crates/trk-ui/src/app.rs:504-505,561-570`, `crates/trk-ui/src/chrome.rs:152-154`), so use a consistent frame selection for labels and data.
+
+Keep transport and wakeups in `Client<T>` (`crates/trk-viz-data/src/client.rs:262-290`). Transport cancellation alone cannot retract queued replies. Migrate comparison and eval slots next. Each screen can still choose its own windows and checkpoints. Preserve the distinction between multiple steps of the same run added in `0af86bf` (`crates/trk-viz-scene/src/session/evals.rs:42-51,93-111`). Preserve accepted downloads across navigation (`crates/trk-viz-scene/src/session/files.rs:60-67,132-139`).
+
+Require both switch-back timings to retain all 120 rows without another Lineage fetch. Preserve the existing zoom fallback and baseline swap tests (`crates/trk-viz-scene/src/session.rs:1119-1136`, `crates/trk-viz-scene/src/session/sides.rs:385-394`).

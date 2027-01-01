@@ -1,0 +1,25 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== handoff ==
+
+running 2 tests
+test handoff_eval_copy_is_replayable_after_navigation ... UI displays heads 3, 2, prior run head 3, copied eval_matrix(project="lab", runs=["base@2", "candidate@1"], baseline="base@2", snapshot=3)
+
+thread 'handoff_eval_copy_is_replayable_after_navigation' (4173369) panicked at target/architecture-review-0af86bf/reviewers/integrations/handoff.rs:55:5:
+{"error":"Invalid","message":"the run is at snapshot 2, not 3","next_hint":"see the arguments of eval_matrix"}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test handoff_smoke_only_exercises_ingestion ... 2027-01-01T01:02:34.804356Z ERROR create segment directory: Not a directory (os error 20)
+2027-01-01T01:02:34.804375Z  WARN archiving run 1 failed and will be retried by the next seal: unavailable: storage failed to create segment directory
+2027-01-01T01:02:34.824205Z ERROR create segment directory: Not a directory (os error 20)
+2027-01-01T01:02:34.824237Z ERROR unavailable: storage failed to create segment directory
+demo/example-6006913ace34 recorded 10 loss samples at snapshot 2 CLI=[{"samples":10}], MCP=[[10]], seal=503 Service Unavailable
+ok
+
+failures:
+
+failures:
+    handoff_eval_copy_is_replayable_after_navigation
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.30s
+
+Suites with failing assertions: handoff

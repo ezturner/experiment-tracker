@@ -1,0 +1,21 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== descendant ==
+
+running 1 test
+test detached_intermediate_with_live_descendant_survives_restart ... ancestor revision 2, initial steps [0, 1, 2], after HTTP detach [0, 1, 2], pins [], merges 1, retention floor 3, warm [0, 1, 2], fresh [1, 2], after reopening [1, 2]
+
+thread 'detached_intermediate_with_live_descendant_survives_restart' (4152405) panicked at target/architecture-review-0af86bf/reviewers/api/descendant.rs:59:5:
+assertion `left == right` failed
+  left: [[0, 1, 2], [0, 1, 2], [1, 2], [1, 2]]
+ right: [[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 2]]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    detached_intermediate_with_live_descendant_survives_restart
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.30s
+
+Suites with failing assertions: descendant

@@ -1,0 +1,77 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== sql ==
+
+running 9 tests
+test compact_answer_fits_the_byte_limit ... rows=4096, final allocation=32864, cap=98304
+
+thread 'compact_answer_fits_the_byte_limit' (4150421) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:131:38:
+called `Result::unwrap()` on an `Err` value: TooLarge("the result is larger than 0 MiB")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test concurrent_queries_keep_their_own_run ... serial [(Some(2), [Object {"first_name": String("alpha_1"), "n": Number(1)}]), (Some(4), [Object {"first_name": String("beta_1"), "n": Number(3)}])]
+shared=false, mismatches=0/128
+expected (Some(2), [Object {"first_name": String("alpha_1"), "n": Number(1)}]), got (Some(2), [Object {"first_name": String("beta_1"), "n": Number(3)}])
+shared=true, mismatches=9/128
+
+thread 'concurrent_queries_keep_their_own_run' (4150460) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:89:9:
+assertion `left == right` failed
+  left: 9
+ right: 0
+FAILED
+test deadline_covers_cold_file_reads ... budget=50ms, cold=750.94556ms Ok(1), warm=407.783µs Ok(1)
+
+thread 'deadline_covers_cold_file_reads' (4150992) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:269:9:
+assertion failed: matches!(cold, Err(trk_core::Error::TooLarge(_)))
+FAILED
+test default_limits_on_run_summary ... 127114 runs, source bytes=21691376, one slice bytes=21691376
+result bytes = 1425880, default cap = 67108864
+default query Err(TooLarge("the result is larger than 64 MiB"))
+
+thread 'default_limits_on_run_summary' (4151038) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:228:24:
+called `Result::unwrap()` on an `Err` value: TooLarge("the result is larger than 64 MiB")
+FAILED
+test mixed_http_queries_keep_their_own_run ... HTTP expected {"columns":["n","last_name"],"rows":[{"last_name":"beta_3","n":3}],"snapshot":4,"truncated":false}, got {"columns":["n","last_name"],"rows":[{"last_name":"alpha_1","n":1}],"snapshot":4,"truncated":false}
+mixed HTTP mismatches=12/128
+
+thread 'mixed_http_queries_keep_their_own_run' (4151136) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:329:5:
+assertion `left == right` failed
+  left: 12
+ right: 0
+FAILED
+test pinned_join_replays_after_a_correction ... returned snapshots Some(2) and Some(2)
+
+thread 'pinned_join_replays_after_a_correction' (4151443) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:113:5:
+assertion `left == right` failed
+  left: [Object {"reward": Number(0.0), "run_group": String("original"), "samples": Number(1)}]
+ right: [Object {"reward": Number(1.0), "run_group": String("changed"), "samples": Number(1)}]
+FAILED
+test projected_names_in_json_keep_both_values ... Arrow "name\tname\nalpha\talpha_1\n", JSON {"columns":["name","name"],"rows":[{"name":"alpha_1"}],"snapshot":2,"truncated":false}
+
+thread 'projected_names_in_json_keep_both_values' (4151453) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:300:5:
+assertion `left == right` failed
+  left: 1
+ right: 2
+FAILED
+test replacing_catalog_lists_isolates_planners_and_keeps_the_pool ... ok
+test runs_only_validates_explicit_snapshot ... head=2, metrics result=Err(Invalid("the run is at snapshot 2, not 3"))
+head=2, runs result=Ok(Some(3))
+
+thread 'runs_only_validates_explicit_snapshot' (4151501) panicked at target/architecture-review-0af86bf/reviewers/sql/probe.rs:341:9:
+assertion failed: matches!(result, Err(trk_core::Error::Invalid(_)))
+FAILED
+
+failures:
+
+failures:
+    compact_answer_fits_the_byte_limit
+    concurrent_queries_keep_their_own_run
+    deadline_covers_cold_file_reads
+    default_limits_on_run_summary
+    mixed_http_queries_keep_their_own_run
+    pinned_join_replays_after_a_correction
+    projected_names_in_json_keep_both_values
+    runs_only_validates_explicit_snapshot
+
+test result: FAILED. 1 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.44s
+
+Suites with failing assertions: sql
