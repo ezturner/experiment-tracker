@@ -102,6 +102,18 @@ impl Lab {
         let new = CreateRun { name: name.into(), history_parent, ..CreateRun::default() };
         RunId(self.store.create_run(self.project, new).await.unwrap().run_id)
     }
+    /// A fork of `parent` at `step` that reads it as of `snapshot`.
+    async fn fork(&self, name: &str, parent: &str, step: i64, snapshot: i64) -> RunId {
+        let fork = ForkSpec { parent_run: parent.into(), fork_step_inclusive: step, pinned_snapshot: Some(snapshot) };
+        let new = CreateRun { name: name.into(), history_parent: Some(fork), ..CreateRun::default() };
+        RunId(self.store.create_run(self.project, new).await.unwrap().run_id)
+    }
+    /// The same run after a restart.
+    async fn reopen(self, env: &Env) -> Self {
+        let Self { store, project, run, attempt, ranks, loss } = self;
+        drop(store);
+        Self { store: env.reopen().await, project, run, attempt, ranks, loss }
+    }
     async fn attempt(&self, run: RunId, resume_step: Option<i64>) -> i32 {
         let spec = AttemptSpec { resume_step, ..AttemptSpec::default() };
         self.store.create_attempt(run, spec).await.unwrap().attempt_id
@@ -323,6 +335,57 @@ every_mode!(forks_and_rewinds_meet_exactly_at_the_boundary, env, {
     assert_eq!(detail.attempts[0].abandoned_from, Some(60));
     // The parent cannot disappear under its fork.
     assert!(matches!(lab.store.runs.soft_delete_run(lab.run, false).await, Err(Error::Conflict(_))));
+});
+
+every_mode!(a_fork_made_during_a_merge_keeps_what_it_pins, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let old = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 2), line(0..10, 9.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    // The merge has chosen its inputs. It cannot publish the result before it is polled again.
+    let mut merge = lab.store.metrics.compact(lab.run, 2);
+    assert!(futures::poll!(&mut merge).is_pending());
+    let child = lab.fork("child", "base", 9, old).await;
+    assert_eq!(merge.await.unwrap(), 0, "the two segments have to stay apart");
+    assert_eq!(lab.lineage(child).await, line(0..10, 1.0));
+
+    let lab = lab.reopen(&env).await;
+    assert_eq!(lab.lineage(child).await, line(0..10, 1.0));
+    assert_eq!(lab.lineage(lab.run).await, line(0..10, 9.0));
+    // A fork that is there before the merge gets the same.
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 0);
+    // Without the fork nobody needs the old values.
+    lab.store.runs.soft_delete_run(child, false).await.unwrap();
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 1);
+    assert_eq!(lab.lineage(lab.run).await, line(0..10, 9.0));
+});
+
+every_mode!(a_hidden_run_keeps_what_its_forks_still_read, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let runs = &lab.store.runs;
+    let old = lab.log(lab.key(0, 1), line(0..1, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let middle = lab.fork("middle", "base", 0, old).await;
+    let key = Key { attempt: lab.attempt(middle, None).await, writer: lab.writers(middle, 1).await[0], seq: 1 };
+    let inherited = lab.log_to(middle, key, line(1..2, 2.0)).await.unwrap();
+    let leaf = lab.fork("leaf", "middle", 1, inherited).await;
+    lab.log(lab.key(0, 2), line(0..1, 9.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+
+    runs.soft_delete_run(middle, true).await.unwrap();
+    assert_eq!(runs.fork_pins(lab.run).await.unwrap(), [old], "the leaf reads the base through the hidden run");
+    assert!(matches!(runs.soft_delete_run(lab.run, false).await, Err(Error::Conflict(_))));
+    let attempt = GlobalAttemptId(lab.attempt);
+    assert!(matches!(lab.store.metrics.delete_attempt(lab.run, attempt).await, Err(Error::Conflict(_))));
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 0);
+    let lab = lab.reopen(&env).await;
+    assert_eq!(lab.lineage(leaf).await, [(0, 1.0), (1, 2.0)]);
+
+    // The pin goes with the last run that depends on it.
+    lab.store.runs.soft_delete_run(leaf, false).await.unwrap();
+    assert!(lab.store.runs.fork_pins(lab.run).await.unwrap().is_empty());
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 1);
 });
 
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {

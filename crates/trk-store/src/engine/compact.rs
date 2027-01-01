@@ -1,7 +1,7 @@
 //! Merges sealed segments into fewer, larger ones and drops replaced samples.
 
 use super::{
-    Engine,
+    Engine, Hot,
     counts::{self, CountRow, CountSource},
     publish,
     rows::Rows,
@@ -16,7 +16,7 @@ use std::{
     ops::Range,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
-use trk_core::{GlobalAttemptId, Result, RunId};
+use trk_core::{Error, GlobalAttemptId, Result, RunId};
 
 /// Several segments of one attempt read as one. Inputs are ordered by age.
 struct Merge {
@@ -131,8 +131,26 @@ impl Engine {
     pub(super) async fn compact_run(&self, run: RunId, min_parts: usize) -> Result<usize> {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
+        let mut merged = 0;
+        loop {
+            let pins = self.pins(run).await?;
+            match self.merge(&hot, &pins, min_parts, &mut merged).await {
+                // A fork was made while the segments were being merged. Choose them again around its pin.
+                Err(Error::Conflict(_)) if self.pins(run).await? != pins => {}
+                done => return done.map(|()| merged),
+            }
+        }
+    }
+
+    async fn pins(&self, run: RunId) -> Result<Vec<i64>> {
         let mut pins = self.runs.fork_pins(run).await?;
         pins.sort_unstable();
+        Ok(pins)
+    }
+
+    /// The caller holds the maintenance lock.
+    async fn merge(&self, hot: &Hot, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
+        let run = hot.run;
         let archive = min_parts < 3;
         let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
         let (segments, covered) = {
@@ -140,12 +158,11 @@ impl Engine {
             (s.segments.clone(), s.covered)
         };
         for s in segments.iter() {
-            if let Some(i) = interval(&pins, &s.part) {
+            if let Some(i) = interval(pins, &s.part) {
                 let level = if archive { 0 } else { s.part.level };
                 groups.entry((s.part.attempt.0, s.part.is_scalars(), i, level)).or_default().push(s.clone());
             }
         }
-        let mut merged = 0;
         for ((attempt, is_scalars, _, _), mut inputs) in groups {
             if inputs.len() < min_parts.max(2) {
                 continue;
@@ -175,7 +192,13 @@ impl Engine {
             let floor = if part.rows < before { covered } else { 0 };
             let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
             let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
-            self.lost(run, self.runs.commit_compaction(run, &swap).await)?;
+            let done = self.runs.commit_compaction(run, &swap).await;
+            if let Err(Error::Conflict(_)) = &done {
+                // Refused, so nothing will ever name the new file.
+                let (io, files) = (self.io.clone(), [Some(part.path.clone()), part.sidecar.clone()]);
+                let _ = blocking(move || io.remove(&files.into_iter().flatten().collect::<Vec<_>>())).await;
+            }
+            self.lost(run, done)?;
             let mut s = hot.state.write();
             let mut list: Vec<Arc<Segment>> =
                 s.segments.iter().filter(|x| !swap.retire.contains(&x.part.path)).cloned().collect();
@@ -184,9 +207,9 @@ impl Engine {
             s.floor = s.floor.max(floor);
             drop(s);
             self.compactions.fetch_add(1, Relaxed);
-            merged += 1;
+            *merged += 1;
         }
-        Ok(merged)
+        Ok(())
     }
 
     /// Segments per attempt and kind that a background pass would look at.

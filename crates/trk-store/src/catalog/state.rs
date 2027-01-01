@@ -475,13 +475,26 @@ impl State {
     pub fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>> {
         Ok(self.entry(run)?.receipts.values().cloned().collect())
     }
-    /// Revisions that live forks of `parent` still read.
+    /// Revisions of `parent` that forks still read.
     pub fn fork_pins(&self, parent: RunId) -> Result<Vec<i64>> {
         Ok(self.live_children(parent)?.map(|c| c.pinned_snapshot).collect())
     }
+    /// Forks that somebody can still read, if only through a fork of their own: a hidden run stands
+    /// between its forks and `parent`.
     fn live_children(&self, parent: RunId) -> Result<impl Iterator<Item = &LineageRef>> {
-        let children = &self.entry(parent)?.children;
-        Ok(children.iter().filter(|c| self.runs.get(&c.child).is_some_and(|r| r.record.deleted_at.is_none())))
+        Ok(self.entry(parent)?.children.iter().filter(|c| self.is_read(c.child)))
+    }
+    fn is_read(&self, run: RunId) -> bool {
+        // A fork is younger than its parent, so this ends.
+        let mut next = vec![run];
+        while let Some(r) = next.pop() {
+            let Some(r) = self.runs.get(&r) else { continue };
+            if r.record.deleted_at.is_none() {
+                return true;
+            }
+            next.extend(r.children.iter().map(|c| c.child));
+        }
+        false
     }
 
     // ----------------------------------------------------------------------------------- plan
@@ -854,14 +867,20 @@ impl State {
         let entry = self.entry(run)?;
         let mut ops: Vec<Op> = swap.add.iter().cloned().map(Op::Part).collect();
         let now = now_ms();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         for path in &swap.retire {
             match entry.parts.get(path) {
                 Some(p) if p.retired_at.is_none() => {
+                    (lo, hi) = (lo.min(p.rev_lo), hi.max(p.rev_hi));
                     ops.push(Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() }));
                 }
                 // Someone else replaced an input: publishing this result would duplicate its rows.
                 _ => return Err(Error::Conflict("a segment being compacted is already retired".into())),
             }
+        }
+        // A fork may have been made since the inputs were chosen, here or through another node.
+        if self.live_children(run)?.any(|c| (lo..hi).contains(&c.pinned_snapshot)) {
+            return Err(Error::Conflict("a fork reads what this merge would replace".into()));
         }
         let floor = entry.head.snapshot_floor.max(swap.snapshot_floor);
         ops.push(Op::Head { run, head: RunHead { snapshot_floor: floor, ..entry.head } });

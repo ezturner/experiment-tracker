@@ -58,8 +58,13 @@ async fn target(store: &Arc<Store>, name: &str) -> Target {
 
 /// Ten steps per `seq`, each worth `value`.
 async fn log(store: &Store, t: Target, seq: i64, value: f64) -> trk_core::Result<trk_core::Receipt> {
+    log_from(store, t, seq, seq * 10, value).await
+}
+
+/// Ten steps from `step` on, which corrects them if they are there already.
+async fn log_from(store: &Store, t: Target, seq: i64, step: i64, value: f64) -> trk_core::Result<trk_core::Receipt> {
     let mut c = ScalarColumns::default();
-    (0..10).for_each(|i| c.push(t.loss, Some(seq * 10 + i), None, None, value));
+    (0..10).for_each(|i| c.push(t.loss, Some(step + i), None, None, value));
     store.append_columns(t.project, t.run, Key { seq, ..t.key }, c, FixedCountsBatch::default()).await
 }
 
@@ -165,6 +170,33 @@ async fn a_paused_node_loses_its_run_without_harm() {
     log(&a, t, 6, 6.0).await.unwrap();
     assert_eq!(values(&a, t).await, tens(&[1.0, 2.0, 3.0, 5.0, 6.0]));
     a.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
+
+/// The owner of a run merges its segments before it has heard of a fork that came through another node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_spares_what_a_fork_elsewhere_pins() {
+    let Some(c) = Cluster::new("pins").await else { return };
+    let a = c.node().await;
+    let t = target(&a, "base").await;
+    let old = log_from(&a, t, 1, 0, 1.0).await.unwrap().snapshot;
+    a.seal(t.run).await.unwrap();
+    log_from(&a, t, 2, 0, 9.0).await.unwrap();
+    a.seal(t.run).await.unwrap();
+    let b = c.node().await;
+    let fork = ForkSpec { parent_run: "base".into(), fork_step_inclusive: 9, pinned_snapshot: Some(old) };
+    let new = CreateRun { name: "child".into(), history_parent: Some(fork), ..CreateRun::default() };
+    let child = Target { run: RunId(b.create_run(t.project, new).await.unwrap().run_id), ..t };
+    assert!(a.runs.fork_pins(t.run).await.unwrap().is_empty(), "nobody has told the owner");
+
+    assert_eq!(a.metrics.compact(t.run, 2).await.unwrap(), 0);
+    for store in [&a, &b, &c.node().await] {
+        assert_eq!((values(store, child).await, values(store, t).await), (tens(&[1.0]), tens(&[9.0])));
+    }
+    // The merged file that was not published is gone as well.
+    let garbage = a.garbage(Duration::ZERO).await.unwrap();
+    assert_eq!((garbage.orphans.len(), garbage.retired.len()), (0, 0), "{garbage:?}");
     drop((a, b));
     c.close().await;
 }
