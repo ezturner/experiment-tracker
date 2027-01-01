@@ -9,11 +9,13 @@ use crate::{
     moe,
     rollouts::{Rollouts, sort_word},
     router::Decision,
+    session::counts_group,
     timing::{Rolling, Sample, Sweep, SweepFrame, SweepResult},
     traces::Traces,
     tree::Section,
 };
 use trk_core::{
+    MetricKind,
     api::{RunDetail, SQL_PRESETS, ViewName},
     rollout::{self, Status},
     trace::Pick,
@@ -679,6 +681,34 @@ impl Scene {
         self.zoom_to(Viewport::around(step, MARKER_RADIUS), d);
     }
 
+    /// Shows a metric where it is drawn: a scalar in the last overview panel, expert counts on the routing
+    /// screen. `false` if nothing draws it.
+    pub fn open_metric(&mut self, d: &RunDetail, id: i32) -> bool {
+        if is_scalar(d, id) {
+            self.go(Screen::Run);
+            self.pinned_metric = Some(id);
+            return true;
+        }
+        let routed = counts_group(d).and_then(|(key, _)| d.groups.iter().find(|g| g.key == key));
+        let routed = routed.is_some_and(|g| g.metrics.iter().any(|m| m.0 == id));
+        if routed {
+            self.go(Screen::Routing);
+        }
+        routed
+    }
+
+    /// Shows a group: scalars as a heatmap, and others where [`Self::open_metric`] does.
+    pub fn open_group(&mut self, d: &RunDetail, key: &str) -> bool {
+        let Some(first) = d.groups.iter().find(|g| g.key == key).and_then(|g| g.metrics.first()) else { return false };
+        if !is_scalar(d, first.0) {
+            return self.open_metric(d, first.0);
+        }
+        self.go(Screen::Run);
+        self.heatmap = true;
+        self.group = Some(key.to_owned());
+        true
+    }
+
     /// Puts one layer of the open group into the last overview panel, or takes it out again.
     pub fn pin_layer(&mut self, d: &RunDetail) {
         let (Some(group), Some(layer)) = (&self.group, self.layer) else { return };
@@ -731,6 +761,17 @@ impl Scene {
     }
     pub fn reset_zoom(&mut self) {
         self.zoom = None;
+    }
+    /// Shows all there is on the open screen again.
+    pub fn reset_view(&mut self) {
+        match self.screen {
+            Screen::Run => self.reset_zoom(),
+            Screen::Routing => self.window = None,
+            Screen::Compare => self.compare.reset_zoom(),
+            Screen::Traces => (self.traces.zoom, self.traces.pinned) = (None, None),
+            Screen::Evals => self.evals.reset_zoom(),
+            Screen::Runs | Screen::Rollouts => {}
+        }
     }
     pub fn window(&self, d: &RunDetail) -> [i64; 2] {
         self.window.unwrap_or_else(|| moe::default_window(last_step(d)))
@@ -834,6 +875,11 @@ impl Scene {
             Compute::Cpu => &mut self.cpu_times,
         }
     }
+}
+
+/// Whether a metric holds plain numbers, which curves and heatmaps are made of.
+pub(crate) fn is_scalar(d: &RunDetail, id: i32) -> bool {
+    d.metrics.iter().any(|m| m.id.0 == id && m.kind == MetricKind::Scalar)
 }
 
 /// Newest step that can be drawn. The run's own record trails it by a moment while it is live.
@@ -943,6 +989,47 @@ mod tests {
         assert_eq!((s.view, v.start, v.end), (ViewName::AllAttempts, 352_121.0, 352_521.0));
         s.reset_zoom();
         assert_eq!(s.viewport(&d), Viewport::full(393_216));
+    }
+
+    #[test]
+    fn a_reset_is_for_the_screen_on_show() {
+        let v = Some(Viewport::new(10.0, 20.0));
+        for screen in Screen::ALL {
+            let mut s = Scene { screen, zoom: v, window: Some([10, 20]), ..Scene::default() };
+            (s.compare.zoom, s.traces.zoom, s.evals.zoom) = (v, Some(3), v);
+            s.reset_view();
+            let zoomed = [
+                (Screen::Run, s.zoom.is_some()),
+                (Screen::Routing, s.window.is_some()),
+                (Screen::Compare, s.compare.zoom.is_some()),
+                (Screen::Traces, s.traces.zoom.is_some()),
+                (Screen::Evals, s.evals.zoom.is_some()),
+            ];
+            assert!(zoomed.iter().all(|(of, on)| *on == (*of != screen)), "{screen:?}: {zoomed:?}");
+        }
+    }
+
+    #[test]
+    fn a_metric_opens_where_it_is_drawn() {
+        let layers = |what: &str| (0..4).map(|l| format!("moe/layer_{l}/{what}")).collect::<Vec<_>>();
+        let names = [vec!["train/loss".to_owned()], layers("expert_counts"), layers("slot_counts"), layers("load")];
+        let d = detail(&names.concat().iter().map(String::as_str).collect::<Vec<_>>());
+        let after = |open: &dyn Fn(&mut Scene) -> bool| {
+            let mut s = Scene { screen: Screen::Compare, heatmap: false, ..Scene::default() };
+            let opened = open(&mut s);
+            assert_eq!(opened, s.screen != Screen::Compare);
+            (s.screen, s.pinned_metric, s.group, s.heatmap)
+        };
+        assert_eq!(after(&|s| s.open_metric(&d, 1)), (Screen::Run, Some(1), None, false));
+        assert_eq!(after(&|s| s.open_metric(&d, 2)), (Screen::Routing, None, None, false));
+        // Neither a curve nor what the routing screen shows.
+        assert_eq!(after(&|s| s.open_metric(&d, 6)), (Screen::Compare, None, None, false));
+        let key = |what: &str| format!("moe/layer_N/{what}");
+        assert!(d.groups.iter().any(|g| g.key == key("load")), "{:?}", d.groups);
+        assert_eq!(after(&|s| s.open_group(&d, &key("expert_counts"))), (Screen::Routing, None, None, false));
+        assert_eq!(after(&|s| s.open_group(&d, &key("slot_counts"))), (Screen::Compare, None, None, false));
+        let load = key("load");
+        assert_eq!(after(&|s| s.open_group(&d, &load)), (Screen::Run, None, Some(load.clone()), true));
     }
 
     #[test]

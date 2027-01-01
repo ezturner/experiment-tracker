@@ -529,16 +529,16 @@ fn metric_tree(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, r: Rect) {
                     cx.scene.sections.push(*section);
                 }
             }
-            Row::Group { key, layers: true, .. } => {
-                cx.scene.group = Some(key.clone());
-                cx.scene.heatmap = true;
-            }
+            Row::Group { key, layers: true, .. } => cx.open_group(d, key),
             Row::Group { key, .. } => {
-                let first = d.groups.iter().find(|g| g.key == *key).and_then(|g| g.metrics.first());
-                cx.scene.pinned_metric = first.map(|m| m.0);
+                if let Some(m) = d.groups.iter().find(|g| g.key == *key).and_then(|g| g.metrics.first()) {
+                    cx.open_metric(d, m.0);
+                }
             }
             Row::Metric { metric, color: None, .. } => {
-                cx.scene.pinned_metric = if cx.scene.pinned_metric == Some(*metric) { None } else { Some(*metric) };
+                if cx.scene.pinned_metric.take_if(|m| *m == *metric).is_none() {
+                    cx.open_metric(d, *metric);
+                }
             }
             // An overview panel is on screen already; a pinned one goes back.
             Row::Metric { metric, .. } => {

@@ -321,3 +321,83 @@ fn the_transcript_is_the_one_of_the_run_on_screen() {
     ui.wait(|s| matches!(s, "LILAC" | "ORCHID"));
     assert!(ui.sees(|s| s == "ORCHID") && !ui.sees(|s| s == "LILAC"), "{:?}", ui.labels);
 }
+
+/// Only scalars have curves. Expert counts are on the routing screen.
+#[test]
+fn expert_counts_open_where_they_are_drawn() {
+    let dir = data();
+    let run = "screen=run&project=lab&run=base&tree=1";
+    let routing = |ui: &mut Headless| {
+        ui.wait(|s| s == "MOE 4×4" || s.contains("does not hold scalars"));
+        assert!(!ui.sees(|s| s.contains("does not hold scalars")), "{:?}", ui.labels);
+        assert!(ui.link.borrow().contains("screen=routing"), "{}", ui.link.borrow());
+    };
+    let mut ui = Headless::open(dir.path(), run);
+    ui.wait(|s| s == "moe/expert_counts [4]");
+    ui.click(ui.at("moe/expert_counts [4]"));
+    routing(&mut ui);
+    for command in ["moe/layer_0/expert_counts", "moe/layer_N/expert_counts"] {
+        let mut ui = Headless::open(dir.path(), run);
+        ui.wait(|s| s.starts_with("med "));
+        ui.palette(command);
+        routing(&mut ui);
+    }
+    // A link may still ask for their heatmap.
+    let mut ui = Headless::open(dir.path(), &format!("{run}&heatmap=1&group=moe/layer_N/expert_counts"));
+    ui.wait(|s| s.starts_with("med "));
+    for _ in 0..50 {
+        ui.draw(vec![]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!ui.sees(|s| s.contains("does not hold scalars")), "{:?}", ui.labels);
+}
+
+#[test]
+fn the_palette_resets_the_zoom_of_the_screen_on_show() {
+    let dir = data();
+    let link = "screen=compare&project=lab&runs=base,other&align=step&step=5..15";
+    let after = |reset: &dyn Fn(&mut Headless)| {
+        let mut ui = Headless::open(dir.path(), link);
+        ui.wait(|s| s.starts_with("B "));
+        assert!(ui.link.borrow().contains("step=5..15"), "{}", ui.link.borrow());
+        reset(&mut ui);
+        ui.draw(vec![]);
+        ui.link.borrow().clone()
+    };
+    let key = after(&|ui| ui.key(K::Num0, Modifiers::NONE));
+    assert!(!key.contains("step="), "{key}");
+    assert_eq!(after(&|ui| ui.palette("reset zoom")), key);
+}
+
+#[test]
+fn enter_and_space_press_the_focused_button() {
+    let dir = data();
+    for key in [K::Enter, K::Space] {
+        let mut ui = Headless::open(dir.path(), "screen=runs&project=lab");
+        ui.wait(|s| s == "[SQL]");
+        for _ in 0..32 {
+            ui.key(K::Tab, Modifiers::NONE);
+            ui.draw(vec![]);
+            let focused = ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id));
+            if focused.is_some_and(|r| r.rect.contains(ui.at("[SQL]"))) {
+                break;
+            }
+        }
+        ui.key(key, Modifiers::NONE);
+        ui.draw(vec![]);
+        assert!(ui.sees(|s| s == "SQL>") && ui.link.borrow().contains("screen=runs"), "{key:?}: {}", ui.link.borrow());
+    }
+    // Without a focused button, and from the filter, Enter opens the selected run as before.
+    for filter in [false, true] {
+        let mut ui = Headless::open(dir.path(), "screen=runs&project=lab");
+        ui.wait(|s| s == "sparse");
+        if filter {
+            ui.key(K::Slash, Modifiers::NONE);
+            ui.draw(vec![]);
+            ui.draw(vec![Event::Text("sparse".into())]);
+        }
+        ui.key(K::Enter, Modifiers::NONE);
+        ui.draw(vec![]);
+        assert!(ui.link.borrow().contains("screen=run&"), "filter {filter}: {}", ui.link.borrow());
+    }
+}

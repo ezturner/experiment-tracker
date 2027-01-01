@@ -373,6 +373,14 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Shows a metric, or the layers of a group, where they are drawn, or says that they are nowhere.
+    pub fn open(&mut self, show: impl FnOnce(&mut Scene, &RunDetail) -> bool) {
+        if self.session.detail().cloned().is_some_and(|d| !show(&mut self.scene, &d)) {
+            self.set_toast("nothing draws this kind of metric");
+        }
+        self.mark_dirty();
+    }
+
     /// Syncs `TextEdit` widgets with `Scene` fields when modified programmatically (reset, fleet toggle, presets).
     pub fn sync_filter_edit(&mut self) {
         if self.filter_edit.text != self.scene.filter {
@@ -1212,17 +1220,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "0" => {
-                if s.scene.screen == Screen::Run {
-                    s.scene.reset_zoom();
-                    s.mark_dirty();
-                    true
-                } else if s.scene.screen == Screen::Compare {
-                    s.scene.compare.reset_zoom();
-                    s.mark_dirty();
-                    true
-                } else {
-                    false
-                }
+                s.scene.reset_view();
+                s.mark_dirty();
+                true
             }
             _ => false,
         },

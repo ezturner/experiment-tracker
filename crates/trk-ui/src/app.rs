@@ -9,6 +9,7 @@ use crate::{
 };
 use eframe::egui::{self, Key, Modifiers, Pos2, Ui};
 use std::{collections::VecDeque, time::Duration};
+use trk_core::api::RunDetail;
 use trk_viz_data::{Client, File, series::median};
 use trk_viz_scene::{
     Link, Scene, Session,
@@ -58,6 +59,18 @@ impl Cx<'_> {
     }
     pub fn toast(&mut self, text: impl Into<String>) {
         self.local.toast = Some((text.into(), self.time + 3.0));
+    }
+    /// Shows a metric where it is drawn, or says that it is nowhere.
+    pub fn open_metric(&mut self, d: &RunDetail, id: i32) {
+        if !self.scene.open_metric(d, id) {
+            self.toast("nothing draws this kind of metric");
+        }
+    }
+    /// The same for the layers of a group.
+    pub fn open_group(&mut self, d: &RunDetail, key: &str) {
+        if !self.scene.open_group(d, key) {
+            self.toast("nothing draws this kind of metric");
+        }
     }
     pub fn open_palette(&mut self) {
         self.scene.palette = true;
@@ -351,10 +364,12 @@ impl App {
             self.local.palette_text.clear();
             self.local.palette_row = 0;
         }
+        // A button that has the focus is what Enter presses, as Space does.
+        let button = ctx.memory(|m| m.focused().is_some()) && !ctx.text_edit_focused();
         let mut keys = Keys {
             down: pressed(Modifiers::NONE, Key::ArrowDown),
             up: pressed(Modifiers::NONE, Key::ArrowUp),
-            enter: pressed(Modifiers::NONE, Key::Enter),
+            enter: !button && pressed(Modifiers::NONE, Key::Enter),
             space: false,
             free: false,
         };
@@ -410,8 +425,6 @@ impl App {
                 c.delta = !c.delta;
             } else if pressed(Modifiers::NONE, Key::C) {
                 c.config = !c.config;
-            } else if pressed(Modifiers::NONE, Key::Num0) {
-                c.reset_zoom();
             }
         }
         if self.scene.screen == Screen::Evals {
@@ -424,8 +437,6 @@ impl App {
                 e.drawer = !e.drawer;
             } else if pressed(Modifiers::NONE, Key::A) {
                 e.toggle_align();
-            } else if pressed(Modifiers::NONE, Key::Num0) {
-                e.reset_zoom();
             }
         }
         if on_run {
@@ -441,9 +452,10 @@ impl App {
             if pressed(Modifiers::NONE, Key::OpenBracket) {
                 self.scene.tree = !self.scene.tree;
             }
-            if pressed(Modifiers::NONE, Key::Num0) {
-                self.scene.reset_zoom();
-            }
+        }
+        // Over the episodes, this one filters too.
+        if self.scene.screen != Screen::Rollouts && pressed(Modifiers::NONE, Key::Num0) {
+            self.scene.reset_view();
         }
         keys
     }

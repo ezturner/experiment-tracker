@@ -79,10 +79,6 @@ pub fn keys(cx: &mut Cx<'_>, ctx: &egui::Context) {
     if pressed(egui::Key::CloseBracket) {
         s.table = !s.table;
     }
-    if pressed(egui::Key::Num0) {
-        s.zoom = None;
-        s.pinned = None;
-    }
     if pressed(egui::Key::P) {
         perfetto(cx);
     }

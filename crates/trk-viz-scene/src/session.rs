@@ -20,7 +20,7 @@ use crate::{
     moe::{self, Epoch, Matrix},
     panels::{self, Panel, Strip},
     ranks::{Drawing, RankLines},
-    scene::{FAVORITE_RUN, Scene},
+    scene::{FAVORITE_RUN, Scene, is_scalar},
 };
 use std::sync::Arc;
 use trk_core::{
@@ -718,6 +718,9 @@ impl Session {
             q.limit = Some(anomaly::LIMIT);
         });
         let answered = self.hits.have.is_some() || self.hits.failed.is_some();
+        // A link may name expert counts, which are no heatmap of scalars.
+        let first = |key: &String| d.groups.iter().find(|g| g.key == *key).and_then(|g| g.metrics.first());
+        scene.group.take_if(|g| first(g).is_some_and(|m| !is_scalar(d, m.0)));
         if scene.group.is_none()
             && answered
             && let Some((group, layer)) = anomaly::default_group(d, self.hits())
