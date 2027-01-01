@@ -23,6 +23,7 @@ use trk_store::{
     engine::{segment::Segment, wal},
     log,
     testing::PgSchema,
+    traits::ColumnId,
 };
 
 struct Env {
@@ -1047,6 +1048,64 @@ every_mode!(the_runs_table_shows_the_newest_visible_values, env, {
     assert_eq!(newest(&lab).await, (Some(3.0), Some(0.1)));
     lab = reopened(lab).await;
     assert_eq!(newest(&lab).await, (Some(3.0), Some(0.1)));
+});
+
+every_mode!(a_scan_is_charged_for_the_rows_it_returns, env, {
+    let lab = Lab::new(env.open().await, 2).await;
+    // Dense at first, then a sample that makes the average share of any range tiny.
+    let first = lab.log(lab.key(0, 1), line(0..5000, 1.0).into_iter().chain([(1 << 40, 1.0)])).await.unwrap();
+    // Hidden from the first snapshot, and half of it replaces what was there.
+    let second = lab.log(lab.key(0, 2), line(2500..7500, 2.0)).await.unwrap();
+    let mut answers: Vec<Vec<arrow_array::RecordBatch>> = vec![];
+    for stage in ["live", "sealed"] {
+        for (range, snapshot, rows) in [
+            (Some([0, 4096]), first, 4096),
+            (Some([0, 4096]), second, 4096),
+            (Some([4900, 6000]), first, 100),
+            (None, first, 5001),
+            (None, second, 7501),
+        ] {
+            let q = QueryRequest { snapshot: Some(snapshot), step_range: range, ..lab.request(QueryKind::Scan) };
+            let scope = lab.store.resolve(lab.run, &q).await.unwrap().scope;
+            let what = format!("{stage}, {range:?} at {snapshot}");
+            let scan = |rows: usize| lab.store.scan(scope.clone(), ColumnId::ALL.to_vec(), rows * 65);
+            let batches = scan(rows).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), rows, "{what}");
+            for short in [rows - 1, rows / 2, 1, 0] {
+                let e = scan(short).await.err();
+                assert!(matches!(e, Some(Error::TooLarge(_))), "{what}, room for {short}: {e:?}");
+            }
+            answers.push(batches);
+        }
+        lab.store.seal(lab.run).await.unwrap();
+    }
+    assert_eq!(answers[..5], answers[5..]);
+});
+
+every_mode!(a_gap_between_steps_costs_nothing, env, {
+    let lab = Lab::new(env.open().await, 2).await;
+    const FAR: i64 = 1 << 59;
+    // Enough samples for tiles, from two writers, then one of each beyond any table of buckets.
+    for rank in 0..2 {
+        let spike = |s: i64| (s, if s == 3000 { 50.0 } else { 1.0 });
+        lab.log(lab.key(rank, 1), (0..8192).chain([FAR]).map(spike)).await.unwrap();
+    }
+    for stage in ["live", "sealed"] {
+        lab.store.recount(lab.run).await.unwrap();
+        let r = lab.store.runs.get_run_by_id(lab.run).await.unwrap();
+        assert_eq!((r.spike_count, r.nan_count), (2, 0), "{stage}");
+        let hits = lab.find(Test::Above { value: 40.0 }).await;
+        assert_eq!(hits, [(3000, 50.0); 2], "{stage}");
+        for kind in [QueryKind::Bands, QueryKind::Chart] {
+            for range in [None, Some([0, 8192])] {
+                let q = QueryRequest { step_range: range, max_buckets: 64, ..lab.request(kind) };
+                let b = lab.ask(lab.run, q).await.batch;
+                let count = b.column_by_name("count").unwrap().as_primitive::<Int64Type>().values().iter().sum::<i64>();
+                assert_eq!(count, if range.is_none() { 2 * 8193 } else { 2 * 8192 }, "{stage}");
+            }
+        }
+        lab.store.seal(lab.run).await.unwrap();
+    }
 });
 
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {

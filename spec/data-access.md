@@ -170,7 +170,7 @@ pub struct ColumnarScanRequest {
     pub scope: QueryScope,
     pub projection: Vec<ColumnId>,               // only requested columns fetched via byte-range GETs
     pub ordered: bool,
-    pub memory_budget_bytes: usize,
+    pub memory_budget_bytes: usize,              // charged per row returned, so the same live and sealed; `TooLarge` past it
     pub deadline: Duration,
 }
 

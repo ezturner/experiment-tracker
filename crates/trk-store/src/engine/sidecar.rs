@@ -60,6 +60,17 @@ pub struct Level {
     pub chunks: Vec<Chunk>,
 }
 
+impl Level {
+    /// Chunks with buckets in `lo..hi`. Samples may lie very far apart, so only these may be walked,
+    /// never the numbers between them.
+    pub fn within(&self, lo: i64, hi: i64) -> &[Chunk] {
+        let span = chunk_span(self.width, self.band);
+        let from = self.chunks.partition_point(|c| c.no < lo.div_euclid(span));
+        let to = self.chunks.partition_point(|c| c.no <= (hi - 1).div_euclid(span));
+        &self.chunks[from..to.max(from)]
+    }
+}
+
 /// Buckets per chunk. Band chunks hold one value per bucket, writer chunks one per rank.
 pub fn chunk_span(width: i64, band: bool) -> i64 {
     width.saturating_mul(if band { 8192 } else { 1024 })

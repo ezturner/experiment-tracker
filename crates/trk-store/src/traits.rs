@@ -152,7 +152,7 @@ pub struct ColumnarScanRequest {
     pub projection: Vec<ColumnId>,
     /// `writer, metric, step` order. Unordered scans still deduplicate.
     pub ordered: bool,
-    /// The scan fails with `TooLarge` instead of exceeding this.
+    /// The scan fails with `TooLarge` once the rows it has found come to more than this.
     pub memory_budget_bytes: usize,
     pub deadline: Duration,
 }

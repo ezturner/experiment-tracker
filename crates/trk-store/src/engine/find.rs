@@ -20,7 +20,7 @@ use trk_core::{
 };
 
 /// Rows examined at a time. Long scans walk forward in steps and stop at the limit.
-const BUDGET: i64 = 4 << 20;
+const BUDGET: usize = 4 << 20;
 /// Bucket width of the spike baseline.
 const SPIKE_WIDTH: i64 = 256;
 
@@ -237,17 +237,7 @@ impl Plan {
                 (c, out)
             })
             .collect();
-        let rows = |s: &Span| match s {
-            Span::Rows { parts, lo, hi, .. } => {
-                let of = |p: &(Src, Range<u64>)| match &p.0 {
-                    Src::Seg(..) => (p.1.end - p.1.start) as i64,
-                    Src::Live(r) => (r.at.partition_point(|a| a < hi) - r.at.partition_point(|a| a < lo)) as i64,
-                };
-                parts.iter().map(of).sum()
-            }
-            _ => 0,
-        };
-        let total: i64 = spans.iter().flat_map(|s| &s.1).map(rows).sum();
+        let total: usize = spans.iter().flat_map(|s| &s.1).map(Span::located).sum();
         if total > BUDGET && hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             return Ok(self.sweep(candidates, lo, mid, take)? && self.sweep(candidates, mid, hi, take)?);
@@ -292,7 +282,7 @@ impl Plan {
             let width = m.levels[level].width;
             let per_chunk = chunk_span(width, false);
             let mut nos: Vec<i64> =
-                ranges.iter().flat_map(|(a, b)| a.div_euclid(per_chunk)..=(b - 1).div_euclid(per_chunk)).collect();
+                ranges.iter().flat_map(|(a, b)| m.levels[level].within(*a, *b)).map(|c| c.no).collect();
             nos.dedup();
             let mut kept: Vec<(i64, i64)> = vec![];
             for ((_, _, _, no), tiles) in self.chunks(seg, s.metric, level, &nos)? {

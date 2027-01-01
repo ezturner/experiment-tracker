@@ -1,8 +1,13 @@
 //! Raw rows as a stream of Arrow batches, deduplicated and masked like every other read.
+//!
+//! How many rows a stretch of steps holds is only known once it has been read: samples may lie far
+//! apart, replace each other, or be newer than the snapshot. So a scan reads a bounded number at a
+//! time and its budget is charged with the rows that come out, which are the same live and sealed.
 
 use super::{
     Engine,
-    query::{Plan, Sources, Span, WHOLE},
+    query::{Plan, Sources, Span, WriterParts},
+    write::PAGE,
 };
 use crate::{blocking, traits::ColumnarScanRequest};
 use arrow_array::RecordBatch;
@@ -12,15 +17,46 @@ use std::{sync::Arc, time::Instant};
 use trk_core::{Clock, Error, Result, schema::Scan};
 
 const BATCH_ROWS: usize = 512 << 10;
+/// A full output row; the projection only makes it smaller.
+const ROW_BYTES: usize = 65;
 
-/// One output series: a writer's samples of one metric.
-struct Item {
+/// One output series: a writer's samples of one metric, per piece.
+struct Group {
     writer: i32,
     metric: i32,
     clock: Clock,
+    parts: Vec<WriterParts>,
+}
+
+/// A stretch of a [`Group`] on its own clock.
+type Stretch = (usize, i64, i64);
+
+/// A stretch that is small enough to read.
+struct Item<'a> {
+    group: &'a Group,
     /// `(attempt, spans)` in step order.
     spans: Vec<(i32, Vec<Span>)>,
+}
+
+/// A scan between two batches.
+struct Progress {
+    groups: Vec<Group>,
+    /// What is left, the next one last.
+    todo: Vec<Stretch>,
+    /// Rows that came out so far, and how many may.
     rows: usize,
+    most: usize,
+}
+
+impl Progress {
+    fn charge(&mut self, rows: usize) -> Result<()> {
+        self.rows += rows;
+        if self.rows > self.most {
+            let most = self.most;
+            return Err(Error::TooLarge(format!("the scan covers over {most} rows; narrow the range or the metrics")));
+        }
+        Ok(())
+    }
 }
 
 impl Engine {
@@ -28,34 +64,27 @@ impl Engine {
         let deadline = Instant::now() + req.deadline;
         let start = async move {
             let plan = Arc::new(self.plan(&req.scope).await?);
-            let p = plan.clone();
-            let items = blocking(move || p.scan_items()).await?;
-            let rows: usize = items.iter().map(|i| i.rows).sum();
-            // 65 bytes is a full output row; the projection only makes it smaller.
-            if rows.saturating_mul(65) > req.memory_budget_bytes {
-                return Err(Error::TooLarge(format!("the scan covers {rows} rows; narrow the range or the metrics")));
-            }
+            let (p, most) = (plan.clone(), req.memory_budget_bytes / ROW_BYTES);
+            let scan = blocking(move || p.scan_start(most)).await?;
             let names: Vec<&'static str> = req.projection.iter().map(|c| c.name()).collect();
-            Ok((plan, Arc::new(items), names))
+            Ok((plan, scan, names))
         };
         futures::stream::once(start)
             .flat_map(move |ready| match ready {
                 Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
-                Ok((plan, items, names)) => futures::stream::unfold(Some(0), move |at| {
-                    let (plan, items, names) = (plan.clone(), items.clone(), names.clone());
+                Ok((plan, scan, names)) => futures::stream::unfold(Some((scan, true)), move |state| {
+                    let (plan, names) = (plan.clone(), names.clone());
                     async move {
-                        let from = at.filter(|at| *at < items.len() || (*at == 0 && items.is_empty()))?;
+                        // An empty scan still is one batch, which carries the columns.
+                        let (mut scan, _) = state.filter(|(scan, first)| *first || !scan.todo.is_empty())?;
                         if Instant::now() > deadline {
                             return Some((Err(Error::Busy("the scan ran past its deadline".into())), None));
                         }
-                        let (mut to, mut rows) = (from, 0);
-                        while to < items.len() && (to == from || rows + items[to].rows <= BATCH_ROWS) {
-                            rows += items[to].rows;
-                            to += 1;
-                        }
-                        let batch = blocking(move || plan.scan_batch(&items[from..to], &names)).await;
-                        let next = batch.is_ok().then_some(to.max(from + 1));
-                        Some((batch, next))
+                        let step = blocking(move || Ok((plan.scan_batch(&mut scan, &names)?, scan))).await;
+                        Some(match step {
+                            Ok((batch, scan)) => (Ok(batch), Some((scan, false))),
+                            Err(e) => (Err(e), None),
+                        })
                     }
                 })
                 .boxed(),
@@ -65,42 +94,74 @@ impl Engine {
 }
 
 impl Plan {
-    fn scan_items(&self) -> Result<Vec<Item>> {
-        let sources: Vec<Sources> = self.metrics()?.par_iter().map(|m| self.sources(*m)).collect::<Result<_>>()?;
-        let mut items: Vec<Item> = vec![];
+    fn scan_start(&self, most: usize) -> Result<Progress> {
+        let mut out = Progress { groups: vec![], todo: vec![], rows: 0, most };
+        // Indexes often know that there is too much before anything is read.
+        if self.scope.since_snapshot.is_none() {
+            let known = self.metrics()?.into_par_iter().filter_map(|m| self.totals(m, false)).flatten();
+            let rows = known.filter(|(who, _)| self.keeps(who.1)).map(|(_, t)| t.samples as usize).sum();
+            out.charge(rows)?;
+            out.rows = 0;
+        }
+        let sources: Vec<Sources> = self.metrics()?.par_iter().map(|m| self.unread(*m)).collect::<Result<_>>()?;
+        let mut all: Vec<(Group, i64, i64)> = vec![];
         for s in &sources {
-            for w in &s.writers {
-                let mut spans = vec![];
-                self.spans(w, &[(s.window.start, s.window.end.min(WHOLE))], 0, &mut spans);
-                let rows: usize = w.parts.iter().map(|p| self.estimate(p)).sum();
-                let part = (self.pieces[w.piece].piece.attempt.0, spans);
-                match items.last_mut() {
-                    Some(i) if (i.writer, i.metric) == (w.writer, s.metric) => {
-                        i.spans.push(part);
-                        i.rows += rows;
-                    }
-                    _ => {
-                        items.push(Item { writer: w.writer, metric: s.metric, clock: s.clock, spans: vec![part], rows })
-                    }
+            for parts in s.writers.chunk_by(|a, b| a.writer == b.writer) {
+                let ends = || parts.iter().flat_map(|w| &w.parts);
+                let lo = ends().map(|p| p.lo).min().unwrap_or(0).max(s.window.start);
+                let hi = ends().map(|p| p.hi).max().unwrap_or(0).min(s.window.end);
+                let (writer, parts) = (parts[0].writer, parts.to_vec());
+                all.push((Group { writer, metric: s.metric, clock: s.clock, parts }, lo, hi));
+            }
+        }
+        all.sort_by_key(|(g, ..)| (g.writer, g.metric));
+        out.todo = all.iter().enumerate().rev().map(|(i, (_, lo, hi))| (i, *lo, *hi)).collect();
+        out.groups = all.into_iter().map(|(g, ..)| g).collect();
+        Ok(out)
+    }
+
+    /// The next rows of a scan. Empty only if there are none left.
+    fn scan_batch(&self, scan: &mut Progress, names: &[&str]) -> Result<RecordBatch> {
+        // Pages are read whole, so less than a few would only split them.
+        let most = scan.most.clamp(4 * PAGE, BATCH_ROWS);
+        let out = loop {
+            let (mut items, mut rows) = (vec![], 0);
+            while let Some((i, lo, hi)) = scan.todo.pop() {
+                let item = self.item(&scan.groups[i], lo, hi);
+                let n: usize = item.spans.iter().flat_map(|s| &s.1).map(Span::located).sum();
+                if n > most && hi - lo > most as i64 {
+                    let mid = lo + (hi - lo) / 2;
+                    scan.todo.extend([(i, mid, hi), (i, lo, mid)]);
+                } else if rows > 0 && rows + n > most {
+                    scan.todo.push((i, lo, hi));
+                    break;
+                } else if n > 0 {
+                    rows += n;
+                    items.push(item);
                 }
             }
-        }
-        items.sort_by_key(|i| (i.writer, i.metric));
-        Ok(items)
-    }
-
-    fn estimate(&self, p: &super::query::Part) -> usize {
-        match &p.src {
-            super::query::Src::Live(r) => r.len(),
-            super::query::Src::Seg(seg, ordinal) => {
-                let s = self.series(*seg, *ordinal);
-                let share = (p.hi - p.lo) as f64 / (s.last - s.first + 1) as f64;
-                (s.rows as f64 * share).ceil() as usize
+            let out = self.read_items(&items)?;
+            drop(items);
+            scan.charge(out.step.len())?;
+            if !out.step.is_empty() || scan.todo.is_empty() {
+                break out;
             }
-        }
+        };
+        let batch = out.into_batch()?;
+        let index: Vec<usize> = names.iter().filter_map(|n| batch.schema().index_of(n).ok()).collect();
+        Ok(batch.project(&index)?)
     }
 
-    fn scan_batch(&self, items: &[Item], names: &[&str]) -> Result<RecordBatch> {
+    fn item<'a>(&self, group: &'a Group, lo: i64, hi: i64) -> Item<'a> {
+        let spans = |w: &WriterParts| {
+            let mut spans = vec![];
+            self.spans(w, &[(lo, hi)], 0, &mut spans);
+            (self.pieces[w.piece].piece.attempt.0, spans)
+        };
+        Item { group, spans: group.parts.iter().map(spans).filter(|s| !s.1.is_empty()).collect() }
+    }
+
+    fn read_items(&self, items: &[Item<'_>]) -> Result<Scan> {
         let loaded = self.load(items.iter().flat_map(|i| i.spans.iter().flat_map(|s| &s.1)), true)?;
         let parts: Vec<Scan> = items
             .par_iter()
@@ -111,7 +172,7 @@ impl Plan {
                         let r = self.rows(span, &loaded)?;
                         let n = r.len();
                         out.source_step.extend((0..n).map(|i| r.src(i)));
-                        let (step, time) = match item.clock {
+                        let (step, time) = match item.group.clock {
                             Clock::Step => (r.at, r.other),
                             Clock::WallTime => (r.other, r.at),
                         };
@@ -120,12 +181,12 @@ impl Plan {
                         out.value.extend(r.val);
                         out.seq.extend(r.seq);
                         out.revision.extend(r.rev);
-                        out.writer.extend(std::iter::repeat_n(item.writer, n));
-                        out.metric.extend(std::iter::repeat_n(item.metric, n));
+                        out.writer.extend(std::iter::repeat_n(item.group.writer, n));
+                        out.metric.extend(std::iter::repeat_n(item.group.metric, n));
                         out.attempt.extend(std::iter::repeat_n(*attempt, n));
                     }
                 }
-                Ok(if item.spans.len() > 1 { by_clock(out, item.clock) } else { out })
+                Ok(if item.spans.len() > 1 { by_clock(out, item.group.clock) } else { out })
             })
             .collect::<Result<_>>()?;
         let mut all = Scan::default();
@@ -140,9 +201,7 @@ impl Plan {
             all.seq.extend(p.seq);
             all.revision.extend(p.revision);
         }
-        let batch = all.into_batch()?;
-        let index: Vec<usize> = names.iter().filter_map(|n| batch.schema().index_of(n).ok()).collect();
-        Ok(batch.project(&index)?)
+        Ok(all)
     }
 }
 

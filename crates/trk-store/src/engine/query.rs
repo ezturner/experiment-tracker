@@ -13,7 +13,7 @@ use super::{
     mem::MemTable,
     rows::{Cell, Cells, Rows, push_cell, push_rows},
     segment::{Block, Columns, Opened, Segment, TileCache},
-    sidecar::{Metric, Series, Tiles, chunk_span},
+    sidecar::{Metric, Series, Tiles},
     write::{band, cells_in, fold_into},
 };
 use crate::{
@@ -141,7 +141,8 @@ impl Engine {
 /// Where one stretch of a series lives.
 #[derive(Clone)]
 pub(super) enum Src {
-    /// Index into [`Plan::scalars`] and ordinal of the series there.
+    /// Index into [`Plan::scalars`] and ordinal of the series there. Only a scan leaves rows in it that
+    /// the snapshot hides.
     Seg(usize, u32),
     /// Rows already in memory: the live tail, or what an older snapshot sees of a segment.
     Live(Arc<Rows>),
@@ -179,6 +180,18 @@ pub(super) enum Span {
     Total { seg: usize, ordinal: u32 },
     Tiles { seg: usize, ordinal: u32, level: usize, lo: i64, hi: i64 },
     Rows { parts: Vec<(Src, Range<u64>)>, lo: i64, hi: i64, dedup: bool },
+}
+
+impl Span {
+    /// Rows that have to be looked at to read it.
+    pub fn located(&self) -> usize {
+        let Self::Rows { parts, lo, hi, .. } = self else { return 0 };
+        let of = |(src, rows): &(Src, Range<u64>)| match src {
+            Src::Seg(..) => (rows.end - rows.start) as usize,
+            Src::Live(r) => r.at.partition_point(|a| a < hi) - r.at.partition_point(|a| a < lo),
+        };
+        parts.iter().map(of).sum()
+    }
 }
 
 /// Bytes behind a set of spans.
@@ -350,6 +363,16 @@ impl Plan {
     }
 
     pub(super) fn sources(&self, metric: i32) -> Result<Sources> {
+        self.look_up(metric, true)
+    }
+
+    /// The same without reading anything. Where the snapshot shows only some rows of a segment, they
+    /// stay there until [`Plan::rows`] picks them out, which needs their versions.
+    pub(super) fn unread(&self, metric: i32) -> Result<Sources> {
+        self.look_up(metric, false)
+    }
+
+    fn look_up(&self, metric: i32, settle: bool) -> Result<Sources> {
         let clock = self.dict.by_id.get(&MetricId(metric)).map_or(Clock::Step, |m| m.spec.clock);
         let mut by_writer: FxHashMap<(usize, i32), Vec<Part>> = FxHashMap::default();
         let since = self.scope.since_snapshot;
@@ -370,7 +393,7 @@ impl Plan {
                 if a >= b || !self.keeps(writer) {
                     continue;
                 }
-                if series.rev_max > snapshot {
+                if series.rev_max > snapshot && settle {
                     partial.push((writer, series, s.seg.locate(&s.open, series, clock, a, b)));
                     continue;
                 }
@@ -557,12 +580,11 @@ impl Plan {
                 Span::Tiles { seg, ordinal, level, lo, hi } => {
                     let metric = self.series(*seg, *ordinal).metric;
                     let Some(l) = self.metric_of(*seg, metric).map(|m| &m.levels[*level]) else { continue };
-                    let span = chunk_span(l.width, false);
                     let nos = tiles.entry((*seg, metric, *level)).or_default();
                     // Consecutive writers ask for the same chunks, so this stays short.
-                    for no in lo.div_euclid(span)..=(hi - 1).div_euclid(span) {
-                        if nos.last() != Some(&no) {
-                            nos.push(no);
+                    for c in l.within(*lo, *hi) {
+                        if nos.last() != Some(&c.no) {
+                            nos.push(c.no);
                         }
                     }
                 }
@@ -631,6 +653,10 @@ impl Plan {
                     let clock = self.metric_of(*seg, s.metric).map_or(Clock::Step, |m| m.clock);
                     let missing = || Error::Unavailable("rows were not loaded".into());
                     let mut rows = loaded.blocks.get(seg).ok_or_else(missing)?.rows(s, clock, range.clone())?;
+                    let snapshot = self.pieces[self.scalars[*seg].piece].piece.snapshot;
+                    if s.rev_max > snapshot {
+                        rows.retain(|r, i| r.rev[i] <= snapshot);
+                    }
                     if rows.at.first().is_some_and(|a| a < lo) || rows.at.last().is_some_and(|a| a >= hi) {
                         rows.retain(|r, i| r.at[i] >= *lo && r.at[i] < *hi);
                     }
@@ -670,9 +696,8 @@ impl Plan {
             Span::Tiles { seg, ordinal, level, lo, hi } => {
                 let metric = self.series(*seg, *ordinal).metric;
                 let Some(l) = self.metric_of(*seg, metric).map(|m| &m.levels[*level]) else { return Ok(mix) };
-                let span = chunk_span(l.width, false);
-                for no in lo.div_euclid(span)..=(hi - 1).div_euclid(span) {
-                    if let Some(t) = loaded.tiles.get(&(*seg, metric, *level, no)) {
+                for c in l.within(*lo, *hi) {
+                    if let Some(t) = loaded.tiles.get(&(*seg, metric, *level, c.no)) {
                         fold_into(out, cells_in(t.cells_of(*ordinal), *lo, *hi), width);
                     }
                 }
@@ -775,9 +800,8 @@ impl Plan {
                 holes.push((bucket(clip.end), bucket(clip.end) + width));
             }
             let ranges = subtract((t.lo.max(window.0), t.hi.min(window.1)), &union(holes));
-            let span = chunk_span(width, true);
             for (lo, hi) in ranges {
-                let nos: Vec<i64> = (lo.div_euclid(span)..=(hi - 1).div_euclid(span)).collect();
+                let nos: Vec<i64> = m.levels[level].within(lo, hi).iter().map(|c| c.no).collect();
                 for (_, tiles) in self.chunks(seg, src.metric, level, &nos)? {
                     let from = tiles.cells.partition_point(|c| c.0 < lo);
                     let to = tiles.cells.partition_point(|c| c.0 < hi);
@@ -1074,7 +1098,7 @@ impl Plan {
 
     /// What each writer logged in each piece, from indexes alone. `None` if a source is visible only
     /// in part, or if two of them may hold the same step.
-    fn totals(&self, metric: i32, counts: bool) -> Option<Vec<(Who, Tally)>> {
+    pub(super) fn totals(&self, metric: i32, counts: bool) -> Option<Vec<(Who, Tally)>> {
         let clock = self.dict.by_id.get(&MetricId(metric)).map_or(Clock::Step, |m| m.spec.clock);
         let mut all: Vec<(Who, Tally)> = vec![];
         for s in if counts { &self.counts } else { &self.scalars } {
@@ -1149,7 +1173,7 @@ impl Plan {
 }
 
 /// A piece and the canonical id of a writer in it. Only within one can a step be logged twice.
-type Who = (usize, i32);
+pub(super) type Who = (usize, i32);
 
 /// The distinct steps somebody logged.
 #[derive(Clone, Copy, Debug, PartialEq)]
