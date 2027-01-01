@@ -24,6 +24,11 @@ async fn seeded(dir: &std::path::Path) -> Arc<Store> {
     store
 }
 
+/// With a deadline that no query here comes near, however busy the machine is.
+fn patient(store: Arc<Store>) -> Sql {
+    Sql::with_limits(store, Limits { time: Duration::from_secs(120), ..Limits::default() })
+}
+
 fn ask(sql: &str) -> SqlRequest {
     SqlRequest { sql: sql.into(), run: Some(seed::HERO.into()), ..SqlRequest::default() }
 }
@@ -41,7 +46,7 @@ fn number(b: &RecordBatch, name: &str, row: usize) -> f64 {
 async fn the_tables_say_what_the_ui_says() {
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path()).await;
-    let sql = Sql::new(store.clone());
+    let sql = patient(store.clone());
     let hero = store.run(seed::PROJECT, seed::HERO).await.unwrap();
     let health: Health = store.health(hero.id, None).await.unwrap();
 
@@ -110,7 +115,7 @@ async fn a_writer_goes_by_its_newest_label() {
     let batch = serde_json::json!({ "attempt": attempt, "writer": writer, "seq": 1,
         "points": [{ "metric": "loss", "step": 0, "value": null }] });
     let receipt = store.append_json(project, run, serde_json::from_value(batch).unwrap()).await.unwrap();
-    let sql = Sql::new(store.clone());
+    let sql = patient(store.clone());
     let label = async || {
         let q = "SELECT writer FROM anomalies";
         let q = SqlRequest { run: Some("r".into()), snapshot: Some(receipt.snapshot), ..ask(q) };
@@ -125,7 +130,7 @@ async fn a_writer_goes_by_its_newest_label() {
 #[tokio::test(flavor = "multi_thread")]
 async fn presets_run_as_they_are() {
     let dir = tempfile::tempdir().unwrap();
-    let sql = Sql::new(seeded(dir.path()).await);
+    let sql = patient(seeded(dir.path()).await);
     let [top, layers, anomalies] = PRESETS;
     let b = table(&sql, top.sql).await;
     assert_eq!(b.num_rows(), 50);
@@ -152,7 +157,7 @@ async fn presets_run_as_they_are() {
 async fn nothing_can_be_written_or_read_from_outside() {
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path()).await;
-    let sql = Sql::new(store.clone());
+    let sql = patient(store.clone());
     let out = dir.path().join("out.csv");
     for q in [
         "DROP TABLE runs".to_owned(),
@@ -243,7 +248,7 @@ async fn a_runaway_query_ends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queries_at_once_answer_for_their_own_run() {
     let dir = tempfile::tempdir().unwrap();
-    let sql = Arc::new(Sql::new(seeded(dir.path()).await));
+    let sql = Arc::new(patient(seeded(dir.path()).await));
     let of = |run: &str| SqlRequest {
         run: Some(run.into()),
         ..ask("SELECT count(*) n, min(name) a, max(name) z, sum(samples) s FROM metrics")
@@ -301,7 +306,7 @@ impl Lab {
     }
     async fn ask(&self, q: &str) -> trk_core::Result<Vec<serde_json::Value>> {
         let q = SqlRequest { sql: q.into(), run: Some("alpha".into()), ..SqlRequest::default() };
-        Ok(json(&Sql::new(self.store.clone()).query(&q).await?.batch))
+        Ok(json(&patient(self.store.clone()).query(&q).await?.batch))
     }
 }
 
@@ -446,7 +451,7 @@ async fn a_query_opens_only_the_rollouts_it_can_use() {
         // One that has read nothing yet.
         let cfg = StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) };
         let store = Store::open(cfg).await.unwrap();
-        let sql = Sql::new(store.clone());
+        let sql = patient(store.clone());
         let q = SqlRequest { sql: format!("SELECT step FROM rollouts {rest}"), ..request.clone() };
         let io = store.engine().io();
         let mut reads = vec![];
@@ -527,7 +532,7 @@ async fn a_snapshot_is_checked_and_tables_without_one_are_named() {
     let (store, mut request) = with_rollouts(dir.path(), 1).await;
     let head = store.run("lab", "alpha").await.unwrap();
     let head = store.metrics.head(head.id).await.unwrap();
-    let sql = Sql::new(store.clone());
+    let sql = patient(store.clone());
     for (from, live) in [
         ("metrics", &[][..]),
         ("runs", &["runs"]),
