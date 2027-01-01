@@ -6,6 +6,8 @@
 
 mod evals;
 mod files;
+#[cfg(test)]
+mod live;
 mod sides;
 pub use sides::Versus;
 
@@ -109,23 +111,40 @@ struct Loaded<T> {
     at: f64,
 }
 
+/// An answer that has not yet been held against what the screen wants by now.
+#[derive(Debug)]
+struct Arrived<T> {
+    seq: u64,
+    key: Key,
+    meta: Meta,
+    answer: Result<T, Failure>,
+    at: f64,
+}
+
 #[derive(Debug)]
 struct Slot<T> {
     have: Option<Loaded<T>>,
     sent: Option<(u64, Key, f64)>,
+    arrived: Option<Arrived<T>>,
     want: Option<(Key, f64)>,
     failed: Option<(Key, Failure, f64)>,
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self { have: None, sent: None, want: None, failed: None }
+        Self { have: None, sent: None, arrived: None, want: None, failed: None }
     }
 }
 
 impl<T> Slot<T> {
-    /// Whether to ask for `key` now. `wake` is lowered to when it is worth looking again.
+    /// Files what has arrived if it is for `key`, and tells whether to ask for that now. `wake` is
+    /// lowered to when it is worth looking again.
     fn due(&mut self, key: &Key, pace: Pace, now: f64, wake: &mut f64) -> bool {
+        if let Some(a) = self.arrived.take()
+            && (a.key == *key || self.is_near(&a, key, pace))
+        {
+            self.file(a);
+        }
         if self.have.as_ref().is_some_and(|h| h.key == *key) {
             self.want = None;
             self.failed = None;
@@ -162,23 +181,32 @@ impl<T> Slot<T> {
         }
         true
     }
+    /// While a view moves, where it just was is better than where it was before that. Not once the
+    /// view is somewhere that is at hand already.
+    fn is_near(&self, a: &Arrived<T>, key: &Key, pace: Pace) -> bool {
+        let moves = !matches!(pace, Pace::Now) && a.answer.is_ok() && self.have.as_ref().is_none_or(|h| h.key != *key);
+        moves && Key { range: key.range, ..a.key.clone() } == *key
+    }
     fn send(&mut self, seq: u64, key: Key, now: f64) {
         self.failed = None;
+        self.arrived = None;
         self.sent = Some((seq, key, now));
     }
-    /// Takes an answer unless a later question has replaced this one.
-    fn receive(&mut self, seq: u64, meta: Meta, r: Result<T, Failure>, now: f64) -> bool {
-        let Some((_, key, _)) = self.sent.take_if(|s| s.0 == seq) else { return false };
-        match r {
+    /// Takes an answer unless a later question has replaced this one. [`Self::due`] files it: between
+    /// asking and then, the screen may have gone back to what it had.
+    fn receive(&mut self, seq: u64, meta: Meta, answer: Result<T, Failure>, now: f64) {
+        if let Some((_, key, _)) = self.sent.take_if(|s| s.0 == seq) {
+            self.arrived = Some(Arrived { seq, key, meta, answer, at: now });
+        }
+    }
+    fn file(&mut self, a: Arrived<T>) {
+        let Arrived { seq, key, meta, answer, at } = a;
+        match answer {
             Ok(value) => {
                 self.failed = None;
-                self.have = Some(Loaded { key, value: Arc::new(value), meta, version: seq, at: now });
-                true
+                self.have = Some(Loaded { key, value: Arc::new(value), meta, version: seq, at });
             }
-            Err(f) => {
-                self.failed = Some((key, f, now));
-                false
-            }
+            Err(f) => self.failed = Some((key, f, at)),
         }
     }
     fn value(&self) -> Option<&Arc<T>> {
@@ -341,14 +369,6 @@ impl Session {
         self.ask_run(scene, now, &mut wake);
         if let Some(d) = self.detail().cloned() {
             self.panels = Arc::new(panels::overview(&d, scene.pinned_metric));
-            let answered = self.hits.have.is_some() || self.hits.failed.is_some();
-            if scene.group.is_none()
-                && answered
-                && let Some((group, layer)) = anomaly::default_group(&d, self.hits())
-            {
-                scene.group = Some(group);
-                scene.layer = scene.layer.or(layer);
-            }
             // A sweep measures drawing; nothing may arrive in the middle of it.
             if scene.sweep_progress().is_none() {
                 self.follow(scene, &d, now, &mut wake);
@@ -476,7 +496,7 @@ impl Session {
                     self.$slot.receive(seq, meta, answer, now)
                 }};
             }
-            let filed = match part {
+            match part {
                 Part::Projects => file!(projects, Projects),
                 Part::Runs => file!(runs, Runs, *),
                 Part::Run => file!(run, Run, *),
@@ -489,16 +509,14 @@ impl Session {
                 Part::Routing => file!(routing, Routing),
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
-                Part::Sql => file!(sql, Sql),
-                Part::Delta | Part::Side(_) | Part::Eval(_) | Part::File(_) => false,
-            };
-            if part == Part::Run
-                && filed
-                && let Some(h) = &self.run.have
-            {
-                self.head = self.head.max(Some(h.value.snapshot));
-                self.followed = self.head;
-                self.followed_at = now;
+                Part::Sql => {
+                    file!(sql, Sql);
+                    // A query runs because someone said so, and nothing else on screen changes what it asked.
+                    if let Some(a) = self.sql.arrived.take() {
+                        self.sql.file(a);
+                    }
+                }
+                Part::Delta | Part::Side(_) | Part::Eval(_) | Part::File(_) => {}
             }
         }
     }
@@ -579,10 +597,16 @@ impl Session {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         // Loaded from the table screen too, so opening the pinned run is instant.
         let key = Key { project: project.clone(), run: run.clone(), refresh: self.run_round, ..Key::default() };
+        let version = self.run.version();
         if self.run.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
             self.run.send(seq, key, now);
             self.client.ask((Part::Run, seq), Ask::Run { project, run, snapshot: None });
+        }
+        if let Some(h) = self.run.have.as_ref().filter(|h| h.version != version) {
+            self.head = self.head.max(Some(h.value.snapshot));
+            self.followed = self.head;
+            self.followed_at = h.at;
         }
     }
 
@@ -632,7 +656,7 @@ impl Session {
         }
     }
 
-    fn ask_plots(&mut self, scene: &Scene, d: &RunDetail, now: f64, wake: &mut f64) {
+    fn ask_plots(&mut self, scene: &mut Scene, d: &RunDetail, now: f64, wake: &mut f64) {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         let snapshot = scene.snap.or(self.followed);
         let base = Key { project, run, view: scene.view, snapshot, ..Key::default() };
@@ -657,6 +681,14 @@ impl Session {
             q.test = Some(Test::Anomaly(Spike::default()));
             q.limit = Some(anomaly::LIMIT);
         });
+        let answered = self.hits.have.is_some() || self.hits.failed.is_some();
+        if scene.group.is_none()
+            && answered
+            && let Some((group, layer)) = anomaly::default_group(d, self.hits())
+        {
+            scene.group = Some(group);
+            scene.layer = scene.layer.or(layer);
+        }
         let mut metrics: Vec<i32> = self.panels.iter().map(|p| p.metric).collect();
         metrics.extend(drop_metric(d).filter(|m| !metrics.contains(m)));
         if !metrics.is_empty() {
@@ -1051,10 +1083,10 @@ mod tests {
         assert!(!s.due(&key(9), Pace::Settle, 9.0, &mut wake), "already on its way");
         // The view moves on; the late answer to the first question is dropped.
         s.send(2, key(20), 0.3);
-        assert!(!s.receive(1, Meta::default(), Ok(1), 0.4));
-        assert!(s.receive(2, Meta::default(), Ok(2), 0.5));
-        assert_eq!((s.value().map(|v| **v), s.version()), (Some(2), 2));
+        s.receive(1, Meta::default(), Ok(1), 0.4);
+        s.receive(2, Meta::default(), Ok(2), 0.5);
         assert!(!s.due(&key(20), Pace::Now, 1.0, &mut wake));
+        assert_eq!((s.value().map(|v| **v), s.version()), (Some(2), 2));
 
         // Throttled: at most one question per interval while brushing.
         s.send(3, key(30), 2.0);
@@ -1062,12 +1094,64 @@ mod tests {
 
         // Failures keep what is shown. Temporary ones are tried again after a while.
         let busy = Failure { status: 503, message: String::new() };
-        assert!(!s.receive(3, Meta::default(), Err(busy), 3.0));
-        assert_eq!(s.value().map(|v| **v), Some(2));
+        s.receive(3, Meta::default(), Err(busy), 3.0);
         assert!(!s.due(&key(30), Pace::Now, 5.9, &mut wake) && s.due(&key(30), Pace::Now, 6.0, &mut wake));
+        assert_eq!(s.value().map(|v| **v), Some(2));
         s.send(4, key(30), 6.0);
         s.receive(4, Meta::default(), Err(Failure { status: 400, message: String::new() }), 6.1);
         assert!(!s.due(&key(30), Pace::Now, 1e6, &mut wake), "a bad request stays bad");
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_what_is_wanted_when_it_arrives() {
+        let view = |view| Key { view, ..Key::default() };
+        let (a, b) = (view(ViewName::Lineage), view(ViewName::Execution));
+        let busy = || Failure { status: 503, message: String::new() };
+        let mut wake = f64::INFINITY;
+        let held = |s: &Slot<i32>| (s.value().map(|v| **v), s.failed.is_some());
+        for pace in [Pace::Now, Pace::Settle, Pace::Throttle] {
+            for answer in [Ok(2), Err(busy())] {
+                let mut s: Slot<i32> = Slot::default();
+                s.send(1, a.clone(), 0.0);
+                s.receive(1, Meta::default(), Ok(1), 0.1);
+                assert!(!s.due(&a, pace, 0.1, &mut wake));
+                // Away and back before the answer: what was there is still right, and needs no retry.
+                s.send(2, b.clone(), 1.0);
+                s.receive(2, Meta::default(), answer, 1.1);
+                assert!(!s.due(&a, pace, 1.1, &mut wake), "no reason to ask again");
+                assert_eq!(held(&s), (Some(1), false));
+            }
+        }
+        // Nothing at hand either: an answer to another question is not one to this.
+        let mut s: Slot<i32> = Slot::default();
+        for answer in [Ok(2), Err(busy())] {
+            s.send(1, b.clone(), 1.0);
+            s.receive(1, Meta::default(), answer, 1.1);
+            assert!(s.due(&a, Pace::Now, 1.1, &mut wake));
+            assert_eq!(held(&s), (None, false));
+        }
+        s.send(2, a.clone(), 2.0);
+        s.receive(2, Meta::default(), Err(busy()), 2.1);
+        assert!(!s.due(&a, Pace::Now, 2.2, &mut wake));
+        assert_eq!(held(&s), (None, true));
+    }
+
+    #[test]
+    fn a_moving_window_shows_where_it_just_was() {
+        let key = |r: i64| Key { range: Some([r, r + 1]), ..Key::default() };
+        let mut wake = f64::INFINITY;
+        for pace in [Pace::Settle, Pace::Throttle] {
+            let mut s: Slot<i32> = Slot::default();
+            s.send(1, key(1), 0.0);
+            s.receive(1, Meta::default(), Ok(1), 0.05);
+            s.due(&key(2), pace, 0.05, &mut wake);
+            assert_eq!(s.value().map(|v| **v), Some(1), "better than nothing until the next one");
+            // Where the window is now is at hand, so an answer for where it was says nothing new.
+            s.send(2, key(3), 1.0);
+            s.receive(2, Meta::default(), Ok(3), 1.05);
+            s.due(&key(1), pace, 1.05, &mut wake);
+            assert_eq!(s.value().map(|v| **v), Some(1));
+        }
     }
 
     #[test]
