@@ -1409,6 +1409,8 @@ mod tests {
         // The clock runs ahead so the test need not wait for polls. The jump makes a full refresh due, which
         // comes first: whichever of it and the small update wins would show the new steps.
         let mut now = 100.0;
+        // The first look finds it due, and the second asks.
+        s.update(&mut scene, now);
         s.update(&mut scene, now);
         while s.is_loading() {
             std::thread::sleep(Duration::from_millis(5));
