@@ -1,4 +1,4 @@
-//! `[Can I Trust This Run?]`: the run's integrity ledger, below the trust strip.
+//! Run integrity ledger drawer, anchored below the run context bar.
 
 use crate::{
     app::Cx,

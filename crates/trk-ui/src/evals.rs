@@ -132,6 +132,28 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
 fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect) {
     let t = cx.t;
     let mut bar = Bar::new(ui, t, r);
+
+    // Right side first: export actions (always reachable even when developer telemetry footer is hidden).
+    if let Some(m) = matrix {
+        if bar
+            .button(Side::Right, "eval_copy_mcp", Spans::new("Copy MCP", font::small(), t.ink_secondary))
+            .is_some_and(|b| b.on_hover_text("Copy MCP eval comparison call").clicked())
+        {
+            let snaps = cx.session.eval_snapshots(cx.scene);
+            bar.ui.ctx().copy_text(m.mcp_command(cx.scene.project.as_deref(), snaps.as_deref()));
+            cx.local.toast = Some(("MCP call copied".into(), cx.time + 1.5));
+        }
+        bar.separator(Side::Right);
+        if bar
+            .button(Side::Right, "eval_copy_tsv", Spans::new("Copy TSV", font::small(), t.ink_secondary))
+            .is_some_and(|b| b.on_hover_text("Copy eval matrix as TSV").clicked())
+        {
+            bar.ui.ctx().copy_text(m.to_tsv());
+            cx.local.toast = Some(("TSV copied".into(), cx.time + 1.5));
+        }
+        bar.gap(Side::Right, 8.0);
+    }
+
     bar.text(Side::Left, Spans::new("Columns: ", font::small(), t.ink_muted));
 
     let refs = cx.scene.evals.runs.clone();

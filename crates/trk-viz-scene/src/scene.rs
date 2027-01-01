@@ -93,6 +93,12 @@ pub struct Scene {
     /// Where the last frame that had anything to compute did so, and why.
     pub routed: Decision,
     pub profiler: bool,
+    /// Settings modal (`Ctrl+,` or `,` when not typing).
+    pub settings: bool,
+    /// Contextual `Display` popover in the top bar.
+    pub display_menu: bool,
+    /// Developer render telemetry footer (hidden by default; toggled in Settings → Developer).
+    pub show_telemetry: bool,
     pub palette: bool,
     pub help: bool,
     /// Pinned snapshot; `None` follows the run.
@@ -186,6 +192,9 @@ impl Default for Scene {
             gpu_available: true,
             routed: Decision::default(),
             profiler: false,
+            settings: false,
+            display_menu: false,
+            show_telemetry: false,
             palette: false,
             help: false,
             snap: None,
@@ -230,6 +239,7 @@ impl Scene {
             compute: link.compute.unwrap_or_default(),
             // The profiler is where a sweep's result shows up.
             profiler: link.profiler || link.sweep,
+            show_telemetry: link.telemetry,
             held: link.hover_step,
             // A snapshot is a number of one run's own, so the matrix keeps one per column.
             snap: link.snap.filter(|_| screen != Screen::Evals),
@@ -380,6 +390,7 @@ impl Scene {
             compute: Some(self.chosen_compute()).filter(|c| *c != ComputePolicy::Auto),
             theme: (self.theme == Theme::Light).then_some(Theme::Light),
             profiler: self.profiler,
+            telemetry: self.show_telemetry,
             // Opening the link again should show the view, not measure it again.
             sweep: false,
             hover_step: self.held.filter(|_| self.screen == Screen::Run || on_compare),
@@ -596,6 +607,7 @@ impl Scene {
         }
         self.screen = screen;
         self.ledger &= screen == Screen::Run;
+        self.display_menu = false;
     }
     /// From a marker on the step axis to the profile behind it.
     pub fn open_trace(&mut self, step: i64) {

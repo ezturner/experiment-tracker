@@ -100,6 +100,8 @@ pub enum Menu {
     Sort,
     /// Other runs with something to show.
     Run,
+    /// Abandoned-attempt rewind steps when a run has several.
+    Rewinds,
 }
 
 type Save = Box<dyn Fn(&File) -> Result<String, String>>;
@@ -154,6 +156,43 @@ pub struct Local {
 }
 
 impl Local {
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            runs: runs::RunsView::default(),
+            runs_row: None,
+            scroll_to: None,
+            only_checked: false,
+            state_menu: false,
+            add_run: None,
+            add_ckpt: None,
+            sql: sql::View::default(),
+            focus_sql: false,
+            pointing: false,
+            tree_row: None,
+            tree_offset: 0.0,
+            anomaly_row: None,
+            focus_filter: false,
+            brush: None,
+            palette_text: String::new(),
+            palette_row: 0,
+            palette_fresh: false,
+            start_sweep: false,
+            provenance: false,
+            menu: None,
+            menu_fresh: false,
+            rollouts: rollouts::View::default(),
+            layouts: VecDeque::new(),
+            toast: None,
+            fps: None,
+            frames: VecDeque::new(),
+            direct: false,
+            link: Box::new(|_| String::new()),
+            page: Box::new(|_| false),
+            save: Box::new(|_| Ok(String::new())),
+        }
+    }
+
     /// Opens a menu, or closes it when it is the one already open.
     pub fn open_menu(&mut self, menu: Menu, at: Pos2) {
         self.menu = if self.menu.is_some_and(|m| m.0 == menu) { None } else { Some((menu, at)) };
@@ -402,6 +441,12 @@ impl App {
                 self.scene.tree = true;
             }
         }
+        if pressed(Modifiers::COMMAND, Key::Comma) || pressed(Modifiers::NONE, Key::Comma) {
+            self.scene.settings = !self.scene.settings;
+            if self.scene.settings {
+                self.scene.display_menu = false;
+            }
+        }
         if pressed(Modifiers::SHIFT, Key::P) {
             self.scene.profiler = !self.scene.profiler;
         }
@@ -465,6 +510,10 @@ impl App {
         let (s, l) = (&mut self.scene, &mut self.local);
         if s.palette {
             s.palette = false;
+        } else if s.settings {
+            s.settings = false;
+        } else if s.display_menu {
+            s.display_menu = false;
         } else if l.menu.take().is_some() || l.add_run.take().is_some() || l.add_ckpt.take().is_some() {
         } else if l.state_menu {
             l.state_menu = false;
@@ -577,7 +626,9 @@ impl eframe::App for App {
         }
         chrome::top_bar(&mut cx, ui);
         chrome::problem(&mut cx, ui);
-        chrome::footer(&mut cx, ui);
+        if cx.scene.show_telemetry || cx.scene.help {
+            chrome::footer(&mut cx, ui);
+        }
         if cx.scene.sql.open {
             sql::show(&mut cx, ui);
         }
@@ -593,6 +644,12 @@ impl eframe::App for App {
         cx.local.menu_fresh = false;
         if cx.scene.profiler {
             chrome::profiler(&mut cx, &ctx);
+        }
+        if cx.scene.display_menu {
+            chrome::display_popover(&mut cx, &ctx);
+        }
+        if cx.scene.settings {
+            chrome::settings_modal(&mut cx, &ctx);
         }
         if palette && cx.scene.palette {
             cx.keys = palette_keys;

@@ -374,12 +374,12 @@ fn enter_and_space_press_the_focused_button() {
     let dir = data();
     for key in [K::Enter, K::Space] {
         let mut ui = Headless::open(dir.path(), "screen=runs&project=lab");
-        ui.wait(|s| s == "[SQL]");
+        ui.wait(|s| s == "SQL");
         for _ in 0..32 {
             ui.key(K::Tab, Modifiers::NONE);
             ui.draw(vec![]);
             let focused = ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id));
-            if focused.is_some_and(|r| r.rect.contains(ui.at("[SQL]"))) {
+            if focused.is_some_and(|r| r.rect.contains(ui.at("SQL"))) {
                 break;
             }
         }

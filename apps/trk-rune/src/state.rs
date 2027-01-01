@@ -17,7 +17,7 @@ use trk_viz_scene::{
     evals::EvalMatrix,
     fleet::{self, FleetSummary},
     format, heat, ledger,
-    link::{Colormap, Compute, Screen, Theme},
+    link::{Colormap, Compute, Screen},
     moe,
     panels::{Panel, Strip, YRange},
     rollouts,
@@ -301,6 +301,7 @@ pub struct AppState {
     pub project_menu_open: bool,
     pub state_menu_open: bool,
     pub runs_row: Option<usize>,
+    pub rewind_cycle: usize,
     pub toast: Option<(String, f64)>,
     pub derived: Derived,
     last_fingerprint: u64,
@@ -354,6 +355,7 @@ impl AppState {
             project_menu_open: false,
             state_menu_open: false,
             runs_row: None,
+            rewind_cycle: 0,
             toast: None,
             derived: Derived::default(),
             last_fingerprint: 0,
@@ -527,9 +529,8 @@ impl AppState {
             Screen::Run => {
                 self.session.is_settled(&self.scene)
                     && detail_matches
-                    && (!self.scene.ledger
-                        || (self.derived.run.ledger.is_some()
-                            && (self.derived.run.health.is_some() || self.session.health().is_err())))
+                    && (self.derived.run.health.is_some() || self.session.health().is_err())
+                    && (!self.scene.ledger || self.derived.run.ledger.is_some())
             }
             Screen::Routing => {
                 detail_matches
@@ -649,7 +650,9 @@ impl AppState {
         self.session.flame_version().hash(&mut h);
         self.session.page_version().hash(&mut h);
         self.session.is_loading().hash(&mut h);
-        self.session.health().ok().flatten().is_some().hash(&mut h);
+        self.session.hits_loaded().hash(&mut h);
+        self.session.health().is_err().hash(&mut h);
+        self.session.health().ok().flatten().map(|hl| hl.snapshot).hash(&mut h);
         self.session.projects().map(|p| p.projects.len()).hash(&mut h);
         if let Some(p) = self.session.problem(self.now_s) {
             true.hash(&mut h);
@@ -779,8 +782,10 @@ impl AppState {
                     });
                 self.derived.run.epochs = self.session.epochs();
 
-                // Docked layer heatmap.
+                // Docked layer heatmap (`LogRatio` is for MoE routing; layer norms use Inferno/Viridis).
                 if self.scene.heatmap {
+                    let layer_cmap =
+                        if self.scene.colormap == Colormap::Viridis { Colormap::Viridis } else { Colormap::Inferno };
                     let range = self.session.grid_range();
                     self.derived.run.heatmap_range = range;
                     self.derived.run.heatmap_peak = self.session.grid_peak(&self.scene, viewport);
@@ -790,7 +795,7 @@ impl AppState {
                         let hkey = (
                             gver,
                             self.scene.group.clone().unwrap_or_default(),
-                            self.scene.colormap,
+                            layer_cmap,
                             viewport.start.to_bits(),
                             viewport.end.to_bits(),
                         );
@@ -800,14 +805,14 @@ impl AppState {
                                 &grid,
                                 viewport,
                                 r,
-                                self.scene.colormap,
+                                layer_cmap,
                             );
                             self.derived.run.heatmap_dims = dims;
                             self.derived.run.last_heat_key = Some(hkey);
                         }
-                        if self.derived.run.last_ramp_map != Some(self.scene.colormap) {
-                            chart::update_ramp_pixels(&self.derived.run.ramp_pixels, self.scene.colormap);
-                            self.derived.run.last_ramp_map = Some(self.scene.colormap);
+                        if self.derived.run.last_ramp_map != Some(layer_cmap) {
+                            chart::update_ramp_pixels(&self.derived.run.ramp_pixels, layer_cmap);
+                            self.derived.run.last_ramp_map = Some(layer_cmap);
                         }
                     }
                 }
@@ -1102,9 +1107,20 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.blur();
             return true;
         }
+        if s.scene.settings || s.scene.display_menu {
+            s.scene.settings = false;
+            s.scene.display_menu = false;
+            s.mark_dirty();
+            return true;
+        }
         if s.project_menu_open || s.state_menu_open {
             s.project_menu_open = false;
             s.state_menu_open = false;
+            s.mark_dirty();
+            return true;
+        }
+        if s.scene.help {
+            s.scene.help = false;
             s.mark_dirty();
             return true;
         }
@@ -1138,7 +1154,28 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     match &ev.key {
+        Key::Text(t) if t == "," && (ev.mods.cmd || ev.mods.ctrl) => {
+            s.scene.settings = !s.scene.settings;
+            if s.scene.settings {
+                s.scene.display_menu = false;
+            }
+            s.mark_dirty();
+            true
+        }
         Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
+            "," => {
+                s.scene.settings = !s.scene.settings;
+                if s.scene.settings {
+                    s.scene.display_menu = false;
+                }
+                s.mark_dirty();
+                true
+            }
+            "?" => {
+                s.scene.help = !s.scene.help;
+                s.mark_dirty();
+                true
+            }
             "1" => {
                 s.go(Screen::Runs);
                 true
@@ -1215,9 +1252,34 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "b" if s.scene.screen == Screen::Run => {
+                s.scene.toggle_band();
+                s.mark_dirty();
+                true
+            }
+            "[" if s.scene.screen == Screen::Run => {
                 s.scene.tree = !s.scene.tree;
                 s.mark_dirty();
                 true
+            }
+            "+" | "=" if s.scene.screen == Screen::Run => {
+                if let Some(d) = s.derived.run.detail.clone() {
+                    let v = s.scene.viewport(&d);
+                    s.scene.zoom_at((v.start + v.end) * 0.5, 0.5, &d);
+                    s.mark_dirty();
+                    true
+                } else {
+                    false
+                }
+            }
+            "-" | "_" if s.scene.screen == Screen::Run => {
+                if let Some(d) = s.derived.run.detail.clone() {
+                    let v = s.scene.viewport(&d);
+                    s.scene.zoom_at((v.start + v.end) * 0.5, 2.0, &d);
+                    s.mark_dirty();
+                    true
+                } else {
+                    false
+                }
             }
             "0" => {
                 s.scene.reset_view();
@@ -1226,6 +1288,26 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => false,
         },
+        Key::Left if s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
+            if let Some(d) = s.derived.run.detail.clone() {
+                let v = s.scene.viewport(&d);
+                s.scene.pan(-0.25 * v.span(), &d);
+                s.mark_dirty();
+                true
+            } else {
+                false
+            }
+        }
+        Key::Right if s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
+            if let Some(d) = s.derived.run.detail.clone() {
+                let v = s.scene.viewport(&d);
+                s.scene.pan(0.25 * v.span(), &d);
+                s.mark_dirty();
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -1237,13 +1319,5 @@ pub fn compute_badge(s: &AppState) -> (&'static str, &'static str) {
         (trk_viz_scene::link::ComputePolicy::Auto, Compute::Cpu) => ("○", "Auto→CPU"),
         (_, Compute::Gpu) => ("●", "GPU"),
         (_, Compute::Cpu) => ("○", "CPU"),
-    }
-}
-
-/// Short label for the active `Theme`.
-pub fn theme_icon(theme: Theme) -> &'static str {
-    match theme {
-        Theme::Dark => "☾ Dark",
-        Theme::Light => "☀ Light",
     }
 }

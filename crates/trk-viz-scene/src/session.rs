@@ -380,7 +380,11 @@ impl Session {
             self.panels = Arc::new(panels::overview(&d, scene.pinned_metric));
             // A sweep measures drawing; nothing may arrive in the middle of it.
             if scene.sweep_progress().is_none() {
+                let round = self.run_round;
                 self.follow(scene, &d, now, &mut wake);
+                if self.run_round != round {
+                    self.ask_run(scene, now, &mut wake);
+                }
                 // Screens 5 and 6 show no curves, and what they do show should not wait for any.
                 if !matches!(scene.screen, Screen::Traces | Screen::Rollouts) {
                     self.ask_plots(scene, &d, now, &mut wake);
@@ -397,7 +401,7 @@ impl Session {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         let snapshot = scene.snap.or(self.followed);
         let key = Key { project: project.clone(), run: run.clone(), snapshot, ..Key::default() };
-        if scene.ledger && scene.screen == Screen::Run && self.health.due(&key, Pace::Now, now, wake) {
+        if scene.screen == Screen::Run && self.health.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
             self.health.send(seq, key, now);
             self.client.ask((Part::Health, seq), Ask::Health { project, run, snapshot });
@@ -1470,5 +1474,17 @@ mod tests {
         // The directory is not free while somebody else has the store.
         drop(store);
         rt.block_on(running.stop()).unwrap();
+    }
+
+    #[test]
+    fn heartbeat_refresh_sends_run_request_in_same_update() {
+        let mut s = Session::new(Client::open(seeded(), || ()).unwrap());
+        let mut scene = Scene::open(Link::parse("screen=run&run=marin-535b-hero"));
+        let start = Instant::now();
+        drive(&mut s, &mut scene, start, |s, sc| s.is_settled(sc) && s.health().unwrap().is_some());
+        assert!(!s.is_loading(), "settled before heartbeat jump");
+        // Advance past HEARTBEAT on a running run: the same update() must dispatch Part::Run immediately.
+        s.update(&mut scene, HEARTBEAT + 10.0);
+        assert!(s.is_loading(), "follow() heartbeat bump must dispatch Part::Run in the same update()");
     }
 }

@@ -272,6 +272,14 @@ fn filter(cx: &mut Cx<'_>, ui: &mut Ui, page: &RolloutPage, r: Rect) {
         "save the rows of this list, transcripts included, as Parquet"
     };
     if bar
+        .button(Side::Right, "copy json top", Spans::new("Copy JSON", font::ui(), t.ink_secondary))
+        .is_some_and(|b| b.on_hover_text("copy the open episode with its transcript").clicked())
+    {
+        let ctx = bar.ui.ctx().clone();
+        copy_json(cx, &ctx);
+    }
+    bar.separator(Side::Right);
+    if bar
         .button(Side::Right, "export", Spans::new(label, font::ui(), t.ink_primary))
         .is_some_and(|b| b.on_hover_text(tip).clicked())
     {

@@ -257,19 +257,14 @@ fn header(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, head: Rect, grid: Option<
     let t = cx.t;
     let mut bar = Bar::new(ui, t, head);
     if bar
-        .button(Side::Right, "close heatmap", Spans::new("[×]", font::mono(), t.ink_secondary))
-        .is_some_and(|r| r.clicked())
+        .button(Side::Right, "close heatmap", Spans::new("×", font::mono(), t.ink_secondary))
+        .is_some_and(|r| r.on_hover_text("Hide layer heatmap (h)").clicked())
     {
         cx.scene.heatmap = false;
     }
-    let map = layer_map(cx.scene.colormap);
-    let label = Spans::new(format!("[{}]", map.name()), font::mono(), t.ink_secondary);
-    if bar.button(Side::Right, "layer colors", label).is_some_and(|r| r.on_hover_text("switch colors").clicked()) {
-        cx.scene.colormap = if map == Colormap::Inferno { Colormap::Viridis } else { Colormap::Inferno };
-    }
     if let Some(layer) = cx.scene.layer {
         let pinned = cx.scene.pinned_metric.is_some();
-        let text = if pinned { format!("[Unpin L{layer:02}]") } else { format!("[Pin L{layer:02}]") };
+        let text = if pinned { format!("Unpin L{layer:02}") } else { format!("Pin L{layer:02}") };
         let r = bar.button(Side::Right, "pin layer", Spans::new(text, font::mono(), t.ink_secondary));
         if r.is_some_and(|r| r.on_hover_text("this layer's curve in the last panel").clicked()) {
             cx.scene.pin_layer(d);
