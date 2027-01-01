@@ -16,7 +16,10 @@ Each run:
 1. Launches `target/release/trk serve --mode <mode>` on an isolated loopback port.
 2. Measures **cold** and **15-iteration warm p50/p95** client wall time (`ms`), server compute time (`X-Trk-Server-Us`), payload size (`bytes`), and execution path (`X-Trk-Path`) across 7 core Marin 535B + 10,005-run workloads.
 3. Executes `verify_gpu` on the local hardware GPU (RTX 5070 Ti) to verify exact bit/pixel parity (`0/255` RGBA, `0.00e0` decimation & cross-run delta) and measure native `rust-gpu` vs CPU kernel speedups.
-4. Persists a timestamped JSON snapshot in `history/` tagged with the active git branch and commit SHA.
+4. Checks that it measured the intended workload: the full sample (10,000 runs, 393,216 steps), enough rows from every endpoint, a first answer from the expected path, repeats from the cache, and a passing `verify_gpu`. If not, it lists the reasons, exits with an error and saves nothing.
+5. Persists a timestamped JSON snapshot in `history/` tagged with the active git branch and commit SHA.
+
+`python3 benchmarks/continuous/test_bench_loop.py` tests these checks without a server or a GPU.
 
 ## Longitudinal Server Performance (Warm Server p50, Postgres 17 + 76.6M-Row Marin 535B + 10,005 Runs)
 

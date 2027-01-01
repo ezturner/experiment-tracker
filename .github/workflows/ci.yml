@@ -36,6 +36,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Test the benchmark runner's checks
+        run: python3 benchmarks/continuous/test_bench_loop.py
+
       - name: Clippy workspace
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 

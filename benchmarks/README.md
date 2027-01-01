@@ -20,5 +20,8 @@ target/release/trk bench seed-marin --mode file
 python3 benchmarks/continuous/bench_loop.py --mode file --tag baseline
 ```
 
+A run over a smaller sample, or one whose answers or hardware checks are not as
+expected, prints the reasons and exits with an error. It saves no snapshot.
+
 The storage and scale harnesses have standalone dependencies. Read their
 resource requirements before running them.

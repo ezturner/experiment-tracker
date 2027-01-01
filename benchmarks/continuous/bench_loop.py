@@ -9,7 +9,8 @@ Measures real end-to-end latency & throughput across:
   5. Full-run anomaly search (`find` spikes + NaNs)
   6. Hardware `rust-gpu` vs CPU shader parity & timing (`verify_gpu`)
 Writes timestamped JSON snapshots to `benchmarks/continuous/history/` and prints
-a markdown comparison table against the previous run.
+a table. A run that did not measure the intended workload, such as one over a
+smaller sample or with a failed verifier, is reported and not saved.
 """
 
 import argparse
@@ -27,6 +28,57 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HIST_DIR = REPO_ROOT / "benchmarks/continuous/history"
+HERO = "projects/east/runs/marin-535b-hero"
+
+# What `trk bench seed-marin` makes by default.
+FULL_RUNS, FULL_STEPS = 10_000, 393_216
+
+# Per endpoint: fewest rows over the full sample, and the path that computes the first answer. The
+# runs table always comes from memory. Every other repeat must come from the cache of results.
+EXPECTED = {
+    "runs_columns_10k_all": (10_000, "cache"),
+    "runs_columns_filtered_sorted": (1_000, "cache"),
+    "hero_bands_overview_6x": (3_000, "pyramid_band"),
+    "hero_bands_all_attempts": (1_000, "pyramid_band"),
+    "hero_heatmap_48_layers": (48 * 256, "pyramid_writer"),
+    "hero_routing_sum_48x384": (48 * 384, "pyramid_writer"),
+    "hero_find_anomalies": (1, "byte_range_exact"),
+}
+
+
+def problems(snap: dict) -> list[str]:
+    """Why this snapshot is not comparable with the others. Empty when it is."""
+    out = []
+    fixture = snap["fixture"]
+    for what, least in [("runs", FULL_RUNS), ("hero_steps", FULL_STEPS)]:
+        if fixture[what] < least:
+            out.append(f"the sample has {fixture[what]} {what}, not {least} or more: seed it in full")
+    measured = {b["name"]: b for b in snap["endpoints"]}
+    if measured.keys() != EXPECTED.keys():
+        out.append(f"endpoints {sorted(measured.keys() ^ EXPECTED.keys())} are missing or have no expectation")
+    for name, (rows, path) in EXPECTED.items():
+        if (b := measured.get(name)) is None:
+            continue
+        if b["rows"] < rows:
+            out.append(f"{name}: {b['rows']} rows, not {rows} or more")
+        if b["path"] != path:
+            out.append(f"{name}: first answered by {b['path']!r}, not {path!r}")
+        if b["warm_paths"] != ["cache"]:
+            out.append(f"{name}: repeats answered by {b['warm_paths']}, not by the cache alone")
+    gpu = snap["rust_gpu_verify"]
+    if gpu["exit_code"] != 0 or not any(ln.startswith("[PASS]") for ln in gpu["lines"]):
+        out.append(f"verify_gpu exited with {gpu['exit_code']} after {len(gpu['lines'])} results")
+    return out
+
+
+def save(snap: dict, directory: Path) -> Path:
+    """Writes a snapshot, or exits with what is wrong with it."""
+    if wrong := problems(snap):
+        sys.exit("Not saved, because this is not the workload of a baseline:\n  " + "\n  ".join(wrong))
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{snap['mode']}_{snap['tag']}.json"
+    path.write_text(json.dumps(snap, indent=2) + "\n")
+    return path
 
 
 def http_req(url: str, body: dict | None = None):
@@ -54,8 +106,10 @@ def bench_endpoint(name: str, url: str, body: dict | None = None, iters: int = 1
     cold = http_req(url, body)
     warm_client = []
     warm_server = []
+    warm_paths = set()
     for _ in range(iters):
         r = http_req(url, body)
+        warm_paths.add(r["path"])
         warm_client.append(r["client_ms"])
         warm_server.append(r["server_us"])
     warm_client.sort()
@@ -67,6 +121,7 @@ def bench_endpoint(name: str, url: str, body: dict | None = None, iters: int = 1
         "bytes": cold["bytes"],
         "rows": cold["rows"],
         "path": cold["path"],
+        "warm_paths": sorted(warm_paths),
         "cold_client_ms": round(cold["client_ms"], 3),
         "cold_server_us": cold["server_us"],
         "warm_client_p50_ms": round(warm_client[p50_idx], 3),
@@ -74,6 +129,17 @@ def bench_endpoint(name: str, url: str, body: dict | None = None, iters: int = 1
         "warm_server_p50_us": warm_server[p50_idx],
         "warm_server_p95_us": warm_server[p95_idx],
     }
+
+
+def fixture(base: str) -> dict:
+    """How large the sample behind this server is."""
+    def get(path):
+        with urllib.request.urlopen(f"{base}/v1/{path}", timeout=30) as resp:
+            return json.load(resp)
+
+    runs = {p["slug"]: p["runs"] for p in get("projects")["projects"]}.get("east", 0)
+    steps = get(HERO)["watermarks"]["visible_step"] if runs else None
+    return {"runs": runs, "hero_steps": 0 if steps is None else steps + 1}
 
 
 def run_verify_gpu():
@@ -102,7 +168,6 @@ def main():
     parser.add_argument("--tag", default="snapshot")
     args = parser.parse_args()
 
-    HIST_DIR.mkdir(parents=True, exist_ok=True)
     base = f"http://127.0.0.1:{args.port}"
 
     srv = subprocess.Popen(
@@ -113,6 +178,8 @@ def main():
     )
     try:
         for _ in range(60):
+            if srv.poll() is not None:
+                raise RuntimeError("trk serve exited: is the port or the data directory in use?")
             try:
                 urllib.request.urlopen(f"{base}/readyz", timeout=1).read()
                 break
@@ -121,6 +188,7 @@ def main():
         else:
             raise RuntimeError("trk serve did not become ready")
 
+        size = fixture(base)
         benches = [
             bench_endpoint("runs_columns_10k_all", f"{base}/v1/projects/east/runs/columns"),
             bench_endpoint(
@@ -131,7 +199,7 @@ def main():
             ),
             bench_endpoint(
                 "hero_bands_overview_6x",
-                f"{base}/v1/projects/east/runs/marin-535b-hero/query",
+                f"{base}/v1/{HERO}/query",
                 {
                     "kind": "bands",
                     "metrics": [
@@ -147,17 +215,17 @@ def main():
             ),
             bench_endpoint(
                 "hero_bands_all_attempts",
-                f"{base}/v1/projects/east/runs/marin-535b-hero/query",
+                f"{base}/v1/{HERO}/query",
                 {"kind": "bands", "view": "all", "metrics": ["train/loss", "train/grad_norm"], "max_buckets": 1024},
             ),
             bench_endpoint(
                 "hero_heatmap_48_layers",
-                f"{base}/v1/projects/east/runs/marin-535b-hero/query",
+                f"{base}/v1/{HERO}/query",
                 {"kind": "heatmap", "groups": ["grad/norm/stacked_blocks.N.attn.w_o"], "max_buckets": 512},
             ),
             bench_endpoint(
                 "hero_routing_sum_48x384",
-                f"{base}/v1/projects/east/runs/marin-535b-hero/query",
+                f"{base}/v1/{HERO}/query",
                 {
                     "kind": "routing_sum",
                     "groups": ["moe/layer_N/expert_counts"],
@@ -166,7 +234,7 @@ def main():
             ),
             bench_endpoint(
                 "hero_find_anomalies",
-                f"{base}/v1/projects/east/runs/marin-535b-hero/query",
+                f"{base}/v1/{HERO}/query",
                 {"kind": "find", "test": {"kind": "anomaly", "ratio": 2.0, "spread": 3.0}, "limit": 500},
                 iters=5,
             ),
@@ -182,13 +250,10 @@ def main():
         "git": git_rev(),
         "mode": args.mode,
         "tag": args.tag,
+        "fixture": size,
         "endpoints": benches,
         "rust_gpu_verify": gpu_res,
     }
-    fname = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{args.mode}_{args.tag}.json"
-    out_path = HIST_DIR / fname
-    out_path.write_text(json.dumps(snap, indent=2) + "\n")
-
     print(f"\n=== trk Continuous Benchmark ({args.mode}, {snap['git']['branch']}@{snap['git']['commit']}) ===")
     print(f"{'Endpoint':<30} {'Rows':>7} {'Bytes':>8} {'Cold(ms)':>9} {'Warm p50(ms)':>13} {'Srv p50(us)':>12} {'Path'}")
     print("-" * 98)
@@ -200,7 +265,7 @@ def main():
     print("\n=== Hardware rust-gpu Verification ===")
     for ln in gpu_res["lines"]:
         print(" ", ln)
-    print(f"\nSaved snapshot: {out_path}")
+    print(f"\nSaved snapshot: {save(snap, HIST_DIR)}")
 
 
 if __name__ == "__main__":

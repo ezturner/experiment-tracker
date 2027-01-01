@@ -165,7 +165,7 @@
       },
       "fsync_count": 25,
       "throughput_m_vals_per_s": 37.42,
-      "wal_crash_recovery_verified_batches": 1600,
+      "wal_batches_counted_after_clean_stop": 1600,
       "write_latency": {
         "min_ms": 1.18,
         "n": 1600,
