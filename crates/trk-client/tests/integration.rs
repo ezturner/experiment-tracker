@@ -2447,6 +2447,52 @@ async fn fork_child_follows_parent_token_order_mid_move_crash_and_upgraded_store
             205,
             "empty parent attempt must remain in history so fork child lands in job-2 (200 parent + 5 child)"
         );
+
+        // 1c. Live reused `fork-<pid>` directory in job-3 (e.g. container PID reuse):
+        //     job-1 offline parent (0..100) + `fork-77` (0..5) -> job-2 online (100..200, killed) ->
+        //     job-3 online (200..300) AND a live handle reopens `fork-77` with job-3 (200..205).
+        //     The live child uploader must read the parent's token order and file job-1's 0..5
+        //     under job-2 so all 310 points stay visible (never jumping to job-3 and hiding 0..199)!
+        let sp_reuse = tempfile::tempdir().unwrap();
+        let open_ru = |srv: &str, dir: &std::path::Path, label: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, "fork-reuse-live", "r", dir);
+            c.writer_label = label.into();
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let hr1 = open_ru(&dead, sp_reuse.path(), "rank-0", "job-1");
+        for s in 0..100i64 {
+            hr1.log_point(s, "loss", 1.0).unwrap();
+        }
+        drop(hr1);
+        let child_77 = sp_reuse.path().join("fork-77");
+        let hc1 = open_ru(&dead, &child_77, "rank-0-pid-77", "job-1");
+        for s in 0..5i64 {
+            hc1.log_point(s, "loss", 1.5).unwrap();
+        }
+        drop(hc1);
+        let hr2 = open_ru(&url_a, sp_reuse.path(), "rank-0", "job-2");
+        for s in 100..200i64 {
+            hr2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(hr2.flush(Duration::from_secs(10)).unwrap().is_drained());
+        drop(hr2);
+        let hr3 = open_ru(&url_a, sp_reuse.path(), "rank-0", "job-3");
+        for s in 200..300i64 {
+            hr3.log_point(s, "loss", 3.0).unwrap();
+        }
+        let hc3 = open_ru(&url_a, &child_77, "rank-0-pid-77", "job-3");
+        for s in 200..205i64 {
+            hc3.log_point(s, "loss", 3.5).unwrap();
+        }
+        assert!(hc3.close(Duration::from_secs(10)).unwrap().is_drained());
+        let fin_ru = hr3.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin_ru.is_drained() && fin_ru.run_finished && fin_ru.last_error.is_none(), "{fin_ru:?}");
+        assert_eq!(
+            visible_lineage_samples(&url_a, "fork-reuse-live", "r", "loss").await,
+            310,
+            "live reused fork-77 must read parent token order so job-1's 0..5 land in job-2 (300 parent + 10 child)"
+        );
     }
 
     // 2. Should-fix #2: Simulated crash (`kill -9`) between writing `cursor.json` (B's store_id)

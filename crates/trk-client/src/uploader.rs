@@ -714,6 +714,7 @@ impl UploadEngine {
         let cursor_store_mismatch = cursor.acked_offset > 0 && cursor.store_id != meta.store_id;
         let needs_move_check = needs_store_check || server_differs || cursor_store_mismatch;
         let store_checked = !(needs_move_check || meta.run_id.is_none() || meta.store_id.is_none());
+        let parent_tokens = root_spool_tokens(&spool_dir);
 
         let rejected_error = if !meta.rejected_metrics.is_empty() {
             let names: Vec<&str> = meta.rejected_metrics.iter().map(String::as_str).collect();
@@ -739,7 +740,7 @@ impl UploadEngine {
             is_live_writer,
             confirmed_store_tokens: BTreeSet::new(),
             merged_tokens: BTreeMap::new(),
-            parent_tokens: Vec::new(),
+            parent_tokens,
             shared,
             uploaded_records: 0,
             uploaded_points: 0,
@@ -1578,6 +1579,23 @@ impl UploadEngine {
     }
 }
 
+/// Attempt-token order of the top-level spool that owns this `fork-*` directory (empty for a
+/// top-level spool). Ensures live forked workers (e.g. a reused `fork-<pid>` directory after a
+/// container restart) follow the parent's full token order without waiting for parent `finish()`.
+fn root_spool_tokens(spool_dir: &Path) -> Vec<String> {
+    let mut root = spool_dir;
+    while root.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("fork-"))
+        && let Some(parent) = root.parent()
+        && meta_path(parent).is_file()
+    {
+        root = parent;
+    }
+    if root == spool_dir {
+        return Vec::new();
+    }
+    load_meta(root).map(|m| m.attempt_history().into_iter().map(|t| t.token).collect()).unwrap_or_default()
+}
+
 /// Only treats a `412` as a store mismatch when `trk-server` explicitly returned
 /// `error: "StoreMismatch"` together with a `store_id` different from our cached `store_id`.
 /// A foreign 412 from a proxy or middleware never resets the cursor.
@@ -2108,7 +2126,9 @@ async fn sync_single_spool_async(
     let _lock = crate::spool::SpoolLock::acquire(spool_dir)?;
     let mut engine =
         UploadEngine::open(spool_dir.to_path_buf(), server, token, true, opts.retry_rejected_metrics, false, None)?;
-    engine.parent_tokens = parent_tokens.to_vec();
+    if !parent_tokens.is_empty() {
+        engine.parent_tokens = parent_tokens.to_vec();
+    }
     let mut store_replays = 0usize;
     'sync_cycle: loop {
         let mut backoff = INITIAL_BACKOFF;
