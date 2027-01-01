@@ -582,7 +582,7 @@ impl Session {
         if self.run.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
             self.run.send(seq, key, now);
-            self.client.ask((Part::Run, seq), Ask::Run { project, run });
+            self.client.ask((Part::Run, seq), Ask::Run { project, run, snapshot: None });
         }
     }
 

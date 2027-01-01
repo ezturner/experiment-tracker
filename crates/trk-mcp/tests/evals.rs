@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use trk_core::{
-    Goal, MetricSpec, RunId, ScalarColumns, SummaryValues, WriterSpec,
+    AttemptSpec, Goal, MetricSpec, RunId, ScalarColumns, SummaryValues, WriterSpec,
     api::{CreateRun, ForkSpec, PatchRun},
     frame::Key,
 };
@@ -72,8 +72,12 @@ async fn fill(dir: &Path) {
             ..CreateRun::default()
         };
         let id = RunId(s.create_run(p, req).await.unwrap().run_id);
-        let attempt = s.create_attempt(id, Default::default()).await.unwrap().attempt_id;
+        let mut attempt = s.create_attempt(id, Default::default()).await.unwrap().attempt_id;
         for (i, (step, rank, v)) in points.iter().enumerate() {
+            if name == "history" && i > 0 {
+                let restart = AttemptSpec { resume_step: Some(*step), ..AttemptSpec::default() };
+                attempt = s.create_attempt(id, restart).await.unwrap().attempt_id;
+            }
             let spec = WriterSpec { label: format!("r{rank}"), rank: Some(*rank), ..WriterSpec::default() };
             let writer = s.runs.register_writer(id, &spec).await.unwrap().id.0;
             let mut cols = ScalarColumns::default();
@@ -207,6 +211,52 @@ fn held_out_status_survives_reordering() {
     // A fork's score from before the fork is its parent's, and so is the harness behind it.
     assert_eq!(of(&ask(&["one", "child@1000"])), ("ok".into(), Some(0), Some(0)));
     assert_eq!(of(&ask(&["two", "child@1000"])), ("unverified".into(), Some(0), Some(1)));
+}
+
+#[test]
+fn a_pinned_link_shows_that_snapshot_everywhere() {
+    let dir = store();
+    // History went from 60 to 80 once it was restarted, past the baseline's 70.
+    let wins = |m: &EvalMatrix| (m.rows[0].cells[1].value, m.scorecards[1].wins, m.scorecards[1].losses);
+    let (_, _, live) = screen(dir.path(), "runs=base,history");
+    assert_eq!((wins(&live), live.columns[1].step), ((Some(80.), 1, 0), Some(1200)));
+    for (query, heads) in [("runs=base,history&snap=2", [2, 2]), ("runs=edge@2000,history&snaps=,2", [4, 2])] {
+        let (mut session, scene, m) = screen(dir.path(), query);
+        let runs = session.eval_runs(&scene).unwrap();
+        assert_eq!(runs.iter().map(|r| r.snapshot).collect::<Vec<_>>(), heads, "{query}");
+        assert_eq!((wins(&m), m.columns[1].step), ((Some(60.), 0, 1), Some(1000)), "{query}");
+        assert!(m.columns[1].tag.ends_with("@1k"), "{}", m.columns[1].tag);
+        // The drawer's axis and curve end there, too.
+        assert_eq!(trk_viz_scene::scene::last_step(&runs[1]), 1000, "{query}");
+        let curve = session.eval_focus_strip(&scene, 1, ACC).unwrap();
+        assert_eq!(curve.rows.iter().map(|r| r.median).collect::<Vec<_>>(), [60.], "{query}");
+        let call = m.mcp_command(scene.project.as_deref(), session.eval_snapshots(&scene).as_deref());
+        drop(session);
+
+        let link = scene.link().write();
+        let (session, _, again) = screen(dir.path(), link.strip_prefix("screen=evals&project=lab&").unwrap());
+        assert_eq!(again, m, "{link}");
+        drop(session);
+        let v = tool(dir.path(), arguments(&call));
+        assert_eq!((&v["snapshots"], &v["compared"][0]["step"]), (&json!(heads), &json!(1000)), "{call} -> {v}");
+        assert_eq!(v["top_regressions"][0][2], 60, "{call} -> {v}");
+    }
+
+    // A checkpoint that the snapshot does not reach yet is refused, and so is a snapshot of the future.
+    let mut session = Session::new(Client::open(dir.path(), || ()).unwrap());
+    let mut scene = Scene::open(Link::parse("screen=evals&project=lab&runs=base,history@1200&snap=2"));
+    settle(&mut session, &mut scene);
+    let errors = session.evals_errors(&scene);
+    assert!(errors.len() == 1 && errors[0].contains("past the end of 'history' (last step 1000)"), "{errors:?}");
+    let mut scene = Scene::open(Link::parse("screen=evals&project=lab&runs=base,history&snap=3"));
+    let start = Instant::now();
+    while session.problem(0.0).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20) && session.eval_matrix(&scene).is_none());
+        session.update(&mut scene, start.elapsed().as_secs_f64());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let message = session.problem(0.0).unwrap().failure.message;
+    assert!(message.contains("the run is at snapshot 2, not 3"), "{message}");
 }
 
 #[test]

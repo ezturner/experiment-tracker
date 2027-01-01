@@ -418,6 +418,12 @@ both_modes!(sql_reads_and_never_writes, env, {
     assert!((1000..1010).contains(&gap[0]) && (4990..5000).contains(&gap[1]), "{gap:?}");
     let old = api.get(&format!("{RUN}/health?snapshot={}", h["snapshot"])).await.ok().json();
     assert_eq!((&old["loss"], &old["live"]), (&h["loss"], &json!(false)));
+    // So does the run itself, and a snapshot that it has not reached is refused.
+    let steps = |d: &Value| d["metrics"].as_array().unwrap().iter().map(|m| m["last"].as_i64()).max().unwrap();
+    let then = api.get(&format!("{RUN}?snapshot={}", h["snapshot"])).await.ok().json();
+    let now = api.get(RUN).await.ok().json();
+    assert_eq!((&then["snapshot"], steps(&then), steps(&now)), (&h["snapshot"], Some(999), Some(5999)));
+    api.get(&format!("{RUN}?snapshot=1000000")).await.error(400, "Invalid");
     api.server.stop().await.unwrap();
 });
 

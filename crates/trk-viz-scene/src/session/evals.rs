@@ -34,7 +34,7 @@ pub enum Part {
 
 #[derive(Default)]
 struct EvalSide {
-    key: RunRefKey,
+    key: RunRef,
     run: Slot<RunDetail>,
     bands: Slot<Bands>,
     /// What [`evals::endpoint_query`] found.
@@ -43,18 +43,6 @@ struct EvalSide {
     round: u64,
     polled: f64,
     strips: Memo<Arc<Strip>>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct RunRefKey {
-    name: String,
-    at_step: Option<i64>,
-}
-
-impl From<&RunRef> for RunRefKey {
-    fn from(r: &RunRef) -> Self {
-        Self { name: r.name.clone(), at_step: r.at_step }
-    }
 }
 
 impl EvalSide {
@@ -82,9 +70,14 @@ impl EvalSide {
         self.run.value().is_some_and(|d| evals::eval_metric_ids(d).is_empty())
     }
 
-    fn step_error(&self) -> Option<String> {
-        let step = self.key.at_step?;
+    /// Why this is not the checkpoint that was asked for.
+    fn error(&self) -> Option<String> {
         let d = self.run.value()?;
+        // A server from before there was `?snapshot=` answers with the newest.
+        if let Some(pin) = self.key.snapshot.filter(|s| *s != d.snapshot) {
+            return Some(format!("asked for snapshot {pin} of '{}' and got {}", d.run.name, d.snapshot));
+        }
+        let step = self.key.at_step?;
         let last = evals::end_step(d);
         (step > last).then(|| format!("step {step} is past the end of '{}' (last step {last})", d.run.name))
     }
@@ -92,47 +85,55 @@ impl EvalSide {
 
 #[derive(Default)]
 pub(super) struct Evals {
-    /// One slot per distinct `(run_name, at_step)` referenced by `scene.evals.runs`.
+    /// One slot per distinct entry of `scene.evals.runs`.
     sides: Vec<EvalSide>,
     matrix: Memo<Arc<EvalMatrix>>,
 }
 
 impl Evals {
     pub fn base(&self, runs: &[RunRef]) -> Option<&Arc<RunDetail>> {
-        let key = RunRefKey::from(runs.first()?);
-        self.side(&key)?.run.value()
+        self.side(runs.first()?)?.run.value()
     }
 
     fn arrange(&mut self, runs: &[RunRef]) {
-        let mut keys: Vec<RunRefKey> = Vec::with_capacity(runs.len());
+        let mut keys: Vec<&RunRef> = Vec::with_capacity(runs.len());
         for r in runs {
-            let k = RunRefKey::from(r);
-            if !keys.contains(&k) {
-                keys.push(k);
+            if !keys.contains(&r) {
+                keys.push(r);
             }
         }
-        if self.sides.iter().map(|s| &s.key).eq(keys.iter()) {
+        if self.sides.iter().map(|s| &s.key).eq(keys.iter().copied()) {
             return;
         }
         let mut old = std::mem::take(&mut self.sides);
         self.sides = keys
             .into_iter()
-            .map(|k| match old.iter().position(|s| s.key == k) {
-                Some(i) => old.swap_remove(i),
-                None => EvalSide { key: k, ..EvalSide::default() },
+            .map(|k| {
+                // Pinning what is on screen leaves it there, and so does letting go of it.
+                let holds = |s: &EvalSide| k.snapshot.is_none() || s.run.value().map(|d| d.snapshot) == k.snapshot;
+                let same = |s: &EvalSide| (&s.key.name, s.key.at_step) == (&k.name, k.at_step) && holds(s);
+                let have = old.iter().position(|s| s.key == *k).or_else(|| old.iter().position(same));
+                EvalSide { key: k.clone(), ..have.map(|i| old.swap_remove(i)).unwrap_or_default() }
             })
             .collect();
     }
 
-    fn side(&self, key: &RunRefKey) -> Option<&EvalSide> {
+    fn side(&self, key: &RunRef) -> Option<&EvalSide> {
         self.sides.iter().find(|s| &s.key == key)
     }
 
-    fn side_mut(&mut self, key: &RunRefKey) -> Option<&mut EvalSide> {
+    fn side_mut(&mut self, key: &RunRef) -> Option<&mut EvalSide> {
         self.sides.iter_mut().find(|s| &s.key == key)
     }
 
-    pub fn receive(&mut self, part: Part, seq: u64, meta: Meta, answer: Result<Answer, Failure>, now: f64) {
+    pub fn receive(&mut self, part: Part, seq: u64, meta: Meta, mut answer: Result<Answer, Failure>, now: f64) {
+        let pinned = |s: &EvalSide| s.key.snapshot.is_some() && s.run.sent.as_ref().is_some_and(|q| q.0 == seq);
+        if let Ok(Answer::Run(d)) = &mut answer
+            && self.sides.iter().any(pinned)
+        {
+            // The watermarks are always the newest, and the axis would run on to them.
+            d.watermarks.visible_step = evals::snapshot_last_step(d);
+        }
         macro_rules! file {
             ($slot:ident, $kind:ident $(, $open:tt)?) => {{
                 let of = |s: &&mut EvalSide| s.$slot.sent.as_ref().is_some_and(|q| q.0 == seq);
@@ -174,10 +175,9 @@ impl Evals {
     pub fn is_complete(&self, runs: &[RunRef]) -> bool {
         !runs.is_empty()
             && runs.iter().all(|r| {
-                let k = RunRefKey::from(r);
-                self.side(&k).is_some_and(|s| {
+                self.side(r).is_some_and(|s| {
                     s.run.have.is_some()
-                        && (s.step_error().is_some()
+                        && (s.error().is_some()
                             || s.has_no_eval_metrics()
                             || (s.bands.have.is_some() && s.ends.have.is_some()))
                 })
@@ -245,7 +245,7 @@ impl Session {
 
     fn ask_eval_run(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
         let side = &mut self.evals.sides[i];
-        let running = side.run.value().is_some_and(|d| d.run.state == RunState::Running);
+        let running = side.run.value().is_some_and(|d| d.run.state == RunState::Running && side.key.snapshot.is_none());
         if running && side.run.sent.is_none() {
             if now >= side.polled + HEARTBEAT {
                 side.round += 1;
@@ -253,17 +253,23 @@ impl Session {
             }
             *wake = wake.min((side.polled + HEARTBEAT - now).max(0.0));
         }
-        let key = Key { project: project.into(), run: side.key.name.clone(), refresh: side.round, ..Key::default() };
+        let key = Key {
+            project: project.into(),
+            run: side.key.name.clone(),
+            snapshot: side.key.snapshot,
+            refresh: side.round,
+            ..Key::default()
+        };
         if side.run.due(&key, Pace::Now, now, wake) {
             self.seq += 1;
             side.polled = now;
             side.run.send(self.seq, key.clone(), now);
-            self.send_eval(Part::Run, Ask::Run { project: key.project, run: key.run });
+            self.send_eval(Part::Run, Ask::Run { project: key.project, run: key.run, snapshot: key.snapshot });
         }
     }
 
     fn ask_eval_bands(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
-        if self.evals.sides[i].step_error().is_some() {
+        if self.evals.sides[i].error().is_some() {
             return;
         }
         let Some(d) = self.evals.sides[i].run.value().cloned() else { return };
@@ -294,7 +300,7 @@ impl Session {
     fn ask_eval_ends(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
         let side = &mut self.evals.sides[i];
         let Some(d) = side.run.value().cloned() else { return };
-        if side.step_error().is_some() || side.has_no_eval_metrics() {
+        if side.error().is_some() || side.has_no_eval_metrics() {
             return;
         }
         let q = evals::endpoint_query(&d, side.key.at_step);
@@ -335,12 +341,21 @@ impl Session {
 
     // --------------------------------------------------------------------------------- reading
 
-    /// Validation errors for Screen 7 (malformed `run@step` or `@step` past the end of a run).
+    /// Pins every column to what it shows now, or lets them all follow their runs again.
+    pub fn toggle_eval_pin(&self, scene: &mut Scene) {
+        if scene.evals.is_pinned() {
+            scene.evals.runs.iter_mut().for_each(|r| r.snapshot = None);
+        } else if let Some(shown) = self.eval_snapshots(scene) {
+            scene.evals.runs.iter_mut().zip(shown).for_each(|(r, s)| r.snapshot = Some(s));
+        }
+    }
+
+    /// Validation errors for Screen 7 (malformed `run@step`, `@step` past the end of a run, another snapshot).
     pub fn evals_errors(&self, scene: &Scene) -> Vec<String> {
         let mut errs = scene.evals.errors.clone();
         for r in &scene.evals.runs {
-            if let Some(side) = self.evals.side(&RunRefKey::from(r))
-                && let Some(e) = side.step_error()
+            if let Some(side) = self.evals.side(r)
+                && let Some(e) = side.error()
             {
                 errs.push(e);
             }
@@ -353,7 +368,7 @@ impl Session {
         if !self.evals_errors(scene).is_empty() || scene.evals.runs.is_empty() {
             return None;
         }
-        scene.evals.runs.iter().map(|r| self.evals.side(&RunRefKey::from(r))?.run.value().cloned()).collect()
+        scene.evals.runs.iter().map(|r| self.evals.side(r)?.run.value().cloned()).collect()
     }
 
     /// Per-column snapshot numbers for the runs currently loaded on Screen 7 (for `[Copy MCP]`).
@@ -372,8 +387,7 @@ impl Session {
         let mut inputs = Vec::with_capacity(runs.len() * 4);
         let mut sides = Vec::with_capacity(runs.len());
         for r in &scene.evals.runs {
-            let key = RunRefKey::from(r);
-            let side = loaded.iter().find(|s| s.key == key)?;
+            let side = loaded.iter().find(|s| s.key == *r)?;
             let mut h = DefaultHasher::new();
             r.hash(&mut h);
             inputs.extend([side.run.version(), side.bands.version(), side.ends.version(), h.finish()]);
@@ -390,8 +404,7 @@ impl Session {
 
     /// Progression curve for column `col` on `metric_name` (2048 buckets once Focus loads).
     pub fn eval_focus_strip(&mut self, scene: &Scene, col: usize, metric_name: &str) -> Option<Arc<Strip>> {
-        let key = RunRefKey::from(scene.evals.runs.get(col)?);
-        self.evals.side_mut(&key)?.focus_strip(metric_name)
+        self.evals.side_mut(scene.evals.runs.get(col)?)?.focus_strip(metric_name)
     }
 }
 
@@ -455,6 +468,27 @@ mod tests {
         let flipped = s.eval_matrix(&scene).unwrap();
         let he2 = flipped.rows.iter().find(|r| r.metric == "eval/code/humaneval_plus").unwrap();
         assert!((he2.cells[1].delta.unwrap() + old_delta).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pinning_keeps_what_is_on_screen_and_the_link_says_so() {
+        let mut s = Session::new(Client::open(seeded(), || ()).unwrap());
+        let mut scene = Scene::open(Link::parse("screen=evals&runs=marin-535b-v2-parent,marin-535b-hero@4000"));
+        let start = Instant::now();
+        let settled = |s: &mut Session, scene: &Scene| s.eval_matrix(scene).is_some() && s.is_settled(scene);
+        drive(&mut s, &mut scene, start, settled);
+        let (live, shown) = (s.eval_matrix(&scene).unwrap(), s.eval_snapshots(&scene).unwrap());
+        assert_ne!(shown[0], shown[1]);
+
+        s.toggle_eval_pin(&mut scene);
+        s.update(&mut scene, start.elapsed().as_secs_f64());
+        assert_eq!(s.eval_matrix(&scene).as_deref(), Some(&*live), "not fetched again first");
+        drive(&mut s, &mut scene, start, settled);
+        assert_eq!(s.eval_matrix(&scene).as_deref(), Some(&*live));
+        assert_eq!(scene.link().snaps, shown.iter().map(i64::to_string).collect::<Vec<_>>());
+
+        s.toggle_eval_pin(&mut scene);
+        assert!(!scene.evals.is_pinned() && scene.link().snaps.is_empty());
     }
 
     #[test]

@@ -949,6 +949,7 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
         Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
         Command::Profiler => cx.scene.profiler = !cx.scene.profiler,
+        Command::Pin if cx.scene.screen == Screen::Evals => cx.session.toggle_eval_pin(cx.scene),
         Command::Pin => {
             cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
             cx.session.refresh_run();

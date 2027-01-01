@@ -275,7 +275,7 @@ impl Session {
             self.seq += 1;
             side.polled = now;
             side.run.send(self.seq, key.clone(), now);
-            self.send(Part::Run, Ask::Run { project: key.project, run: key.run });
+            self.send(Part::Run, Ask::Run { project: key.project, run: key.run, snapshot: None });
         }
     }
 

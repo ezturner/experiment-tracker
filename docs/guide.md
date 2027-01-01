@@ -172,6 +172,7 @@ The browser's address always holds the current view, and the desktop app takes t
 | `sweep` | `1` opens the profiler and runs the A/B sweep once the run is on screen |
 | `q`, `sort` | the runs filter, and a column as in `loss:asc` |
 | `snap` | a pinned snapshot, so every number stays the same |
+| `snaps` | on `evals`, a snapshot for each of `runs` as in `snaps=2,,7`; one left empty follows its run |
 | `theme`, `compute`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `webgl2` to try the fallback |
 
 `?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for

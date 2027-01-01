@@ -32,6 +32,8 @@ pub enum Ask {
     Run {
         project: String,
         run: String,
+        /// What was known then, instead of now.
+        snapshot: Option<i64>,
     },
     Query {
         project: String,
@@ -380,6 +382,7 @@ fn fetch_runs(
 
 fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
     let project = |p: &str| format!("{base}/v1/projects/{}", encode(p));
+    let at = |snapshot: &Option<i64>| snapshot.map_or(String::new(), |s| format!("?snapshot={s}"));
     let headers = || ehttp::Headers::new(&[("Content-Type", "application/json"), ("Accept", ipc::FILE_TYPE)]);
     let mut r = match ask {
         Ask::Projects => ehttp::Request::get(format!("{base}/v1/projects")),
@@ -387,7 +390,9 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
             let cols = columns(more).iter().map(|c| encode(c)).collect::<Vec<_>>().join(",");
             ehttp::Request::get(format!("{}/runs/columns?sort=run_id:asc&limit={MAX_RUNS}&cols={cols}", project(p)))
         }
-        Ask::Run { project: p, run } => ehttp::Request::get(format!("{}/runs/{}", project(p), encode(run))),
+        Ask::Run { project: p, run, snapshot } => {
+            ehttp::Request::get(format!("{}/runs/{}{}", project(p), encode(run), at(snapshot)))
+        }
         Ask::Query { project: p, run, query } => {
             let body = serde_json::to_vec(query).unwrap_or_default();
             let mut r = ehttp::Request::post(format!("{}/runs/{}/query", project(p), encode(run)), body);
@@ -395,8 +400,7 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
             r
         }
         Ask::Health { project: p, run, snapshot } => {
-            let at = snapshot.map_or(String::new(), |s| format!("?snapshot={s}"));
-            ehttp::Request::get(format!("{}/runs/{}/health{at}", project(p), encode(run)))
+            ehttp::Request::get(format!("{}/runs/{}/health{}", project(p), encode(run), at(snapshot)))
         }
         Ask::Sql(sql) => {
             let mut r =
@@ -542,6 +546,9 @@ mod tests {
         let health = |snapshot| Ask::Health { project: "p".into(), run: "r/1".into(), snapshot };
         assert_eq!(request("", None, &health(None)).url, "/v1/projects/p/runs/r%2F1/health");
         assert_eq!(request("", None, &health(Some(4))).url, "/v1/projects/p/runs/r%2F1/health?snapshot=4");
+        let detail = |snapshot| Ask::Run { project: "p".into(), run: "r/1".into(), snapshot };
+        assert_eq!(request("", None, &detail(None)).url, "/v1/projects/p/runs/r%2F1");
+        assert_eq!(request("", None, &detail(Some(4))).url, "/v1/projects/p/runs/r%2F1?snapshot=4");
         let sql = SqlRequest { sql: "SELECT 1".into(), ..SqlRequest::default() };
         let r = request("http://h:1", None, &Ask::Sql(sql));
         assert_eq!((r.url.as_str(), r.method.as_str()), ("http://h:1/v1/query/sql", "POST"));

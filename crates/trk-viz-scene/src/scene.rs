@@ -229,7 +229,8 @@ impl Scene {
             // The profiler is where a sweep's result shows up.
             profiler: link.profiler || link.sweep,
             held: link.hover_step,
-            snap: link.snap,
+            // A snapshot is a number of one run's own, so the matrix keeps one per column.
+            snap: link.snap.filter(|_| screen != Screen::Evals),
             webgl: link.webgl,
             ledger: link.ledger,
             compare: Compare {
@@ -258,9 +259,26 @@ impl Scene {
                 let mut eval_runs = vec![];
                 let mut eval_errors = vec![];
                 if screen == Screen::Evals {
-                    for raw in link.runs.iter().take(crate::evals::MOST) {
+                    if !link.snaps.is_empty() && link.snaps.len() != link.runs.len() {
+                        eval_errors.push(format!(
+                            "snaps has {} entries but runs has {}; write one for each run",
+                            link.snaps.len(),
+                            link.runs.len()
+                        ));
+                    } else if link.snap.is_some() && link.runs.is_empty() {
+                        eval_errors.push("snap pins the runs in runs=, and there are none".into());
+                    }
+                    for (i, raw) in link.runs.iter().take(crate::evals::MOST).enumerate() {
+                        let snapshot = match link.snaps.get(i).map(String::as_str) {
+                            None => link.snap,
+                            Some("") => None,
+                            Some(s) => s.parse().ok().or_else(|| {
+                                eval_errors.push(format!("invalid snapshot '{s}' for '{raw}'"));
+                                None
+                            }),
+                        };
                         match RunRef::parse(raw) {
-                            Some(r) => eval_runs.push(r),
+                            Some(r) => eval_runs.push(RunRef { snapshot, ..r }),
                             None => eval_errors
                                 .push(format!("invalid run@step '{raw}'; expected non-negative integer step")),
                         }
@@ -337,6 +355,8 @@ impl Scene {
             Screen::Routing => self.window,
         };
         let text = |s: &String| (!s.is_empty()).then(|| s.clone());
+        let pins: Vec<Option<i64>> = self.evals.runs.iter().filter(|_| on_evals).map(|r| r.snapshot).collect();
+        let same = pins.first().copied().flatten().filter(|s| pins.iter().all(|p| *p == Some(*s)));
         let d = Self::default();
         Link {
             screen: Some(self.screen),
@@ -361,7 +381,12 @@ impl Scene {
             // Opening the link again should show the view, not measure it again.
             sweep: false,
             hover_step: self.held.filter(|_| self.screen == Screen::Run || on_compare),
-            snap: self.snap.filter(|_| !on_compare && !on_evals),
+            snap: same.or(self.snap.filter(|_| !on_compare && !on_evals)),
+            snaps: if same.is_none() && pins.iter().any(Option::is_some) {
+                pins.iter().map(|p| p.map_or(String::new(), |s| s.to_string())).collect()
+            } else {
+                vec![]
+            },
             filter: match self.screen {
                 Screen::Runs => text(&self.filter),
                 Screen::Traces => text(&t.filter),
@@ -1007,6 +1032,31 @@ mod tests {
         s.zoom_to(Viewport::around(100, 50), &d);
         s.open_run("other");
         assert!(s.is_zoomed(), "the same run keeps its zoom");
+    }
+
+    #[test]
+    fn a_matrix_link_keeps_a_snapshot_for_each_run() {
+        let open = |text: &str| Scene::open(Link::parse(&format!("screen=evals&{text}")));
+        let pins = |s: &Scene| s.evals.runs.iter().map(|r| r.snapshot).collect::<Vec<_>>();
+        for (text, want) in [
+            ("runs=a,b", vec![None, None]),
+            ("runs=a,b&snap=2", vec![Some(2); 2]),
+            ("runs=a,b@10,c&snaps=2,,7", vec![Some(2), None, Some(7)]),
+            // The baseline moves to the front, and its snapshot with it.
+            ("runs=a,b&snaps=2,7&base=1", vec![Some(7), Some(2)]),
+        ] {
+            let s = open(text);
+            assert_eq!((pins(&s), s.evals.errors.len()), (want, 0), "{text}");
+            assert_eq!(s.snap, None, "a snapshot of one run is none of another's");
+            let copy = Scene::open(Link::parse(&s.link().write()));
+            assert_eq!((&copy.evals.runs, copy.link()), (&s.evals.runs, s.link()), "{text}");
+        }
+        assert_eq!(open("runs=a,b&snap=2").link().snap, Some(2));
+        // What was asked for and cannot be had is said, not replaced by the newest.
+        for text in ["runs=a,b&snaps=2", "runs=a,b&snaps=2,x", "snap=2"] {
+            let s = open(text);
+            assert!(s.evals.runs.is_empty() && s.evals.errors.len() == 1, "{text}: {:?}", s.evals.errors);
+        }
     }
 
     #[test]

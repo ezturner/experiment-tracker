@@ -226,9 +226,13 @@ async fn create_run(
     Ok((status, Json(made)).into_response())
 }
 
-async fn run_detail(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<RunDetail>> {
+async fn run_detail(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(at): Params<At>,
+) -> ApiResult<Json<RunDetail>> {
     let (_, run) = find(&app, &path).await?;
-    Ok(Json(app.store.run_detail(run).await?))
+    Ok(Json(app.store.run_detail_at(run, at.snapshot).await?))
 }
 
 async fn patch_run(

@@ -27,16 +27,18 @@ pub const TIE_SIGMA: f64 = 2.0;
 /// Per-benchmark z-score clamp when averaging into `mean_z_delta` so one outlier cannot swamp the scorecard.
 pub const Z_CLAMP: f64 = 10.0;
 
-/// Reference to a run, optionally pinned to a checkpoint step (`run@396000`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Reference to a run, optionally pinned to a checkpoint step (`run@396000`) or to one of its snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RunRef {
     pub name: String,
     pub at_step: Option<i64>,
+    /// `None` follows the run.
+    pub snapshot: Option<i64>,
 }
 
 impl RunRef {
     pub fn new(name: impl Into<String>, at_step: Option<i64>) -> Self {
-        Self { name: name.into(), at_step }
+        Self { name: name.into(), at_step, snapshot: None }
     }
 
     /// Parses `run` or `run@step`. Rejects malformed `@step` suffixes (`hero@oops`, `hero@-5`, `hero@390.5k`).
@@ -51,9 +53,9 @@ impl RunRef {
                 return None;
             }
             let at_step = parse_step(suffix.trim())?;
-            return Some(Self { name: name.to_owned(), at_step: Some(at_step) });
+            return Some(Self::new(name, Some(at_step)));
         }
-        Some(Self { name: s.to_owned(), at_step: None })
+        Some(Self::new(s, None))
     }
 
     pub fn format(&self) -> String {
@@ -311,7 +313,7 @@ impl Default for EvalsState {
 impl EvalsState {
     pub fn add(&mut self, r: RunRef) {
         self.errors.clear();
-        if self.runs.len() < MOST && !self.runs.contains(&r) {
+        if self.runs.len() < MOST && !self.runs.iter().any(|x| (&x.name, x.at_step) == (&r.name, r.at_step)) {
             self.runs.push(r);
         }
     }
@@ -342,6 +344,10 @@ impl EvalsState {
         } else {
             self.base = 0;
         }
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.runs.iter().any(|r| r.snapshot.is_some())
     }
 
     pub fn toggle_group(&mut self, g: EvalGroup) {
