@@ -613,14 +613,20 @@ async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlReq
     let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
         let rows = trk_core::table::json(&a.batch);
         let columns = trk_core::table::labels(&a.batch.schema());
-        Json(json!({ "columns": columns, "rows": rows, "snapshot": a.snapshot, "truncated": a.truncated }))
-            .into_response()
+        let (snapshot, live, truncated) = (a.snapshot, &a.live, a.truncated);
+        let body = json!({
+            "columns": columns, "rows": rows, "snapshot": snapshot, "live_tables": live, "truncated": truncated,
+        });
+        Json(body).into_response()
     } else {
         query::arrow(ipc::write_file(&a.batch, compression, &[])?)?
     };
     let h = response.headers_mut();
     if let Some(s) = a.snapshot {
         h.insert(headers::SNAPSHOT, header(s));
+    }
+    if !a.live.is_empty() {
+        h.insert(headers::LIVE_TABLES, header(a.live.join(",")));
     }
     if a.truncated {
         h.insert(headers::TRUNCATED, header(1));

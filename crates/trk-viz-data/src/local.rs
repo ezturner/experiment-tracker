@@ -127,7 +127,7 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
             let a = sql.query(&request).await?;
             let bytes = a.batch.get_array_memory_size();
             let meta = took(Meta { snapshot: a.snapshot, path: "sql".into(), bytes, ..Meta::default() });
-            Ok((meta, Answer::Sql(Rows { batch: a.batch, truncated: a.truncated })))
+            Ok((meta, Answer::Sql(Rows { batch: a.batch, truncated: a.truncated, live: a.live.join(",") })))
         }
         Ask::Tables { project } => {
             let list = store.table_list(store.project(&project).await?.id).await?;

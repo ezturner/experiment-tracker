@@ -227,6 +227,8 @@ pub struct DerivedSql {
     pub total_rows: usize,
     pub server_us: Option<u64>,
     pub snapshot: Option<i64>,
+    /// Tables of the query that show what there is now, not at the snapshot.
+    pub live: String,
     pub error: Option<String>,
     pub tsv: String,
     last_version: u64,
@@ -1029,6 +1031,7 @@ impl AppState {
                     self.derived.sql.total_rows = b.num_rows();
                     self.derived.sql.server_us = meta.server_us;
                     self.derived.sql.snapshot = meta.snapshot;
+                    self.derived.sql.live = rows.live.replace(',', ", ");
                     self.derived.sql.error = None;
                     self.derived.sql.tsv = tsv(b);
                     self.derived.sql.last_version = sql_ver;

@@ -238,7 +238,11 @@ fn status(
             let n = format!("{} rows", format::steps(rows.batch.num_rows() as i64));
             let more = if rows.truncated { " (capped)" } else { "" };
             let ms = meta.server_us.map_or("—".into(), |us| format::millis(us as f64 / 1e3));
-            let snap = meta.snapshot.map_or(String::new(), |s| format!(" · snap={s}"));
+            let snap = match meta.snapshot {
+                Some(s) if rows.live.is_empty() => format!(" · snap={s}"),
+                Some(s) => format!(" · snap={s} ({} live)", rows.live.replace(',', ", ")),
+                None => String::new(),
+            };
             mono(n, t.ink_primary).then(more, font::footer(), t.spike_amber).then(
                 format!(" · {ms}{snap} · {cap}"),
                 font::footer(),

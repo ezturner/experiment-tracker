@@ -491,3 +491,31 @@ fn a_slot_is_taken_until_the_last_read_has_ended() {
         assert_eq!(io.counters().0, after, "a read came after the next query");
     });
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_is_checked_and_tables_without_one_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut request) = with_rollouts(dir.path(), 1).await;
+    let head = store.run("lab", "alpha").await.unwrap();
+    let head = store.metrics.head(head.id).await.unwrap();
+    let sql = Sql::new(store.clone());
+    for (from, live) in [
+        ("metrics", &[][..]),
+        ("runs", &["runs"]),
+        ("rollouts", &["rollouts"]),
+        ("rollouts CROSS JOIN metrics CROSS JOIN runs", &["runs", "rollouts"]),
+        ("(SELECT 1)", &[]),
+    ] {
+        request.sql = format!("SELECT count(*) AS n FROM {from}");
+        for snapshot in [None, Some(head)] {
+            let a = sql.query(&SqlRequest { snapshot, ..request.clone() }).await.unwrap();
+            assert_eq!((a.snapshot, &a.live[..]), (Some(head), live), "{from}");
+        }
+        for snapshot in [head + 1, -1] {
+            let e = sql.query(&SqlRequest { snapshot: Some(snapshot), ..request.clone() }).await.unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m.contains(&format!("the run is at snapshot {head}"))), "{e}");
+        }
+    }
+    let of_none = SqlRequest { sql: "SELECT name FROM runs".into(), snapshot: Some(head), ..SqlRequest::default() };
+    assert_eq!(sql.query(&of_none).await.unwrap_err().http_status(), 400);
+}

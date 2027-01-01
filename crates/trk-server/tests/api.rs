@@ -368,6 +368,14 @@ both_modes!(sql_reads_and_never_writes, env, {
     let r = api.send(r).await.ok().json();
     assert_eq!(r["columns"], json!(["name", "name_2"]));
     assert_eq!(r["rows"], json!([{ "name": "r1", "name_2": "train/loss" }]));
+    // What does not follow the snapshot is named; a snapshot still to come is no snapshot.
+    assert_eq!((&r["live_tables"], &r["snapshot"]), (&json!(["runs"]), &detail["snapshot"]));
+    let r = sql("SELECT runs.name, reward FROM rollouts CROSS JOIN runs").await;
+    assert_eq!(r.headers[headers::LIVE_TABLES], "runs,rollouts");
+    assert!(!sql("SELECT name FROM metrics").await.headers.contains_key(headers::LIVE_TABLES));
+    let next = detail["snapshot"].as_i64().unwrap() + 1;
+    let ask = json!({ "sql": "SELECT name FROM runs", "project": "demo", "run": "r1", "snapshot": next });
+    api.post("/v1/query/sql", ask).await.error(400, "Invalid");
 
     for write in [
         "DROP TABLE runs",

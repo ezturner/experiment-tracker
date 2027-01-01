@@ -2,9 +2,9 @@
 //!
 //! A query runs in four steps. [`guard`] parses it and turns away everything but one `SELECT` or
 //! `WITH` statement over named tables. [`tables`] builds the tables it names, from the same queries
-//! the UI uses, pinned to one snapshot. DataFusion plans and runs it in a session that knows those
-//! tables and nothing else: no catalog, no file formats, no object stores, no table functions and
-//! no spill files. [`Limits`] caps its rows, bytes, memory and time.
+//! the UI uses, pinned to one snapshot unless they have no history. DataFusion plans and runs it in
+//! a session that knows those tables and nothing else: no catalog, no file formats, no object
+//! stores, no table functions and no spill files. [`Limits`] caps its rows, bytes, memory and time.
 //!
 //! Planning and running happen on a thread of its own with a single-threaded runtime, so a runaway
 //! query does not hold up the server's workers. [`deadline`] ends it from within. Building tables
@@ -93,6 +93,8 @@ pub struct Answer {
     pub batch: RecordBatch,
     /// Snapshot of the run the tables describe. Missing if the query names no run.
     pub snapshot: Option<i64>,
+    /// The tables it read that do not follow `snapshot`, but show what there was when it ran.
+    pub live: Vec<&'static str>,
     /// There were more rows than the cap allows.
     pub truncated: bool,
 }
@@ -217,6 +219,7 @@ impl Work {
             return Err(late(&limits));
         }
         let snapshot = found.snapshot;
+        let live = tables::LIVE.into_iter().filter(|t| checked.tables.contains(*t)).collect();
         let work = apart(move || {
             // Held until the query has really ended, whoever still waits for it.
             let _slot = slot;
@@ -228,7 +231,7 @@ impl Work {
             })
         });
         let (batch, truncated) = work.await?;
-        Ok(Answer { batch, snapshot, truncated })
+        Ok(Answer { batch, snapshot, live, truncated })
     }
 }
 

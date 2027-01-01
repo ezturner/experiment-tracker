@@ -27,7 +27,9 @@ pub mod headers {
     pub const NEXT_CURSOR: &str = "x-trk-next-cursor";
     /// `/query/sql`: present when the row cap cut the result short.
     pub const TRUNCATED: &str = "x-trk-truncated";
-    pub const ALL: [&str; 14] = [
+    /// `/query/sql`: tables of the query that show what there is now, not at the snapshot.
+    pub const LIVE_TABLES: &str = "x-trk-live-tables";
+    pub const ALL: [&str; 15] = [
         SNAPSHOT,
         LINEAGE_EPOCH,
         TRUNCATE_FROM,
@@ -42,6 +44,7 @@ pub mod headers {
         MATCHED,
         NEXT_CURSOR,
         TRUNCATED,
+        LIVE_TABLES,
     ];
 }
 

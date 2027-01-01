@@ -361,7 +361,11 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
         err.clone()
     } else if !s.derived.sql.columns.is_empty() {
         let us = s.derived.sql.server_us.map_or(String::new(), |u| format!(" · {}", format::micros(u as f64)));
-        let snap = s.derived.sql.snapshot.map_or(String::new(), |sn| format!(" · snap={sn}"));
+        let live = match &s.derived.sql.live {
+            l if l.is_empty() => String::new(),
+            l => format!(" ({l} live)"),
+        };
+        let snap = s.derived.sql.snapshot.map_or(String::new(), |sn| format!(" · snap={sn}{live}"));
         format!("{} rows{us}{snap}", format::steps(s.derived.sql.total_rows as i64))
     } else {
         "read-only DataFusion SQL".to_owned()

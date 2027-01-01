@@ -188,6 +188,8 @@ fn queries_from_the_shell() {
     assert!(lines[0].starts_with("name ") && lines[0].ends_with("forked_from"));
     assert!(lines[2].contains("fork-lr2e4") && lines[2].contains("2.000e-4") && lines[2].ends_with("marin-535b-hero"));
     assert!(t.contains('—'), "a run without a parent");
+    let note = String::from_utf8(ask("SELECT runs.name FROM runs", &[]).stderr).unwrap();
+    assert!(note.contains(", but runs as of now"), "{note}");
     let t = stdout(&ask("SELECT kind, value FROM anomalies ORDER BY kind LIMIT 1", &["--format", "tsv"]));
     assert_eq!(t, "kind\tvalue\nnan\tNaN\n");
     // Rows of nothing but NULL are empty lines, the last ones too.

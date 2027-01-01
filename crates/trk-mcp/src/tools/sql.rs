@@ -37,6 +37,9 @@ pub async fn query(s: &Scope<'_>) -> Result<String> {
     let all = a.batch.num_rows();
     let mut out = Answer::default();
     out.put("project", s.slug.clone()).put_some("run", request.run.clone()).put_some("snapshot", a.snapshot);
+    if a.snapshot.is_some() && !a.live.is_empty() {
+        out.put("not_at_snapshot", a.live);
+    }
     out.put("found", all);
     if a.truncated {
         out.put("stopped_at_cap", true);

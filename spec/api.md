@@ -58,7 +58,7 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `POST /v1/projects/{project}/blobs/presign` | Org-scoped content-addressed check (`blake3` + `size`): atomically pins `pending_refs` if `{ exists: true }`, or returns presigned S3 PUT URL (Mode 3) / signed local `PUT /v1/blobs/upload/{token}` URL (Modes 1–2) |
 | `PUT /v1/blobs/upload/{token}` · `GET /v1/projects/{project}/blobs/{blake3}` | Local/Mode 1–2 direct blob upload & download parity when no external S3 exists |
 | `POST /v1/projects/{project}/artifacts` / `GET .../{name}/{version_or_alias}` | Register immutable artifact version, move mutable aliases (`latest`, `best`), inspect producer/consumer run DAG |
-| `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) pinned to `snapshot` with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON |
+| `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON. `anomalies`, `routing` and `metrics` are pinned to `snapshot`; `runs` and `rollouts` have no history, and an answer that read them as they are now says so in `x-trk-live-tables` / `live_tables` |
 | `POST /v1/mcp` | Compact JSON-RPC / MCP tool surface for coding agents (`list_runs`, `run_health`, `query_sql`, `diff_runs`, `find_spikes`) |
 | `GET /livez` · `GET /readyz` · `GET /v1/stats` | Unauthenticated liveness/readiness probes + storage mode & telemetry counters |
 

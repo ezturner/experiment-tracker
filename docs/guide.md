@@ -82,11 +82,15 @@ by `metric_group`, and shares add up within a layer of one group.
 A table always holds all of its rows. A run with more than 500,000 spikes and NaNs has no table `anomalies`, and asking
 for it is an error; `runs` and `metrics` still count them.
 
-All of them are read at one snapshot, the run's newest unless you name another. Only a single `SELECT` or `WITH`
-runs. Anything that writes, sets or reads files is refused with 403. An answer has at most 10,000 rows, and a query
-that takes too long or too much memory is stopped. Its ten seconds include building the tables it reads. Of `rollouts`
-only the steps are read that a condition on `step` leaves over. `trk query` does not need the server and may run
-beside it.
+`anomalies`, `routing` and `metrics` are read at one snapshot, the run's newest unless you name another. `runs` and
+`rollouts` keep no history: they show what there is when the query runs, so the same query at the same snapshot may
+answer differently once a run was edited or a step's rollouts were uploaded again. An answer names the ones it used, as
+`live_tables` in JSON and in the `x-trk-live-tables` header. A snapshot the run has not reached is an error.
+
+Only a single `SELECT` or `WITH` runs. Anything that writes, sets or reads files is refused with 403. An answer has at
+most 10,000 rows, and a query that takes too long or too much memory is stopped. Its ten seconds include building the
+tables it reads. Of `rollouts` only the steps are read that a condition on `step` leaves over. `trk query` does not need
+the server and may run beside it.
 
 ## Let an agent ask
 

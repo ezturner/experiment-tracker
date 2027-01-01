@@ -62,7 +62,11 @@ pub async fn run(q: Query) -> Result<bool> {
     }
     // Beside the data, so that a pipe gets the data alone.
     let rows = a.batch.num_rows();
-    let snap = a.snapshot.map_or(String::new(), |s| format!(" · snap={s}"));
+    let snap = match (a.snapshot, &a.live[..]) {
+        (None, _) => String::new(),
+        (Some(s), []) => format!(" · snap={s}"),
+        (Some(s), live) => format!(" · snap={s}, but {} as of now", live.join(" and ")),
+    };
     let more = if a.truncated { format!(" (stopped at the cap of {MAX_SQL_ROWS})") } else { String::new() };
     eprintln!("{rows} rows · {took:.1}ms{snap} · RO{more}");
     Ok(true)

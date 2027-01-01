@@ -141,6 +141,8 @@ pub struct Rows {
     pub batch: arrow_array::RecordBatch,
     /// The query had more rows than the server gives.
     pub truncated: bool,
+    /// The tables of the query that show what there is now, not at the snapshot. Comma-separated.
+    pub live: String,
 }
 
 #[derive(Clone, Debug)]
@@ -466,7 +468,8 @@ fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, Outcome) 
     };
     if let Ask::Sql(_) = ask {
         let truncated = r.headers.get(headers::TRUNCATED).is_some();
-        let rows = ipc::read_file(&r.bytes).map(|(batch, _)| Answer::Sql(Rows { batch, truncated }));
+        let live = r.headers.get(headers::LIVE_TABLES).unwrap_or_default().to_owned();
+        let rows = ipc::read_file(&r.bytes).map(|(batch, _)| Answer::Sql(Rows { batch, truncated, live }));
         return (meta, rows.map_err(|e| Failure { status: r.status, message: e.to_string() }));
     }
     let answer = parse(ask, &r.bytes, &meta).map_err(|e| Failure { status: r.status, message: e.to_string() });
@@ -659,6 +662,9 @@ mod tests {
             let Ok(Answer::Sql(r)) = read(&ask, Ok(response(200, &body, &header))).1 else { panic!() };
             assert_eq!((r.batch.num_rows(), r.truncated), (2, want));
         }
+        let header = [("x-trk-live-tables", "runs,rollouts")];
+        let Ok(Answer::Sql(r)) = read(&ask, Ok(response(200, &body, &header))).1 else { panic!() };
+        assert_eq!(r.live, "runs,rollouts");
         let e = response(403, br#"{"error":"Forbidden","message":"read-only"}"#, &[]);
         assert_eq!(read(&ask, Ok(e)).1.unwrap_err().title(), "403 Forbidden");
     }

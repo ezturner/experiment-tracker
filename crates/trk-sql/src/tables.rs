@@ -19,6 +19,8 @@ use trk_store::Store;
 
 /// Tables of the project, then those of one run.
 pub const NAMES: [&str; 5] = ["runs", "anomalies", "routing", "metrics", "rollouts"];
+/// Those without a history. They show what there is now, whatever the snapshot of a query.
+pub const LIVE: [&str; 2] = ["runs", "rollouts"];
 
 pub struct Loaded {
     /// Without `rollouts`, which are read while the query runs.
@@ -63,7 +65,7 @@ fn ints(values: impl IntoIterator<Item = i32>) -> ArrayRef {
 }
 
 impl Tables {
-    /// Builds the tables a query reads, all from one snapshot.
+    /// Builds the tables a query reads, all but those in [`LIVE`] from one snapshot.
     pub async fn load(&self, store: &Store, request: &SqlRequest, wanted: &BTreeSet<String>) -> Result<Loaded> {
         let project = match &request.project {
             Some(p) => store.project(p).await?,
@@ -80,13 +82,17 @@ impl Tables {
         let run = match (&request.run, of_run) {
             (Some(name), _) => Some(store.run(&project.slug, name).await?.id),
             (None, Some(t)) => return Err(Error::Invalid(format!("table '{t}' describes one run; name it"))),
+            (None, None) if request.snapshot.is_some() => {
+                return Err(Error::invalid("a snapshot is one of a run; name the run as well"));
+            }
             (None, None) => None,
         };
         let mut out = Loaded { tables: vec![], run, snapshot: None };
         let detail = match (run, of_run) {
             (Some(run), Some(_)) => Some(store.run_detail_at(run, request.snapshot).await?),
             (Some(run), None) => {
-                out.snapshot = Some(request.snapshot.unwrap_or(store.metrics.head(run).await?));
+                let q = QueryRequest { snapshot: request.snapshot, ..QueryRequest::new(QueryKind::Summary) };
+                out.snapshot = Some(store.resolve(run, &q).await?.scope.snapshot);
                 None
             }
             _ => None,

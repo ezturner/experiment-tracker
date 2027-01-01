@@ -253,6 +253,9 @@ fn sql_only_reads_and_long_answers_have_to_be_asked_for() {
     }
     assert_eq!(a.tool("query_sql", json!({ "sql": "SELECT count(*) AS n FROM runs" }))["rows"], json!([[46]]));
 
+    let v = a.tool("query_sql", json!({ "run": HERO, "sql": "SELECT count(*) AS n FROM runs" }));
+    assert!(v["snapshot"].is_i64() && v["not_at_snapshot"] == json!(["runs"]), "{v}");
+
     // 18,432 rows match, and a handful is what an answer has room for.
     let all = json!({ "run": HERO, "sql": "SELECT layer, expert, tokens FROM routing ORDER BY layer, expert" });
     let v = a.tool("query_sql", all.clone());
