@@ -287,6 +287,75 @@ async fn damage_in_the_middle_of_a_log_stops_the_start() {
     assert_eq!(env.open().await.query(run, &q).await.unwrap().1.batch.num_rows(), before.len());
 }
 
+#[tokio::test]
+async fn a_store_that_lost_part_of_its_catalog_does_not_start_over() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    let run = lab.run;
+    drop(lab);
+    let at = |name: &str| env.dir.path().join(name);
+    let (catalog, journal) = (at("catalog"), at("catalog/catalog-000001.log"));
+    // The whole catalog, then single files of it, with and without the file that names the store.
+    for lost in ["catalog", "catalog/CURRENT", "catalog/catalog-000001.snap", "catalog/catalog-000001.log"] {
+        std::fs::rename(at(lost), at("lost")).unwrap();
+        let why = refused(&env.config()).await;
+        assert!(why.contains("missing") && why.contains("restore"), "{lost}: {why}");
+        std::fs::rename(at("store.json"), at("identity")).unwrap();
+        assert!(matches!(Store::open(env.config()).await, Err(Error::Corrupt(_))), "{lost}");
+        assert!(!at("store.json").exists());
+        std::fs::rename(at("identity"), at("store.json")).unwrap();
+        // The first refusal may not have made a new one.
+        assert!(!at(lost).exists(), "{lost}");
+        std::fs::rename(at("lost"), at(lost)).unwrap();
+    }
+    // A snapshot that holds nothing at all is not one of an empty store.
+    let snapshot = at("catalog/catalog-000001.snap");
+    let bytes = std::fs::read(&snapshot).unwrap();
+    std::fs::write(&snapshot, []).unwrap();
+    assert!(refused(&env.config()).await.contains("incomplete"));
+    std::fs::write(&snapshot, bytes).unwrap();
+
+    // The journal is torn and the WAL damaged. Neither is touched until both have been read.
+    let (whole, wal) = (std::fs::read(&journal).unwrap(), std::fs::read(env.wal()).unwrap());
+    std::fs::write(&journal, [&whole[..], b"TRKC\x01\0"].concat()).unwrap();
+    let mut bad = wal.clone();
+    bad[30] ^= 1;
+    std::fs::write(env.wal(), [&bad[..], b"more"].concat()).unwrap();
+    assert!(refused(&env.config()).await.contains(".wal"));
+    std::fs::write(env.wal(), &wal).unwrap();
+    let store = env.open().await;
+    assert_eq!(std::fs::read(&journal).unwrap(), whole, "now the torn commit is cut off");
+    let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
+    assert_eq!(store.query(run, &q).await.unwrap().1.batch.num_rows(), 10);
+    assert!(catalog.exists());
+}
+
+#[tokio::test]
+async fn a_first_start_that_was_interrupted_can_be_repeated() {
+    let first = tempfile::tempdir().unwrap();
+    let config = |dir: &Path| StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) };
+    drop(Store::open(config(first.path())).await.unwrap());
+    // Everything it writes, in order. `store.json` comes last.
+    let steps = ["writer.lock", "catalog/catalog-000001.snap", "catalog/catalog-000001.log", "catalog/CURRENT"];
+    let mut stops: Vec<Vec<&str>> = (0..=steps.len()).map(|n| steps[..n].to_vec()).collect();
+    // Older versions created the log after `CURRENT`.
+    stops.push(vec![steps[0], steps[1], steps[3]]);
+    for done in stops {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("catalog")).unwrap();
+        for name in &done {
+            std::fs::copy(first.path().join(name), dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("catalog/CURRENT.tmp"), b"{\"gen").unwrap();
+        let store = Store::open(config(dir.path())).await.unwrap();
+        store.runs.ensure_project("local", "lab").await.unwrap();
+        drop(store);
+        let store = Store::open(config(dir.path())).await.unwrap();
+        assert!(store.project("lab").await.is_ok(), "after {done:?}");
+    }
+}
+
 every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let first = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();

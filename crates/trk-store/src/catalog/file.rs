@@ -7,7 +7,8 @@
 //! ```
 //!
 //! Both files of a generation are on disk before `CURRENT` names it, and the files of the last one
-//! are deleted only after that.
+//! are deleted only after that. So whatever `CURRENT` names is complete, and a file missing from it
+//! was lost.
 
 use super::{Journal, Op, State, Turn};
 use crate::{io_err, log};
@@ -67,6 +68,12 @@ pub struct Found {
     log: Option<log::Extent>,
 }
 
+impl Found {
+    pub fn is_new(&self) -> bool {
+        self.generation == 0
+    }
+}
+
 fn snap(dir: &Path, generation: u64) -> PathBuf {
     dir.join(format!("catalog-{generation:06}.snap"))
 }
@@ -84,13 +91,17 @@ fn encode(ops: &[Op]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn replay(path: &Path, state: &mut State) -> Result<log::Extent> {
-    log::read(path, MAGIC, |_, payload| {
+/// Applies every commit in a file, and returns how many there were.
+fn replay(path: &Path, state: &mut State) -> Result<(usize, log::Extent)> {
+    let mut commits = 0;
+    let extent = log::read(path, MAGIC, |_, payload| {
         let ops: Vec<Op> = serde_json::from_slice(payload)
             .map_err(|e| Error::Corrupt(format!("catalog entry in {}: {e}", path.display())))?;
         ops.into_iter().for_each(|op| state.apply(op));
+        commits += 1;
         Ok(())
-    })
+    })?;
+    Ok((commits, extent))
 }
 
 /// The generation `CURRENT` names, or 0 if there is no such file.
@@ -107,43 +118,82 @@ fn current(dir: &Path) -> Result<u64> {
 
 /// Loads the catalog without changing anything on disk.
 pub fn load(dir: &Path) -> Result<Found> {
-    match current(dir)? {
-        0 => Ok(Found { state: State::default(), generation: 0, log: None }),
-        generation => load_generation(dir, generation),
+    let mut generation = current(dir)?;
+    loop {
+        let found = if generation == 0 { new(dir) } else { load_generation(dir, generation) };
+        // A server may have moved on while this read the files it then deleted.
+        let now = if found.is_err() { current(dir)? } else { generation };
+        if now == generation {
+            return found;
+        }
+        generation = now;
     }
+}
+
+/// An empty catalog, unless the directory shows that there was one. A first start that did not get
+/// as far as `CURRENT` leaves at most an empty generation 1.
+fn new(dir: &Path) -> Result<Found> {
+    let mut state = State::default();
+    for entry in std::fs::read_dir(dir).into_iter().flatten() {
+        let path = entry.map_err(io_err("list the catalog"))?.path();
+        let holds = match path.extension().and_then(|e| e.to_str()) {
+            Some("snap") if path == snap(dir, 1) => {
+                replay(&path, &mut state)?;
+                !state.dump().is_empty()
+            }
+            Some("log") if path == wal(dir, 1) => path.metadata().map_err(io_err("read the catalog"))?.len() > 0,
+            kind => matches!(kind, Some("snap" | "log")),
+        };
+        if holds {
+            return Err(Error::Corrupt(format!(
+                "{} is missing, but the catalog it named is not; nothing was changed, restore the store from a backup",
+                dir.join("CURRENT").display()
+            )));
+        }
+    }
+    Ok(Found { state, generation: 0, log: None })
 }
 
 fn load_generation(dir: &Path, generation: u64) -> Result<Found> {
     let (path, older) = (wal(dir, generation), generation - 1);
     if path.exists() {
         let mut state = load_snapshot(dir, generation)?;
-        let extent = replay(&path, &mut state)?;
+        let extent = replay(&path, &mut state)?.1;
         return Ok(Found { state, generation, log: Some(extent) });
     }
     // Older versions created the log after `CURRENT` named it, and went on with the previous
     // generation if that failed. Its files are still there then, and have everything.
-    let failed = snap(dir, older).exists() && wal(dir, older).exists();
-    let mut state = load_snapshot(dir, if failed { older } else { generation })?;
-    if failed {
-        replay(&wal(dir, older), &mut state)?;
+    if !snap(dir, older).exists() || !wal(dir, older).exists() {
+        // Their first start may have stopped there as well, with nothing in the catalog yet.
+        if generation == 1 && load_snapshot(dir, generation)?.dump().is_empty() {
+            return Ok(Found { state: State::default(), generation: 0, log: None });
+        }
+        return Err(Error::Corrupt(format!("{} is missing; restore the store from a backup", path.display())));
     }
+    load_snapshot(dir, generation)?;
+    let mut state = load_snapshot(dir, older)?;
+    replay(&wal(dir, older), &mut state)?;
     Ok(Found { state, generation, log: None })
 }
 
 /// Snapshots were written and synced before `CURRENT` named them, so any damage is real.
 fn load_snapshot(dir: &Path, generation: u64) -> Result<State> {
     let (path, mut state) = (snap(dir, generation), State::default());
-    if replay(&path, &mut state)?.is_torn() {
-        return Err(Error::Corrupt(format!("{} is damaged", path.display())));
+    let damaged = |what: &str| Error::Corrupt(format!("{} is {what}; restore the store from a backup", path.display()));
+    if !path.exists() {
+        return Err(damaged("missing"));
+    }
+    let (commits, extent) = replay(&path, &mut state)?;
+    if commits != 1 || extent.is_torn() {
+        return Err(damaged("incomplete"));
     }
     Ok(state)
 }
 
 impl FileJournal {
-    /// Opens or creates the catalog. The caller holds `writer.lock`.
-    pub fn open(dir: &Path) -> Result<(Self, State)> {
+    /// Continues the catalog that [`load`] found, or starts one. The caller holds `writer.lock`.
+    pub fn open(dir: &Path, found: Found) -> Result<(Self, State)> {
         std::fs::create_dir_all(dir).map_err(io_err("create catalog directory"))?;
-        let found = load(dir)?;
         let state = found.state;
         let (generation, writer) = match found.log {
             Some(extent) => {
@@ -240,7 +290,7 @@ mod tests {
     use trk_core::{MetricSpec, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec};
 
     fn open(dir: &Path, compact_at: u64) -> Catalog {
-        let (journal, state) = FileJournal::open(dir).unwrap();
+        let (journal, state) = FileJournal::open(dir, load(dir).unwrap()).unwrap();
         Catalog::new(state, Box::new(journal.with_compact_at(compact_at)))
     }
 
@@ -441,6 +491,9 @@ mod tests {
         c.ensure_project("local", "three").await.unwrap();
         drop(c);
         assert_eq!(found(dir.path()), ["one", "two", "three"]);
+        // With nothing to fall back to, the log is lost.
+        std::fs::remove_file(wal(dir.path(), 2)).unwrap();
+        assert!(matches!(load(dir.path()), Err(Error::Corrupt(m)) if m.contains("catalog-000002.log is missing")));
     }
 
     #[tokio::test]

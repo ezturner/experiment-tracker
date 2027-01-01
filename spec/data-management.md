@@ -43,7 +43,7 @@ Because HTTP readers are stateless (they never explicitly "release" a snapshot) 
 ## 4. Backup, Restore, Export & Portability
 
 - **Zero lock-in export:** Authoritative history is standard single-run sorted Parquet (`BSS+Delta+Zstd1`) with explicit `is_nan` and `revision` columns — directly readable by DuckDB, Polars, PyArrow, or `trk export --format parquet <dir>`.
-- **Consistent backup:** Because segments are immutable and never overwritten in place, PostgreSQL PITR / `pg_dump` paired with S3 bucket versioning (or local directory snapshot) restores to any consistent point in time.
+- **Consistent backup:** Because segments are immutable and never overwritten in place, PostgreSQL PITR / `pg_dump` paired with S3 bucket versioning (or local directory snapshot) restores to any consistent point in time. A start refuses a directory without its catalog.
 
 ## 5. Security, Multi-Tenancy & Secret Hygiene
 

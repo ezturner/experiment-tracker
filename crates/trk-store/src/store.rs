@@ -5,7 +5,7 @@ use crate::{
     blocking,
     catalog::{Catalog, ReadOnly, file, pg},
     cluster::{self, Node, ObjectIo, S3Config},
-    engine::{Engine, EngineOptions, io::LocalIo, io::SegmentIo},
+    engine::{Engine, EngineOptions, Unsealed, io::LocalIo, io::SegmentIo},
     io_err,
     lineage::{Lineage, Link},
     log, now_ms,
@@ -167,7 +167,9 @@ fn identity(data: &Path) -> Result<Option<Identity>> {
 }
 
 fn holds_data(data: &Path) -> bool {
-    ["wal", "segments"].iter().any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
+    ["wal", "segments", "tables", "files"]
+        .iter()
+        .any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
 }
 
 fn new_store_id(data: &Path) -> String {
@@ -198,15 +200,29 @@ impl Store {
             )));
         }
         let id = known.as_ref().map_or_else(|| new_store_id(&data), |i| i.store_id.clone());
-        let runs: Arc<dyn RunStoreV4> = match cfg.mode {
+        let wal = data.join("wal");
+        // Everything is read and checked before anything is written, so a start that is refused
+        // leaves the files as they were.
+        let (runs, unsealed): (Arc<dyn RunStoreV4>, _) = match cfg.mode {
             Mode::File => {
                 let dir = data.join("catalog");
-                if cfg.read_only {
-                    Arc::new(Catalog::new(file::load(&dir)?.state, Box::new(ReadOnly)))
-                } else {
-                    let (journal, state) = file::FileJournal::open(&dir)?;
-                    Arc::new(Catalog::new(state, Box::new(journal)))
+                let found = file::load(&dir)?;
+                // `store.json` is written after the catalog, so the first start never gets here.
+                if found.is_new() && (known.is_some() || holds_data(&data)) {
+                    return Err(Error::Corrupt(format!(
+                        "{} holds a store, but its catalog is missing; nothing was changed, restore the whole \
+                         directory from a backup",
+                        data.display()
+                    )));
                 }
+                let unsealed = Unsealed::read(wal.clone(), found.state.heads()).await?;
+                let runs = if cfg.read_only {
+                    Catalog::new(found.state, Box::new(ReadOnly))
+                } else {
+                    let (journal, state) = file::FileJournal::open(&dir, found)?;
+                    Catalog::new(state, Box::new(journal))
+                };
+                (Arc::new(runs), unsealed)
             }
             _ => {
                 let o = pg::load(&cfg.database_url, cfg.database_schema.as_deref(), !cfg.read_only).await?;
@@ -225,7 +241,7 @@ impl Store {
                         )));
                     }
                     // Run ids would restart at 1 and collide with what the directory already holds.
-                    (None, Some(_)) if holds_data(&data) => {
+                    (None, _) | (_, None) if holds_data(&data) => {
                         return Err(Error::Conflict(format!(
                             "{} belongs to a database that no longer exists; pass another --data",
                             data.display()
@@ -233,11 +249,14 @@ impl Store {
                     }
                     _ => {}
                 }
-                if cfg.read_only {
-                    Arc::new(Catalog::new(o.state, Box::new(ReadOnly)))
+                let unsealed = Unsealed::read(wal.clone(), o.state.heads()).await?;
+                let runs = if cfg.read_only {
+                    Catalog::new(o.state, Box::new(ReadOnly))
                 } else {
-                    Arc::new(Catalog::new(o.state, Box::new(pg::PgJournal::take_over(o.pool, &id).await?)))
-                }
+                    let journal = pg::PgJournal::take_over(o.pool, &id).await?;
+                    Catalog::new(o.state, Box::new(journal))
+                };
+                (Arc::new(runs), unsealed)
             }
         };
         if known.is_none() {
@@ -245,7 +264,7 @@ impl Store {
             log::replace(&data.join("store.json"), &text)?;
         }
         let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
-        let engine = Engine::open(runs.clone(), io, data.join("wal"), cfg.engine.clone(), cfg.read_only).await?;
+        let engine = Engine::open(runs.clone(), io, wal, unsealed, cfg.engine.clone(), cfg.read_only).await?;
         Ok(Self::start(cfg, id, runs, engine, None, guard))
     }
 

@@ -18,7 +18,7 @@ pub mod wal;
 pub mod write;
 
 use crate::{
-    catalog::RunGraph,
+    catalog::{RunGraph, RunHead},
     cluster::{self, Node},
     traits::*,
 };
@@ -31,7 +31,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use segment::{Segment, TileCache};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         Arc,
@@ -262,6 +262,36 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + 
     })?
 }
 
+/// What the last process had not sealed, read and checked before anything is changed.
+pub struct Unsealed {
+    records: Vec<(RunId, i64, i64, Option<Frame>)>,
+    files: wal::Files,
+    last: u64,
+}
+
+impl Unsealed {
+    /// `heads` tells which records are in segments already.
+    pub async fn read(dir: PathBuf, heads: HashMap<RunId, RunHead>) -> Result<Self> {
+        blocking(move || {
+            let mut records = vec![];
+            let (files, last) = wal::replay(&dir, |r| {
+                match heads.get(&r.run) {
+                    Some(h) if r.revision > h.covered_rev => {
+                        let f = r.frame.map(frame::decode).transpose();
+                        let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
+                        records.push((r.run, r.revision, r.received_ms, f));
+                    }
+                    Some(_) => {}
+                    None => tracing::warn!("skipping a WAL record of unknown run {}", r.run),
+                }
+                Ok(())
+            })?;
+            Ok(Self { records, files, last })
+        })
+        .await
+    }
+}
+
 impl Engine {
     fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
         Self {
@@ -289,29 +319,11 @@ impl Engine {
         runs: Arc<dyn RunStoreV4>,
         io: Arc<dyn SegmentIo>,
         wal_dir: PathBuf,
+        unsealed: Unsealed,
         options: EngineOptions,
         read_only: bool,
     ) -> Result<Arc<Self>> {
-        let heads = runs.all_heads().await?;
-        let dir = wal_dir.clone();
-        type Replayed = (Vec<(RunId, i64, i64, Option<Frame>)>, wal::Files, u64);
-        let (records, files, last): Replayed = blocking(move || {
-            let mut records = vec![];
-            let (files, last) = wal::replay(&dir, |r| {
-                match heads.get(&r.run) {
-                    Some(h) if r.revision > h.covered_rev => {
-                        let f = r.frame.map(frame::decode).transpose();
-                        let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
-                        records.push((r.run, r.revision, r.received_ms, f));
-                    }
-                    Some(_) => {}
-                    None => tracing::warn!("skipping a WAL record of unknown run {}", r.run),
-                }
-                Ok(())
-            })?;
-            Ok((records, files, last))
-        })
-        .await?;
+        let Unsealed { records, files, last } = unsealed;
         let mut engine = Self::new(runs, io, options);
         let counters = engine.counters.clone();
         if !records.is_empty() {
