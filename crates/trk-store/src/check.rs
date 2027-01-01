@@ -2,7 +2,8 @@
 //!
 //! The suite writes a randomized history through the public API (restarts, a rewind, a fork, late
 //! corrections, NaNs, infinities), keeps every row in a plain list, and answers each query from that
-//! list the slow and obvious way. Live, sealed, compacted and replayed data must all agree with it.
+//! list the slow and obvious way. Live, sealed, compacted, reopened and replayed data must all agree
+//! with it. Which attempt owns which steps is the store's own word; `tests/conformance.rs` checks that.
 
 use crate::{
     blocking,
@@ -20,7 +21,10 @@ use arrow_array::{
     types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type},
 };
 use arrow_schema::DataType;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 use trk_core::{
     AttemptSpec, Clock, Counts, Error, FixedCountsBatch, FixedCountsSeries, MetricSpec, NULL, ProjectId, Result, RunId,
     ScalarColumns, SchemaOrPlacementSpec, ViewMode, WriterSpec, api::*, bucket::floor_to, frame::Key,
@@ -343,8 +347,8 @@ struct Writer {
     seq: i64,
 }
 
-struct Bench<'a> {
-    store: &'a Store,
+struct Bench {
+    store: Arc<Store>,
     project: ProjectId,
     reference: Reference,
     rng: Rng,
@@ -372,9 +376,8 @@ pub async fn scratch(cfg: &StoreConfig, rounds: usize) -> Result<usize> {
             ..cfg.clone()
         };
         let result = async {
+            let n = conformance(&own, seed, rounds).await?;
             let store = Store::open(own.clone()).await?;
-            let n = conformance(&store, seed, rounds).await?;
-            store.close().await?;
             let checked = integrity(&store).await?;
             if cfg.mode == crate::Mode::Cluster {
                 store.wipe().await?;
@@ -395,8 +398,10 @@ pub async fn scratch(cfg: &StoreConfig, rounds: usize) -> Result<usize> {
     Ok(compared)
 }
 
-/// Runs the suite in a scratch project of `store`; returns how many answers were compared.
-pub async fn conformance(store: &std::sync::Arc<Store>, seed: u64, rounds: usize) -> Result<usize> {
+/// Runs the suite in a scratch project of the store of `cfg`, then asks again what fresh starts find
+/// of it: one after everything was sealed, one after a crash. Returns how many answers were compared.
+pub async fn conformance(cfg: &StoreConfig, seed: u64, rounds: usize) -> Result<usize> {
+    let store = Store::open(cfg.clone()).await?;
     let project = store.runs.ensure_project("local", &format!("conformance-{seed}")).await?.id;
     let specs = [
         MetricSpec::scalar("train/loss"),
@@ -412,7 +417,7 @@ pub async fn conformance(store: &std::sync::Arc<Store>, seed: u64, rounds: usize
     let defs = store.runs.intern_metrics(project, &specs).await?;
     let ids: Vec<i32> = defs.iter().map(|d| d.id.0).collect();
     let mut b = Bench {
-        store,
+        store: store.clone(),
         project,
         reference: Reference { clocks: defs.iter().map(|d| (d.id.0, d.spec.clock)).collect(), ..Reference::default() },
         rng: Rng(seed),
@@ -469,10 +474,22 @@ pub async fn conformance(store: &std::sync::Arc<Store>, seed: u64, rounds: usize
     }
     b.log(child, a3, &mut child_ranks, 4900, 5100, true).await?;
     b.verify(child, rounds, "live after compaction").await?;
+
+    // Everything from the files alone. Only one store may have them open.
+    store.close().await?;
+    drop((store, b.store));
+    b.store = Store::open(cfg.clone()).await?;
+    for run in [parent, child] {
+        b.verify(run, rounds, "reopened").await?;
+    }
+    b.log(child, a3, &mut child_ranks, 5000, 5200, true).await?;
+    drop(b.store);
+    b.store = Store::open(cfg.clone()).await?;
+    b.verify(child, rounds, "reopened after a crash").await?;
     Ok(b.comparisons)
 }
 
-impl Bench<'_> {
+impl Bench {
     async fn register(&mut self, run: RunId, ranks: &[i32]) -> Result<Vec<Writer>> {
         let mut out = vec![];
         for rank in ranks {

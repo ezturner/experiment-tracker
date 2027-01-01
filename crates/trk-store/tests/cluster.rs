@@ -3,7 +3,7 @@
 //! Needs both services (`docker compose --profile cluster up -d`). Without them the tests are skipped,
 //! unless `TRK_REQUIRE_CLUSTER=1`.
 
-use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -46,6 +46,51 @@ impl Cluster {
     async fn close(self) {
         self.pg.close_cluster(self.dir.path()).await;
     }
+}
+
+/// The first row in which two answers differ. Compares every value rather than what is printed of
+/// them, which leaves out the middle of a long column. A NaN equals the same NaN.
+fn difference(a: &RecordBatch, b: &RecordBatch) -> Option<String> {
+    if (a.schema().fields(), a.num_rows()) != (b.schema().fields(), b.num_rows()) {
+        return Some(format!("{} rows of {:?}, {} of {:?}", a.num_rows(), a.schema(), b.num_rows(), b.schema()));
+    }
+    let row = (0..a.num_rows()).find(|i| a.slice(*i, 1).columns() != b.slice(*i, 1).columns())?;
+    Some(format!("row {row}: {:?}, {:?}", a.slice(row, 1).columns(), b.slice(row, 1).columns()))
+}
+
+/// The answer of a store that got everything `by` milliseconds later.
+fn later(b: &RecordBatch, by: i64) -> RecordBatch {
+    let schema = b.schema();
+    let columns = schema.fields().iter().zip(b.columns()).map(|(f, c)| match f.name().contains("time") {
+        true => Arc::new(c.as_primitive::<Int64Type>().unary::<_, Int64Type>(|t| t + by)) as ArrayRef,
+        false => c.clone(),
+    });
+    RecordBatch::try_new(schema.clone(), columns.collect()).unwrap()
+}
+
+#[test]
+fn a_difference_in_the_middle_of_a_long_answer_is_found() {
+    let batch = |odd: Option<(usize, f64)>, late: i64| {
+        let mut values: Vec<f64> = (0..20_000).map(f64::from).collect();
+        values[7] = f64::NAN;
+        if let Some((i, v)) = odd {
+            values[i] = v;
+        }
+        let times = Int64Array::from_iter((0..20_000).map(|i| (i % 3 > 0).then_some(i + late)));
+        let columns = [("value", Arc::new(Float64Array::from(values)) as ArrayRef), ("time_ms", Arc::new(times) as _)];
+        RecordBatch::try_from_iter_with_nullable(columns.map(|(n, c)| (n, c, true))).unwrap()
+    };
+    let plain = batch(None, 0);
+    assert_eq!(difference(&plain, &batch(None, 0)), None);
+    for (i, v) in [(10_000, -1.0), (7, 7.0), (10_000, f64::NAN)] {
+        let other = batch(Some((i, v)), 0);
+        assert!(difference(&plain, &other).unwrap().starts_with(&format!("row {i}:")));
+    }
+    // What the printed form, which these tests once compared, makes of it.
+    assert_eq!(format!("{:?}", plain.columns()), format!("{:?}", batch(Some((10_000, -1.0)), 0).columns()));
+    assert!(difference(&plain, &batch(None, 60)).unwrap().starts_with("row 1:"));
+    assert_eq!(difference(&later(&plain, 60), &batch(None, 60)), None);
+    assert!(difference(&plain, &plain.slice(0, 19_999)).is_some());
 }
 
 const EXPIRED: Duration = Duration::from_millis(250);
@@ -416,6 +461,7 @@ async fn a_fresh_node_answers_from_byte_ranges() {
         Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
     let writer = c.node().await;
     const LAYERS: usize = 6;
+    const STARTED: i64 = 1_700_000_000_000;
     let mut runs = vec![];
     for store in [&local, &writer] {
         let t = target(store, "wide").await;
@@ -435,7 +481,8 @@ async fn a_fresh_node_answers_from_byte_ranges() {
                         (17_000, true) => f64::NAN,
                         _ => 2.0 + ((s * 31 + i64::from(*m)) % 97) as f64 / 500.0,
                     };
-                    c.push(*m, Some(s), None, None, v);
+                    // With a time of its own, or each store would give it that of its arrival.
+                    c.push(*m, Some(s), Some(STARTED + s), None, v);
                 }
             }
             let series = ids[LAYERS..].iter().map(|m| {
@@ -446,7 +493,7 @@ async fn a_fresh_node_answers_from_byte_ranges() {
                     schema_id: schema,
                     placement_id: 0,
                     width: 32,
-                    times_ms: at.iter().map(|s| Some(*s)).map(|t| t.unwrap_or(trk_core::NULL)).collect(),
+                    times_ms: at.iter().map(|s| STARTED + s).collect(),
                     steps: at,
                     counts: Counts::U32(counts),
                 }
@@ -482,17 +529,8 @@ async fn a_fresh_node_answers_from_byte_ranges() {
         let want = local.query(runs[0].0.run, &q).await.unwrap().1;
         let got = reader.query(t.run, &q).await.unwrap().1;
         assert_eq!((got.path, got.width), (want.path, want.width), "{kind:?}");
-        // NaN never equals itself; the printed form does.
-        let text = |b| format!("{:?}", arrow_array::RecordBatch::columns(b));
-        let (got_rows, rows) = (got.batch.num_rows(), want.batch.num_rows());
-        assert_eq!(got_rows, rows, "{kind:?}");
-        // Times differ between the stores: each received its batches when it did.
-        let skip = |b: &arrow_array::RecordBatch| {
-            let keep: Vec<usize> =
-                (0..b.num_columns()).filter(|i| !b.schema().field(*i).name().contains("time")).collect();
-            b.project(&keep).unwrap()
-        };
-        assert_eq!(text(&skip(&got.batch)), text(&skip(&want.batch)), "{kind:?}");
+        assert!(got.batch.num_rows() > 0, "{kind:?}");
+        assert_eq!(difference(&got.batch, &want.batch), None, "{kind:?}");
         let after = reader.metrics.stats();
         let whole = reader
             .runs
@@ -559,13 +597,14 @@ async fn the_sample_project_reads_the_same_from_s3() {
             for store in [&local, &remote] {
                 let id = store.run(seed::PROJECT, run).await.unwrap().id;
                 let a = store.query(id, q).await.unwrap().1;
-                let b = a.batch;
-                let keep: Vec<usize> =
-                    (0..b.num_columns()).filter(|i| !b.schema().field(*i).name().contains("time")).collect();
-                assert!(b.num_rows() > 0, "{run} {:?}", q.kind);
-                got.push(format!("{:?} {} {:?}", a.path, a.width, b.project(&keep).unwrap().columns()));
+                assert!(a.batch.num_rows() > 0, "{run} {:?}", q.kind);
+                got.push((a, store.run_detail(id).await.unwrap().attempts[0].record.started_at));
             }
-            assert_eq!(got[0], got[1], "{run} {:?}", q.kind);
+            let [(a, began), (b, later_began)] = &got[..] else { unreachable!() };
+            assert_eq!((a.path, a.width), (b.path, b.width), "{run} {:?}", q.kind);
+            // The sample ends at the time it was made, which is not the same in both.
+            let a = later(&a.batch, later_began - began);
+            assert_eq!(difference(&a, &b.batch), None, "{run} {:?}", q.kind);
         }
     }
     assert!(trk_store::check::integrity(&remote).await.unwrap().problems.is_empty());
