@@ -438,6 +438,23 @@ fn read_rollouts(io: &dyn SegmentIo, file: &TableFile, full: bool) -> Result<Rol
     Ok(out)
 }
 
+/// Reads a whole file and compares it with what the catalog says about it.
+pub(crate) fn verify(io: &dyn SegmentIo, file: &TableFile) -> Result<()> {
+    if io.size(&file.path)? != file.bytes as u64 {
+        return Err(Error::Corrupt("the size differs from the manifest".into()));
+    }
+    let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
+    let all = meta.metadata().file_metadata().num_rows();
+    let rows = read_rows(io, &file.path, &meta, size, &[0..all as u64], |_| true)?;
+    if all != file.rows || rows.iter().map(RecordBatch::num_rows).sum::<usize>() as i64 != all {
+        return Err(Error::Corrupt("the row count differs from the manifest".into()));
+    }
+    match file.kind {
+        TableKind::Trace => read_profile(io, file).map(drop),
+        TableKind::Rollouts => read_rollouts(io, file, true).map(drop),
+    }
+}
+
 /// Whether any column or the transcript holds `needle`, which is lower case.
 fn holds(r: &Rollout, needle: &str) -> bool {
     let has = |s: &str| {

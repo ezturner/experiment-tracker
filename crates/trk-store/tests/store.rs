@@ -1166,6 +1166,43 @@ async fn the_slowest_rank_took_longest_even_if_another_did_more() {
     assert_eq!(times(&store).await, (Basis::Work, 0, vec![(None, 140.0), (None, 120.0)]));
 }
 
+/// A restored directory without some of its profiles or rollouts is not a good one.
+#[tokio::test]
+async fn the_check_reads_profiles_and_rollouts() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.store.put_trace(lab.run, profile(1, 3, 4)).await.unwrap();
+    let episodes = vec![Rollout { episode_id: 1, prompt: "A".into(), completion: "B".into(), ..Rollout::default() }];
+    lab.store.put_rollouts(lab.run, RolloutUpload { step: 1, max_tokens: None, episodes }).await.unwrap();
+    lab.store.close().await.unwrap();
+    let paths: Vec<_> = lab.store.runs.all_tables().await.unwrap().into_iter().map(|f| f.path).collect();
+    drop(lab);
+    let check = async || {
+        let store = Store::open(StoreConfig { read_only: true, ..env.config() }).await.unwrap();
+        let r = trk_store::check::integrity(&store).await.unwrap();
+        assert_eq!(r.tables, 2);
+        r.problems
+    };
+    assert_eq!(check().await, [] as [String; 0]);
+    for path in paths {
+        let file = env.dir.path().join(&path);
+        let whole = std::fs::read(&file).unwrap();
+        // Gone, cut short, and with other bytes in place of its columns.
+        let mut blank = whole.clone();
+        blank[4..whole.len() / 4].fill(0);
+        for damaged in [None, Some(whole[..whole.len() - 1].to_vec()), Some(blank)] {
+            match &damaged {
+                None => std::fs::remove_file(&file).unwrap(),
+                Some(d) => std::fs::write(&file, d).unwrap(),
+            }
+            let found = check().await;
+            assert!(found.len() == 1 && found[0].starts_with(&path), "{:?}: {found:?}", damaged.map(|d| d.len()));
+        }
+        std::fs::write(&file, whole).unwrap();
+    }
+    assert_eq!(check().await, [] as [String; 0]);
+}
+
 every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let (store, run) = (&lab.store, lab.run);

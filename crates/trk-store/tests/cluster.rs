@@ -10,9 +10,18 @@ use std::{
 };
 use trk_core::{
     AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricSpec, ProjectId, RunId,
-    ScalarColumns, SchemaOrPlacementSpec, WriterSpec, api::*, frame::Key, ingest::MetricRef,
+    ScalarColumns, SchemaOrPlacementSpec, WriterSpec,
+    api::*,
+    frame::Key,
+    ingest::MetricRef,
+    trace::{Category, Pick, RankTrace, Span, TraceUpload},
 };
-use trk_store::{Mode, SealCommit, SegmentPart, Store, StoreConfig, cluster::FENCED, seed, testing::PgSchema};
+use trk_store::{
+    Mode, SealCommit, SegmentPart, Store, StoreConfig,
+    cluster::{FENCED, ObjectIo, S3Config},
+    seed,
+    testing::PgSchema,
+};
 
 struct Cluster {
     pg: PgSchema,
@@ -328,6 +337,73 @@ async fn an_overtaken_seal_leaves_only_orphans() {
     assert!(!garbage.orphans.is_empty() && garbage.live_bytes == 0, "{garbage:?}");
     assert_eq!(values(&a, t).await, tens(&[1.0]), "the batch is still in the log");
     drop((a, b));
+    c.close().await;
+}
+
+/// A cluster belongs to the bucket of its first start. Any other is refused by readers and writers
+/// alike, whatever the catalog holds, and nothing is left behind there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_accepts_only_its_own_bucket() {
+    let Some(c) = Cluster::new("bucket").await else { return };
+    // Another cluster's: it exists, and holds nothing of this one.
+    let Some(other) = PgSchema::cluster("bucket2").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = |name: &str| S3Config { bucket: name.into(), ..c.config().s3 };
+    let there = bucket("trk-test-other");
+    drop(Store::open(StoreConfig { s3: there.clone(), ..other.node(dir.path()) }).await.unwrap());
+    let missing = bucket(&format!("trk-test-missing-{}-{}", std::process::id(), trk_store::now_ms()));
+
+    let store = c.node().await;
+    let run = target(&store, "traced").await.run;
+    drop(store);
+    let db = sqlx::PgPool::connect(&c.pg.url).await.unwrap();
+    let id: String =
+        sqlx::query_scalar(&format!("SELECT store_id FROM {}.trk_instance", c.pg.schema)).fetch_one(&db).await.unwrap();
+    let refused = async |what: &str| {
+        for s3 in [&there, &missing] {
+            for read_only in [true, false] {
+                let cfg = StoreConfig { s3: s3.clone(), read_only, ..c.config() };
+                let e = Store::open(cfg).await.err().unwrap_or_else(|| panic!("{what}: opened with {s3:?}"));
+                assert!(e.to_string().contains(&s3.bucket), "{what}: {e}");
+            }
+        }
+        let (there, missing, id) = (there.clone(), missing.clone(), id.clone());
+        let scratch = dir.path().join("look");
+        let look = move || {
+            let io = |s3: &S3Config| ObjectIo::open(s3, &id, &scratch, 1 << 20, false);
+            (io(&there).unwrap().exists("store.json").unwrap(), io(&missing).is_ok())
+        };
+        assert_eq!(tokio::task::spawn_blocking(look).await.unwrap(), (false, false), "{what}: something was made");
+    };
+    refused("only a run").await;
+
+    let store = c.node().await;
+    let span = Span {
+        track: "main".into(),
+        name: "step".into(),
+        category: Category::Compute,
+        start_ns: 0,
+        dur_ns: 1_000_000,
+        parent: None,
+    };
+    let rank = RankTrace { spans: vec![span], ..RankTrace::default() };
+    store.put_trace(run, TraceUpload { step: 1, ranks: vec![rank] }).await.unwrap();
+    assert!(store.runs.all_parts().await.unwrap().is_empty());
+    drop(store);
+    // As a database from before this was recorded.
+    sqlx::query(&format!("UPDATE {}.trk_instance SET bound = FALSE", c.pg.schema)).execute(&db).await.unwrap();
+    refused("only a profile").await;
+    let store = c.node().await;
+    assert!(store.rank_trace(run, Some(1), Pick::Rank(0)).await.is_ok());
+    let bound: bool =
+        sqlx::query_scalar(&format!("SELECT bound FROM {}.trk_instance", c.pg.schema)).fetch_one(&db).await.unwrap();
+    assert!(bound, "the marker in its bucket counts");
+    drop(store);
+
+    let clean = Store::open(StoreConfig { s3: there, read_only: true, ..other.node(dir.path()) }).await.unwrap();
+    clean.wipe().await.unwrap();
+    drop(clean);
+    other.close().await;
     c.close().await;
 }
 

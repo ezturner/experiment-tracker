@@ -33,12 +33,15 @@ use trk_core::{
 pub struct Integrity {
     pub segments: usize,
     pub rows: u64,
+    /// Files with the profile or the rollouts of a step.
+    pub tables: usize,
     pub bytes: u64,
-    /// One line per damaged segment.
+    /// One line per damaged file.
     pub problems: Vec<String>,
 }
 
-/// Rereads every live segment and rebuilds its index and pyramid for comparison.
+/// Rereads every live segment and rebuilds its index and pyramid for comparison, then every live
+/// profile and rollout file.
 pub async fn integrity(store: &Store) -> Result<Integrity> {
     let mut out = Integrity::default();
     let io = store.engine().io().clone();
@@ -51,6 +54,17 @@ pub async fn integrity(store: &Store) -> Result<Integrity> {
         out.bytes += (part.bytes + part.sidecar_bytes) as u64;
         let (io, path) = (io.clone(), part.path.clone());
         if let Err(e) = blocking(move || crate::engine::segment::Segment::new(part, io).verify()).await {
+            out.problems.push(format!("{path}: {e}"));
+        }
+    }
+    for file in store.runs.all_tables().await? {
+        if file.retired_at.is_some() {
+            continue;
+        }
+        out.tables += 1;
+        out.bytes += file.bytes as u64;
+        let (io, path) = (io.clone(), file.path.clone());
+        if let Err(e) = blocking(move || crate::tables::verify(&*io, &file)).await {
             out.problems.push(format!("{path}: {e}"));
         }
     }

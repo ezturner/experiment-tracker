@@ -607,6 +607,29 @@ pub(crate) async fn store_id(pool: &PgPool, new: Option<&str>) -> Result<String>
     })
 }
 
+/// Whether the cluster has a bucket already. From then on it accepts no other.
+pub(crate) async fn bound(pool: &PgPool) -> Result<bool> {
+    sqlx::query_scalar("SELECT bound FROM trk_instance").fetch_one(pool).await.map_err(db)
+}
+
+/// Ties the cluster to a bucket. `mark` looks for the cluster's marker there, may put it if nothing is
+/// bound yet, and returns whether it is there now. Nodes that start at once do this one by one, so
+/// only the first can choose a bucket.
+pub(crate) async fn bind<F>(pool: &PgPool, mark: impl FnOnce(bool) -> F) -> Result<bool>
+where
+    F: Future<Output = Result<bool>>,
+{
+    let mut tx = pool.begin().await.map_err(db)?;
+    let sql = "SELECT bound FROM trk_instance FOR UPDATE";
+    let bound: bool = sqlx::query_scalar(sql).fetch_one(&mut *tx).await.map_err(db)?;
+    let marked = mark(!bound).await?;
+    if marked && !bound {
+        sqlx::query("UPDATE trk_instance SET bound = TRUE").execute(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+    }
+    Ok(marked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -148,7 +148,8 @@ Use a dedicated database or set `databaseSchema`. The server creates and migrate
 its tables on startup. Allow up to eight PostgreSQL connections per tracker pod
 and leave headroom for replacements and administration. Use an S3 endpoint
 with read-after-write consistency, list, read and write access. Pre-create
-the bucket or grant permission to create it. Use TLS for remote storage.
+the bucket or grant permission to create it on the first start. Later starts
+only accept the bucket that holds the cluster's objects. Use TLS for remote storage.
 
 For example, to install with external stores, place a protected `KEY=value`
 file outside the checkout, set `TRK_ENV_FILE` to its path and run the following.

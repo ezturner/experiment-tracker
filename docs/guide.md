@@ -53,7 +53,7 @@ curl -sG localhost:8080/v1/projects/east/runs/columns -o runs.arrow \
 # Is this run sound? NaNs, spikes, frozen losses, dead layers, missing steps.
 curl -s localhost:8080/v1/projects/east/runs/marin-535b-hero/health | jq
 
-trk store check          # rereads every segment, then compares all queries with a naive reference
+trk store check          # rereads every segment, profile and rollout file, then compares all queries with a naive reference
 trk store gc --dry-run   # lists files nothing refers to
 ```
 
@@ -311,9 +311,12 @@ state of its own. Reads fetch only the byte ranges they need and keep decoded ti
 | Setting | Default |
 | --- | --- |
 | `TRK_S3_ENDPOINT` or `--s3-endpoint` | `http://127.0.0.1:9000` |
-| `TRK_S3_BUCKET` or `--s3-bucket` | `trk`, created if missing |
+| `TRK_S3_BUCKET` or `--s3-bucket` | `trk`, created by the first start if missing |
 | `TRK_S3_ACCESS_KEY`, `TRK_S3_SECRET_KEY` | those of the compose file |
 | `TRK_DATABASE_SCHEMA` or `--database-schema` | `trk_cluster` |
+
+A cluster belongs to the bucket of its first start. With another one, or without its objects, no node starts, and nothing
+is written there. After restoring a backup, check both halves with `trk store check --mode cluster`.
 
 One node at a time writes a run. It holds a lease in `trk_run_leases`; taking the lease over raises its epoch, and every
 commit checks the epoch in the same transaction. A node that was paused and lost its lease gets

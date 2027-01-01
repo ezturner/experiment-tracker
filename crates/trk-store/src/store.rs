@@ -290,32 +290,38 @@ impl Store {
         let id = cluster::store_id(&pool, new.as_deref()).await?;
         let node = Arc::new(Node::new(pool.clone(), cfg.lease_ttl));
         let (journal, state) = cluster::Shared::load(node.clone(), cfg.read_only).await?;
-        let holds_segments = !state.all_parts().is_empty();
+        let bound = cfg.read_only || cluster::bound(&pool).await?;
+        // Only the first start makes a bucket its own. A reader never does, nor a node that should find
+        // objects there.
+        let new = !bound && state.all_parts().is_empty() && state.all_tables().is_empty();
         let (s3, scratch, prefix) = (cfg.s3.clone(), cfg.data.join("staging"), id.clone());
         let cache = cfg.engine.tile_cache_bytes / 2;
-        let io = blocking(move || {
-            let io = ObjectIo::open(&s3, &prefix, &scratch, cache)?;
-            if !io.exists(MARKER)? {
-                // Better to say so now than to fail on every chart later.
-                if holds_segments {
-                    return Err(Error::Conflict(format!(
-                        "the database describes a cluster whose objects are not in bucket '{}'; point TRK_S3_ENDPOINT \
-                         and TRK_S3_BUCKET at them, or start over with an empty database",
-                        s3.bucket
-                    )));
+        let io = blocking(move || ObjectIo::open(&s3, &prefix, &scratch, cache, new).map(Arc::new)).await?;
+        let mark = |free: bool| {
+            let (io, text) = (io.clone(), id.clone());
+            blocking(move || {
+                let marked = io.exists(MARKER)?;
+                if !marked && free && new {
+                    io.put(MARKER, text.as_bytes())?;
                 }
-                io.put(MARKER, prefix.as_bytes())?;
-            }
-            Ok(io)
-        })
-        .await?;
+                Ok(marked || free && new)
+            })
+        };
+        // Better to say so now than to fail on every chart later.
+        if !(if bound { mark(false).await? } else { cluster::bind(&pool, mark).await? }) {
+            return Err(Error::Conflict(format!(
+                "the database describes a cluster whose objects are not in bucket '{}'; point TRK_S3_ENDPOINT and \
+                 TRK_S3_BUCKET at them, or start over with an empty database",
+                cfg.s3.bucket
+            )));
+        }
         if !cfg.read_only {
             // So that no other mode mistakes the directory for one of its own.
             let text = serde_json::to_vec(&Identity { store_id: id.clone(), mode: Mode::Cluster }).unwrap_or_default();
             log::replace(&cfg.data.join("store.json"), &text)?;
         }
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
-        let engine = Engine::join(runs.clone(), Arc::new(io), node.clone(), cfg.engine.clone(), cfg.read_only);
+        let engine = Engine::join(runs.clone(), io, node.clone(), cfg.engine.clone(), cfg.read_only);
         let listen = cfg.background || cfg.read_only;
         let store = Self::start(cfg, id, runs, engine, Some(node));
         if listen {
