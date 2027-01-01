@@ -1499,6 +1499,41 @@ async fn the_check_reads_profiles_and_rollouts() {
     assert_eq!(check().await, [] as [String; 0]);
 }
 
+every_mode!(a_step_logged_again_has_another_revision, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let (store, run) = (&lab.store, lab.run);
+    let child = lab.child("child", Some(("base", 100))).await;
+    let up = |step, text: &str| {
+        let episode = Rollout { episode_id: 1, completion: text.into(), ..Rollout::default() };
+        RolloutUpload { step, max_tokens: None, episodes: vec![episode] }
+    };
+    let revisions = async |store: &Arc<Store>, run| {
+        let (rollouts, traces) = (store.rollout_steps(run).await.unwrap(), store.traces(run).await.unwrap());
+        let traces: Vec<i64> = traces.iter().map(|t| t.revision).collect();
+        (rollouts.iter().map(|r| r.revision).collect::<Vec<i64>>(), traces)
+    };
+    for step in [10, 20] {
+        store.put_rollouts(run, up(step, "one")).await.unwrap();
+        store.put_trace(run, profile(step, 2, 4)).await.unwrap();
+    }
+    let before = revisions(store, run).await;
+    assert!(before.0[0] != before.0[1] && before.1[0] != before.1[1], "{before:?}");
+    assert_eq!(revisions(store, child).await, before);
+    // As many episodes, and a profile of the same size.
+    store.put_rollouts(run, up(20, "two")).await.unwrap();
+    let info = store.put_trace(run, profile(20, 2, 4)).await.unwrap();
+    let after = revisions(store, run).await;
+    assert_eq!((after.0[0], after.1[0]), (before.0[0], before.1[0]), "step 10 is what it was");
+    assert!(after.0[1] != before.0[1] && after.1[1] != before.1[1], "{before:?} {after:?}");
+    assert_eq!(info.revision, after.1[1]);
+    // Both are exact in JSON numbers, which are doubles to a browser.
+    assert!(after.0.iter().chain(&after.1).all(|r| (1..1 << 53).contains(r)), "{after:?}");
+    assert_eq!(revisions(store, child).await, after);
+    lab.store.close().await.unwrap();
+    drop(lab);
+    assert_eq!(revisions(&env.reopen().await, run).await, after);
+});
+
 every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let (store, run) = (&lab.store, lab.run);

@@ -11,6 +11,7 @@ use std::{
 use trk_core::{
     AttemptSpec, ProjectId, RunId, SchemaOrPlacementSpec, WriterSpec,
     api::{AttemptCreated, CreateRun, PatchRun},
+    rollout::{Rollout, RolloutUpload},
 };
 use trk_store::{Mode, Store, StoreConfig};
 
@@ -67,6 +68,28 @@ impl Lab {
     fn resume(&self, steps: std::ops::Range<i64>) -> i64 {
         self.log(&self.attempt(Some(steps.start)), steps)
     }
+    /// `count` episodes at step 10 that all say `text`, and at step 5 one that passed.
+    fn answer(&self, run: RunId, text: &str, count: i64) {
+        let episode = |id, reward| Rollout {
+            episode_id: id,
+            prompt: "Answer".into(),
+            completion: text.into(),
+            verifier: format!("judge_{text}"),
+            reward,
+            ..Rollout::default()
+        };
+        for (step, episodes) in [(5, vec![episode(7, 1.0)]), (10, (1..=count).map(|id| episode(id, 0.0)).collect())] {
+            let up = RolloutUpload { step, max_tokens: None, episodes };
+            self.rt.block_on(self.store().put_rollouts(run, up)).unwrap();
+        }
+    }
+    fn read(&self, run: &str) -> Tab {
+        let view = format!("project=live&screen=rollouts&run={run}&step=10&ep=1");
+        let mut t = Tab { s: Session::new(self.http()), scene: Scene::open(Link::parse(&view)) };
+        t.drive(0.0, |_| true);
+        t.drive(0.1, |t| t.s.counterpart(10, 1).is_some());
+        t
+    }
     fn http(&self) -> Client<Tag> {
         Client::http(&format!("http://{}", self.server.addr), None, || ())
     }
@@ -107,6 +130,14 @@ impl Tab {
             assert!(start.elapsed().as_secs() < 20, "nothing happened");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+    /// The episodes on the list, and what the first one's verifier, transcript and counterpart say.
+    fn episode(&self) -> (usize, String, String, String) {
+        let page = self.s.page().unwrap();
+        let text = self.s.transcript(10, 1).map(|e| e.rollout.completion.clone());
+        let healthy = self.s.counterpart(10, 1).flatten().map(|h| h.episode.rollout.completion.clone());
+        let verifier = page.episodes[0].rollout.verifier.clone();
+        (page.episodes.len(), verifier, text.unwrap_or_default(), healthy.unwrap_or_default())
     }
     fn head(&self) -> Option<i64> {
         self.s.snapshot(&self.scene)
@@ -353,5 +384,51 @@ fn a_brush_asks_once_per_interval_however_fast_the_answers() {
     assert!(wake > 0.0 && wake <= 0.0101, "{wake}");
     t.drive(0.161, |_| true);
     assert_eq!(t.s.matrix().unwrap().kpi.observed_steps, 7);
+    lab.stop();
+}
+
+#[test]
+fn rollouts_logged_again_are_read_again() {
+    for count in [1, 2] {
+        let lab = Lab::new();
+        lab.answer(lab.run, "ORCHID", 1);
+        let mut t = lab.read("tail");
+        let says = |n: usize, text: &str| (n, format!("judge_{text}"), text.to_owned(), text.to_owned());
+        assert_eq!(t.episode(), says(1, "ORCHID"));
+        lab.answer(lab.run, "LILAC", count);
+        // The run is looked at again, then its page, and then what the episode is compared with.
+        for now in [40.0, 40.1, 40.2] {
+            t.drive(now, |_| true);
+        }
+        t.drive(40.3, |t| t.s.counterpart(10, 1).is_some());
+        assert_eq!(t.episode(), says(count as usize, "LILAC"), "{count} episodes");
+        lab.stop();
+    }
+}
+
+#[test]
+fn episodes_of_one_run_are_not_read_as_those_of_another() {
+    let lab = Lab::new();
+    lab.answer(lab.run, "ORCHID", 1);
+    lab.answer(lab.create("other"), "LILAC", 1);
+    let mut t = lab.read("tail");
+    let old = t.s.page().unwrap().episodes[0].clone();
+    t.scene.select_run("other");
+    // The switch is drawn before anything of the other run is here.
+    t.update(1.0);
+    assert!(t.s.page().is_none() && t.s.transcript(10, 1).is_none() && t.s.counterpart(10, 1).is_none());
+    t.drive(1.0, |_| true);
+    t.drive(1.1, |t| t.s.counterpart(10, 1).is_some());
+    let shown = t.episode();
+    assert_eq!((shown.2.as_str(), shown.3.as_str()), ("LILAC", "LILAC"));
+    // An answer to the first run's question comes late, whichever it was.
+    for seq in 1..=t.s.seq {
+        let mut late = old.clone();
+        late.rollout.completion = "ORCHID".into();
+        let page = trk_core::rollout::RolloutPage { step: Some(10), episodes: vec![late], ..Default::default() };
+        t.s.files.receive(files::Part::Texts, seq, Meta::default(), Ok(Answer::Rollouts(Box::new(page))), 1.2);
+    }
+    t.drive(1.2, |_| true);
+    assert_eq!(t.episode(), shown);
     lab.stop();
 }

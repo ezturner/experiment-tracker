@@ -17,7 +17,10 @@ use std::{
 };
 use trk_core::{
     AttemptSpec, Counts, FixedCountsBatch, FixedCountsSeries, MetricSpec, NULL, RunId, ScalarColumns,
-    SchemaOrPlacementSpec, WriterSpec, api::CreateRun, frame::Key,
+    SchemaOrPlacementSpec, WriterSpec,
+    api::CreateRun,
+    frame::Key,
+    rollout::{Rollout, RolloutUpload},
 };
 use trk_store::{Mode, Store, StoreConfig};
 use trk_viz_data::Client;
@@ -26,7 +29,9 @@ use trk_viz_scene::Link;
 const LAYERS: usize = 4;
 
 /// Project `lab`. `base` and `other` have a loss at steps 10 and 11 and expert counts at 0 and 100,
-/// `sparse` has a layer group at steps 0 and 10,000, and `resumed` went back from step 100 to 60.
+/// `sparse` has an entropy and a layer group at steps 0 and 10,000, and `resumed` went back from step
+/// 100 to 60. At step 10 every episode of `base` says ORCHID and the last one has a reward; the one of
+/// `other` says LILAC.
 fn data() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -36,6 +41,7 @@ fn data() -> tempfile::TempDir {
         let mut specs = vec![MetricSpec::scalar("loss")];
         specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
         specs.extend((0..LAYERS).map(|l| MetricSpec::scalar(format!("grad/layer_{l}/norm"))));
+        specs.push(MetricSpec::scalar("entropy"));
         let ids: Vec<i32> = store.runs.intern_metrics(p, &specs).await.unwrap().into_iter().map(|m| m.id.0).collect();
         let (loss, counts, layers) = (ids[0], &ids[1..=LAYERS], &ids[1 + LAYERS..]);
         let run = async |name: &str| {
@@ -53,8 +59,17 @@ fn data() -> tempfile::TempDir {
             }
             store.append_columns(p, run, Key { attempt, writer, seq: 1 }, scalar, counts).await.unwrap();
         };
-        for (name, x, y) in [("base", 10.0, 10.0), ("other", 9.0, 11.0)] {
+        for (name, x, y, text, episodes) in [("base", 10.0, 10.0, "ORCHID", 201), ("other", 9.0, 11.0, "LILAC", 1)] {
             let r = run(name).await;
+            let episode = |i: i64| Rollout {
+                episode_id: i,
+                completion: text.into(),
+                verifier: format!("judge_{text}"),
+                reward: if i == 200 { 0.75 } else { 0.0 },
+                ..Rollout::default()
+            };
+            let up = RolloutUpload { step: 10, max_tokens: None, episodes: (0..episodes).map(episode).collect() };
+            store.put_rollouts(r, up).await.unwrap();
             let schema = SchemaOrPlacementSpec::Routing { experts: 4 };
             let schema_id = store.runs.register_schema(r, &schema).await.unwrap();
             let of = |metric: &i32| FixedCountsSeries {
@@ -182,6 +197,18 @@ impl Headless {
         self.click(at);
     }
 
+    /// Runs the command of the palette that `text` finds first.
+    fn palette(&mut self, text: &str) {
+        self.key(K::K, Modifiers::COMMAND);
+        self.draw(vec![]);
+        self.draw(vec![Event::Text(text.to_owned())]);
+        self.draw(vec![]);
+        // Typed above, and listed below.
+        assert!(self.labels.iter().filter(|(s, _)| s == text).count() >= 2, "no {text} in {:?}", self.labels);
+        self.key(K::Enter, Modifiers::NONE);
+        self.draw(vec![]);
+    }
+
     fn at(&self, text: &str) -> Pos2 {
         self.labels.iter().find(|(s, _)| s == text).unwrap_or_else(|| panic!("no {text} in {:?}", self.labels)).1
     }
@@ -277,4 +304,20 @@ fn the_sql_drawer_fits_over_a_rewound_run() {
         ui.drag(pos2(700.0, edge), pos2(700.0, to));
     }
     assert!(ui.at("SQL>").y < top, "the drawer did not grow");
+}
+
+#[test]
+fn the_transcript_is_the_one_of_the_run_on_screen() {
+    let dir = data();
+    let mut ui = Headless::open(dir.path(), "screen=rollouts&project=lab&run=base&step=10&ep=0");
+    ui.wait(|s| s == "ORCHID");
+    ui.palette("other");
+    ui.wait(|s| s.contains("judge_LILAC"));
+    ui.wait(|s| matches!(s, "LILAC" | "ORCHID"));
+    assert!(ui.sees(|s| s == "LILAC") && !ui.sees(|s| s == "ORCHID"), "{:?}", ui.labels);
+    // And back.
+    ui.palette("base");
+    ui.wait(|s| s.contains("judge_ORCHID"));
+    ui.wait(|s| matches!(s, "LILAC" | "ORCHID"));
+    assert!(ui.sees(|s| s == "ORCHID") && !ui.sees(|s| s == "LILAC"), "{:?}", ui.labels);
 }

@@ -25,14 +25,25 @@ const SPARK: f32 = 28.0;
 const NUMBERS: f32 = 38.0;
 const LINE: f32 = 16.0;
 
-/// What a laid-out transcript was made from.
-#[derive(Clone, Debug, PartialEq)]
+/// What a laid-out transcript was made from. Another run, or a later upload, may have an episode of the
+/// same step and number.
+#[derive(Clone)]
 struct Key {
-    step: i64,
-    episode: i64,
-    columns: usize,
+    episode: Arc<Episode>,
     /// The counterpart, in a comparison.
-    against: Option<(i64, i64)>,
+    against: Option<Arc<Healthy>>,
+    columns: usize,
+}
+
+impl Key {
+    /// Whether only the width may differ.
+    fn same_texts(&self, other: &Self) -> bool {
+        let same = match (&self.against, &other.against) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same && Arc::ptr_eq(&self.episode, &other.episode)
+    }
 }
 
 /// What this screen keeps between frames.
@@ -445,30 +456,27 @@ fn inspector(cx: &mut Cx<'_>, ui: &mut Ui, page: &RolloutPage, e: &Episode, r: R
     let advance = ui.ctx().fonts_mut(|f| f.glyph_width(&font::mono(), '0'));
     let columns = ((body.width() - NUMBERS - 24.0) / advance).floor().max(8.0) as usize;
     let against = healthy.flatten().filter(|_| cx.scene.rollouts.diff);
-    let key = Key {
-        step,
-        episode: id,
-        columns,
-        against: against.as_ref().map(|h| (h.episode.step, h.episode.rollout.episode_id)),
-    };
-    let known = cx.local.rollouts.open.as_ref().filter(|(k, _)| *k == key).map(|(_, t)| t.clone());
+    let comparing = against.is_some();
+    let key = Key { episode: full, against, columns };
+    let open = cx.local.rollouts.open.as_ref().filter(|(k, _)| k.same_texts(&key));
+    let resized = open.is_some();
+    let known = open.filter(|(k, _)| k.columns == columns).map(|(_, t)| t.clone());
     let transcript = known.unwrap_or_else(|| {
-        let made = Arc::new(match &against {
-            Some(h) => Transcript::compare(&full, h, page.max_tokens, columns),
-            None => Transcript::read(&full, page.max_tokens, columns),
+        let made = Arc::new(match &key.against {
+            Some(h) => Transcript::compare(&key.episode, h, page.max_tokens, columns),
+            None => Transcript::read(&key.episode, page.max_tokens, columns),
         });
         let view = &mut cx.local.rollouts;
-        let resized = view.open.as_ref().is_some_and(|(k, _)| Key { columns, ..k.clone() } == key);
         if !resized {
             // A comparison opens where the first change is on screen, at the top if it is there anyway.
             let shown = (body.height() / LINE) as usize;
-            let change = made.first_change().filter(|c| against.is_some() && *c + 6 > shown);
+            let change = made.first_change().filter(|c| comparing && *c + 6 > shown);
             view.scroll_to = Some(change.map_or(0, |c| c.saturating_sub(shown / 3)));
         }
         view.open = Some((key, made.clone()));
         made
     });
-    text(cx, ui, &transcript, against.is_some(), body);
+    text(cx, ui, &transcript, comparing, body);
 }
 
 fn metrics(ui: &mut Ui, t: &'static WireframeTheme, page: &RolloutPage, e: &Episode, r: Rect) {
@@ -555,7 +563,7 @@ fn verdict(cx: &mut Cx<'_>, ui: &mut Ui, e: &Episode, healthy: Option<&Option<Ar
     // Counted once the comparison is laid out.
     if let Some((k, made)) = &cx.local.rollouts.open
         && k.against.is_some()
-        && (k.step, k.episode) == (e.step, e.rollout.episode_id)
+        && cx.session.transcript(e.step, e.rollout.episode_id).is_some_and(|e| Arc::ptr_eq(e, &k.episode))
     {
         let (gone, new) = made.changes;
         bar.gap(Side::Left, 12.0);

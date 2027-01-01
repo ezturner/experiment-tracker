@@ -576,6 +576,9 @@ pub struct Flame {
 pub struct TraceInfo {
     pub step: i64,
     pub run: String,
+    /// Another one whenever the step is profiled again.
+    #[serde(default)]
+    pub revision: i64,
     pub ranks: i64,
     pub spans: i64,
     pub bytes: i64,

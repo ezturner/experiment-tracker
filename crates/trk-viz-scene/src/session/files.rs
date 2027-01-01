@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 use trk_core::{
@@ -38,6 +39,9 @@ pub enum Part {
 /// `None` once it is known that no earlier episode passed.
 type Counterpart = Option<Arc<Healthy>>;
 
+/// An episode: its step, its number, and which [`revision`] of the run's rollouts it is from.
+type Which = (i64, i64, u64);
+
 #[derive(Default)]
 pub(super) struct Files {
     list: Slot<TableList>,
@@ -48,9 +52,10 @@ pub(super) struct Files {
     /// These two only say what was asked; the answers go into the maps below.
     texts: Slot<()>,
     healthy: Slot<()>,
-    /// By step and episode.
-    read: HashMap<(i64, i64), Arc<Episode>>,
-    counterparts: HashMap<(i64, i64), Counterpart>,
+    /// Questions for transcripts of this run, by number, and the revision they are about.
+    asked: HashMap<u64, u64>,
+    read: HashMap<Which, Arc<Episode>>,
+    counterparts: HashMap<Which, Counterpart>,
     rows: Memo<Arc<Vec<u32>>>,
     fetching: Vec<u64>,
     ready: Vec<Result<File, Failure>>,
@@ -105,16 +110,17 @@ impl Files {
             Part::Flame => file!(flame, Flame, *),
             Part::Page => file!(page, Rollouts, *),
             Part::Texts => {
-                if let Ok(Answer::Rollouts(p)) = &answer {
-                    // One that is no longer waited for still holds transcripts worth keeping.
-                    let all = p.episodes.iter().map(|e| ((e.step, e.rollout.episode_id), Arc::new(e.clone())));
-                    self.read.extend(all.filter(|(k, _)| self.page.value().is_some_and(|p| p.step == Some(k.0))));
+                // One that is no longer waited for still holds transcripts worth keeping, unless it was
+                // asked about another run.
+                if let (Some(revision), Ok(Answer::Rollouts(p))) = (self.asked.remove(&seq), &answer) {
+                    let which = |e: &Episode| (e.step, e.rollout.episode_id, revision);
+                    self.read.extend(p.episodes.iter().map(|e| (which(e), Arc::new(e.clone()))));
                 }
                 self.texts.receive(seq, meta, answer.map(|_| ()), now);
             }
             Part::Healthy => {
-                let Some([step, episode]) = self.healthy.sent.as_ref().filter(|s| s.0 == seq).and_then(|s| s.1.range)
-                else {
+                let sent = self.healthy.sent.as_ref().filter(|s| s.0 == seq);
+                let Some(([step, episode], revision)) = sent.and_then(|s| Some((s.1.range?, s.1.refresh))) else {
                     return;
                 };
                 let found = match answer {
@@ -126,7 +132,7 @@ impl Files {
                         return;
                     }
                 };
-                self.counterparts.insert((step, episode), found);
+                self.counterparts.insert((step, episode, revision), found);
                 self.healthy.sent = None;
             }
             Part::File => {
@@ -140,6 +146,19 @@ impl Files {
             }
         }
     }
+}
+
+/// Changes when the episodes of a step do, or those of a step before it, which they are compared with.
+/// The count is for servers that do not tell one upload from another.
+fn revision(d: &RunDetail, step: i64) -> u64 {
+    let until = d.rollouts.iter().filter(|r| r.step <= step);
+    hash(until.map(|r| (r.step, r.revision, r.counts.all)).collect::<Vec<_>>())
+}
+
+fn hash(v: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
 }
 
 impl Session {
@@ -209,9 +228,8 @@ impl Session {
 
     fn ask_profile(&mut self, scene: &Scene, d: &RunDetail, base: Key, now: f64, wake: &mut f64) {
         let Some(step) = scene.traces.step_of(&d.traces) else { return };
-        // A profile logged again for the same step has another size.
-        let size = d.traces.iter().find(|t| t.step == step).map_or(0, |t| t.bytes as u64);
-        let base = Key { range: Some([step, step]), refresh: size, ..base };
+        let revision = hash(d.traces.iter().find(|t| t.step == step).map(|t| (t.revision, t.bytes)));
+        let base = Key { range: Some([step, step]), refresh: revision, ..base };
         if self.files.summary.due(&base, Pace::Now, now, wake) {
             let seq = self.send_of(Part::Summary, &base, Of::Summary { step });
             self.files.summary.send(seq, base.clone(), now);
@@ -227,8 +245,7 @@ impl Session {
     fn ask_rollouts(&mut self, scene: &Scene, d: &RunDetail, base: Key, now: f64, wake: &mut f64) {
         let Some(step) = scene.rollouts.step_of(d) else { return };
         let q = scene.rollouts.filter.trim().to_owned();
-        let size = d.rollouts.iter().find(|r| r.step == step).map_or(0, |r| r.counts.all as u64);
-        let base = Key { range: Some([step, step]), refresh: size, ..base };
+        let base = Key { range: Some([step, step]), refresh: revision(d, step), ..base };
         let key = Key { more: vec![q.clone()], ..base.clone() };
         let typing = self.files.page.have.as_ref().is_some_and(|h| h.key.more != key.more);
         if self.files.page.due(&key, if typing { Pace::Settle } else { Pace::Now }, now, wake) {
@@ -241,7 +258,9 @@ impl Session {
             let seq = self.send_of(Part::Page, &key, Of::Rollouts(query));
             self.files.page.send(seq, key, now);
         }
-        let Some(page) = self.files.page.value().cloned().filter(|p| p.step == Some(step)) else { return };
+        // What is asked about the rows of an older page would be answered from the new one.
+        let Some(page) = self.files.page.have.as_ref().filter(|h| h.key.refresh == base.refresh) else { return };
+        let page = page.value.clone();
         let rows = self.rollout_rows(scene);
         let Some(row) = scene.rollouts.row(&page, &rows) else { return };
         let id = |i: usize| page.episodes[rows[i] as usize].rollout.episode_id;
@@ -251,12 +270,14 @@ impl Session {
         let missing = |files: &Files, reach: usize| -> Vec<i64> {
             let mut near: Vec<usize> = (row.saturating_sub(reach)..(row + reach + 1).min(rows.len())).collect();
             near.sort_by_key(|i| i.abs_diff(row));
-            near.into_iter().map(id).filter(|e| !files.read.contains_key(&(step, *e))).collect()
+            near.into_iter().map(id).filter(|e| !files.read.contains_key(&(step, *e, base.refresh))).collect()
         };
         let low = missing(&self.files, LOW);
         let coming = |e: &i64| {
             let sent = self.files.texts.sent.as_ref();
-            sent.is_some_and(|(_, k, _)| k.range == base.range && k.more.contains(&e.to_string()))
+            sent.is_some_and(|(_, k, _)| {
+                (k.range, k.refresh) == (base.range, base.refresh) && k.more.contains(&e.to_string())
+            })
         };
         let open = low.first() == Some(&episode);
         if !low.is_empty() && (self.files.texts.sent.is_none() || (open && !coming(&episode))) {
@@ -266,16 +287,17 @@ impl Session {
                 if self.files.read.len() > KEPT {
                     let near: HashSet<i64> =
                         (row.saturating_sub(AHEAD)..(row + AHEAD + 1).min(rows.len())).map(id).collect();
-                    self.files.read.retain(|(s, e), _| *s == step && near.contains(e));
+                    self.files.read.retain(|(s, e, r), _| (*s, *r) == (step, base.refresh) && near.contains(e));
                 }
                 let query = RolloutQuery { step: Some(step), ids: Some(ids.join(",")), ..RolloutQuery::default() };
                 let seq = self.send_of(Part::Texts, &key, Of::Rollouts(query));
+                self.files.asked.insert(seq, base.refresh);
                 self.files.texts.send(seq, key, now);
             }
         }
 
-        let key = Key { range: Some([step, episode]), refresh: 0, ..base };
-        if !self.files.counterparts.contains_key(&(step, episode))
+        let key = Key { range: Some([step, episode]), ..base };
+        if !self.files.counterparts.contains_key(&(step, episode, key.refresh))
             && self.files.healthy.due(&key, Pace::Settle, now, wake)
         {
             let seq = self.send_of(Part::Healthy, &key, Of::Healthy { step, episode });
@@ -322,12 +344,16 @@ impl Session {
         let inputs = [self.files.page.version(), status, r.sort.0 as u64, u64::from(r.sort.1)];
         self.files.rows.get(0, &inputs, || Arc::new(r.rows(page)))
     }
+    /// Of the page on screen, which an update may be about to replace.
+    fn which(&self, step: i64, episode: i64) -> Option<Which> {
+        self.files.page.have.as_ref().map(|h| (step, episode, h.key.refresh))
+    }
     pub fn transcript(&self, step: i64, episode: i64) -> Option<&Arc<Episode>> {
-        self.files.read.get(&(step, episode))
+        self.files.read.get(&self.which(step, episode)?)
     }
     /// The healthy episode to compare with, and whether that is known already.
     pub fn counterpart(&self, step: i64, episode: i64) -> Option<Option<&Arc<Healthy>>> {
-        self.files.counterparts.get(&(step, episode)).map(Option::as_ref)
+        self.files.counterparts.get(&self.which(step, episode)?).map(Option::as_ref)
     }
 
     /// Fetches a file. It turns up in [`Self::take_files`].

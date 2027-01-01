@@ -517,6 +517,12 @@ pub(crate) fn table_path(run: RunId, kind: TableKind, step: i64) -> String {
     format!("tables/{run}/{}-{step}-{:x}-{:x}-{n}.parquet", kind.as_str(), now_ms(), std::process::id())
 }
 
+/// Tells a file from the one it replaces. Exact in a JSON number, which is a double to a browser.
+fn revision(path: &str) -> i64 {
+    let hash = blake3::hash(path.as_bytes());
+    i64::from_le_bytes(std::array::from_fn(|i| hash.as_bytes()[i])) & ((1 << 53) - 1)
+}
+
 impl Store {
     /// Files of `kind` that the run or its ancestors logged, by step.
     async fn table_files(&self, run: RunId, kind: TableKind) -> Result<Vec<Found>> {
@@ -560,6 +566,7 @@ impl Store {
         }
     }
 
+    /// Returns the file's [`revision`].
     async fn put_file(
         &self,
         run: RunId,
@@ -568,7 +575,7 @@ impl Store {
         data: Vec<u8>,
         rows: i64,
         facts: serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let path = table_path(run, kind, step);
         let file = TableFile {
             path: path.clone(),
@@ -587,7 +594,8 @@ impl Store {
             io.sync(&[&path])
         })
         .await?;
-        self.runs.put_table(&file).await
+        self.runs.put_table(&file).await?;
+        Ok(revision(&file.path))
     }
 
     fn writable(&self) -> Result<()> {
@@ -601,8 +609,8 @@ impl Store {
         let step = up.step;
         let (data, rows, info) = blocking(move || encode_trace(&up)).await?;
         let facts = serde_json::to_value(&info).map_err(io_err("describe a profile"))?;
-        self.put_file(run, TableKind::Trace, step, data, rows, facts).await?;
-        Ok(TraceInfo { run: name, ..info })
+        let revision = self.put_file(run, TableKind::Trace, step, data, rows, facts).await?;
+        Ok(TraceInfo { run: name, revision, ..info })
     }
 
     /// Every profile the run can show, by step.
@@ -610,7 +618,7 @@ impl Store {
         let files = self.table_files(run, TableKind::Trace).await?;
         let info = |f: Found| {
             let info: TraceInfo = serde_json::from_value(f.file.facts).map_err(|_| corrupt("facts"))?;
-            Ok(TraceInfo { run: f.run, ..info })
+            Ok(TraceInfo { run: f.run, revision: revision(&f.file.path), ..info })
         };
         files.into_iter().map(info).collect()
     }
@@ -620,7 +628,7 @@ impl Store {
         let files = self.table_files(run, TableKind::Rollouts).await?;
         let info = |f: Found| {
             let info: RolloutInfo = serde_json::from_value(f.file.facts).map_err(|_| corrupt("facts"))?;
-            Ok(RolloutInfo { run: f.run, ..info })
+            Ok(RolloutInfo { run: f.run, revision: revision(&f.file.path), ..info })
         };
         files.into_iter().map(info).collect()
     }
