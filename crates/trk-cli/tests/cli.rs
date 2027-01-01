@@ -191,3 +191,29 @@ fn queries_from_the_shell() {
     assert!(stdout(&ask("SELECT 1 AS one", &[])).contains("one"));
     drop(server);
 }
+
+#[tokio::test]
+async fn sync_subcommand_uploads_offline_spool() {
+    let data = tempfile::tempdir().unwrap();
+    let spool = tempfile::tempdir().unwrap();
+
+    // Log offline while pointing at an unreachable port.
+    let cfg = trk_client::ClientConfig::new("http://127.0.0.1:1", "cli-proj", "offline-run", spool.path());
+    let handle = trk_client::RunHandle::open(cfg).unwrap();
+    for step in 0..10 {
+        handle.log(step, &[("loss", 5.0 - step as f64 * 0.25)]).unwrap();
+    }
+    let stats = handle.finish(std::time::Duration::from_millis(100)).unwrap();
+    assert!(!stats.is_drained());
+
+    // Start the server and replay via `trk sync`.
+    let server = Served::new(data.path());
+    let out =
+        stdout(&run(data.path(), &["sync", spool.path().to_str().unwrap(), "--server", &server.base, "--finish"]));
+    assert!(out.contains("10 records (10 points)") && out.contains("acked seq 10/10"), "{out}");
+
+    let detail = server.call("/v1/projects/cli-proj/runs/offline-run", None).await;
+    assert_eq!(detail["run"]["state"], "finished");
+    let loss = detail["metrics"].as_array().unwrap().iter().find(|m| m["name"] == "loss").unwrap();
+    assert_eq!(loss["samples"], 10);
+}

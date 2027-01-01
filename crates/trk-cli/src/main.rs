@@ -69,6 +69,20 @@ enum Command {
         #[command(subcommand)]
         what: StoreCommand,
     },
+    /// Upload unacknowledged records from a local client spool directory to a server.
+    Sync {
+        /// Local spool directory created by `trk-client`.
+        spool_dir: PathBuf,
+        /// Server base URL (defaults to the URL recorded in meta.json).
+        #[arg(long, env = "TRK_SERVER")]
+        server: Option<String>,
+        /// Bearer token for authenticated servers.
+        #[arg(long, env = "TRK_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Mark the run as finished once all records are uploaded.
+        #[arg(long)]
+        finish: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -223,6 +237,25 @@ async fn run(cli: Cli) -> Result<bool> {
                 mib(bytes),
                 g.in_grace,
                 mib(g.live_bytes)
+            );
+        }
+        Command::Sync { spool_dir, server, token, finish } => {
+            let opts = trk_client::SyncOptions { mark_finished: finish, ..trk_client::SyncOptions::default() };
+            let stats =
+                trk_client::sync_spool_async_with_options(&spool_dir, server.as_deref(), token.as_deref(), opts)
+                    .await
+                    .map_err(|e| match e {
+                        trk_client::ClientError::Invalid(m) => trk_core::Error::Invalid(m),
+                        other => trk_core::Error::Unavailable(other.to_string()),
+                    })?;
+            say!(
+                "synced {}: {} records ({} points), {} duplicate batches, acked seq {}/{}",
+                spool_dir.display(),
+                stats.uploaded_records,
+                stats.uploaded_points,
+                stats.duplicates,
+                stats.acked_seq,
+                stats.latest_seq,
             );
         }
     }
