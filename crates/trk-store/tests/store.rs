@@ -1023,14 +1023,19 @@ every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
     let id = b.column_by_name("episode_id").unwrap().as_primitive::<Int64Type>().values().to_vec();
     assert_eq!(id, [6, 8]);
 
-    let version = store.rollout_version(run).await.unwrap();
+    let (version, files) = (store.rollout_version(run).await.unwrap(), store.rollout_files(run).await.unwrap());
     store.put_rollouts(run, up(20, vec![ep(5, "B", "math", 1.0, 9)])).await.unwrap();
     assert_ne!(store.rollout_version(run).await.unwrap(), version);
+    let renewed = store.rollout_files(run).await.unwrap();
+    let changed: Vec<bool> = files.iter().zip(&renewed).map(|(a, b)| a.path != b.path).collect();
+    assert_eq!(changed, [false, true, false], "new episodes are in a new file");
     assert_eq!(store.healthy_rollout(run, 30, 9).await.unwrap().episode.rollout.episode_id, 5);
     lab.store.close().await.unwrap();
     drop(lab);
     let store = env.reopen().await;
-    let index: Vec<(i64, i64)> =
-        store.rollout_index(run).await.unwrap().iter().map(|r| (r.0, r.1.episode_id)).collect();
+    let mut index = vec![];
+    for f in store.rollout_files(run).await.unwrap() {
+        index.extend(store.rollout_outlines(&f).await.unwrap().iter().map(|r| (f.step, r.episode_id)));
+    }
     assert_eq!(index, [(10, 1), (10, 2), (20, 5), (30, 6), (30, 7), (30, 8), (30, 9)]);
 });

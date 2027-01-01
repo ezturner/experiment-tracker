@@ -1,6 +1,7 @@
 //! The virtual tables. Each is built from the query the UI would send for the same facts, so the
 //! two cannot disagree.
 
+use crate::rollouts::Files;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
     cast::AsArray,
@@ -13,7 +14,6 @@ use std::{
 use trk_core::{
     Clock, Error, MetricId, MetricKind, Result, RunId,
     api::{CountKind, DEAD_BELOW, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
-    rollout::Rollout,
 };
 use trk_store::Store;
 
@@ -21,32 +21,41 @@ use trk_store::Store;
 pub const NAMES: [&str; 5] = ["runs", "anomalies", "routing", "metrics", "rollouts"];
 
 pub struct Loaded {
+    /// Without `rollouts`, which are read while the query runs.
     pub tables: Vec<(&'static str, RecordBatch)>,
+    pub run: Option<RunId>,
     pub snapshot: Option<i64>,
 }
 
-/// Run, snapshot, lineage epoch and table. Rollouts do not follow snapshots, so theirs is the state
-/// of the files instead.
+/// Run, snapshot, lineage epoch and table.
 type Key = (RunId, i64, i64, &'static str);
 
-/// Tables of runs, kept per snapshot. `runs` itself changes all the time and is built each time.
-pub struct Tables(moka::sync::Cache<Key, RecordBatch>);
+/// Tables of runs, kept per snapshot, and of files of rollouts, which do not follow snapshots. `runs`
+/// itself changes all the time and is built each time.
+#[derive(Clone)]
+pub struct Tables {
+    of_runs: moka::sync::Cache<Key, RecordBatch>,
+    pub(crate) of_files: Files,
+}
 
 impl Default for Tables {
     fn default() -> Self {
-        let weigh = |_: &Key, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
-        Self(moka::sync::Cache::builder().max_capacity(64 << 20).weigher(weigh).build())
+        fn cache<K: std::hash::Hash + Eq + Send + Sync + 'static>() -> moka::sync::Cache<K, RecordBatch> {
+            let weigh = |_: &K, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
+            moka::sync::Cache::builder().max_capacity(64 << 20).weigher(weigh).build()
+        }
+        Self { of_runs: cache(), of_files: cache() }
     }
 }
 
-fn table(columns: Vec<(&str, ArrayRef)>) -> Result<RecordBatch> {
+pub(crate) fn table(columns: Vec<(&str, ArrayRef)>) -> Result<RecordBatch> {
     Ok(RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(n, a)| (n, a, true)))?)
 }
 
-fn floats(values: impl IntoIterator<Item = Option<f64>>) -> ArrayRef {
+pub(crate) fn floats(values: impl IntoIterator<Item = Option<f64>>) -> ArrayRef {
     Arc::new(values.into_iter().collect::<Float64Array>())
 }
-fn longs(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
+pub(crate) fn longs(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
     Arc::new(values.into_iter().collect::<Int64Array>())
 }
 fn ints(values: impl IntoIterator<Item = i32>) -> ArrayRef {
@@ -73,7 +82,7 @@ impl Tables {
             (None, Some(t)) => return Err(Error::Invalid(format!("table '{t}' describes one run; name it"))),
             (None, None) => None,
         };
-        let mut out = Loaded { tables: vec![], snapshot: None };
+        let mut out = Loaded { tables: vec![], run, snapshot: None };
         let detail = match (run, of_run) {
             (Some(run), Some(_)) => Some(store.run_detail_at(run, request.snapshot).await?),
             (Some(run), None) => {
@@ -87,22 +96,17 @@ impl Tables {
         }
         let Some(d) = detail else { return Ok(out) };
         out.snapshot = Some(d.snapshot);
-        for name in NAMES[1..].iter().copied().filter(|n| wanted.contains(*n)) {
-            let version = match name {
-                "rollouts" => store.rollout_version(d.run.id).await?,
-                _ => d.snapshot,
-            };
-            let key = (d.run.id, version, d.lineage_epoch, name);
-            let batch = match self.0.get(&key) {
+        for name in NAMES[1..4].iter().copied().filter(|n| wanted.contains(*n)) {
+            let key = (d.run.id, d.snapshot, d.lineage_epoch, name);
+            let batch = match self.of_runs.get(&key) {
                 Some(b) => b,
                 None => {
                     let b = match name {
                         "anomalies" => anomalies(store, &d).await?,
                         "routing" => routing(store, &d).await?,
-                        "rollouts" => rollouts(store, &d).await?,
                         _ => metrics(&d)?,
                     };
-                    self.0.insert(key, b.clone());
+                    self.of_runs.insert(key, b.clone());
                     b
                 }
             };
@@ -258,25 +262,6 @@ async fn routing(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
         ("share_pct", floats(rows.clone().map(share))),
         ("is_dead", Arc::new(BooleanArray::from_iter(rows.map(|i| Some(ratio(i).is_some_and(|r| r < DEAD_BELOW)))))),
         ("metric_group", Arc::new(StringArray::from_iter_values(&group))),
-    ])
-}
-
-/// Every logged episode, without its transcript.
-async fn rollouts(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
-    let all = store.rollout_index(d.run.id).await?;
-    let text = |f: fn(&Rollout) -> &str| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(all.iter().map(|(_, r)| f(r))))
-    };
-    table(vec![
-        ("step", longs(all.iter().map(|(step, _)| Some(*step)))),
-        ("episode_id", longs(all.iter().map(|(_, r)| Some(r.episode_id)))),
-        ("prompt_hash", text(|r| &r.prompt_hash)),
-        ("env_id", text(|r| &r.env_id)),
-        ("reward", floats(all.iter().map(|(_, r)| Some(r.reward)))),
-        ("kl_mean", floats(all.iter().map(|(_, r)| r.kl_mean))),
-        ("tokens", longs(all.iter().map(|(_, r)| Some(r.tokens)))),
-        ("status", text(|r| r.status.unwrap_or_default().as_str())),
-        ("verifier", text(|r| &r.verifier)),
     ])
 }
 

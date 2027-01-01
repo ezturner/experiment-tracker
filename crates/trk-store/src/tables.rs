@@ -784,14 +784,14 @@ impl Store {
         bytes.await
     }
 
-    /// Every episode without its transcript, by step, and which files that covers.
-    pub async fn rollout_index(&self, run: RunId) -> Result<Vec<(i64, Rollout)>> {
-        let mut out = vec![];
-        for f in self.table_files(run, TableKind::Rollouts).await? {
-            let t = self.episodes(f.file, false).await?;
-            out.extend(t.rows.iter().map(|r| (t.step, outline(r))));
-        }
-        Ok(out)
+    /// The files that hold the episodes a run shows, by step. Opens none of them.
+    pub async fn rollout_files(&self, run: RunId) -> Result<Vec<TableFile>> {
+        Ok(self.table_files(run, TableKind::Rollouts).await?.into_iter().map(|f| f.file).collect())
+    }
+
+    /// The episodes of one file without their transcripts.
+    pub async fn rollout_outlines(&self, file: &TableFile) -> Result<Vec<Rollout>> {
+        Ok(self.episodes(file.clone(), false).await?.rows.iter().map(outline).collect())
     }
 
     /// Changes whenever the rollouts a run shows do.

@@ -6,12 +6,14 @@
 //! tables and nothing else: no catalog, no file formats, no object stores, no table functions and
 //! no spill files. [`Limits`] caps its rows, bytes, memory and time.
 //!
-//! The work happens on a thread of its own with a single-threaded runtime, so a runaway query does
-//! not hold up the server's workers. [`deadline`] ends it from within. The caller gets an answer in
-//! time even if one operator should compute for longer than that; until it ends it keeps its slot.
+//! Planning and running happen on a thread of its own with a single-threaded runtime, so a runaway
+//! query does not hold up the server's workers. [`deadline`] ends it from within. Building tables
+//! counts towards the same deadline. The caller gets an answer in time even if one operator, or one
+//! read, should take longer than that; until the last of them ends the query keeps its slot.
 
 mod deadline;
 pub mod guard;
+mod rollouts;
 pub mod tables;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
@@ -23,7 +25,7 @@ use datafusion::{
     },
     catalog::{
         CatalogProvider, MemTable, MemoryCatalogProvider, MemoryCatalogProviderList, MemorySchemaProvider,
-        SchemaProvider,
+        SchemaProvider, TableProvider,
     },
     error::DataFusionError,
     execution::{
@@ -39,12 +41,13 @@ use datafusion::{
     prelude::{SessionConfig, SessionContext},
 };
 use futures::StreamExt;
+use rollouts::Rollouts;
 use std::{
     collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use trk_core::{
     Error, Result,
     api::{MAX_SQL_ROWS, SqlRequest},
@@ -62,6 +65,7 @@ pub struct Limits {
     pub bytes: usize,
     /// Working memory of sorts, joins and aggregates.
     pub memory: usize,
+    /// From having a slot to having the answer.
     pub time: Duration,
     /// Queries running at once.
     pub slots: usize,
@@ -160,6 +164,38 @@ impl Sql {
         let busy = |_| Error::Busy("too many SQL queries are running".into());
         let slot = tokio::time::timeout(PATIENCE, self.slots.clone().acquire_owned()).await.map_err(busy)?;
         let slot = slot.map_err(|_| Error::Unavailable("the SQL engine has stopped".into()))?;
+        let (store, tables, limits) = (self.store.clone(), self.tables.clone(), self.limits);
+        let ends = Instant::now() + limits.time;
+        let work = Work { store, base: self.base.clone()?, limits, tables, ends, slot: Arc::new(slot) };
+        let (send, receive) = oneshot::channel();
+        let request = request.clone();
+        // A task of its own: a read that has begun goes on even if the caller leaves.
+        tokio::spawn(async move {
+            let done = work.run(&request, || send.is_closed()).await;
+            let _ = send.send(done);
+        });
+        match tokio::time::timeout(limits.time + GRACE, receive).await {
+            Ok(Ok(done)) => done,
+            Ok(Err(_)) => Err(Error::invalid("the SQL engine cannot run this query")),
+            Err(_) => Err(late(&limits)),
+        }
+    }
+}
+
+/// One query with a slot of its own.
+struct Work {
+    store: Arc<Store>,
+    base: SessionState,
+    limits: Limits,
+    tables: tables::Tables,
+    ends: Instant,
+    /// Free once every clone is gone.
+    slot: Arc<OwnedSemaphorePermit>,
+}
+
+impl Work {
+    /// `gone` says that nobody waits for the answer any more.
+    async fn run(self, request: &SqlRequest, gone: impl Fn() -> bool) -> Result<Answer> {
         let sql = request.sql.clone();
         let checked = apart(move || guard::check(&sql)).await?;
         let known: BTreeSet<&str> = tables::NAMES.into();
@@ -167,22 +203,31 @@ impl Sql {
             let names = tables::NAMES.join(", ");
             return Err(Error::Invalid(format!("table '{t}' not found; there are {names}")));
         }
-        let found = self.tables.load(&self.store, request, &checked.tables).await?;
-        let (base, limits) = (self.base.clone()?, self.limits);
+        let Self { store, base, limits, tables, ends, slot } = self;
+        let found = tables.load(&store, request, &checked.tables).await?;
+        let mut all = vec![];
+        for (name, b) in &found.tables {
+            all.push((*name, in_memory(b)?));
+        }
+        if let Some(run) = found.run.filter(|_| checked.tables.contains("rollouts")) {
+            let rollouts = Rollouts::new(&store, run, tables.of_files, slot.clone()).await?;
+            all.push(("rollouts", Arc::new(rollouts)));
+        }
+        if gone() || Instant::now() >= ends {
+            return Err(late(&limits));
+        }
         let snapshot = found.snapshot;
         let work = apart(move || {
             // Held until the query has really ended, whoever still waits for it.
             let _slot = slot;
             let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build();
             let runtime = runtime.map_err(|e| Error::Unavailable(format!("cannot start a query: {e}")))?;
-            let deadline = Instant::now() + limits.time;
             runtime.block_on(async {
-                let run = execute(base, checked.statement, found.tables, limits, deadline);
-                tokio::time::timeout(limits.time, run).await.unwrap_or_else(|_| Err(late(&limits)))
+                let run = execute(base, checked.statement, all, limits, ends);
+                tokio::time::timeout_at(ends.into(), run).await.unwrap_or_else(|_| Err(late(&limits)))
             })
         });
-        let done = tokio::time::timeout(limits.time + GRACE, work).await;
-        let (batch, truncated) = done.unwrap_or_else(|_| Err(late(&limits)))?;
+        let (batch, truncated) = work.await?;
         Ok(Answer { batch, snapshot, truncated })
     }
 }
@@ -201,13 +246,20 @@ async fn apart<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static
     receive.await.unwrap_or_else(|_| Err(Error::invalid("the SQL engine cannot run this query")))
 }
 
+/// `b` in parts of at most [`BATCH`] rows.
+fn pieces(b: &RecordBatch) -> Vec<RecordBatch> {
+    (0..b.num_rows()).step_by(BATCH).map(|at| b.slice(at, BATCH.min(b.num_rows() - at))).collect()
+}
+
+fn in_memory(b: &RecordBatch) -> Result<Arc<dyn TableProvider>> {
+    Ok(Arc::new(MemTable::try_new(b.schema(), vec![pieces(b)]).map_err(|e| explain(&e))?))
+}
+
 /// A session that knows `tables` and nothing else.
-fn with_tables(base: SessionState, tables: Vec<(&'static str, RecordBatch)>) -> Result<SessionContext> {
+fn with_tables(base: SessionState, tables: Vec<(&'static str, Arc<dyn TableProvider>)>) -> Result<SessionContext> {
     let schema = Arc::new(MemorySchemaProvider::new());
-    for (name, batch) in tables {
-        let parts = (0..batch.num_rows()).step_by(BATCH).map(|at| batch.slice(at, BATCH.min(batch.num_rows() - at)));
-        let table = MemTable::try_new(batch.schema(), vec![parts.collect()]).map_err(|e| explain(&e))?;
-        schema.register_table(name.into(), Arc::new(table)).map_err(|e| explain(&e))?;
+    for (name, table) in tables {
+        schema.register_table(name.into(), table).map_err(|e| explain(&e))?;
     }
     let catalog = MemoryCatalogProvider::new();
     catalog.register_schema(SCHEMA, schema).map_err(|e| explain(&e))?;
@@ -222,7 +274,7 @@ fn with_tables(base: SessionState, tables: Vec<(&'static str, RecordBatch)>) -> 
 async fn execute(
     base: SessionState,
     statement: datafusion::sql::parser::Statement,
-    tables: Vec<(&'static str, RecordBatch)>,
+    tables: Vec<(&'static str, Arc<dyn TableProvider>)>,
     limits: Limits,
     ends: Instant,
 ) -> Result<(RecordBatch, bool)> {
@@ -314,6 +366,8 @@ fn explain(e: &DataFusionError) -> Error {
         DataFusionError::ResourcesExhausted(_) => {
             Error::TooLarge("the query needs more memory than it may use; filter or aggregate earlier".into())
         }
+        // Of a table that reads from the store while the query runs.
+        DataFusionError::External(e) if let Some(e) = e.downcast_ref::<Error>() => e.clone(),
         DataFusionError::Internal(m) => {
             tracing::warn!("the SQL engine failed: {m}");
             Error::invalid("the SQL engine cannot run this query")
@@ -328,9 +382,10 @@ mod tests {
     use arrow_array::Int64Array;
     use datafusion::{execution::memory_pool::MemoryConsumer, physical_plan::collect};
 
-    fn holding(value: i64) -> Vec<(&'static str, RecordBatch)> {
+    fn holding(value: i64) -> Vec<(&'static str, Arc<dyn TableProvider>)> {
         let column: ArrayRef = Arc::new(Int64Array::from(vec![value]));
-        vec![("metrics", RecordBatch::try_from_iter([("n", column)]).unwrap())]
+        let batch = RecordBatch::try_from_iter([("n", column)]).unwrap();
+        vec![("metrics", in_memory(&batch).unwrap())]
     }
 
     /// Both queries have registered their tables before either is planned.

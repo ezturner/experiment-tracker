@@ -10,6 +10,7 @@ use trk_core::{
     SchemaOrPlacementSpec, WriterSpec,
     api::{CreateRun, Health, SqlRequest},
     frame::Key,
+    rollout::{Rollout, RolloutUpload},
     table::{Cell, cell, is_plain, json},
 };
 use trk_sql::{Limits, PRESETS, Sql};
@@ -170,6 +171,12 @@ async fn a_runaway_query_ends() {
     let limits = Limits { time: Duration::from_millis(700), memory: 8 << 20, slots: 2, ..Limits::default() };
     let sql = Arc::new(Sql::with_limits(store, limits));
 
+    // Loading a table counts as well. It goes on without the query, so another try finds the table.
+    let mut tries = 0;
+    while sql.query(&ask("SELECT count(*) FROM routing")).await.is_err() {
+        tries += 1;
+        assert!(tries < 50);
+    }
     // More rows than the cap: the first 10,000 of 18,432, and a note that there were more.
     let a = sql.query(&ask("SELECT * FROM routing")).await.unwrap();
     assert_eq!((a.batch.num_rows(), a.truncated), (10_000, true));
@@ -372,4 +379,115 @@ async fn the_byte_limit_measures_the_rows_of_the_answer() {
     assert!(few.get_array_memory_size() < 2 << 10, "{} bytes are kept", few.get_array_memory_size());
     let e = sql.query(&ask("SELECT samples, samples + 1 AS more FROM metrics LIMIT 3000")).await.unwrap_err();
     assert!(matches!(&e, Error::TooLarge(m) if m.contains("the result is larger than")), "{e}");
+}
+
+/// A run with 128 episodes at every step from 1 to `steps`, whose reward is the step.
+async fn with_rollouts(dir: &std::path::Path, steps: i64) -> (Arc<Store>, SqlRequest) {
+    let store = Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) }).await.unwrap();
+    let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+    let new = CreateRun { name: "alpha".into(), ..CreateRun::default() };
+    let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+    for step in 1..=steps {
+        let episode = |episode_id| Rollout { episode_id, reward: step as f64, ..Rollout::default() };
+        let up = RolloutUpload { step, episodes: (0..128).map(episode).collect(), max_tokens: None };
+        store.put_rollouts(run, up).await.unwrap();
+    }
+    // Known from here on, so that only rollouts are left to read.
+    store.run_detail(run).await.unwrap();
+    (store, SqlRequest { run: Some("alpha".into()), ..SqlRequest::default() })
+}
+
+#[tokio::test]
+async fn a_query_opens_only_the_rollouts_it_can_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, request) = with_rollouts(dir.path(), 16).await;
+    for (rest, files, rows) in [
+        ("WHERE step = 16", 1, 128),
+        ("WHERE step IN (2, 4) AND reward > 2", 2, 128),
+        ("WHERE step BETWEEN 3 AND 5 AND step % 2 = 1", 2, 256),
+        ("WHERE 12 < step OR step = 1", 5, 5 * 128),
+        ("WHERE step > 99", 0, 0),
+        ("LIMIT 3", 1, 3),
+        // These take looking at the rows.
+        ("WHERE reward = 7", 16, 128),
+        ("WHERE step = 1 OR reward = 2", 16, 256),
+        ("WHERE step = (SELECT max(step) FROM rollouts)", 16, 128),
+        ("", 16, 16 * 128),
+    ] {
+        // One that has read nothing yet.
+        let cfg = StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+        let store = Store::open(cfg).await.unwrap();
+        let sql = Sql::new(store.clone());
+        let q = SqlRequest { sql: format!("SELECT step FROM rollouts {rest}"), ..request.clone() };
+        let io = store.engine().io();
+        let mut reads = vec![];
+        for _ in 0..2 {
+            let before = io.counters().0;
+            assert_eq!(sql.query(&q).await.unwrap().batch.num_rows(), rows, "{rest}");
+            reads.push(io.counters().0 - before);
+        }
+        // The footer, then the columns without transcripts.
+        assert_eq!(reads, [files * 2, 0], "{rest}");
+    }
+}
+
+/// Runs `test` while the only thread that may read files is busy. It is until `release` is called.
+fn with_a_busy_disk<F: Future<Output = ()>>(test: impl FnOnce(Box<dyn FnOnce()>) -> F) {
+    let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    rt.block_on(async {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (send, started) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            send.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        });
+        started.await.unwrap();
+        test(Box::new(move || release.send(()).unwrap())).await;
+    });
+}
+
+#[test]
+fn time_spent_on_reading_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Runtime::new().unwrap();
+    let (store, request) = setup.block_on(with_rollouts(dir.path(), 1));
+    for what in ["rollouts", "anomalies"] {
+        let (store, request) = (store.clone(), request.clone());
+        with_a_busy_disk(|release| async move {
+            let time = Duration::from_millis(50);
+            let sql = Sql::with_limits(store.clone(), Limits { time, ..Limits::default() });
+            let start = Instant::now();
+            let q = SqlRequest { sql: format!("SELECT count(*) FROM {what}"), ..request.clone() };
+            let e = sql.query(&q).await.unwrap_err();
+            assert!(matches!(&e, Error::TooLarge(m) if m.contains("ran longer than 0.05 s")), "{what}: {e}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{what} took {:?}", start.elapsed());
+            release();
+        });
+    }
+}
+
+#[test]
+fn a_slot_is_taken_until_the_last_read_has_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Runtime::new().unwrap();
+    let (store, request) = setup.block_on(with_rollouts(dir.path(), 1));
+    with_a_busy_disk(|release| async move {
+        let sql = Sql::with_limits(store.clone(), Limits { slots: 1, ..Limits::default() });
+        let io = store.engine().io();
+        let before = io.counters().0;
+        let q = |text: &str| SqlRequest { sql: text.into(), ..request.clone() };
+        let reading = q("SELECT reward FROM rollouts");
+        // The caller leaves while the file waits to be read.
+        assert!(tokio::time::timeout(Duration::from_millis(500), sql.query(&reading)).await.is_err());
+        let next = q("SELECT 1");
+        let early = tokio::time::timeout(Duration::from_secs(1), sql.query(&next)).await;
+        assert!(early.is_err(), "the slot was free while a read was still to come");
+        assert_eq!(io.counters().0, before);
+        release();
+        assert_eq!(sql.query(&next).await.unwrap().batch.num_rows(), 1);
+        let after = io.counters().0;
+        assert!(after > before);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(io.counters().0, after, "a read came after the next query");
+    });
 }
