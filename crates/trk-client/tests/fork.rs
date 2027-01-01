@@ -1,6 +1,6 @@
 //! Real Unix `fork()` regression tests for `trk-client`.
 //!
-//! Runs both fork scenarios sequentially inside a single test entry point so Cargo's test runner
+//! Runs all fork scenarios sequentially inside a single test entry point so Cargo's test runner
 //! has no sibling test threads active during `fork()`.
 
 #![cfg(unix)]
@@ -25,10 +25,24 @@ fn wait_child(pid: i32) -> i32 {
     status
 }
 
+async fn lineage_count(base: &str, project: &str, run: &str, metric: &str) -> usize {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/projects/{project}/runs/{run}/query"))
+        .json(&serde_json::json!({ "kind": "scan", "metric": metric, "view": "lineage" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let bytes = resp.bytes().await.unwrap();
+    trk_core::ipc::read_file(&bytes).unwrap().0.num_rows()
+}
+
 #[test]
-fn real_fork_isolates_child_and_never_deadlocks_under_concurrent_logging() {
-    // Part 1: Parent and forked child both log to the same run; child isolates into its own spool
-    // and writer label so parent and child both upload cleanly with zero 409 conflicts.
+fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlocks() {
+    // Part 1: Resume an interrupted spool, then fork a child that logs; child must share the
+    // parent's active attempt token so all 30 parent `loss` samples stay visible in default view.
     {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store_dir = tempfile::tempdir().unwrap();
@@ -39,36 +53,37 @@ fn real_fork_isolates_child_and_never_deadlocks_under_concurrent_logging() {
             ))
             .unwrap();
         let base = format!("http://{}", srv.addr);
+
         let sp = tempfile::tempdir().unwrap();
         let h = RunHandle::open(ClientConfig::new(&base, "fork-proj", "r", sp.path())).unwrap();
         for s in 0..10i64 {
             h.log_point(s, "loss", 1.0).unwrap();
         }
+        assert!(h.close(Duration::from_secs(10)).unwrap().is_drained());
+
+        // Reopen (resuming interrupted run) and log 10..20.
+        let h = RunHandle::open(ClientConfig::new(&base, "fork-proj", "r", sp.path())).unwrap();
+        for s in 10..20i64 {
+            h.log_point(s, "loss", 1.0).unwrap();
+        }
         assert!(h.flush(Duration::from_secs(10)).unwrap().is_drained());
 
-        // SAFETY: child immediately uses isolated `RunHandle` and exits via `_exit`.
+        // Fork a child that logs at step 5 and flushes.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            // SAFETY: guard against any hang in child.
             unsafe { libc::alarm(10) };
-            let mut ok = true;
-            for s in 100..105i64 {
-                ok &= h.log_point(s, "loss", 2.0).is_ok();
-            }
-            let st = h.flush(Duration::from_secs(5));
-            let drained = st.as_ref().is_ok_and(|s| s.is_drained() && s.acked_seq == 5 && s.last_error.is_none());
-            // SAFETY: terminate child without running parent destructors.
+            let ok = h.log_point(5, "worker/x", 1.0).is_ok();
+            let drained = h.flush(Duration::from_secs(5)).is_ok_and(|s| s.is_drained() && s.last_error.is_none());
             unsafe { libc::_exit(if ok && drained { 0 } else { 9 }) };
         }
-
         let child_status = wait_child(pid);
         assert!(
             libc::WIFEXITED(child_status) && libc::WEXITSTATUS(child_status) == 0,
             "child failed with status {child_status}"
         );
 
-        for s in 200..205i64 {
+        for s in 20..30i64 {
             h.log_point(s, "loss", 3.0).unwrap();
         }
         let parent_fin = h.finish(Duration::from_secs(10)).unwrap();
@@ -77,62 +92,90 @@ fn real_fork_isolates_child_and_never_deadlocks_under_concurrent_logging() {
             "{parent_fin:?}"
         );
 
-        let again = sync_spool(sp.path(), None, None).unwrap();
-        assert!(again.is_drained() && again.uploaded_records == 0, "{again:?}");
+        let visible_loss = rt.block_on(lineage_count(&base, "fork-proj", "r", "loss"));
+        assert_eq!(visible_loss, 30, "fork after resume must not hide parent's loss samples");
+        let visible_child = rt.block_on(lineage_count(&base, "fork-proj", "r", "worker/x"));
+        assert_eq!(visible_child, 1);
 
-        // Verify all 20 samples (10 pre-fork + 5 child + 5 parent) reached the server.
-        let detail: serde_json::Value = rt.block_on(async {
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            reqwest::Client::new()
-                .get(format!("{base}/v1/projects/fork-proj/runs/r"))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap()
-        });
-        let loss = detail["metrics"].as_array().unwrap().iter().find(|m| m["name"] == "loss").unwrap();
-        assert_eq!(loss["samples"], 20, "{detail}");
+        // Part 2: Forked child logs 20 records and exits WITHOUT flushing -> parent `finish()`
+        // must drain `fork-<pid>/` so all 20 child records reach the server.
+        let sp2 = tempfile::tempdir().unwrap();
+        let h2 = RunHandle::open(ClientConfig::new(&base, "fork-proj", "r2", sp2.path())).unwrap();
+        h2.log_point(0, "loss", 1.0).unwrap();
+        let pid2 = unsafe { libc::fork() };
+        assert!(pid2 >= 0);
+        if pid2 == 0 {
+            unsafe { libc::alarm(10) };
+            for s in 0..20i64 {
+                let _ = h2.log_point(s, "child_metric", 1.0);
+            }
+            unsafe { libc::_exit(0) };
+        }
+        let st2 = wait_child(pid2);
+        assert!(libc::WIFEXITED(st2) && libc::WEXITSTATUS(st2) == 0);
+        let fin2 = h2.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin2.is_drained() && fin2.run_finished, "{fin2:?}");
+        assert_eq!(rt.block_on(lineage_count(&base, "fork-proj", "r2", "child_metric")), 20);
+
+        // Part 3: Forked child that never uses the handle outlives parent's `finish()`.
+        // Parent's explicit `LOCK_UN` on drop must release `spool.lock` immediately so reopening
+        // and `sync_spool` succeed while the child is still alive.
+        let sp3 = tempfile::tempdir().unwrap();
+        let h3 = RunHandle::open(ClientConfig::new(&base, "fork-proj", "r3", sp3.path())).unwrap();
+        h3.log_point(0, "loss", 1.0).unwrap();
+        let pid3 = unsafe { libc::fork() };
+        assert!(pid3 >= 0);
+        if pid3 == 0 {
+            unsafe { libc::alarm(10) };
+            std::thread::sleep(Duration::from_secs(2));
+            unsafe { libc::_exit(0) };
+        }
+        assert!(h3.finish(Duration::from_secs(5)).unwrap().is_drained());
+        // While child is still alive, sync and reopen must both succeed!
+        assert!(sync_spool(sp3.path(), None, None).is_ok());
+        drop(RunHandle::open(ClientConfig::new(&base, "fork-proj", "r3", sp3.path())).unwrap());
+        wait_child(pid3);
 
         rt.block_on(srv.stop()).unwrap();
         drop(rt);
     }
 
-    // Part 2: Forking while another thread is actively calling `log_point()` must NEVER deadlock
-    // the forked child on the pre-fork `writer` or `worker` mutex.
+    // Part 4: Forking while 4 threads continuously log AND write through a mutex-protected
+    // tracing subscriber must NEVER deadlock any child in `log_point()`.
     {
         let sp = tempfile::tempdir().unwrap();
+        let log_file = std::fs::File::create(sp.path().join("trace.log")).unwrap();
+        let _ = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log_file)).try_init();
+
         let h =
             Arc::new(RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "fork-lock", "r", sp.path())).unwrap());
         let stop = Arc::new(AtomicBool::new(false));
-        let logger = {
-            let (h, stop) = (Arc::clone(&h), Arc::clone(&stop));
-            std::thread::spawn(move || {
-                let mut s = 0i64;
-                while !stop.load(Ordering::Relaxed) {
-                    h.log_point(s, "loss", 1.0).unwrap();
-                    s += 1;
-                }
+        let loggers: Vec<_> = (0..4)
+            .map(|i| {
+                let (h, stop) = (Arc::clone(&h), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut s = 0i64;
+                    while !stop.load(Ordering::Relaxed) {
+                        h.log_point(s, &format!("m{i}"), 1.0).unwrap();
+                        tracing::info!("step {s}");
+                        s += 1;
+                    }
+                })
             })
-        };
+            .collect();
         std::thread::sleep(Duration::from_millis(30));
 
         let mut pids = Vec::new();
-        for _ in 0..10 {
-            // SAFETY: child immediately calls `log_point` with an alarm timeout and calls `_exit`.
+        for _ in 0..20 {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
-                // SAFETY: fail fast if deadlocked.
                 unsafe { libc::alarm(3) };
                 let ok = h.log_point(1, "child", 1.0).is_ok();
-                // SAFETY: exit child cleanly without running parent destructors.
                 unsafe { libc::_exit(if ok { 0 } else { 7 }) };
             }
             pids.push(pid);
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(4));
         }
 
         let mut hung = 0usize;
@@ -143,7 +186,9 @@ fn real_fork_isolates_child_and_never_deadlocks_under_concurrent_logging() {
             }
         }
         stop.store(true, Ordering::Relaxed);
-        logger.join().unwrap();
-        assert_eq!(hung, 0, "{hung}/10 forked children deadlocked in log_point()");
+        for t in loggers {
+            t.join().unwrap();
+        }
+        assert_eq!(hung, 0, "{hung}/20 forked children deadlocked in log_point()");
     }
 }

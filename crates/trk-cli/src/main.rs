@@ -272,8 +272,11 @@ async fn run(cli: Cli) -> Result<bool> {
             } else {
                 String::new()
             };
-            let quarantined = if stats.quarantined_records > 0 {
-                format!(", quarantined {} rejected records", stats.quarantined_records)
+            let quarantined = if stats.quarantined_records > 0 || stats.dropped_points > 0 {
+                format!(
+                    ", dropped {} rejected points ({} quarantined records)",
+                    stats.dropped_points, stats.quarantined_records
+                )
             } else {
                 String::new()
             };
@@ -286,6 +289,12 @@ async fn run(cli: Cli) -> Result<bool> {
                 stats.acked_seq,
                 stats.latest_seq,
             );
+            if stats.quarantined_records > 0 || stats.dropped_points > 0 {
+                if let Some(err) = stats.last_error {
+                    eprintln!("trk: sync completed with rejected data: {err}");
+                }
+                return Ok(false);
+            }
         }
     }
     Ok(true)

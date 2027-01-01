@@ -4,7 +4,7 @@
 use crate::error::{ClientError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -67,6 +67,8 @@ pub struct SpoolMeta {
     #[serde(default)]
     pub metric_clocks: BTreeMap<String, MetricClock>,
     #[serde(default)]
+    pub rejected_metrics: BTreeSet<String>,
+    #[serde(default)]
     pub run_finished: bool,
 }
 
@@ -80,8 +82,35 @@ impl SpoolMeta {
         self.attempt_id = None;
         self.writer_id = None;
         self.metric_ids.clear();
+        self.rejected_metrics.clear();
         self.run_finished = false;
     }
+}
+
+/// Per-store saved progress stored inside `cursor.json` so switching `A -> B -> A` restores
+/// store A's exact offset and IDs without replaying from offset 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreProgress {
+    pub acked_seq: u64,
+    pub acked_offset: u64,
+    #[serde(default)]
+    pub acked_points: u64,
+    #[serde(default)]
+    pub quarantined_records: u64,
+    #[serde(default)]
+    pub dropped_points: u64,
+    #[serde(default)]
+    pub run_id: Option<i64>,
+    #[serde(default)]
+    pub attempt_id: Option<i32>,
+    #[serde(default)]
+    pub writer_id: Option<i32>,
+    #[serde(default)]
+    pub metric_ids: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub rejected_metrics: BTreeSet<String>,
+    #[serde(default)]
+    pub run_finished: bool,
 }
 
 /// Persisted acknowledgement cursor (`cursor.json`), updated atomically after server ACK.
@@ -95,6 +124,10 @@ pub struct SpoolCursor {
     pub store_id: Option<String>,
     #[serde(default)]
     pub quarantined_records: u64,
+    #[serde(default)]
+    pub dropped_points: u64,
+    #[serde(default)]
+    pub per_store: BTreeMap<String, StoreProgress>,
 }
 
 /// One sequenced record in `spool.wal`.
@@ -172,6 +205,8 @@ pub fn lock_path(spool_dir: &Path) -> PathBuf {
 /// against the same spool directory.
 pub struct SpoolLock {
     file: File,
+    #[cfg(unix)]
+    owner_pid: u32,
     #[cfg(not(unix))]
     key: PathBuf,
 }
@@ -200,7 +235,9 @@ impl SpoolLock {
                 }
                 return Err(err.into());
             }
-            Ok(Self { file })
+            // SAFETY: `libc::getpid()` is always safe on Unix.
+            let owner_pid = unsafe { libc::getpid() as u32 };
+            Ok(Self { file, owner_pid })
         }
 
         #[cfg(not(unix))]
@@ -224,12 +261,28 @@ impl SpoolLock {
     }
 }
 
-#[cfg(not(unix))]
 impl Drop for SpoolLock {
     fn drop(&mut self) {
-        let _ = &self.file;
-        let mut set = IN_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&self.key);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // Explicitly unlock in the owning process so a forked child that inherited this open
+            // file description (and never touched `RunHandle`) does not keep the spool locked
+            // after the parent drops or finishes its handle.
+            // SAFETY: `getpid()` and `flock(LOCK_UN)` on our owned fd are safe.
+            let now_pid = unsafe { libc::getpid() as u32 };
+            if now_pid == self.owner_pid {
+                unsafe {
+                    libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.file;
+            let mut set = IN_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            set.remove(&self.key);
+        }
     }
 }
 
@@ -357,7 +410,8 @@ pub fn load_batch_plan(spool_dir: &Path) -> Result<BTreeMap<u64, PlannedBatch>> 
     Ok(plan)
 }
 
-/// Appends one planned batch boundary to `batches.log` before transmitting the HTTP frame.
+/// Appends one planned batch boundary to `batches.log` and syncs it to disk before transmitting
+/// the HTTP frame so power loss after a lost ACK cannot drop the boundary or reuse seq numbers.
 pub fn append_batch_plan(spool_dir: &Path, entry: PlannedBatch) -> Result<()> {
     let mut buf = [0u8; BATCH_PLAN_ENTRY_LEN];
     buf[0..8].copy_from_slice(&entry.start_offset.to_le_bytes());
@@ -367,17 +421,38 @@ pub fn append_batch_plan(spool_dir: &Path, entry: PlannedBatch) -> Result<()> {
     buf[24..32].copy_from_slice(&digest.as_bytes()[0..8]);
     let mut f = OpenOptions::new().create(true).append(true).open(batches_path(spool_dir))?;
     f.write_all(&buf)?;
-    f.flush()?;
+    f.sync_data()?;
     Ok(())
 }
 
-/// Removes `batches.log` (used when switching to a confirmed different store).
-pub fn clear_batch_plan(spool_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(batches_path(spool_dir)) {
-        Ok(()) => Ok(()),
+/// Syncs `spool.wal` to disk before an HTTP upload so a power loss after server commit cannot
+/// discard transmitted records and cause sequence-number reuse on restart.
+pub fn sync_wal_file(spool_dir: &Path) -> Result<()> {
+    match OpenOptions::new().write(true).open(wal_path(spool_dir)) {
+        Ok(f) => {
+            f.sync_data()?;
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Lists any `fork-*` child spool directories inside `spool_dir` that contain `meta.json`.
+pub fn list_fork_spools(spool_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(spool_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_fork = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("fork-"));
+        if is_fork && path.is_dir() && meta_path(&path).is_file() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    dirs
 }
 
 /// Copies the raw WAL bytes `[start_offset..end_offset)` of a permanently rejected record to
@@ -790,7 +865,8 @@ impl SpoolWriter {
             file.sync_data()?;
         }
         let wal_len = file.seek(SeekFrom::End(0))?;
-        let last_seq = scan.last_seq.max(cursor.acked_seq);
+        let max_planned_seq = load_batch_plan(spool_dir)?.values().map(|p| p.last_seq).max().unwrap_or(0);
+        let last_seq = scan.last_seq.max(cursor.acked_seq).max(max_planned_seq);
         let logged_points = cursor.acked_points.saturating_add(scan.points);
         let metric_clocks =
             if initial_clocks.is_empty() && wal_len > 0 { scan_metric_clocks(&path)? } else { initial_clocks };

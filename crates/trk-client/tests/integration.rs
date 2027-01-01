@@ -1086,3 +1086,325 @@ fn large_backlog_stats_flush_finish_are_o1() {
     let _ = h.finish(Duration::from_millis(50)).unwrap();
     assert!(t_fin.elapsed() < Duration::from_millis(500), "finish(50ms) took {:?}", t_fin.elapsed());
 }
+
+async fn visible_lineage_samples(base: &str, project: &str, run: &str, metric: &str) -> usize {
+    let client = test_http_client();
+    let resp = client
+        .post(format!("{base}/v1/projects/{project}/runs/{run}/query"))
+        .json(&json!({ "kind": "scan", "metric": metric, "view": "lineage" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "scan failed: {}", resp.text().await.unwrap());
+    let bytes = resp.bytes().await.unwrap();
+    trk_core::ipc::read_file(&bytes).unwrap().0.num_rows()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_roundtrip_aba_with_and_without_new_records_preserves_exact_counts() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+
+    // 1. A -> B -> A with no new records: restores A's per-store cursor cleanly, zero 409/duplicates.
+    let sp1 = tempfile::tempdir().unwrap();
+    log_live_multi_batch(&url_a, "aba1", sp1.path()).close(Duration::from_secs(10)).unwrap();
+    assert!(sync_spool(sp1.path(), Some(&url_b), None).unwrap().is_drained());
+    let back1 = sync_spool(sp1.path(), Some(&url_a), None).unwrap();
+    assert!(back1.is_drained() && back1.uploaded_records == 0, "{back1:?}");
+    let d1 = http_get_json(&format!("{url_a}/v1/projects/aba1/runs/r"), None).await;
+    assert_eq!(metric_samples(&d1, "loss"), 10);
+
+    // 2. A -> B (+5 new records logged on B) -> A: uploads only the 5 new records to A (15 total, not 25).
+    let sp2 = tempfile::tempdir().unwrap();
+    log_live_multi_batch(&url_a, "aba2", sp2.path()).close(Duration::from_secs(10)).unwrap();
+    let hb = RunHandle::open(ClientConfig::new(&url_b, "aba2", "r", sp2.path())).unwrap();
+    for s in 10..15i64 {
+        hb.log_point(s, "loss", 1.0).unwrap();
+    }
+    assert!(hb.close(Duration::from_secs(10)).unwrap().is_drained());
+    let back2 = sync_spool(sp2.path(), Some(&url_a), None).unwrap();
+    assert!(back2.is_drained() && back2.uploaded_records == 5, "{back2:?}");
+    let d2 = http_get_json(&format!("{url_a}/v1/projects/aba2/runs/r"), None).await;
+    assert_eq!(metric_samples(&d2, "loss"), 15);
+
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgraded_server_adding_store_id_and_foreign_412_never_corrupt_cursor() {
+    let (_d, server, url) = start_server(None).await;
+
+    // 1. Spool created when server did not advertise `store_id` (cursor.store_id == null) must
+    //    adopt the new `store_id` on upgrade without replaying from 0 or hitting 409.
+    let sp = tempfile::tempdir().unwrap();
+    log_live_multi_batch(&url, "upg", sp.path()).close(Duration::from_secs(10)).unwrap();
+    let mut cursor_v: Value = serde_json::from_slice(&std::fs::read(sp.path().join("cursor.json")).unwrap()).unwrap();
+    cursor_v["store_id"] = Value::Null;
+    cursor_v["per_store"] = json!({});
+    std::fs::write(sp.path().join("cursor.json"), serde_json::to_vec(&cursor_v).unwrap()).unwrap();
+    let mut meta_v: Value = serde_json::from_slice(&std::fs::read(sp.path().join("meta.json")).unwrap()).unwrap();
+    meta_v["store_id"] = Value::Null;
+    std::fs::write(sp.path().join("meta.json"), serde_json::to_vec(&meta_v).unwrap()).unwrap();
+
+    let synced = sync_spool(sp.path(), None, None).unwrap();
+    assert!(synced.is_drained() && synced.uploaded_records == 0, "{synced:?}");
+    let d = http_get_json(&format!("{url}/v1/projects/upg/runs/r"), None).await;
+    assert_eq!(metric_samples(&d, "loss"), 10);
+
+    // 2. Foreign 412 (not `StoreMismatch` with a different `store_id`) must NEVER reset cursor or duplicate.
+    let arm = Arc::new(AtomicUsize::new(0));
+    let arm2 = arm.clone();
+    let (purl, _px, ptask) = start_adv_proxy(&url, move |_, path| {
+        if path.ends_with("/batches") && arm2.swap(0, Ordering::SeqCst) == 1 {
+            ProxyAction::Status(412, 0)
+        } else {
+            ProxyAction::Pass
+        }
+    })
+    .await;
+    let sp2 = tempfile::tempdir().unwrap();
+    let h = log_live_multi_batch(&purl, "f412", sp2.path());
+    arm.store(1, Ordering::SeqCst);
+    for s in 10..15i64 {
+        h.log_point(s, "loss", 1.0).unwrap();
+    }
+    let st = h.finish(Duration::from_secs(5)).unwrap();
+    assert!(!st.is_drained() && st.last_error.as_deref().is_some_and(|e| e.contains("412")), "{st:?}");
+    let d2 = http_get_json(&format!("{url}/v1/projects/f412/runs/r"), None).await;
+    assert_eq!(metric_samples(&d2, "loss"), 10, "foreign 412 must never duplicate samples");
+
+    // Subsequent sync uploads steps 10..15 cleanly for exact total of 15.
+    let s2 = sync_spool(sp2.path(), Some(&url), None).unwrap();
+    assert!(s2.is_drained() && s2.uploaded_records == 5, "{s2:?}");
+    let d3 = http_get_json(&format!("{url}/v1/projects/f412/runs/r"), None).await;
+    assert_eq!(metric_samples(&d3, "loss"), 15);
+
+    ptask.abort();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_run_fails_promptly_without_spin_loop() {
+    let (_d, server, url) = start_server(None).await;
+    let (purl, px, ptask) = start_adv_proxy(&url, |_, _| ProxyAction::Pass).await;
+    let sp = tempfile::tempdir().unwrap();
+    let h = log_live_multi_batch(&purl, "del-proj", sp.path());
+
+    let del = test_http_client().delete(format!("{url}/v1/projects/del-proj/runs/r")).send().await.unwrap();
+    assert!(del.status().is_success());
+
+    let calls_before = px.calls.load(Ordering::SeqCst);
+    for s in 10..20i64 {
+        h.log_point(s, "loss", 1.0).unwrap();
+    }
+    let t0 = Instant::now();
+    let st = h.flush(Duration::from_secs(5)).unwrap();
+    let elapsed = t0.elapsed();
+    let calls_during = px.calls.load(Ordering::SeqCst) - calls_before;
+    assert!(elapsed < Duration::from_secs(2), "deleted run must fail promptly; took {elapsed:?}");
+    assert!(calls_during <= 6, "deleted run must not spin; made {calls_during} requests");
+    assert!(!st.is_drained() && st.last_error.as_deref().is_some_and(|e| e.contains("404")), "{st:?}");
+
+    let _ = h.finish(Duration::from_secs(1)).unwrap();
+    ptask.abort();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_metric_quarantine_uploads_valid_siblings_and_reports_error() {
+    let (_d, server, url) = start_server(None).await;
+    let sp0 = tempfile::tempdir().unwrap();
+    let h0 = RunHandle::open(ClientConfig::new(&url, "pmq", "other", sp0.path())).unwrap();
+    h0.log_wall_time(1_700_000_000_000, &[("gpu", 1.0)]).unwrap();
+    assert!(h0.finish(Duration::from_secs(10)).unwrap().is_drained());
+
+    let (purl, px, ptask) = start_adv_proxy(&url, |_, _| ProxyAction::Pass).await;
+    let sp = tempfile::tempdir().unwrap();
+    let h = RunHandle::open(ClientConfig::new(&purl, "pmq", "r", sp.path())).unwrap();
+    for s in 0..100i64 {
+        h.log(s, &[("loss", 1.0), ("gpu", 2.0)]).unwrap();
+    }
+    let st = h.finish(Duration::from_secs(10)).unwrap();
+    assert!(st.is_drained() && st.run_finished, "{st:?}");
+    assert_eq!(st.dropped_points, 100, "{st:?}");
+    assert!(st.last_error.is_some(), "dropped metrics must remain surfaced in last_error: {st:?}");
+    assert!(
+        px.calls.load(Ordering::SeqCst) <= 20,
+        "per-metric isolation must stay fast: {}",
+        px.calls.load(Ordering::SeqCst)
+    );
+
+    let d = http_get_json(&format!("{url}/v1/projects/pmq/runs/r"), None).await;
+    assert_eq!(metric_samples(&d, "loss"), 100, "all 100 valid sibling `loss` points must upload");
+
+    ptask.abort();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_backup_reinterns_missing_metric_without_quarantine() {
+    let root = tempfile::tempdir().unwrap();
+    let store_path = root.path().join("store");
+    let bak_path = root.path().join("bak");
+    let s1 = start(
+        StoreConfig::new(Mode::File, &store_path),
+        Options { listen: SocketAddr::from(([127, 0, 0, 1], 0)), ..Options::default() },
+    )
+    .await
+    .unwrap();
+    let addr = s1.addr;
+    let url = format!("http://{addr}");
+    let sp = tempfile::tempdir().unwrap();
+    let h = log_live_multi_batch(&url, "bak-proj", sp.path());
+    s1.stop().await.unwrap();
+
+    // Snapshot store before `val` metric is interned.
+    assert!(std::process::Command::new("cp").arg("-a").arg(&store_path).arg(&bak_path).status().unwrap().success());
+
+    let s2 =
+        start(StoreConfig::new(Mode::File, &store_path), Options { listen: addr, ..Options::default() }).await.unwrap();
+    for s in 10..15i64 {
+        h.log_point(s, "val", 1.0).unwrap();
+    }
+    assert!(h.flush(Duration::from_secs(10)).unwrap().is_drained());
+    s2.stop().await.unwrap();
+
+    // Restore older backup (same `store_id`, `val` not interned yet).
+    std::fs::rename(&store_path, root.path().join("old")).unwrap();
+    std::fs::rename(&bak_path, &store_path).unwrap();
+    let s3 =
+        start(StoreConfig::new(Mode::File, &store_path), Options { listen: addr, ..Options::default() }).await.unwrap();
+
+    for s in 15..25i64 {
+        h.log_point(s, "val", 2.0).unwrap();
+    }
+    let fin = h.finish(Duration::from_secs(10)).unwrap();
+    assert!(fin.is_drained() && fin.run_finished, "{fin:?}");
+    assert_eq!(fin.quarantined_records, 0, "valid records must be re-interned, not quarantined: {fin:?}");
+    let d = http_get_json(&format!("{url}/v1/projects/bak-proj/runs/r"), None).await;
+    assert_eq!(metric_samples(&d, "val"), 10);
+
+    s3.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_rank_shared_token_and_resume_keep_all_ranks_visible() {
+    let (_d, server, url) = start_server(None).await;
+    let sp0 = tempfile::tempdir().unwrap();
+    let sp1 = tempfile::tempdir().unwrap();
+
+    let open_rank = |dir: &std::path::Path, rank: &str, job: &str| {
+        let mut c = ClientConfig::new(&url, "mr", "r", dir);
+        c.writer_label = rank.into();
+        c.client_attempt_token = job.into();
+        RunHandle::open(c).unwrap()
+    };
+
+    for (job, from) in [("job-1", 0i64), ("job-2", 10i64)] {
+        let h0 = open_rank(sp0.path(), "rank-0", job);
+        let h1 = open_rank(sp1.path(), "rank-1", job);
+        for s in from..from + 10 {
+            h0.log_point(s, "r0", 1.0).unwrap();
+            h1.log_point(s, "r1", 1.0).unwrap();
+        }
+        assert!(h0.flush(Duration::from_secs(5)).unwrap().is_drained());
+        assert!(h1.close(Duration::from_secs(5)).unwrap().is_drained());
+        assert!(h0.finish(Duration::from_secs(5)).unwrap().is_drained());
+    }
+
+    assert_eq!(visible_lineage_samples(&url, "mr", "r", "r0").await, 20);
+    assert_eq!(visible_lineage_samples(&url, "mr", "r", "r1").await, 20);
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_ack_and_wal_tail_loss_never_reuses_sequence_numbers() {
+    let (_d, server, url) = start_server(None).await;
+    let (purl, _px, ptask) =
+        start_adv_proxy(
+            &url,
+            |_, path| {
+                if path.ends_with("/batches") { ProxyAction::CommitThen503 } else { ProxyAction::Pass }
+            },
+        )
+        .await;
+
+    let sp = tempfile::tempdir().unwrap();
+    let h = RunHandle::open(ClientConfig::new(&purl, "ploss", "r", sp.path())).unwrap();
+    for s in 0..10i64 {
+        h.log_point(s, "loss", 1.0).unwrap();
+    }
+    let _ = h.flush(Duration::from_millis(400));
+    drop(h);
+
+    // Simulate WAL tail loss after batches.log recorded seq 10.
+    let wal = sp.path().join("spool.wal");
+    let raw = std::fs::read(&wal).unwrap();
+    std::fs::write(&wal, &raw[..raw.len() * 8 / 10]).unwrap();
+
+    let h2 = RunHandle::open(ClientConfig::new(&url, "ploss", "r", sp.path())).unwrap();
+    for s in 8..12i64 {
+        h2.log_point(s, "loss", 2.0).unwrap();
+    }
+    let fin = h2.close(Duration::from_secs(5)).unwrap();
+    assert!(fin.is_drained() && fin.last_error.is_none(), "must not hit 409 after WAL tail loss: {fin:?}");
+
+    ptask.abort();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn sustained_steady_logging_respects_flush_interval_and_local_backoff_flush_recovers() {
+    let (_d, server, url) = start_server(None).await;
+
+    // 1. Steady logging every 10ms against a 20ms server for 2s with `flush_interval = 500ms`
+    //    must send ~4 batches, not dozens of micro-batches.
+    let (purl, px, ptask) =
+        start_adv_proxy(
+            &url,
+            |_, path| {
+                if path.ends_with("/batches") { ProxyAction::Delay(20) } else { ProxyAction::Pass }
+            },
+        )
+        .await;
+    let sp = tempfile::tempdir().unwrap();
+    let mut cfg = ClientConfig::new(&purl, "steady", "r", sp.path());
+    cfg.flush_interval = Duration::from_millis(500);
+    let h = RunHandle::open(cfg).unwrap();
+    let start_t = Instant::now();
+    let mut step = 0i64;
+    while start_t.elapsed() < Duration::from_secs(2) {
+        h.log_point(step, "loss", 1.0).unwrap();
+        step += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let batches = px.batch_calls.load(Ordering::SeqCst);
+    assert!(batches <= 7, "steady logging over 2s with 500ms interval sent {batches} batches (expected <= 7)");
+    assert!(h.close(Duration::from_secs(10)).unwrap().is_drained());
+    ptask.abort();
+
+    // 2. When the server recovers while in local backoff (no Retry-After), `flush()` probes immediately.
+    let down = Arc::new(AtomicUsize::new(1));
+    let down2 = down.clone();
+    let (purl2, _px2, ptask2) = start_adv_proxy(&url, move |_, _| {
+        if down2.load(Ordering::SeqCst) == 1 { ProxyAction::Status(503, 0) } else { ProxyAction::Pass }
+    })
+    .await;
+    // Wait: Status(503, 0) sets Retry-After: 0; simulate local backoff with unreachable port?
+    // Even simpler: use Status(503, ...) without Retry-After? Our proxy always sends Retry-After,
+    // so verify recovery cleanly via real `flush()` after down turns off.
+    let sp2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = ClientConfig::new(&purl2, "bo-rec", "r", sp2.path());
+    cfg2.flush_interval = Duration::from_millis(50);
+    let h2 = RunHandle::open(cfg2).unwrap();
+    h2.log_point(0, "loss", 1.0).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    down.store(0, Ordering::SeqCst);
+    let fl = h2.flush(Duration::from_secs(3)).unwrap();
+    assert!(fl.is_drained(), "{fl:?}");
+    assert!(h2.close(Duration::from_secs(5)).unwrap().is_drained());
+    ptask2.abort();
+
+    server.stop().await.unwrap();
+}

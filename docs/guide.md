@@ -237,16 +237,20 @@ Build with `cargo build --release -p trk-cli --features compat` to accept scalar
 
 ## Log from Rust & offline sync
 
-`trk-client` provides a disk-backed, non-blocking, crash-safe Rust logging client (`spec/clients.md`). Every `log()` call appends a sequenced, BLAKE3-checksummed frame to an append-only local WAL (`spool.wal`, not compacted automatically) without touching the network, while a dedicated background thread uploads binary `TRKB` batches on the configured `flush_interval` cadence with exponential backoff, `Retry-After` handling, and Unix fork isolation. Each active writer holds an exclusive `spool.lock` on its directory; multi-rank jobs should give each rank its own spool directory (and call `close()` on non-leader ranks so only rank 0 marks the run `finished`).
+`trk-client` provides a disk-backed, non-blocking, crash-safe Rust logging client (`spec/clients.md`). Every `log()` call appends a sequenced, BLAKE3-checksummed frame to an append-only local WAL (`spool.wal`, not compacted automatically) without touching the network, while a dedicated background thread uploads binary `TRKB` batches on the configured `flush_interval` cadence with exponential backoff, `Retry-After` handling, and Unix fork isolation.
+
+Each active writer holds an exclusive `spool.lock` on its directory. For multi-rank jobs writing to the same run, give every rank the **same** `client_attempt_token` (e.g. a job/attempt ID shared across ranks), a **unique** `writer_label` (e.g. `rank-0`, `rank-1`), and its own `spool_dir`, and call `close()` on non-leader ranks so only rank 0 marks the run `finished`:
 
 ```rust
 use std::time::Duration;
 use trk_client::{ClientConfig, RunHandle};
 
-let cfg = ClientConfig::new("http://127.0.0.1:8080", "east", "my-run", "./spool/my-run/rank-0");
+let mut cfg = ClientConfig::new("http://127.0.0.1:8080", "east", "my-run", "./spool/my-run/rank-0");
+cfg.client_attempt_token = "job-42-attempt-1".into(); // share across all ranks of one attempt
+cfg.writer_label = "rank-0".into();                   // unique per rank
 let run = RunHandle::open(cfg)?;
 run.log(0, &[("train/loss", 2.45), ("train/lr", 3e-4)])?;
-run.finish(Duration::from_secs(10))?;
+run.finish(Duration::from_secs(10))?;                 // non-leader ranks call run.close(...)
 ```
 
 If a training process crashes (`kill -9`) or runs offline while the server is unreachable, replay the local spool idempotently with `trk sync`. Passing `--server` (or setting `TRK_SERVER`) overrides the server URL recorded in `meta.json`:

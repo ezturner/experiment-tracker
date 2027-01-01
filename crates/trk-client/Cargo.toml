@@ -27,5 +27,6 @@ libc.workspace = true
 arrow-array.workspace = true
 axum.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 trk-server.workspace = true
 trk-store.workspace = true

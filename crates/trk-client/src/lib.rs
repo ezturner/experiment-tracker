@@ -15,7 +15,7 @@ pub use error::{ClientError, Result};
 use serde_json::json;
 use spool::{SpoolLock, SpoolMeta, SpoolWriter, load_cursor_checked, load_meta, meta_path, save_cursor, save_meta};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -38,6 +38,7 @@ pub const DEFAULT_MAX_BATCH_POINTS: usize = 8_192;
 /// Exclusive upper bound for valid millisecond timestamps (matches `trk-store`).
 pub const MAX_TIME_MS: i64 = 1 << 53;
 
+const AUTO_TOKEN_PREFIX: &str = "trk-auto-";
 static ATTEMPT_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for opening a disk-backed [`RunHandle`].
@@ -112,6 +113,7 @@ pub struct SyncStats {
     pub pending_bytes: u64,
     pub truncated_tail_bytes: u64,
     pub quarantined_records: u64,
+    pub dropped_points: u64,
     pub run_finished: bool,
     pub last_snapshot: Option<i64>,
     pub last_error: Option<String>,
@@ -128,6 +130,7 @@ impl SyncStats {
 /// without ever touching the pre-fork parent's mutexes or threads.
 struct HandleInner {
     config: ClientConfig,
+    active_attempt_token: String,
     writer: Mutex<SpoolWriter>,
     worker: Mutex<Option<WorkerHandle>>,
     progress: Arc<SharedProgress>,
@@ -142,7 +145,7 @@ impl HandleInner {
         let cursor = load_cursor_checked(&cfg.spool_dir)?;
         let mut needs_store_check = false;
 
-        let initial_clocks = if meta_path(&cfg.spool_dir).exists() {
+        let (initial_clocks, active_attempt_token) = if meta_path(&cfg.spool_dir).exists() {
             let mut existing = load_meta(&cfg.spool_dir)?;
             if existing.project != cfg.project || existing.run_name != cfg.run_name {
                 return Err(ClientError::Invalid(format!(
@@ -156,13 +159,22 @@ impl HandleInner {
             }
             let mut meta_dirty = false;
             if normalize_server(&existing.server) != normalized_server {
-                // Defer cursor/store reset to the background uploader after checking `store_id`
+                // Defer cursor/store switch to the background uploader after checking `store_id`
                 // so a URL alias (`localhost` vs `127.0.0.1`) never resets cursor on the same store.
                 needs_store_check = true;
             }
-            if existing.run_finished {
-                // Reopening a finished run starts a fresh attempt so the server transitions the
-                // run back to `running` instead of leaving it `finished` while logging.
+            let explicit_new_token = !cfg.client_attempt_token.starts_with(AUTO_TOKEN_PREFIX)
+                && cfg.client_attempt_token != existing.client_attempt_token;
+            if explicit_new_token {
+                // Caller explicitly provided a new job/attempt token (e.g. multi-rank resume):
+                // adopt it on every rank so all ranks join the same server attempt.
+                existing.client_attempt_token = cfg.client_attempt_token.clone();
+                existing.attempt_id = None;
+                existing.run_finished = false;
+                meta_dirty = true;
+            } else if existing.run_finished {
+                // Reopening a finished single-rank run starts a fresh attempt so the server
+                // transitions the run back to `running` instead of leaving it `finished`.
                 existing.client_attempt_token = if cfg.client_attempt_token != existing.client_attempt_token {
                     cfg.client_attempt_token.clone()
                 } else {
@@ -175,7 +187,7 @@ impl HandleInner {
             if meta_dirty {
                 save_meta(&cfg.spool_dir, &existing)?;
             }
-            existing.metric_clocks
+            (existing.metric_clocks, existing.client_attempt_token)
         } else {
             let meta = SpoolMeta {
                 version: 1,
@@ -194,11 +206,12 @@ impl HandleInner {
                 writer_id: None,
                 metric_ids: BTreeMap::new(),
                 metric_clocks: BTreeMap::new(),
+                rejected_metrics: BTreeSet::new(),
                 run_finished: false,
             };
             save_meta(&cfg.spool_dir, &meta)?;
             save_cursor(&cfg.spool_dir, &cursor)?;
-            BTreeMap::new()
+            (BTreeMap::new(), cfg.client_attempt_token.clone())
         };
 
         let writer = SpoolWriter::open(&cfg.spool_dir, &cursor, initial_clocks)?;
@@ -217,18 +230,28 @@ impl HandleInner {
             let _ = worker.tx.send(WorkerCommand::Wake);
         }
 
-        Ok(Self { config: cfg, writer: Mutex::new(writer), worker: Mutex::new(Some(worker)), progress, _lock: lock })
+        Ok(Self {
+            config: cfg,
+            active_attempt_token,
+            writer: Mutex::new(writer),
+            worker: Mutex::new(Some(worker)),
+            progress,
+            _lock: lock,
+        })
     }
 }
 
 /// Non-blocking, disk-backed, fork-safe handle to a single `trk` run writer.
 ///
 /// Holds an exclusive lock (`spool.lock`) on `spool_dir`. If the process calls Unix `fork()`,
-/// any call in the child process detects the PID change atomically without touching parent locks,
-/// isolates the child into `<spool_dir>/fork-<child_pid>` with a distinct writer label, and
-/// spawns a fresh background uploader thread.
+/// any call in the child process detects the PID change atomically without touching parent locks
+/// or global logging locks, isolates the child into `<spool_dir>/fork-<child_pid>` with a distinct
+/// writer label sharing the parent's active attempt token, and spawns a fresh background uploader.
 pub struct RunHandle {
     base_config: ClientConfig,
+    /// Active attempt token resolved from `meta.json` (immutable after open; safe to read in a
+    /// forked child without locks so forked children stay on the parent's attempt).
+    active_attempt_token: String,
     /// Owned pointer to the current process's [`HandleInner`]. Never freed while `&self` exists
     /// (in a forked child, the parent's `HandleInner` is abandoned rather than dropped so no
     /// pre-fork mutex or thread state is ever touched).
@@ -251,6 +274,7 @@ impl RunHandle {
     pub fn open(cfg: ClientConfig) -> Result<Self> {
         let base_config = cfg.clone();
         let inner = HandleInner::open(cfg)?;
+        let active_attempt_token = inner.active_attempt_token.clone();
         let lock_fd = {
             #[cfg(unix)]
             {
@@ -265,6 +289,7 @@ impl RunHandle {
         let ptr = Box::into_raw(Box::new(inner));
         Ok(Self {
             base_config,
+            active_attempt_token,
             inner: AtomicPtr::new(ptr),
             owner_pid: AtomicU32::new(pid),
             lock_fd: AtomicI32::new(lock_fd),
@@ -298,7 +323,6 @@ impl RunHandle {
             }
         }
 
-        // Guard release on every exit path.
         struct PidGuard<'a>(&'a AtomicU32);
         impl Drop for PidGuard<'_> {
             fn drop(&mut self) {
@@ -312,15 +336,13 @@ impl RunHandle {
             return Ok(unsafe { &*self.inner.load(Ordering::Acquire) });
         }
 
-        tracing::info!(
-            old_pid = self.owner_pid.load(Ordering::Relaxed),
-            new_pid = now_pid,
-            "detected process fork; isolating child into dedicated spool and writer"
-        );
-
+        // Deliberately do NOT emit `tracing::*` events here: a subscriber using a mutex-protected
+        // log writer could have been held by another parent thread at `fork()` time.
         let mut child_cfg = self.base_config.clone();
         child_cfg.spool_dir = self.base_config.spool_dir.join(format!("fork-{now_pid}"));
         child_cfg.writer_label = format!("{}-pid-{now_pid}", self.base_config.writer_label);
+        child_cfg.client_attempt_token = self.active_attempt_token.clone();
+
         let child_inner = HandleInner::open(child_cfg)?;
         let new_lock_fd = {
             #[cfg(unix)]
@@ -334,14 +356,13 @@ impl RunHandle {
         };
 
         let new_ptr = Box::into_raw(Box::new(child_inner));
-        // Abandon the pre-fork `HandleInner` without touching its mutexes or thread handle, but
-        // close the inherited `flock` descriptor in the child so the child never extends the
-        // parent's directory lock past the parent's exit.
+        // Abandon the pre-fork `HandleInner` without touching its mutexes or thread handle, and
+        // close the inherited `flock` descriptor in the child (without unlocking) so the child
+        // never extends the parent's directory lock past the parent's exit.
         let old_fd = self.lock_fd.swap(new_lock_fd, Ordering::AcqRel);
         #[cfg(unix)]
         if old_fd >= 0 {
-            // SAFETY: closing the child's inherited duplicate of the parent's lock fd only drops
-            // this child's reference; the parent's open file description remains locked.
+            // SAFETY: closing only this child's duplicate descriptor leaves the parent's lock intact.
             unsafe {
                 libc::close(old_fd);
             }
@@ -427,8 +448,8 @@ impl RunHandle {
         }
     }
 
-    /// Drains pending records up to `timeout`, marks the run `finished` if fully drained, and
-    /// shuts down the background uploader thread cleanly.
+    /// Drains pending records (including any unlocked `fork-*` child spools) up to `timeout`,
+    /// marks the run `finished` if fully drained, and shuts down the background uploader cleanly.
     pub fn finish(self, timeout: Duration) -> Result<SyncStats> {
         self.shutdown_inner(timeout, true)
     }
@@ -523,7 +544,8 @@ impl Drop for RunHandle {
     }
 }
 
-/// Replays all unacknowledged frames from `spool_dir` to `server` idempotently.
+/// Replays all unacknowledged frames from `spool_dir` (and any `fork-*` child spools) to `server`
+/// idempotently.
 ///
 /// Acquires an exclusive lock on `spool_dir` (refusing to race a live `RunHandle` or another
 /// `trk sync`), tolerates a true torn trailing frame left by a hard crash (`kill -9`), and
@@ -640,7 +662,7 @@ fn validate_metrics(metrics: &[(&str, f64)]) -> Result<()> {
 
 fn fresh_attempt_token() -> String {
     let nonce = ATTEMPT_NONCE.fetch_add(1, Ordering::Relaxed);
-    format!("trk-{}-{}-{nonce}", current_pid(), now_ms())
+    format!("{AUTO_TOKEN_PREFIX}{}-{}-{nonce}", current_pid(), now_ms())
 }
 
 #[cfg(unix)]
@@ -706,11 +728,8 @@ mod tests {
         assert_eq!(handle.log_point(0, "loss", 1.0).unwrap(), 1);
 
         // Simulate a process fork by mutating `owner_pid` to a different PID.
-        // `current_inner()` must detect the mismatch without touching the old inner's locks and
-        // isolate into `<spool_dir>/fork-<pid>`.
         let fake_parent_pid = current_pid().wrapping_add(1).max(1);
         handle.owner_pid.store(fake_parent_pid, Ordering::Release);
-        // Clear `lock_fd` in this single-process simulation so we don't close our own fd twice.
         handle.lock_fd.store(-1, Ordering::Release);
 
         assert_eq!(handle.log_point(1, "loss", 0.5).unwrap(), 1);
