@@ -481,6 +481,19 @@ mod tests {
         let mut rt = build_app(state).headless_runtime((1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
         drive_until_settled(&mut rt);
         assert_eq!(rt.state.scene.project.as_deref(), Some("east"));
+        assert!(
+            !rt.state.derived.status.routed_text.contains("GPU"),
+            "landing screen footer must report CPU, got: {}",
+            rt.state.derived.status.routed_text
+        );
+
+        // Visit 5:Traces and 6:Rollouts in `east` so their project file lists are cached before switching.
+        press_key(&mut rt, Key::Text("5".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        press_key(&mut rt, Key::Text("6".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        press_key(&mut rt, Key::Text("1".into()), Mods::default());
+        drive_until_settled(&mut rt);
 
         // Blocking 4: turning on Active Fleet and editing filter to `state:fin` must turn Fleet off.
         click(&mut rt, "btn-active-fleet");
@@ -512,6 +525,23 @@ mod tests {
         drive_until_settled(&mut rt);
         assert_eq!(rt.state.scene.run.as_deref(), Some("solo-run"));
         assert!(rt.state.derived.status.problem.is_none(), "must not 404 on old project's run");
+
+        // Opening 5:Traces and 6:Rollouts on `small` (no traces/rollouts) must never leak `east`'s runs.
+        for (digit, screen_name) in [("5", "Traces"), ("6", "Rollouts")] {
+            press_key(&mut rt, Key::Text(digit.into()), Mods::default());
+            drive_until_settled(&mut rt);
+            assert_eq!(
+                rt.state.scene.run.as_deref(),
+                Some("solo-run"),
+                "{screen_name} leaked another project's run: {:?}",
+                rt.state.scene.run
+            );
+            assert!(
+                rt.state.derived.status.problem.is_none(),
+                "{screen_name} produced an error after project switch: {:?}",
+                rt.state.derived.status.problem
+            );
+        }
 
         // Opening 7:Evals on 1-run project `small` must not display `east`'s eval matrix.
         press_key(&mut rt, Key::Text("7".into()), Mods::default());

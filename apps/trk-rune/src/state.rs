@@ -105,7 +105,6 @@ pub struct DerivedRuns {
     pub filter_error: Option<String>,
     pub projects: Vec<String>,
     pub mode: String,
-    table_ver: u64,
     order_key: Option<(u64, String)>,
     order: Vec<u32>,
 }
@@ -328,6 +327,8 @@ impl AppState {
         let mut scene = Scene::open(link);
         // Rune executes decimation, delta, and heatmap kernels on the CPU via `trk-shaders`.
         scene.gpu_available = false;
+        let mut router = Router::new(None);
+        scene.routed = router.route(scene.chosen_compute(), Load::default(), 0.0);
         let filter_edit = TextEdit::new(&scene.filter);
         let tree_search_edit = TextEdit::new(&scene.tree_search);
         let anomaly_filter_edit = TextEdit::new(&scene.anomaly_filter);
@@ -336,7 +337,7 @@ impl AppState {
         let mut state = Self {
             scene,
             session: Session::new(client),
-            router: Router::new(None),
+            router,
             waker,
             direct,
             source_label,
@@ -665,12 +666,6 @@ impl AppState {
         // Screen 1: Runs table filtering and sorting.
         let runs_table = self.session.runs().cloned();
         let runs_ver = self.session.runs_version();
-        if self.derived.runs.table_ver != runs_ver {
-            // Never retain row indices from a previous table across a project switch or reload.
-            self.derived.runs.shown.clear();
-            self.derived.runs.fleet_summary = FleetSummary::default();
-            self.derived.runs.table_ver = runs_ver;
-        }
         if let Some(table) = &runs_table {
             let start = Instant::now();
             let order_key = (runs_ver, self.scene.sort.text());

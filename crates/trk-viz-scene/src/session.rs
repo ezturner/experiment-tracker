@@ -411,6 +411,7 @@ impl Session {
         self.runs_round = 0;
         self.run_round = 0;
         self.forget_run();
+        self.files = files::Files::default();
         self.activity = self.activity.wrapping_add(1);
     }
 
