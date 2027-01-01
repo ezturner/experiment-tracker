@@ -215,8 +215,11 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     assert_eq!(hero.last_step, Some(cfg.steps));
 
     let detail = store.run_detail(hero.id).await.unwrap();
-    assert_eq!(detail.metrics.len(), 3806 + 48);
-    assert_eq!(detail.groups.iter().filter(|g| !g.key.contains("expert_counts")).count(), 257);
+    assert_eq!(detail.metrics.len(), 3806 + seed::EVAL_BENCHMARKS.len() + 48);
+    assert_eq!(
+        detail.groups.iter().filter(|g| !g.key.contains("expert_counts")).count(),
+        257 + seed::EVAL_BENCHMARKS.len()
+    );
     assert_eq!(detail.parent.as_ref().unwrap().weights_averaged, 11);
     assert_eq!((detail.attempts.len(), detail.writers.len()), (6, 128));
     assert!(detail.attempts[3].abandoned_from.is_some());

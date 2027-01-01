@@ -125,11 +125,46 @@ impl WireframeTheme {
 
     pub const DARK: Self = Self::from_palette(Palette::DARK);
     pub const LIGHT: Self = Self::from_palette(Palette::LIGHT);
+    /// Maximum alpha for eval matrix heatmap cells (`22%`), guaranteeing >= 7:1 WCAG AAA contrast.
+    pub const EVAL_TINT_MAX: f32 = 0.22;
 
     pub fn of(theme: Theme) -> &'static Self {
         match theme {
             Theme::Dark => &Self::DARK,
             Theme::Light => &Self::LIGHT,
+        }
+    }
+
+    /// Subtle goal-aware cell tint for Screen 7 (`<= 22%` alpha), or `None` within the tie band.
+    pub fn eval_tint(&self, z_delta: f64) -> Option<Color32> {
+        if !z_delta.is_finite() || z_delta.abs() <= trk_viz_scene::evals::TIE_SIGMA {
+            return None;
+        }
+        let intensity = ((z_delta.abs() - trk_viz_scene::evals::TIE_SIGMA) / 5.0).clamp(0.0, 1.0) as f32;
+        let share = (0.06 + 0.16 * intensity).min(Self::EVAL_TINT_MAX);
+        let c = if z_delta > 0.0 { self.healthy_green } else { self.nan_vermilion };
+        Some(self.alpha(c, share))
+    }
+
+    /// High-contrast ink for Screen 7 signed delta / z-score text over tinted cells (>= 7:1 WCAG AAA).
+    pub fn eval_delta_ink(&self, verdict: trk_viz_scene::evals::EvalVerdict) -> Color32 {
+        let dark = self.bg_canvas.r() < 128;
+        match verdict {
+            trk_viz_scene::evals::EvalVerdict::Win => {
+                if dark {
+                    Color32::from_rgb(0x86, 0xEF, 0xAC)
+                } else {
+                    Color32::from_rgb(0x08, 0x3D, 0x22)
+                }
+            }
+            trk_viz_scene::evals::EvalVerdict::Loss => {
+                if dark {
+                    Color32::from_rgb(0xFD, 0xB4, 0xB4)
+                } else {
+                    Color32::from_rgb(0x6B, 0x10, 0x16)
+                }
+            }
+            trk_viz_scene::evals::EvalVerdict::Tie => self.ink_secondary,
         }
     }
 
@@ -248,6 +283,30 @@ mod tests {
                     let fill = over(t.alpha(c, share), t.bg_canvas);
                     let got = contrast(rgba(t.ink_primary), rgba(fill));
                     assert!(got >= least, "{c:?} at {share}: {got:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eval_heatmap_cells_stay_readable_at_max_tint() {
+        use trk_viz_scene::evals::EvalVerdict;
+        let over = |c: Color32, bg: Color32| {
+            let mix =
+                |c: u8, bg: u8, a: u8| (f64::from(c) + f64::from(bg) * (1.0 - f64::from(a) / 255.0)).round() as u8;
+            Color32::from_rgb(mix(c.r(), bg.r(), c.a()), mix(c.g(), bg.g(), c.a()), mix(c.b(), bg.b(), c.a()))
+        };
+        for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
+            for bg in [t.bg_canvas, t.bg_hover] {
+                for (z, verdict) in [(10.0, EvalVerdict::Win), (-10.0, EvalVerdict::Loss)] {
+                    let tint = t.eval_tint(z).unwrap();
+                    assert!(f32::from(tint.a()) / 255.0 <= WireframeTheme::EVAL_TINT_MAX + 0.01);
+                    let fill = over(tint, bg);
+                    let val_ratio = contrast(rgba(t.ink_primary), rgba(fill));
+                    assert!(val_ratio >= 7.0, "primary contrast {val_ratio:.2} < 7:1 for z={z} over {bg:?}");
+                    let delta_ink = t.eval_delta_ink(verdict);
+                    let delta_ratio = contrast(rgba(delta_ink), rgba(fill));
+                    assert!(delta_ratio >= 7.0, "delta contrast {delta_ratio:.2} < 7:1 for z={z} over {bg:?}");
                 }
             }
         }

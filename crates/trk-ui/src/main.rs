@@ -7,6 +7,7 @@ mod brush;
 mod chrome;
 mod compare;
 mod dock;
+mod evals;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod gpu;
@@ -71,7 +72,7 @@ mod native {
         /// Read a data directory directly, without any server.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
-        /// runs, run, routing, compare, traces or rollouts
+        /// runs, run, routing, compare, traces, rollouts or evals
         #[arg(long)]
         screen: Option<String>,
         #[arg(long)]

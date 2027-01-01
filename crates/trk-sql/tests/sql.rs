@@ -64,7 +64,10 @@ async fn the_tables_say_what_the_ui_says() {
     assert!((number(&b, "r", 0) - 1.0).abs() < 1e-9 && (number(&b, "s", 0) - 100.0).abs() < 1e-9);
 
     let b = table(&sql, "SELECT kind, count(*) n, max(last_step) last FROM metrics GROUP BY kind ORDER BY kind").await;
-    assert_eq!((number(&b, "n", 0), number(&b, "n", 1), number(&b, "last", 1)), (48.0, 3806.0, 32_768.0));
+    assert_eq!(
+        (number(&b, "n", 0), number(&b, "n", 1), number(&b, "last", 1)),
+        (48.0, (3806 + seed::EVAL_BENCHMARKS.len()) as f64, 32_768.0)
+    );
 
     // Every logged episode of the RL run; the other runs have none.
     let rl = |q: &str| SqlRequest { run: Some(seed::POLICY.into()), ..ask(q) };

@@ -1,5 +1,6 @@
 //! The state a link carries: `?screen=run&run=marin-535b-hero&view=all&step=352068..352568&ranks=1`.
 
+use crate::evals::EvalMode;
 use trk_core::{
     api::{SQL_PRESETS, ViewName},
     rollout::Status,
@@ -15,15 +16,21 @@ pub enum Screen {
     Compare,
     Traces,
     Rollouts,
+    Evals,
 }
 
 impl Screen {
-    pub const ALL: [Self; 6] = [Self::Runs, Self::Run, Self::Routing, Self::Compare, Self::Traces, Self::Rollouts];
+    pub const ALL: [Self; 7] =
+        [Self::Runs, Self::Run, Self::Routing, Self::Compare, Self::Traces, Self::Rollouts, Self::Evals];
     pub fn word(self) -> &'static str {
-        ["runs", "run", "routing", "compare", "traces", "rollouts"][self as usize]
+        ["runs", "run", "routing", "compare", "traces", "rollouts", "evals"][self as usize]
     }
     pub fn name(self) -> &'static str {
-        ["Runs", "Run", "Routing", "Compare", "Traces", "Rollouts"][self as usize]
+        ["Runs", "Run", "Routing", "Compare", "Traces", "Rollouts", "Evals"][self as usize]
+    }
+    /// Compact label for `<1200 px` viewports so the `28 px` top bar never wraps.
+    pub fn short_name(self) -> &'static str {
+        ["Runs", "Run", "MoE", "Cmp", "Trc", "RL", "Eval"][self as usize]
     }
     /// The key that opens it.
     pub fn digit(self) -> usize {
@@ -34,7 +41,7 @@ impl Screen {
     }
     /// Screens about one run.
     pub fn has_run(self) -> bool {
-        !matches!(self, Self::Runs | Self::Compare)
+        !matches!(self, Self::Runs | Self::Compare | Self::Evals)
     }
 }
 
@@ -177,6 +184,11 @@ pub struct Link {
     pub status: Option<Status>,
     pub episode: Option<i64>,
     pub healthy: Option<bool>,
+    /// Screen 7 (`7:Evals`) mode, baseline column index, selected benchmark, and drawer toggle.
+    pub eval_mode: Option<EvalMode>,
+    pub base: Option<usize>,
+    pub bench: Option<String>,
+    pub eval_drawer: Option<bool>,
     /// Opens the run's integrity ledger.
     pub ledger: bool,
     /// Opens the SQL drawer, and runs this preset in it.
@@ -254,8 +266,15 @@ impl Link {
                         "abs" => Some(true),
                         "diff" => Some(false),
                         _ => None,
+                    };
+                    if let Some(m) = EvalMode::parse(&v) {
+                        l.eval_mode = Some(m);
                     }
                 }
+                "eval_mode" => l.eval_mode = EvalMode::parse(&v),
+                "base" => l.base = v.parse().ok(),
+                "bench" => l.bench = text(),
+                "drawer" | "eval_drawer" => l.eval_drawer = flag(&v),
                 "status" => l.status = Status::parse(&v),
                 "ep" => l.episode = v.trim_start_matches('#').parse().ok(),
                 "ranks" => l.band = flag(&v).map(|on| if on { BandMode::Ranks } else { BandMode::Bands }),
@@ -418,6 +437,18 @@ impl Link {
                 put(k, on(v));
             }
         }
+        if let Some(v) = self.eval_mode {
+            put("eval_mode", v.word());
+        }
+        if let Some(v) = self.base {
+            put("base", &v.to_string());
+        }
+        if let Some(v) = &self.bench {
+            put("bench", v);
+        }
+        if let Some(v) = self.eval_drawer {
+            put("eval_drawer", on(v));
+        }
         for (k, v) in [("ledger", self.ledger), ("sql", self.sql)] {
             if v {
                 put(k, "1");
@@ -517,6 +548,10 @@ mod tests {
             status: Some(Status::Fail),
             episode: Some(1042),
             healthy: None,
+            eval_mode: Some(EvalMode::ZScore),
+            base: Some(1),
+            bench: Some("eval/math/math_500".into()),
+            eval_drawer: Some(false),
             ledger: true,
             sql: true,
             sql_preset: Some(2),
@@ -533,6 +568,22 @@ mod tests {
         assert_eq!((l.screen, l.align, l.all_keys), (Some(Screen::Compare), Some(Align::Fork), Some(false)));
         assert_eq!((l.runs.len(), l.runs[1].as_str(), l.delta), (2, "marin-535b-fork-lr2e4", Some(true)));
         assert!(l.write().contains("runs=marin-535b-hero,marin-535b-fork-lr2e4"));
+    }
+
+    #[test]
+    fn evals_links_round_trip() {
+        let l = Link::parse(
+            "screen=evals&runs=v2-parent@390000,hero,fork@396000&base=1&group=math&mode=zscore&sort=delta_asc&bench=eval/math/math_500&drawer=0",
+        );
+        assert_eq!(l.screen, Some(Screen::Evals));
+        assert_eq!(l.runs, ["v2-parent@390000", "hero", "fork@396000"]);
+        assert_eq!(l.base, Some(1));
+        assert_eq!(l.group.as_deref(), Some("math"));
+        assert_eq!(l.eval_mode, Some(EvalMode::ZScore));
+        assert_eq!(l.sort.as_deref(), Some("delta_asc"));
+        assert_eq!(l.bench.as_deref(), Some("eval/math/math_500"));
+        assert_eq!(l.eval_drawer, Some(false));
+        assert_eq!(Link::parse(&l.write()), l, "{}", l.write());
     }
 
     #[test]

@@ -54,6 +54,40 @@ pub const POLICY: &str = "prime-rl-grpo-32b";
 const STALE: &str = "marin-535b-moe-rebal";
 const ABLATION: &str = "marin-535b-ablation-41";
 
+/// Downstream higher-is-better benchmark metrics interned alongside Marin's 3,806 run metrics.
+pub const EVAL_BENCHMARKS: [&str; 8] = [
+    "eval/core/mmlu_5shot",
+    "eval/core/arc_challenge",
+    "eval/core/bbh_cot",
+    "eval/core/hellaswag",
+    "eval/math/math_500",
+    "eval/math/gsm8k",
+    "eval/code/humaneval_plus",
+    "eval/code/mbpp_plus",
+];
+
+/// Deterministic eval-harness digests stored in `host_meta[EVAL_HASHES]`.
+/// `FORK` intentionally carries one mismatched hash on `eval/code/humaneval_plus` to surface drift.
+fn eval_hashes(run_name: &str, metric_names: &[String]) -> Json {
+    let mut map = serde_json::Map::new();
+    for name in metric_names {
+        if !name.starts_with("eval/") && !name.starts_with("eval_dropless/") {
+            continue;
+        }
+        if name.ends_with("_time") || name.ends_with("/loss") || name.ends_with("_loss") {
+            continue;
+        }
+        let seed = if run_name == FORK && name == "eval/code/humaneval_plus" {
+            format!("drifted-harness:{name}")
+        } else {
+            format!("marin-eval-v2:{name}")
+        };
+        let digest = blake3::hash(seed.as_bytes()).to_hex();
+        map.insert(name.clone(), Json::String(digest[..8].to_owned()));
+    }
+    Json::Object(map)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SeedConfig {
     /// Small filterable runs, besides the six that have a name.
@@ -210,7 +244,7 @@ impl<'a> Scalars<'a> {
                 steps.push(c.last);
             }
             // Evals run more often once the branches are under comparison.
-            if m.shape == Shape::Eval && self.big.stride < EVALS {
+            if matches!(m.shape, Shape::Eval | Shape::EvalScore) && self.big.stride < EVALS {
                 let from = (c.time.fork - 2048) / EVALS * EVALS;
                 steps.extend((from..at.hi).step_by(EVALS as usize).filter(|s| *s >= at.lo));
             }
@@ -510,7 +544,8 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         )));
     }
     let old: Vec<RunId> = old.iter().map(|r| r.id).collect();
-    let names = names::all();
+    let mut names = names::all();
+    names.extend(EVAL_BENCHMARKS.into_iter().map(String::from));
     let mut specs: Vec<MetricSpec> = names.iter().map(MetricSpec::scalar).collect();
     specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
     specs.extend(policy::METRICS.into_iter().map(MetricSpec::scalar));
@@ -840,6 +875,9 @@ impl Big {
         }
         if self.name == HERO {
             host[trk_core::GIT_DIRTY_FILES] = json!(["experiments/hero_recipe.py", "lib/moe/router.py", "uv.lock"]);
+        }
+        if matches!(self.name, PARENT | HERO | FORK) {
+            host[trk_core::EVAL_HASHES] = eval_hashes(self.name, &self.names);
         }
         let sha = match self.name {
             FORK => "9b4e10d27c5a3f60e81b94d2a7c6f5038e1d4b92",

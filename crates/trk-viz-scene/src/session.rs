@@ -4,6 +4,7 @@
 //! it wants. What it holds stays on screen until something better arrives, so panning, zooming and
 //! switching views never blank a plot.
 
+mod evals;
 mod files;
 mod sides;
 pub use sides::Versus;
@@ -64,6 +65,8 @@ pub enum Part {
     Sql,
     /// One of the runs being compared.
     Side(sides::Part),
+    /// Checkpoint eval matrix runs and progression curves.
+    Eval(evals::Part),
     /// Profiles and rollouts.
     File(files::Part),
 }
@@ -248,6 +251,7 @@ pub struct Session {
     health: Slot<Health>,
     sql: Slot<Rows>,
     sides: sides::Sides,
+    evals: evals::Evals,
     files: files::Files,
     /// `(sequence number, key of the bands it extends)`
     delta: Option<(u64, Key)>,
@@ -264,6 +268,8 @@ pub struct Session {
     pub delta_bytes: Option<usize>,
     /// Time the server spent on the last answer.
     pub server_us: Option<u64>,
+    /// Monotonic counter bumped on every reply, retry, or project reset so UIs redraw immediately.
+    activity: u64,
 }
 
 impl Session {
@@ -285,6 +291,7 @@ impl Session {
             health: Slot::default(),
             sql: Slot::default(),
             sides: sides::Sides::default(),
+            evals: evals::Evals::default(),
             files: files::Files::default(),
             delta: None,
             head: None,
@@ -297,6 +304,7 @@ impl Session {
             panels: Arc::default(),
             delta_bytes: None,
             server_us: None,
+            activity: 0,
         }
     }
 
@@ -306,10 +314,19 @@ impl Session {
     /// how long the UI may sleep before calling again.
     pub fn update(&mut self, scene: &mut Scene, now: f64) -> f64 {
         self.receive(now);
+        // Another project's table or runs must never leak across a project switch.
+        if self.runs.have.as_ref().is_some_and(|h| Some(&h.key.project) != scene.project.as_ref()) {
+            self.forget_project();
+        }
         let mut wake = f64::INFINITY;
         self.ask_tables(scene, now, &mut wake);
         if scene.screen == Screen::Compare {
             self.ask_sides(scene, now, &mut wake);
+            self.ask_sql(scene, now);
+            return wake;
+        }
+        if scene.screen == Screen::Evals {
+            self.ask_evals(scene, now, &mut wake);
             self.ask_sql(scene, now);
             return wake;
         }
@@ -365,6 +382,10 @@ impl Session {
                 let base = self.sides.base();
                 (scene.compare.runs.first().cloned(), base.map(|d| d.snapshot))
             }
+            Screen::Evals => {
+                let base = self.evals.base(&scene.evals.runs);
+                (scene.evals.runs.first().map(|r| r.name.clone()), base.map(|d| d.snapshot))
+            }
             _ => (scene.run.clone(), self.snapshot(scene)),
         };
         // The snapshot arrives with the run a moment after the screen opens.
@@ -379,6 +400,19 @@ impl Session {
         let key = Key { run: run.unwrap_or_default(), snapshot, more: vec![request.sql.clone()], ..Key::default() };
         self.sql.send(seq, key, now);
         self.client.ask((Part::Sql, seq), Ask::Sql(request));
+    }
+
+    /// Clears all project-scoped caches while keeping the project list and client alive.
+    pub fn forget_project(&mut self) {
+        self.runs = Slot::default();
+        self.sides = sides::Sides::default();
+        self.evals = evals::Evals::default();
+        self.sql = Slot::default();
+        self.runs_round = 0;
+        self.run_round = 0;
+        self.forget_run();
+        self.files = files::Files::default();
+        self.activity = self.activity.wrapping_add(1);
     }
 
     fn forget_run(&mut self) {
@@ -408,6 +442,9 @@ impl Session {
 
     fn receive(&mut self, now: f64) {
         let replies: Vec<_> = self.client.replies().collect();
+        if !replies.is_empty() {
+            self.activity = self.activity.wrapping_add(1);
+        }
         for r in replies {
             let ((part, seq), meta) = (r.tag, r.meta);
             if part == Part::Delta {
@@ -417,6 +454,10 @@ impl Session {
             self.server_us = meta.server_us.or(self.server_us);
             if let Part::Side(part) = part {
                 self.sides.receive(part, seq, meta, r.answer, now);
+                continue;
+            }
+            if let Part::Eval(part) = part {
+                self.evals.receive(part, seq, meta, r.answer, now);
                 continue;
             }
             if let Part::File(part) = part {
@@ -446,7 +487,7 @@ impl Session {
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
                 Part::Sql => file!(sql, Sql),
-                Part::Delta | Part::Side(_) | Part::File(_) => false,
+                Part::Delta | Part::Side(_) | Part::Eval(_) | Part::File(_) => false,
             };
             if part == Part::Run
                 && filed
@@ -695,7 +736,14 @@ impl Session {
         self.epochs.failed = None;
         self.health.failed = None;
         self.sides.retry();
+        self.evals.retry();
         self.files.retry();
+        self.activity = self.activity.wrapping_add(1);
+    }
+
+    /// Monotonic counter incremented whenever any reply arrives, a retry starts, or the project resets.
+    pub fn activity_version(&self) -> u64 {
+        self.activity
     }
 
     /// Fetches the run again, as after resuming from a pinned snapshot.
@@ -722,8 +770,13 @@ impl Session {
             of(&self.routing),
             of(&self.epochs),
         ];
-        let (failure, at) =
-            all.into_iter().flatten().next().or_else(|| self.sides.failure()).or_else(|| self.files.failure())?;
+        let (failure, at) = all
+            .into_iter()
+            .flatten()
+            .next()
+            .or_else(|| self.sides.failure())
+            .or_else(|| self.evals.failure())
+            .or_else(|| self.files.failure())?;
         let retry_in = failure.is_temporary().then(|| (at + RETRY - now).max(0.0));
         Some(Problem { failure: failure.clone(), retry_in })
     }
@@ -735,7 +788,8 @@ impl Session {
         fn sent<T>(s: &Slot<T>) -> bool {
             s.sent.is_some()
         }
-        sent(&self.runs)
+        sent(&self.projects)
+            || sent(&self.runs)
             || sent(&self.run)
             || sent(&self.bands)
             || sent(&self.window)
@@ -747,6 +801,7 @@ impl Session {
             || sent(&self.health)
             || sent(&self.sql)
             || self.sides.is_loading()
+            || self.evals.is_loading()
             || self.files.is_loading()
     }
 
@@ -785,6 +840,9 @@ impl Session {
     pub fn is_settled(&self, scene: &Scene) -> bool {
         if scene.screen == Screen::Compare {
             return self.sides.is_complete() && !self.is_loading();
+        }
+        if scene.screen == Screen::Evals {
+            return self.evals.is_complete(&scene.evals.runs) && !self.is_loading();
         }
         let layers = scene.group.is_none() || !scene.heatmap || self.grid.have.is_some();
         self.run.have.is_some() && self.bands.have.is_some() && self.hits_loaded() && layers && !self.is_loading()
