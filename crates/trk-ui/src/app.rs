@@ -232,14 +232,19 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Result<Self, String> {
         let state = cc.wgpu_render_state.as_ref().ok_or("no graphics device: neither WebGPU nor WebGL2 works here")?;
         let gpu = gpu::install(state);
-        theme::install_fonts(&cc.egui_ctx);
+        Ok(Self::with(&cc.egui_ctx, gpu, launch))
+    }
+
+    /// The app on a context and a device that are there already, which a test makes up.
+    pub fn with(ctx: &egui::Context, gpu: Gpu, launch: Launch) -> Self {
+        theme::install_fonts(ctx);
         // The browser's and the desktop's zoom are enough.
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let settled = (launch.link.sweep && gpu.compute).then_some(0);
         let mut scene = Scene::open(launch.link);
         scene.gpu_available = gpu.compute;
-        Ok(Self {
-            session: Session::new((launch.client)(cc.egui_ctx.clone())),
+        Self {
+            session: Session::new((launch.client)(ctx.clone())),
             scene,
             gpu,
             local: Local {
@@ -285,7 +290,7 @@ impl App {
             unmeasured: None,
             waiting: false,
             settled,
-        })
+        }
     }
 
     /// Files what the previous frame cost, and any GPU times that have come back.

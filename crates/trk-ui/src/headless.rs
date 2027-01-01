@@ -1,0 +1,280 @@
+//! The whole app in egui without a window or a device: what a click, a key or a resize does to it.
+//! Callbacks for the GPU are made but never run.
+
+use crate::{
+    app::{App, Launch},
+    gpu::Gpu,
+};
+use eframe::{
+    App as _, Frame,
+    egui::{self, Event, Key as K, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2, pos2, vec2},
+};
+use std::{
+    cell::RefCell,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use trk_core::{
+    AttemptSpec, Counts, FixedCountsBatch, FixedCountsSeries, MetricSpec, NULL, RunId, ScalarColumns,
+    SchemaOrPlacementSpec, WriterSpec, api::CreateRun, frame::Key,
+};
+use trk_store::{Mode, Store, StoreConfig};
+use trk_viz_data::Client;
+use trk_viz_scene::Link;
+
+const LAYERS: usize = 4;
+
+/// Project `lab`. `base` and `other` have a loss at steps 10 and 11 and expert counts at 0 and 100,
+/// `sparse` has a layer group at steps 0 and 10,000, and `resumed` went back from step 100 to 60.
+fn data() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.unwrap();
+        let p = store.runs.ensure_project("local", "lab").await.unwrap().id;
+        let mut specs = vec![MetricSpec::scalar("loss")];
+        specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
+        specs.extend((0..LAYERS).map(|l| MetricSpec::scalar(format!("grad/layer_{l}/norm"))));
+        let ids: Vec<i32> = store.runs.intern_metrics(p, &specs).await.unwrap().into_iter().map(|m| m.id.0).collect();
+        let (loss, counts, layers) = (ids[0], &ids[1..=LAYERS], &ids[1 + LAYERS..]);
+        let run = async |name: &str| {
+            let req = CreateRun { name: name.into(), ..CreateRun::default() };
+            RunId(store.create_run(p, req).await.unwrap().run_id)
+        };
+        let attempt = async |run: RunId, resume_step: Option<i64>, rows: &[(i32, i64, f64)], counts| {
+            let spec = AttemptSpec { resume_step, ..AttemptSpec::default() };
+            let attempt = store.create_attempt(run, spec).await.unwrap().attempt_id;
+            let spec = WriterSpec { label: "r0".into(), rank: Some(0), ..WriterSpec::default() };
+            let writer = store.runs.register_writer(run, &spec).await.unwrap().id.0;
+            let mut scalar = ScalarColumns::default();
+            for (metric, step, value) in rows {
+                scalar.push(*metric, Some(*step), None, None, *value);
+            }
+            store.append_columns(p, run, Key { attempt, writer, seq: 1 }, scalar, counts).await.unwrap();
+        };
+        for (name, x, y) in [("base", 10.0, 10.0), ("other", 9.0, 11.0)] {
+            let r = run(name).await;
+            let schema = SchemaOrPlacementSpec::Routing { experts: 4 };
+            let schema_id = store.runs.register_schema(r, &schema).await.unwrap();
+            let of = |metric: &i32| FixedCountsSeries {
+                metric: *metric,
+                schema_id,
+                placement_id: 0,
+                width: 4,
+                times_ms: vec![NULL; 2],
+                steps: vec![0, 100],
+                counts: Counts::U32(vec![1; 8]),
+            };
+            let series = counts.iter().map(of).collect();
+            attempt(r, None, &[(loss, 10, x), (loss, 11, y)], FixedCountsBatch { series }).await;
+        }
+        let rows: Vec<_> = layers.iter().flat_map(|m| [0, 10_000].map(|step| (*m, step, 0.5))).collect();
+        attempt(run("sparse").await, None, &rows, FixedCountsBatch::default()).await;
+        let r = run("resumed").await;
+        for (first, end) in [(0, 100), (60, 120)] {
+            let rows: Vec<_> = (first..end).map(|step| (loss, step, step as f64)).collect();
+            attempt(r, Some(first), &rows, FixedCountsBatch::default()).await;
+        }
+        store.close().await.unwrap();
+    });
+    dir
+}
+
+struct Headless {
+    ctx: egui::Context,
+    app: App,
+    frame: Frame,
+    /// What the address bar would show.
+    link: Rc<RefCell<String>>,
+    size: Vec2,
+    /// Every text drawn last, and the middle of it.
+    labels: Vec<(String, Pos2)>,
+}
+
+impl Headless {
+    fn open(dir: &Path, link: &str) -> Self {
+        let (root, visited) = (dir.to_owned(), Rc::new(RefCell::new(String::new())));
+        let link_of = visited.clone();
+        let launch = Launch {
+            client: Box::new(move |_| Client::open(&root, || ()).unwrap()),
+            link: Link::parse(link),
+            direct: true,
+            provenance: false,
+            copy: Box::new(Link::write),
+            visit: Box::new(move |s| *visited.borrow_mut() = s.to_owned()),
+            page: Box::new(|_| false),
+            save: Box::new(|_| Err("no files here".into())),
+        };
+        let gpu = Gpu {
+            backend: "headless",
+            adapter: String::new(),
+            compute: false,
+            timestamps: false,
+            meter: Default::default(),
+        };
+        let ctx = egui::Context::default();
+        let app = App::with(&ctx, gpu, launch);
+        let size = vec2(1440.0, 900.0);
+        Self { ctx, app, frame: Frame::_new_kittest(), link: link_of, size, labels: vec![] }
+    }
+
+    fn draw(&mut self, events: Vec<Event>) {
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.size));
+        let input = RawInput { screen_rect, events, ..RawInput::default() };
+        let out = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut self.frame));
+        let text = |s: &Shape| match s {
+            Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+            _ => None,
+        };
+        self.labels = out.shapes.iter().filter_map(|s| text(&s.shape)).collect();
+    }
+
+    fn sees(&self, is: impl Fn(&str) -> bool) -> bool {
+        self.labels.iter().any(|(s, _)| is(s))
+    }
+
+    /// Draws until some text is there.
+    fn wait(&mut self, is: impl Fn(&str) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.draw(vec![]);
+            if self.sees(&is) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", self.labels);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn key(&mut self, key: K, modifiers: Modifiers) {
+        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        self.draw(vec![event(true), event(false)]);
+    }
+
+    fn press(&mut self, pos: Pos2, pressed: bool) {
+        self.draw(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.draw(vec![Event::PointerMoved(from)]);
+        self.press(from, true);
+        self.draw(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        self.draw(vec![Event::PointerMoved(to)]);
+        self.press(to, false);
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.drag(at, at);
+    }
+
+    fn double_click(&mut self, at: Pos2) {
+        // Long enough after any other click not to count as the third.
+        for _ in 0..60 {
+            self.draw(vec![]);
+        }
+        self.click(at);
+        self.click(at);
+    }
+
+    fn at(&self, text: &str) -> Pos2 {
+        self.labels.iter().find(|(s, _)| s == text).unwrap_or_else(|| panic!("no {text} in {:?}", self.labels)).1
+    }
+}
+
+const SPARSE: &str = "screen=run&run=sparse&project=lab&group=grad/layer_N/norm&heatmap=1";
+const ROUTING: &str = "screen=routing&run=base&project=lab";
+const RESUMED: &str = "screen=run&run=resumed&project=lab&view=all";
+
+#[test]
+fn a_heatmap_without_samples_in_view_says_so_and_zooms_back_out() {
+    let dir = data();
+    let mut ui = Headless::open(dir.path(), SPARSE);
+    ui.wait(|s| s == "L03");
+    // Over the heatmap's own axis, from about step 4,000 to 6,000.
+    let cells = ui.at("L03");
+    let at = |ui: &Headless, f: f32| pos2(cells.x + 20.0 + f * (ui.size.x - cells.x - 90.0), cells.y);
+    let (from, to) = (at(&ui, 0.4), at(&ui, 0.6));
+    ui.drag(from, to);
+    ui.wait(|s| s.contains("no samples in this window"));
+    assert!(ui.link.borrow().contains("step="), "{}", ui.link.borrow());
+    // Nothing is under the pointer, so a click has no layer to pin.
+    ui.click(from);
+    ui.draw(vec![]);
+    assert!(!ui.link.borrow().contains("layer="), "{}", ui.link.borrow());
+    ui.key(K::Num0, Modifiers::NONE);
+    ui.wait(|s| s == "L03");
+    // A link opens right there, too.
+    Headless::open(dir.path(), &format!("{SPARSE}&step=5000..5010")).wait(|s| s.contains("no samples in this window"));
+}
+
+#[test]
+fn a_routing_window_without_samples_says_so_and_goes_back() {
+    let dir = data();
+    let mut ui = Headless::open(dir.path(), &format!("{ROUTING}&step=10..20"));
+    ui.wait(|s| s.contains("no samples in this window"));
+    assert!(!ui.sees(|s| s.starts_with("avg_max=")), "figures of nothing: {:?}", ui.labels);
+    // The pointer finds no cell, and the brush still works.
+    ui.click(ui.at("no samples in this window"));
+    let brush = pos2(700.0, ui.at("100").y);
+    ui.double_click(brush);
+    ui.wait(|s| s == "MOE 4×4");
+}
+
+/// Every plot has to survive the height that is left when a drawer opens or a window shrinks.
+#[test]
+fn no_window_size_is_too_small_to_draw() {
+    let dir = data();
+    for (link, ready) in [
+        (RESUMED, "med "),
+        (SPARSE, "L03"),
+        (ROUTING, "MOE 4×4"),
+        ("screen=compare&project=lab&runs=base,other&align=step", "B "),
+        ("screen=evals&project=lab&runs=base,other", ""),
+    ] {
+        let mut ui = Headless::open(dir.path(), link);
+        ui.wait(|s| s.starts_with(ready));
+        for sql in [false, true] {
+            if sql {
+                ui.key(K::S, Modifiers::SHIFT);
+                ui.wait(|s| s == "SQL>");
+            }
+            for size in (60..=900).step_by(3) {
+                ui.size = vec2(1440.0, size as f32);
+                ui.draw(vec![]);
+            }
+            for size in (60..=1440).step_by(7) {
+                ui.size = vec2(size as f32, 900.0);
+                ui.draw(vec![]);
+            }
+            ui.size = vec2(1440.0, 900.0);
+            ui.draw(vec![]);
+        }
+    }
+}
+
+#[test]
+fn the_sql_drawer_fits_over_a_rewound_run() {
+    let dir = data();
+    let mut ui = Headless::open(dir.path(), RESUMED);
+    ui.size.y = 435.0;
+    ui.wait(|s| s.starts_with("med "));
+    assert!(ui.sees(|s| s == "att#1"), "{:?}", ui.labels);
+    ui.key(K::S, Modifiers::SHIFT);
+    ui.wait(|s| s == "SQL>");
+    ui.size.y = 600.0;
+    ui.draw(vec![]);
+    ui.draw(vec![]);
+    // Dragged up until hardly any of the plots is left.
+    let top = ui.at("SQL>").y;
+    for to in [300.0, 200.0, 120.0, 60.0] {
+        let edge = ui.at("SQL>").y - 14.0;
+        ui.drag(pos2(700.0, edge), pos2(700.0, to));
+    }
+    assert!(ui.at("SQL>").y < top, "the drawer did not grow");
+}

@@ -81,6 +81,11 @@ fn thick(painter: &Painter) -> f32 {
     painter.pixels_per_point().round().max(1.0) / painter.pixels_per_point()
 }
 
+/// `v` within `low..=high`, or the middle where a plot is too small for the two to be apart.
+pub fn within(v: f32, low: f32, high: f32) -> f32 {
+    if low <= high { v.clamp(low, high) } else { f32::midpoint(low, high) }
+}
+
 /// A dashed or dotted vertical line, one pixel wide.
 pub fn vdash(painter: &Painter, x: f32, y: std::ops::RangeInclusive<f32>, dash: f32, gap: f32, color: Color32) {
     let mut at = snap(painter, pos2(0.0, *y.start())).y;

@@ -129,6 +129,10 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
     ui.painter().rect_filled(kpi.union(hover), 0.0, t.bg_panel);
     paint::hline(ui.painter(), hover.left()..=hover.right(), hover.bottom() - 1.0, t.hairline);
     kpis(cx, ui, d, epochs, window, m.as_deref(), kpi);
+    let (m, empty) = match m {
+        Some(m) if m.layers.is_empty() || m.experts == 0 => (None, true),
+        m => (m, false),
+    };
 
     let (rows, experts) = m.as_ref().map_or((48, 384), |m| (m.layers.len().max(1), m.experts.max(1)));
     let plot = dock::area(ui, body, rows);
@@ -141,7 +145,8 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
 
     let painter = ui.painter_at(body);
     let Some(m) = m else {
-        place(&painter, plot, Align2::CENTER_CENTER, Spans::new("fetching…", font::small(), t.ink_muted));
+        let note = if empty { dock::NO_SAMPLES } else { "fetching…" };
+        place(&painter, plot, Align2::CENTER_CENTER, Spans::new(note, font::small(), t.ink_muted));
         return;
     };
     let map = cx.scene.colormap;
@@ -163,7 +168,7 @@ fn matrix(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], kpi: Re
         let x = plot.left() + (e as f32 + 0.5) / experts as f32 * plot.width();
         let galley = Spans::new(format!("E{e:03}"), font::tick(), t.ink_muted).galley(&painter);
         let w = galley.size().x;
-        let left = (x - w / 2.0).clamp(plot.left(), plot.right() - w);
+        let left = paint::within(x - w / 2.0, plot.left(), plot.right() - w);
         if left > last {
             vline(&painter, x, plot.bottom()..=plot.bottom() + 3.0, t.hairline_strong);
             painter.galley(
@@ -223,7 +228,7 @@ fn kpis(cx: &Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], window: [i64;
     let size = m.map_or("…".into(), |m| format!("{}×{}", m.layers.len(), m.experts));
     bar.text(Side::Left, mono("MOE ".into(), t.ink_secondary).then(size, font::mono(), t.ink_primary));
     item(&mut bar, "win=", format!("[{}..{}]", format::steps(window[0]), format::steps(window[1] - 1)), false);
-    let Some(m) = m else { return };
+    let Some(m) = m.filter(|m| !m.layers.is_empty()) else { return };
     let k = &m.kpi;
     item(&mut bar, "obs=", format::steps(k.observed_steps), false);
     item(&mut bar, "dead=", format!("{} (<1%)", k.dead), k.dead > 0);

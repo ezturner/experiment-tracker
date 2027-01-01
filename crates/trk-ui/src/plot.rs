@@ -157,6 +157,10 @@ fn draw_ghosts(
         let Some(end) = points.last().filter(|p| axes.rect.x_range().contains(p.x)) else { continue };
         // Below the row of spikes: a run that ends in an explosion ends right beside its spike.
         let (top, bottom) = (axes.rect.top() + LABELS + 7.0, axes.rect.bottom() - 8.0);
+        if top > bottom {
+            // A plot this low has no room for the cross and its name.
+            continue;
+        }
         let end = pos2(end.x, end.y.clamp(top, bottom));
         paint::cross(painter, end, 7.0, t.spike_amber);
         taken.push(Rect::from_center_size(end, vec2(8.0, 8.0)));
