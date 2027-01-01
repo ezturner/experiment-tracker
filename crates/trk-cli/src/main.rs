@@ -246,10 +246,14 @@ async fn run(cli: Cli) -> Result<bool> {
                     .await
                     .map_err(|e| match e {
                         trk_client::ClientError::Invalid(m) => trk_core::Error::Invalid(m),
+                        trk_client::ClientError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                            trk_core::Error::NotFound(format!("no spool at {}: {io}", spool_dir.display()))
+                        }
                         other => trk_core::Error::Unavailable(other.to_string()),
                     })?;
+            let state = if stats.run_finished { ", run finished" } else { "" };
             say!(
-                "synced {}: {} records ({} points), {} duplicate batches, acked seq {}/{}",
+                "synced {}: {} records ({} points), {} duplicate batches, acked seq {}/{}{state}",
                 spool_dir.display(),
                 stats.uploaded_records,
                 stats.uploaded_points,

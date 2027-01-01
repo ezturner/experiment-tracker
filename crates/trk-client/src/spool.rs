@@ -150,6 +150,27 @@ pub fn load_cursor(spool_dir: &Path) -> Result<SpoolCursor> {
     }
 }
 
+/// Loads `cursor.json` and clamps/resets `acked_offset` to `0` if `spool.wal` was externally
+/// truncated or recreated shorter than the persisted offset so new records are never skipped.
+pub fn load_cursor_checked(spool_dir: &Path) -> Result<SpoolCursor> {
+    let mut cursor = load_cursor(spool_dir)?;
+    let wal_len = match std::fs::metadata(wal_path(spool_dir)) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if cursor.acked_offset > wal_len {
+        tracing::warn!(
+            acked_offset = cursor.acked_offset,
+            wal_len,
+            "spool.wal is shorter than cursor.acked_offset; resetting offset to 0"
+        );
+        cursor.acked_offset = 0;
+        save_cursor(spool_dir, &cursor)?;
+    }
+    Ok(cursor)
+}
+
 pub fn save_cursor(spool_dir: &Path, cursor: &SpoolCursor) -> Result<()> {
     write_json_atomic(&cursor_path(spool_dir), cursor)
 }
@@ -395,12 +416,16 @@ impl SpoolWriter {
     }
 
     /// Appends a single sequenced, BLAKE3-checksummed frame to `spool.wal` and flushes it to the OS.
+    /// Rolls back to the previous valid frame boundary if writing fails mid-frame.
     pub fn append(&mut self, step: Option<i64>, time_ms: Option<i64>, metrics: &[(&str, f64)]) -> Result<u64> {
         let seq =
             self.last_seq.checked_add(1).ok_or_else(|| ClientError::Invalid("sequence number overflow".into()))?;
         encode_wal_frame(seq, step, time_ms, metrics, &mut self.buf)?;
-        self.file.write_all(&self.buf)?;
-        self.file.flush()?;
+        if let Err(e) = self.file.write_all(&self.buf).and_then(|()| self.file.flush()) {
+            let _ = self.file.set_len(self.wal_len);
+            let _ = self.file.seek(SeekFrom::Start(self.wal_len));
+            return Err(e.into());
+        }
         self.last_seq = seq;
         self.wal_len += self.buf.len() as u64;
         Ok(seq)

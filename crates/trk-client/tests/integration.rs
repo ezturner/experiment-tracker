@@ -45,8 +45,14 @@ fn unused_local_url() -> String {
     format!("http://{addr}")
 }
 
+fn test_http_client() -> reqwest::Client {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::new()
+}
+
 async fn http_get_json(url: &str, token: Option<&str>) -> Value {
-    let client = reqwest::Client::new();
+    let client = test_http_client();
     let mut req = client.get(url);
     if let Some(tok) = token {
         req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
@@ -57,7 +63,7 @@ async fn http_get_json(url: &str, token: Option<&str>) -> Value {
 }
 
 async fn sql_json(base: &str, token: Option<&str>, project: &str, run: &str, sql: &str) -> Value {
-    let client = reqwest::Client::new();
+    let client = test_http_client();
     let mut req = client
         .post(format!("{base}/v1/query/sql"))
         .header(header::ACCEPT, "application/json")
@@ -71,7 +77,7 @@ async fn sql_json(base: &str, token: Option<&str>, project: &str, run: &str, sql
 }
 
 async fn scan_metric(base: &str, token: Option<&str>, project: &str, run: &str, metric: &str) -> RecordBatch {
-    let client = reqwest::Client::new();
+    let client = test_http_client();
     let mut req = client
         .post(format!("{base}/v1/projects/{project}/runs/{run}/query"))
         .json(&json!({ "kind": "scan", "metric": metric }));
@@ -277,7 +283,7 @@ async fn background_uploader_retries_503_with_retry_after() {
         target: real_base.clone(),
         remaining_503: Arc::new(AtomicUsize::new(2)),
         injected: injected.clone(),
-        client: reqwest::Client::new(),
+        client: test_http_client(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
@@ -419,5 +425,147 @@ async fn high_throughput_non_blocking_append() {
     let res = sql_json(&live_url, None, "perf-proj", "fast-run", "SELECT sum(samples) AS total FROM metrics").await;
     assert_eq!(res["rows"][0]["total"], RECORDS * 5);
 
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_server_replays_full_spool_from_offset_zero() {
+    let (_dir_a, server_a, url_a) = start_server(None).await;
+    let (_dir_b, server_b, url_b) = start_server(None).await;
+    let spool = tempfile::tempdir().unwrap();
+
+    let mut cfg = ClientConfig::new(&url_a, "switch-proj", "switch-run", spool.path());
+    cfg.flush_interval = Duration::from_millis(50);
+    let handle = RunHandle::open(cfg).unwrap();
+    for step in 0..20i64 {
+        handle.log_point(step, "loss", 2.0 - step as f64 * 0.05).unwrap();
+    }
+    let stats_a = handle.finish(Duration::from_secs(10)).unwrap();
+    assert!(stats_a.is_drained(), "{stats_a:?}");
+    assert_eq!(stats_a.acked_seq, 20);
+
+    // Syncing the already-drained spool to a second server must reset cursor.json and replay all 20 records.
+    let stats_b = sync_spool_with_options(
+        spool.path(),
+        Some(&url_b),
+        None,
+        SyncOptions { mark_finished: true, ..SyncOptions::default() },
+    )
+    .unwrap();
+    assert!(stats_b.is_drained(), "{stats_b:?}");
+    assert!(stats_b.run_finished);
+    assert_eq!(stats_b.uploaded_records, 20);
+    assert_eq!(stats_b.acked_seq, 20);
+
+    let detail_b = http_get_json(&format!("{url_b}/v1/projects/switch-proj/runs/switch-run"), None).await;
+    assert_eq!(detail_b["run"]["state"], "finished");
+    assert_eq!(detail_b["metrics"].as_array().unwrap()[0]["samples"], 20);
+
+    server_a.stop().await.unwrap();
+    server_b.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_retryable_401_fails_flush_and_finish_promptly() {
+    let (_dir, server, url) = start_server(Some("correct-secret-token-value".into())).await;
+    let spool = tempfile::tempdir().unwrap();
+
+    let mut cfg = ClientConfig::new(&url, "auth-proj", "auth-run", spool.path());
+    cfg.token = Some("wrong-token".into());
+    cfg.flush_interval = Duration::from_secs(5);
+    let handle = RunHandle::open(cfg).unwrap();
+    handle.log_point(0, "loss", 1.5).unwrap();
+
+    let t0 = Instant::now();
+    let flushed = handle.flush(Duration::from_secs(10)).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2), "401 flush must fail promptly, took {:?}", t0.elapsed());
+    assert!(!flushed.is_drained());
+    assert!(flushed.last_error.as_deref().is_some_and(|e| e.contains("401")), "{flushed:?}");
+
+    let t1 = Instant::now();
+    let finished = handle.finish(Duration::from_secs(10)).unwrap();
+    assert!(t1.elapsed() < Duration::from_secs(2), "401 finish must fail promptly, took {:?}", t1.elapsed());
+    assert!(!finished.is_drained());
+    assert!(!finished.run_finished);
+    assert!(finished.last_error.as_deref().is_some_and(|e| e.contains("401")), "{finished:?}");
+
+    // Records remain intact on disk and sync cleanly once the right token is supplied.
+    let synced = sync_spool(spool.path(), None, Some("correct-secret-token-value")).unwrap();
+    assert!(synced.is_drained(), "{synced:?}");
+    assert_eq!(synced.uploaded_records, 1);
+
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_store_reset_triggers_rehandshake_and_full_replay() {
+    let (_dir1, server1, url) = start_server(None).await;
+    let addr = server1.addr;
+    let spool = tempfile::tempdir().unwrap();
+
+    let mut cfg = ClientConfig::new(&url, "reset-proj", "reset-run", spool.path());
+    cfg.flush_interval = Duration::from_millis(50);
+    let handle = RunHandle::open(cfg).unwrap();
+    for step in 0..10i64 {
+        handle.log_point(step, "loss", 3.0 - step as f64 * 0.1).unwrap();
+    }
+    let s1 = handle.flush(Duration::from_secs(10)).unwrap();
+    assert!(s1.is_drained(), "{s1:?}");
+
+    // Stop server1 and launch a fresh empty store on the exact same address.
+    server1.stop().await.unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = StoreConfig::new(Mode::File, dir2.path().join("store"));
+    let server2 = start(cfg2, Options { listen: addr, ..Options::default() }).await.unwrap();
+
+    // Log 10 more steps: cached run/attempt/writer returns 404, triggering full WAL replay (all 20 steps).
+    for step in 10..20i64 {
+        handle.log_point(step, "loss", 3.0 - step as f64 * 0.1).unwrap();
+    }
+    let s2 = handle.finish(Duration::from_secs(10)).unwrap();
+    assert!(s2.is_drained(), "{s2:?}");
+    assert!(s2.run_finished);
+    assert_eq!(s2.acked_seq, 20);
+
+    let detail = http_get_json(&format!("{url}/v1/projects/reset-proj/runs/reset-run"), None).await;
+    assert_eq!(detail["run"]["state"], "finished");
+    assert_eq!(detail["metrics"].as_array().unwrap()[0]["samples"], 20);
+
+    server2.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_flush_waiters_all_complete() {
+    let (_dir, server, url) = start_server(None).await;
+    let spool = tempfile::tempdir().unwrap();
+
+    let mut cfg = ClientConfig::new(&url, "conc-proj", "conc-run", spool.path());
+    cfg.flush_interval = Duration::from_millis(25);
+    cfg.max_batch_points = 5;
+    let handle = Arc::new(RunHandle::open(cfg).unwrap());
+
+    for step in 0..15i64 {
+        handle.log_point(step, "loss", 1.0).unwrap();
+    }
+    let h1 = Arc::clone(&handle);
+    let h2 = Arc::clone(&handle);
+    let t1 = std::thread::spawn(move || h1.flush(Duration::from_secs(10)).unwrap());
+    let t2 = std::thread::spawn(move || {
+        for step in 15..30i64 {
+            h2.log_point(step, "loss", 0.5).unwrap();
+        }
+        h2.flush(Duration::from_secs(10)).unwrap()
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert!(r1.acked_seq >= 15, "{r1:?}");
+    assert!(r2.acked_seq >= 30, "{r2:?}");
+    assert!(r1.last_error.is_none(), "{r1:?}");
+    assert!(r2.last_error.is_none(), "{r2:?}");
+
+    let handle = Arc::try_unwrap(handle).ok().expect("unique handle");
+    let fin = handle.finish(Duration::from_secs(10)).unwrap();
+    assert!(fin.is_drained() && fin.run_finished);
     server.stop().await.unwrap();
 }

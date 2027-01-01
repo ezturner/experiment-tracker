@@ -12,7 +12,10 @@ mod uploader;
 pub use error::{ClientError, Result};
 
 use serde_json::json;
-use spool::{SpoolMeta, SpoolWriter, load_cursor, load_meta, meta_path, save_cursor, save_meta, scan_wal, wal_path};
+use spool::{
+    SpoolCursor, SpoolMeta, SpoolWriter, load_cursor, load_cursor_checked, load_meta, meta_path, save_cursor,
+    save_meta, scan_wal, wal_path,
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -133,8 +136,8 @@ impl RunHandle {
         validate_config(&cfg)?;
         std::fs::create_dir_all(&cfg.spool_dir)?;
 
-        let normalized_server = normalize_server(&cfg.server);
-        let cursor = load_cursor(&cfg.spool_dir)?;
+        let normalized_server = uploader::validate_server_url(&cfg.server)?;
+        let mut cursor = load_cursor_checked(&cfg.spool_dir)?;
 
         if meta_path(&cfg.spool_dir).exists() {
             let mut existing = load_meta(&cfg.spool_dir)?;
@@ -152,6 +155,8 @@ impl RunHandle {
                 existing.server = normalized_server;
                 existing.clear_server_state();
                 save_meta(&cfg.spool_dir, &existing)?;
+                cursor = SpoolCursor::default();
+                save_cursor(&cfg.spool_dir, &cursor)?;
             }
         } else {
             let meta = SpoolMeta {
@@ -313,7 +318,7 @@ impl RunHandle {
             acked_seq: cursor.acked_seq,
             latest_seq: latest,
             uploaded_records: 0,
-            uploaded_points: cursor.acked_points,
+            uploaded_points: 0,
             duplicates: 0,
             pending_bytes,
             run_finished: false,
@@ -429,9 +434,7 @@ pub async fn sync_spool_async_with_options(
 }
 
 fn validate_config(cfg: &ClientConfig) -> Result<()> {
-    if cfg.server.trim().is_empty() {
-        return Err(ClientError::Invalid("server URL cannot be empty".into()));
-    }
+    let _ = uploader::validate_server_url(&cfg.server)?;
     trk_core::check_slug("project", &cfg.project)?;
     trk_core::check_slug("run", &cfg.run_name)?;
     if cfg.run_name == "columns" {
@@ -484,6 +487,12 @@ mod tests {
     #[test]
     fn validates_slugs_and_metrics() {
         let dir = tempfile::tempdir().unwrap();
+        let bad_url = ClientConfig::new("ftp://127.0.0.1:1", "proj", "run", dir.path());
+        assert!(RunHandle::open(bad_url).is_err());
+
+        let empty_url = ClientConfig::new("   ", "proj", "run", dir.path());
+        assert!(RunHandle::open(empty_url).is_err());
+
         let bad_run = ClientConfig::new("http://127.0.0.1:1", "proj", "../bad", dir.path());
         assert!(RunHandle::open(bad_run).is_err());
 

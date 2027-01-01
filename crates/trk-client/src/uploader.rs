@@ -4,8 +4,8 @@ use crate::{
     SyncOptions, SyncStats,
     error::{ClientError, Result},
     spool::{
-        SpoolCursor, SpoolMeta, WalRecord, load_cursor, load_meta, read_wal_batch, save_cursor, save_meta, scan_wal,
-        wal_path,
+        SpoolCursor, SpoolMeta, WalRecord, load_cursor_checked, load_meta, read_wal_batch, save_cursor, save_meta,
+        scan_wal, wal_path,
     },
 };
 use reqwest::{Method, StatusCode, header};
@@ -51,11 +51,15 @@ pub struct TrkHttp {
 
 impl TrkHttp {
     pub fn new(server: &str, token: Option<String>) -> Result<Self> {
+        // `ring` for TLS, matching `trk-store`. Someone else may have chosen already.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let base = validate_server_url(server)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { http, base: normalize_server(server), token: token.filter(|t| !t.is_empty()) })
+        Ok(Self { http, base, token: token.filter(|t| !t.is_empty()) })
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
@@ -207,6 +211,25 @@ pub fn normalize_server(server: &str) -> String {
     server.trim().trim_end_matches('/').to_owned()
 }
 
+pub fn validate_server_url(server: &str) -> Result<String> {
+    let normalized = normalize_server(server);
+    if normalized.is_empty() {
+        return Err(ClientError::Invalid("server URL cannot be empty".into()));
+    }
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|e| ClientError::Invalid(format!("invalid server URL '{normalized}': {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ClientError::Invalid(format!(
+            "server URL must use http:// or https:// (got '{}')",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(ClientError::Invalid(format!("server URL '{normalized}' is missing a host")));
+    }
+    Ok(normalized)
+}
+
 fn parse_retry_after(headers: &header::HeaderMap) -> Option<Duration> {
     let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     raw.parse::<u64>().ok().map(Duration::from_secs)
@@ -240,16 +263,16 @@ struct UploadEngine {
 impl UploadEngine {
     fn open(spool_dir: PathBuf, server_override: Option<&str>, token: Option<String>) -> Result<Self> {
         let mut meta = load_meta(&spool_dir)?;
-        let target_server = server_override.map(normalize_server).unwrap_or_else(|| normalize_server(&meta.server));
-        if target_server.is_empty() {
-            return Err(ClientError::Invalid("server URL cannot be empty".into()));
-        }
+        let raw_target = server_override.unwrap_or(&meta.server);
+        let target_server = validate_server_url(raw_target)?;
+        let mut cursor = load_cursor_checked(&spool_dir)?;
         if normalize_server(&meta.server) != target_server {
             meta.server = target_server.clone();
             meta.clear_server_state();
             save_meta(&spool_dir, &meta)?;
+            cursor = SpoolCursor::default();
+            save_cursor(&spool_dir, &cursor)?;
         }
-        let cursor = load_cursor(&spool_dir)?;
         let http = TrkHttp::new(&target_server, token)?;
         Ok(Self {
             spool_dir,
@@ -288,81 +311,100 @@ impl UploadEngine {
     /// Returns `Ok(true)` if a batch was uploaded and acknowledged, `Ok(false)` if no complete
     /// records remain after `cursor.acked_offset`.
     async fn upload_next_batch(&mut self) -> Result<bool> {
-        if self.in_flight.is_none() {
-            let max_points = self.meta.max_batch_points.clamp(1, frame::MAX_POINTS);
-            let wal = wal_path(&self.spool_dir);
-            let batch = read_wal_batch(&wal, self.cursor.acked_offset, max_points, MAX_BATCH_APPROX_BYTES)?;
-            if batch.records.is_empty() {
-                if batch.truncated_tail_bytes > 0 {
-                    tracing::debug!(
-                        truncated_tail_bytes = batch.truncated_tail_bytes,
-                        offset = self.cursor.acked_offset,
-                        "ignoring trailing incomplete bytes in spool.wal"
+        let mut reset_once = false;
+        loop {
+            let had_cached_ids = self.meta.run_id.is_some();
+            if self.in_flight.is_none() {
+                let max_points = self.meta.max_batch_points.clamp(1, frame::MAX_POINTS);
+                let wal = wal_path(&self.spool_dir);
+                let batch = read_wal_batch(&wal, self.cursor.acked_offset, max_points, MAX_BATCH_APPROX_BYTES)?;
+                if batch.records.is_empty() {
+                    if batch.truncated_tail_bytes > 0 {
+                        tracing::debug!(
+                            truncated_tail_bytes = batch.truncated_tail_bytes,
+                            offset = self.cursor.acked_offset,
+                            "ignoring trailing incomplete bytes in spool.wal"
+                        );
+                    }
+                    return Ok(false);
+                }
+
+                self.http.ensure_handshake(&self.spool_dir, &mut self.meta).await?;
+                self.http.intern_missing(&self.spool_dir, &mut self.meta, &batch.records).await?;
+
+                let attempt = self.meta.attempt_id.expect("attempt_id set by handshake");
+                let writer = self.meta.writer_id.expect("writer_id set by handshake");
+                let last_seq = batch.records.last().expect("non-empty batch").seq;
+                let mut columns = ScalarColumns::with_capacity(batch.total_points);
+                for rec in &batch.records {
+                    for (name, value) in &rec.points {
+                        let metric_id = self.meta.metric_ids[name];
+                        columns.push(metric_id, rec.step, rec.time_ms, None, *value);
+                    }
+                }
+                let key = Key { attempt, writer, seq: last_seq as i64 };
+                let (frame_bytes, _digest) = frame::encode(key, &columns, &FixedCountsBatch::default());
+                self.in_flight = Some(PreparedBatch {
+                    last_seq,
+                    end_offset: batch.next_offset,
+                    record_count: batch.records.len() as u64,
+                    point_count: batch.total_points as u64,
+                    frame_bytes,
+                });
+            }
+
+            let frame_bytes = self.in_flight.as_ref().unwrap().frame_bytes.clone();
+            match self.http.upload_frame(&self.meta, frame_bytes).await {
+                Ok(receipt) => {
+                    let done = self.in_flight.take().unwrap();
+                    self.cursor.acked_seq = done.last_seq;
+                    self.cursor.acked_offset = done.end_offset;
+                    self.cursor.acked_points += done.point_count;
+                    save_cursor(&self.spool_dir, &self.cursor)?;
+                    self.uploaded_records += done.record_count;
+                    self.uploaded_points += done.point_count;
+                    if receipt.duplicate {
+                        self.duplicates += 1;
+                    }
+                    self.last_snapshot = Some(receipt.snapshot);
+                    self.last_error = None;
+                    return Ok(true);
+                }
+                Err(ClientError::Server { status, .. })
+                    if status == StatusCode::NOT_FOUND.as_u16() && had_cached_ids && !reset_once =>
+                {
+                    // Cached run/attempt/writer disappeared on server (e.g. server store was reset).
+                    // Clear server metadata and reset cursor to 0 once so the full WAL replays cleanly.
+                    tracing::warn!(
+                        project = %self.meta.project,
+                        run = %self.meta.run_name,
+                        "cached run metadata not found on server (404); resetting cursor for full re-handshake"
                     );
+                    reset_once = true;
+                    self.in_flight = None;
+                    self.meta.clear_server_state();
+                    save_meta(&self.spool_dir, &self.meta)?;
+                    self.cursor = SpoolCursor::default();
+                    save_cursor(&self.spool_dir, &self.cursor)?;
                 }
-                return Ok(false);
+                Err(e) => return Err(e),
             }
-
-            self.http.ensure_handshake(&self.spool_dir, &mut self.meta).await?;
-            self.http.intern_missing(&self.spool_dir, &mut self.meta, &batch.records).await?;
-
-            let attempt = self.meta.attempt_id.expect("attempt_id set by handshake");
-            let writer = self.meta.writer_id.expect("writer_id set by handshake");
-            let last_seq = batch.records.last().expect("non-empty batch").seq;
-            let mut columns = ScalarColumns::with_capacity(batch.total_points);
-            for rec in &batch.records {
-                for (name, value) in &rec.points {
-                    let metric_id = self.meta.metric_ids[name];
-                    columns.push(metric_id, rec.step, rec.time_ms, None, *value);
-                }
-            }
-            let key = Key { attempt, writer, seq: last_seq as i64 };
-            let (frame_bytes, _digest) = frame::encode(key, &columns, &FixedCountsBatch::default());
-            self.in_flight = Some(PreparedBatch {
-                last_seq,
-                end_offset: batch.next_offset,
-                record_count: batch.records.len() as u64,
-                point_count: batch.total_points as u64,
-                frame_bytes,
-            });
-        }
-
-        let frame_bytes = self.in_flight.as_ref().unwrap().frame_bytes.clone();
-        match self.http.upload_frame(&self.meta, frame_bytes).await {
-            Ok(receipt) => {
-                let done = self.in_flight.take().unwrap();
-                self.cursor.acked_seq = done.last_seq;
-                self.cursor.acked_offset = done.end_offset;
-                self.cursor.acked_points += done.point_count;
-                save_cursor(&self.spool_dir, &self.cursor)?;
-                self.uploaded_records += done.record_count;
-                self.uploaded_points += done.point_count;
-                if receipt.duplicate {
-                    self.duplicates += 1;
-                }
-                self.last_snapshot = Some(receipt.snapshot);
-                self.last_error = None;
-                Ok(true)
-            }
-            Err(ClientError::Server { status, .. }) if status == StatusCode::NOT_FOUND.as_u16() => {
-                // Cached run/attempt/writer may be stale (e.g. server store was reset); clear once.
-                self.in_flight = None;
-                self.meta.clear_server_state();
-                save_meta(&self.spool_dir, &self.meta)?;
-                Err(ClientError::Server {
-                    status,
-                    code: "NotFound".into(),
-                    message: "cached run metadata not found on server; cleared for re-handshake".into(),
-                    retry_after: Some(Duration::from_millis(50)),
-                })
-            }
-            Err(e) => Err(e),
         }
     }
 
     async fn finish_run(&mut self) -> Result<()> {
+        let had_cached_ids = self.meta.run_id.is_some();
         self.http.ensure_handshake(&self.spool_dir, &mut self.meta).await?;
-        self.http.mark_finished(&self.meta).await?;
+        match self.http.mark_finished(&self.meta).await {
+            Ok(()) => {}
+            Err(ClientError::Server { status, .. }) if status == StatusCode::NOT_FOUND.as_u16() && had_cached_ids => {
+                self.meta.clear_server_state();
+                save_meta(&self.spool_dir, &self.meta)?;
+                self.http.ensure_handshake(&self.spool_dir, &mut self.meta).await?;
+                self.http.mark_finished(&self.meta).await?;
+            }
+            Err(e) => return Err(e),
+        }
         self.run_finished = true;
         self.last_error = None;
         Ok(())
@@ -413,7 +455,7 @@ async fn worker_loop(
 
     let mut backoff = INITIAL_BACKOFF;
     let mut retry_at: Option<Instant> = None;
-    let mut pending: Option<PendingFlush> = None;
+    let mut pending: Vec<PendingFlush> = Vec::new();
     let mut stop_requested = false;
 
     loop {
@@ -425,16 +467,9 @@ async fn worker_loop(
             break;
         }
 
-        // Check if a pending flush/finish has already reached its deadline.
-        if let Some(p) = pending.as_ref()
-            && Instant::now() >= p.deadline
-        {
-            let p = pending.take().unwrap();
-            let stats = engine.snapshot_stats(p.target_seq);
-            let _ = p.reply.send(stats);
-            if p.exit_after {
-                break;
-            }
+        // Complete any pending flush/finish waiters whose deadline has already passed.
+        if complete_expired(&engine, &mut pending) {
+            break;
         }
 
         // Attempt upload if we are not currently in a backoff window.
@@ -453,71 +488,77 @@ async fn worker_loop(
                 Cancellable::Done(Ok(true)) => {
                     backoff = INITIAL_BACKOFF;
                     retry_at = None;
+                    // Satisfy any non-finishing flush waiters whose target_seq is already acked.
+                    complete_satisfied_flushes(&engine, &mut pending);
                     // Immediately loop to upload the next batch without waiting.
                     continue;
                 }
                 Cancellable::Done(Ok(false)) => {
                     backoff = INITIAL_BACKOFF;
                     retry_at = None;
-                    // Caught up with WAL! Check if a flush or finish request is now satisfied.
-                    if let Some(p) = pending.as_ref()
-                        && engine.cursor.acked_seq >= p.target_seq
-                    {
-                        if p.mark_finished && !engine.run_finished {
-                            let finish_res = run_cancellable(
-                                engine.finish_run(),
-                                &mut rx,
-                                &mut pending,
-                                &mut retry_at,
-                                &mut backoff,
-                                &mut stop_requested,
-                            )
-                            .await;
-                            if stop_requested {
-                                break;
-                            }
-                            match finish_res {
-                                Cancellable::Done(Ok(())) => {}
-                                Cancellable::Done(Err(e)) => {
-                                    engine.last_error = Some(e.to_string());
-                                    if e.is_retryable() && pending.as_ref().is_some_and(|p| Instant::now() < p.deadline)
-                                    {
-                                        let delay = e.retry_after().unwrap_or(backoff);
-                                        retry_at = Some(Instant::now() + delay);
-                                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                                        continue;
-                                    }
+                    // Caught up with WAL! Satisfy flush waiters first.
+                    complete_satisfied_flushes(&engine, &mut pending);
+                    // Check if any finishing waiter is ready to mark the run finished.
+                    let needs_finish = pending
+                        .iter()
+                        .any(|p| p.mark_finished && engine.cursor.acked_seq >= p.target_seq && !engine.run_finished);
+                    if needs_finish {
+                        let finish_res = run_cancellable(
+                            engine.finish_run(),
+                            &mut rx,
+                            &mut pending,
+                            &mut retry_at,
+                            &mut backoff,
+                            &mut stop_requested,
+                        )
+                        .await;
+                        if stop_requested {
+                            break;
+                        }
+                        match finish_res {
+                            Cancellable::Done(Ok(())) => {}
+                            Cancellable::Done(Err(e)) => {
+                                engine.last_error = Some(e.to_string());
+                                let any_time_left =
+                                    pending.iter().any(|p| p.mark_finished && Instant::now() < p.deadline);
+                                if e.is_retryable() && any_time_left {
+                                    let delay = e.retry_after().unwrap_or(backoff);
+                                    retry_at = Some(Instant::now() + delay);
+                                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                                    continue;
                                 }
-                                Cancellable::Interrupted => continue,
                             }
+                            Cancellable::Interrupted => continue,
                         }
-                        if let Some(p) = pending.take() {
-                            let stats = engine.snapshot_stats(p.target_seq);
-                            let _ = p.reply.send(stats);
-                            if p.exit_after {
-                                break;
-                            }
-                        }
+                    }
+                    if complete_satisfied_finishes(&engine, &mut pending) {
+                        break;
                     }
                 }
                 Cancellable::Done(Err(e)) => {
                     tracing::warn!(error = %e, "trk-client upload failed");
                     engine.last_error = Some(e.to_string());
+                    let retryable = e.is_retryable();
                     let delay = e.retry_after().unwrap_or(backoff);
                     retry_at = Some(Instant::now() + delay);
                     backoff = (backoff * 2).min(MAX_BACKOFF);
+                    // Non-retryable errors (e.g. 401 Unauthorized, 400 Bad Request) should complete
+                    // pending Flush/Finish calls promptly instead of stalling until their deadline.
+                    if !retryable && complete_all_pending(&engine, &mut pending) {
+                        break;
+                    }
                 }
                 Cancellable::Interrupted => continue,
             }
         }
 
-        // Wait until next wake command, backoff expiry, flush deadline, or periodic flush interval.
+        // Wait until next wake command, backoff expiry, earliest flush deadline, or periodic interval.
         let mut sleep_until = Instant::now() + flush_interval;
         if let Some(at) = retry_at {
             sleep_until = sleep_until.min(at);
         }
-        if let Some(p) = pending.as_ref() {
-            sleep_until = sleep_until.min(p.deadline);
+        if let Some(dl) = earliest_deadline(&pending) {
+            sleep_until = sleep_until.min(dl);
         }
         let wait = sleep_until.saturating_duration_since(Instant::now());
 
@@ -533,9 +574,69 @@ async fn worker_loop(
     }
 }
 
+fn earliest_deadline(pending: &[PendingFlush]) -> Option<Instant> {
+    pending.iter().map(|p| p.deadline).min()
+}
+
+fn complete_expired(engine: &UploadEngine, pending: &mut Vec<PendingFlush>) -> bool {
+    let now = Instant::now();
+    let mut exit = false;
+    let mut i = 0;
+    while i < pending.len() {
+        if now >= pending[i].deadline {
+            let p = pending.swap_remove(i);
+            let stats = engine.snapshot_stats(p.target_seq);
+            let _ = p.reply.send(stats);
+            exit |= p.exit_after;
+        } else {
+            i += 1;
+        }
+    }
+    exit
+}
+
+fn complete_satisfied_flushes(engine: &UploadEngine, pending: &mut Vec<PendingFlush>) {
+    let mut i = 0;
+    while i < pending.len() {
+        if !pending[i].mark_finished && !pending[i].exit_after && engine.cursor.acked_seq >= pending[i].target_seq {
+            let p = pending.swap_remove(i);
+            let stats = engine.snapshot_stats(p.target_seq);
+            let _ = p.reply.send(stats);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn complete_satisfied_finishes(engine: &UploadEngine, pending: &mut Vec<PendingFlush>) -> bool {
+    let mut exit = false;
+    let mut i = 0;
+    while i < pending.len() {
+        if engine.cursor.acked_seq >= pending[i].target_seq {
+            let p = pending.swap_remove(i);
+            let stats = engine.snapshot_stats(p.target_seq);
+            let _ = p.reply.send(stats);
+            exit |= p.exit_after;
+        } else {
+            i += 1;
+        }
+    }
+    exit
+}
+
+fn complete_all_pending(engine: &UploadEngine, pending: &mut Vec<PendingFlush>) -> bool {
+    let mut exit = false;
+    for p in pending.drain(..) {
+        let stats = engine.snapshot_stats(p.target_seq);
+        let _ = p.reply.send(stats);
+        exit |= p.exit_after;
+    }
+    exit
+}
+
 fn handle_command(
     cmd: WorkerCommand,
-    pending: &mut Option<PendingFlush>,
+    pending: &mut Vec<PendingFlush>,
     retry_at: &mut Option<Instant>,
     backoff: &mut Duration,
     stop_requested: &mut bool,
@@ -545,12 +646,12 @@ fn handle_command(
         WorkerCommand::Flush { target_seq, deadline, reply } => {
             *retry_at = None;
             *backoff = INITIAL_BACKOFF;
-            *pending = Some(PendingFlush { target_seq, deadline, mark_finished: false, exit_after: false, reply });
+            pending.push(PendingFlush { target_seq, deadline, mark_finished: false, exit_after: false, reply });
         }
         WorkerCommand::Finish { target_seq, deadline, mark_finished, reply } => {
             *retry_at = None;
             *backoff = INITIAL_BACKOFF;
-            *pending = Some(PendingFlush { target_seq, deadline, mark_finished, exit_after: true, reply });
+            pending.push(PendingFlush { target_seq, deadline, mark_finished, exit_after: true, reply });
         }
         WorkerCommand::Stop => {
             *stop_requested = true;
@@ -566,7 +667,7 @@ enum Cancellable<T> {
 async fn run_cancellable<F, T>(
     fut: F,
     rx: &mut async_mpsc::UnboundedReceiver<WorkerCommand>,
-    pending: &mut Option<PendingFlush>,
+    pending: &mut Vec<PendingFlush>,
     retry_at: &mut Option<Instant>,
     backoff: &mut Duration,
     stop_requested: &mut bool,
@@ -576,7 +677,7 @@ where
 {
     tokio::pin!(fut);
     loop {
-        let deadline = pending.as_ref().map(|p| p.deadline);
+        let deadline = earliest_deadline(pending);
         let sleep = async {
             match deadline {
                 Some(dl) => tokio::time::sleep(dl.saturating_duration_since(Instant::now())).await,
@@ -597,8 +698,8 @@ where
                     }
                     Some(other) => {
                         handle_command(other, pending, retry_at, backoff, stop_requested);
-                        // Keep running the in-flight upload unless deadline is already passed.
-                        if pending.as_ref().is_some_and(|p| Instant::now() >= p.deadline) {
+                        // Keep running the in-flight upload unless an awaited deadline has already passed.
+                        if earliest_deadline(pending).is_some_and(|dl| Instant::now() >= dl) {
                             return Cancellable::Interrupted;
                         }
                     }
@@ -628,8 +729,7 @@ pub async fn sync_spool_async_inner(
             Ok(false) => break,
             Err(e) => {
                 engine.last_error = Some(e.to_string());
-                let is_stale_404 = matches!(&e, ClientError::Server { status: 404, retry_after: Some(_), .. });
-                if (e.is_retryable() || is_stale_404) && retries < opts.max_retries {
+                if e.is_retryable() && retries < opts.max_retries {
                     retries += 1;
                     let delay = e.retry_after().unwrap_or(backoff);
                     tokio::time::sleep(delay).await;

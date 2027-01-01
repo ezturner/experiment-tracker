@@ -4627,6 +4627,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -5750,7 +5752,8 @@ dependencies = [
  "axum",
  "blake3",
  "libc",
- "reqwest 0.12.28",
+ "reqwest 0.13.6",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -5760,6 +5763,7 @@ dependencies = [
  "trk-core",
  "trk-server",
  "trk-store",
+ "url",
 ]
 
 [[package]]

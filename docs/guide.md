@@ -235,11 +235,32 @@ Without `step`, the newest is used. `GET /tables` of a project lists which runs 
 
 Build with `cargo build --release -p trk-cli --features compat` to accept scalar logs from existing training scripts. See the [compatibility guide](../spec/compatibility.md).
 
+## Log from Rust & offline sync
+
+`trk-client` provides a disk-backed, non-blocking, crash-safe Rust logging client (`spec/clients.md`). Every `log()` call appends a sequenced, BLAKE3-checksummed frame to a local WAL (`spool.wal`) without touching the network, while a dedicated background thread uploads binary `TRKB` batches with exponential backoff, `Retry-After` handling, and Unix fork recovery.
+
+```rust
+use std::time::Duration;
+use trk_client::{ClientConfig, RunHandle};
+
+let cfg = ClientConfig::new("http://127.0.0.1:8080", "east", "my-run", "./spool/my-run");
+let run = RunHandle::open(cfg)?;
+run.log(0, &[("train/loss", 2.45), ("train/lr", 3e-4)])?;
+run.finish(Duration::from_secs(10))?;
+```
+
+If a training process crashes (`kill -9`) or runs offline while the server is unreachable, replay the local spool idempotently with `trk sync`:
+
+```sh
+trk sync ./spool/my-run --server http://127.0.0.1:8080 --finish
+```
+
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
 | `trk-core` | Types, the binary batch format, Arrow schemas, metric grouping. Also builds for `wasm32` |
+| `trk-client` | Disk-backed, non-blocking, crash-safe Rust logging client (`spool.wal` + `TRKB` uploader + fork recovery) |
 | `trk-store` | Catalogs, WAL, Parquet segments, pyramids, queries, seeder, checks. Nothing above it sees SQL or a file |
 | `trk-sql` | The read-only SQL engine: DataFusion over tables built from `trk-store`. Never part of the web build |
 | `trk-compat` | Client protocol translation for scalar logging |
