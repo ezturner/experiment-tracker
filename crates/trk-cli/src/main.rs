@@ -137,6 +137,9 @@ struct StoreArgs {
     /// Memory for decoded tiles, in MiB.
     #[arg(long, env = "TRK_CACHE_MIB", default_value_t = 512, hide_short_help = true)]
     cache_mib: u64,
+    /// Disable all in-memory query, tile, metadata and table caches.
+    #[arg(long, env = "TRK_NO_CACHE")]
+    no_cache: bool,
 }
 
 fn parse_mode(s: &str) -> Result<Mode, String> {
@@ -160,7 +163,8 @@ impl StoreArgs {
             ..env
         };
         cfg.engine.live_ring_bytes = self.live_ring_mib << 20;
-        cfg.engine.tile_cache_bytes = self.cache_mib << 20;
+        cfg.cache = !self.no_cache;
+        cfg.engine.tile_cache_bytes = if self.no_cache { 0 } else { self.cache_mib << 20 };
         cfg
     }
 }
@@ -174,8 +178,11 @@ async fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Serve { store, listen, token, web_dir, cors_origin, perfetto_url } => {
             let perfetto = perfetto_url.trim_end_matches('/').to_owned();
-            let options =
+            let mut options =
                 trk_server::Options { listen, token, web_dir, cors_origin, perfetto, ..trk_server::Options::default() };
+            if store.no_cache {
+                options.result_cache_bytes = 0;
+            }
             trk_server::serve(store.config(), options).await?;
         }
         Command::Query(q) => return query::run(q).await,

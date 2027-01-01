@@ -79,6 +79,8 @@ pub struct StoreConfig {
     pub read_only: bool,
     /// Seal, compact and refresh the runs table in the background.
     pub background: bool,
+    /// Enable in-memory tile, metric-listing, health, fold and table caches.
+    pub cache: bool,
 }
 
 impl StoreConfig {
@@ -93,6 +95,7 @@ impl StoreConfig {
             lease_ttl: cluster::LEASE_TTL,
             read_only: false,
             background: true,
+            cache: true,
         }
     }
 }
@@ -123,6 +126,7 @@ pub struct Store {
     pub listed: AtomicU64,
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     node: Option<Arc<Node>>,
+    pub(crate) cache: bool,
     read_only: bool,
     _lock: Option<File>,
 }
@@ -176,7 +180,10 @@ fn new_store_id(data: &Path) -> String {
 }
 
 impl Store {
-    pub async fn open(cfg: StoreConfig) -> Result<Arc<Self>> {
+    pub async fn open(mut cfg: StoreConfig) -> Result<Arc<Self>> {
+        if !cfg.cache {
+            cfg.engine.tile_cache_bytes = 0;
+        }
         if cfg.mode == Mode::Cluster {
             return Self::join(cfg).await;
         }
@@ -318,14 +325,15 @@ impl Store {
             creating: Mutex::default(),
             folds: Mutex::default(),
             contents: moka::sync::Cache::builder()
-                .max_capacity(MAX_CONTENTS)
+                .max_capacity(if cfg.cache { MAX_CONTENTS } else { 0 })
                 .weigher(|_, c: &Arc<Contents>| c.metrics.len() as u32 + 1)
                 .build(),
-            healths: moka::sync::Cache::new(1024),
-            tables: crate::tables::cache(),
+            healths: moka::sync::Cache::new(if cfg.cache { 1024 } else { 0 }),
+            tables: crate::tables::cache(if cfg.cache { crate::tables::CACHE_BYTES } else { 0 }),
             listed: AtomicU64::new(0),
             background: Mutex::default(),
             node,
+            cache: cfg.cache,
             read_only: cfg.read_only,
             _lock: guard,
         });
@@ -667,18 +675,26 @@ impl Store {
     /// can even look there, so it is kept per snapshot.
     async fn contents(&self, scope: &QueryScope, epoch: i64) -> Result<Arc<Contents>> {
         let key = (scope.run, scope.snapshot, epoch, scope.view);
-        if let Some(c) = self.contents.get(&key) {
+        if self.cache
+            && let Some(c) = self.contents.get(&key)
+        {
             return Ok(c);
         }
         self.listed.fetch_add(1, Relaxed);
         let metrics = self.metrics.contents(scope).await?;
         let groups = self.folded(scope.run, &metrics);
         let c = Arc::new(Contents { metrics, groups });
-        self.contents.insert(key, c.clone());
+        if self.cache {
+            self.contents.insert(key, c.clone());
+        }
         Ok(c)
     }
 
     fn folded(&self, run: RunId, metrics: &[MetricInfo]) -> Arc<Vec<Group>> {
+        if !self.cache {
+            let names: Vec<&str> = metrics.iter().map(|m| m.name.as_str()).collect();
+            return Arc::new(fold(&names));
+        }
         let mut h = blake3::Hasher::new();
         for n in metrics.iter().map(|m| &m.name) {
             h.update(n.as_bytes());
