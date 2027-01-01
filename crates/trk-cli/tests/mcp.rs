@@ -194,6 +194,8 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     let v = a.tool("eval_matrix", json!({ "runs": [PARENT, HERO, FORK], "baseline": PARENT }));
     assert_eq!(v["baseline"]["run"], PARENT);
     assert!(v["baseline"]["snapshot"].as_i64().is_some(), "{v}");
+    let snaps = v["snapshots"].as_array().unwrap().clone();
+    assert_eq!(snaps.len(), 3, "{v}");
     assert!(v["evals"].as_u64().unwrap() >= 30, "{v}");
     let compared = v["compared"].as_array().unwrap();
     assert_eq!(compared.len(), 2);
@@ -202,25 +204,30 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     assert!(fork_sum["wins"].as_u64().unwrap() > fork_sum["losses"].as_u64().unwrap(), "{v}");
     assert!(fork_sum["losses"].as_u64().unwrap() >= 2, "{v}");
     assert_eq!(fork_sum["missing"], 0, "{v}");
+    assert_eq!(fork_sum["unscored"], 0, "{v}");
     assert_eq!(fork_sum["hash_drifts"], 1, "{v}");
+    assert_eq!(fork_sum["unverified"], 0, "{v}");
     assert_eq!(fork_sum["heldout"], "ok", "{v}");
     let regs = v["top_regressions"].as_array().unwrap();
     assert!(regs.iter().any(|r| r[1] == "humaneval_plus" && r.get(5) == Some(&json!("drift"))), "{regs:?}");
 
-    // Pinning @step selects the exact baseline step and never reads later samples.
+    // Pinning @step selects the exact baseline step and suggests run_health (not compare_runs(X, X)).
     let at_pair = a.tool(
         "eval_matrix",
         json!({ "runs": [format!("{HERO}@4000"), format!("{HERO}@3000")], "baseline": format!("{HERO}@3000") }),
     );
     assert_eq!(at_pair["baseline"]["step"], 3000, "{at_pair}");
     assert_eq!(at_pair["compared"][0]["step"], 4000, "{at_pair}");
+    assert!(
+        at_pair["next_hint"].as_str().unwrap().starts_with("run_health("),
+        "same-run @step comparison must not hint compare_runs(X, X): {at_pair}"
+    );
 
-    // Snapshot pinning pins every column to that snapshot and reports per-column snapshots.
-    let snap = compared[1]["snapshot"].as_i64().unwrap();
-    let pinned_eval = a.tool("eval_matrix", json!({ "runs": [PARENT, FORK], "snapshot": snap }));
-    assert_eq!(pinned_eval["snapshot"], snap);
-    assert_eq!(pinned_eval["baseline"]["snapshot"], snap);
-    assert_eq!(pinned_eval["compared"][0]["snapshot"], snap);
+    // Per-column snapshots round-trip identically on the default Marin triple.
+    let pinned_eval = a.tool("eval_matrix", json!({ "runs": [PARENT, HERO, FORK], "snapshots": snaps }));
+    assert_eq!(pinned_eval["snapshots"], v["snapshots"]);
+    assert_eq!(pinned_eval["baseline"]["step"], v["baseline"]["step"]);
+    assert_eq!(pinned_eval["compared"][1]["summary"], v["compared"][1]["summary"]);
     a.end();
 }
 
@@ -411,6 +418,165 @@ async fn an_agent_follows_a_run_that_is_being_written() {
     let pinned = a.tool("run_health", json!({ "run": "r", "snapshot": before["snapshot"] }));
     assert_eq!((&pinned["snapshot"], &pinned["nan_samples"]), (&before["snapshot"], &before["nan_samples"]));
     a.end();
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+/// Regression tests checking exact returned values for eval_matrix `@step` wide buckets,
+/// multi-sample final buckets (Scan fallback), per-column `snapshots` after new writes,
+/// unknown-direction metrics (`unscored`), missing hashes (`unverified`), and 6 long losing runs.
+#[tokio::test]
+async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = trk(dir.path()).args(["serve", "--listen", "127.0.0.1:0"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap().to_owned();
+    let http = reqwest::Client::new();
+    let post = async |path: &str, body: Value| -> Value {
+        let r = http.post(format!("{base}/v1/projects/p/runs{path}")).json(&body).send().await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+        r.json().await.unwrap()
+    };
+
+    let make_run = |name: &str| {
+        let post = &post;
+        let name = name.to_owned();
+        async move {
+            post("", json!({ "name": name })).await;
+            let att = post(&format!("/{name}/attempts"), json!({})).await["attempt_id"].clone();
+            let w =
+                post(&format!("/{name}/attempts/{att}/writers"), json!({ "label": "w" })).await["writer_id"].clone();
+            (name, att, w)
+        }
+    };
+
+    // Baseline: 30 on mmlu_5shot, 80 on piqa, 50 on unknown custom metric.
+    let (b_name, b_att, b_w) = make_run("base").await;
+    post(
+        &format!("/{b_name}/batches"),
+        json!({
+            "attempt": b_att,
+            "writer": b_w,
+            "seq": 1,
+            "points": [
+                { "metric": "eval/core/mmlu_5shot", "step": 1000, "value": 30.0 },
+                { "metric": "eval/core/mmlu_5shot", "step": 2000, "value": 30.0 },
+                { "metric": "eval/core/piqa", "step": 2000, "value": 80.0 },
+                { "metric": "eval/custom/mystery_bench", "step": 2000, "value": 50.0 }
+            ]
+        }),
+    )
+    .await;
+
+    // Sparse run up to step 100_000 (buckets wider than 1) where step 100_000 collapses to 5.0
+    // (step 99_000 was 99.0), piqa collapses to 20.0, and mystery_bench drops to 10.0.
+    let (s_name, s_att, s_w) = make_run("sparse").await;
+    let mut pts: Vec<Value> =
+        (1..=99).map(|k| json!({ "metric": "eval/core/mmlu_5shot", "step": k * 1000, "value": k as f64 })).collect();
+    pts.push(json!({ "metric": "eval/core/mmlu_5shot", "step": 100_000, "value": 5.0 }));
+    pts.push(json!({ "metric": "eval/core/piqa", "step": 100_000, "value": 20.0 }));
+    pts.push(json!({ "metric": "eval/custom/mystery_bench", "step": 100_000, "value": 10.0 }));
+    post(&format!("/{s_name}/batches"), json!({ "attempt": s_att, "writer": s_w, "seq": 1, "points": pts })).await;
+
+    // Dense run up to step 400_000 with evals every 50 steps so the final bucket has multiple samples.
+    // Value at step s is s / 10_000.0; at step 399_800 it is 39.98, while the bucket median is lower.
+    let (d_name, d_att, d_w) = make_run("dense").await;
+    let mut dpts: Vec<Value> = Vec::new();
+    let mut st = 0_i64;
+    while st <= 400_000 {
+        dpts.push(json!({ "metric": "eval/core/mmlu_5shot", "step": st, "value": (st as f64) / 10_000.0 }));
+        st += 50;
+    }
+    post(&format!("/{d_name}/batches"), json!({ "attempt": d_att, "writer": d_w, "seq": 1, "points": dpts })).await;
+
+    let mut a = Agent::greeted(dir.path());
+
+    // Finding A + D + unverified hashes: `sparse@100000` must see 5.0 (loss) and piqa 20.0 (loss),
+    // mystery_bench stays visible as unscored=1, and missing hashes report unverified=3.
+    let r_sparse = a.tool("eval_matrix", json!({ "runs": ["base", "sparse@100000"] }));
+    let sum = &r_sparse["compared"][0]["summary"];
+    assert_eq!(sum["losses"], 2, "mmlu (5 vs 30) and piqa (20 vs 80) must both be losses: {r_sparse}");
+    assert_eq!(sum["wins"], 0, "must not read step 99_000 value 99 as a win: {r_sparse}");
+    assert_eq!(sum["unscored"], 1, "mystery_bench must be counted as unscored: {r_sparse}");
+    assert_eq!(sum["unverified"], 3, "missing hashes must be flagged as unverified: {r_sparse}");
+    let mmlu_reg = r_sparse["top_regressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[1] == "mmlu_5shot")
+        .expect("mmlu_5shot regression");
+    assert_eq!(mmlu_reg[2].as_f64().unwrap(), 5.0, "exact value at 100_000 must be 5.0: {mmlu_reg}");
+
+    // Finding B: `dense@399849` must resolve the exact last sample (step 399_800 -> 39.98), not the bucket median.
+    let r_dense = a.tool("eval_matrix", json!({ "runs": ["base", "dense@399849"] }));
+    let mmlu_gain =
+        r_dense["top_gains"].as_array().unwrap().iter().find(|e| e[1] == "mmlu_5shot").expect("mmlu_5shot gain");
+    assert!((mmlu_gain[2].as_f64().unwrap() - 39.98).abs() < 1e-4, "expected exact 39.98, got {mmlu_gain}");
+
+    // Finding C: pin snapshots before writing a new eval batch to `sparse`, then verify the pinned
+    // call reproduces the original value (5.0) and original step (100_000), not the later write (95.0 at 105_000).
+    let before = a.tool("eval_matrix", json!({ "runs": ["base", "sparse"] }));
+    let saved_snaps = before["snapshots"].clone();
+    assert_eq!(before["compared"][0]["step"], 100_000, "{before}");
+    post(
+        &format!("/{s_name}/batches"),
+        json!({
+            "attempt": s_att,
+            "writer": s_w,
+            "seq": 2,
+            "points": [{ "metric": "eval/core/mmlu_5shot", "step": 105_000, "value": 95.0 }]
+        }),
+    )
+    .await;
+    // Wait until the store observes the new snapshot.
+    let start = std::time::Instant::now();
+    loop {
+        let now = a.tool("eval_matrix", json!({ "runs": ["base", "sparse"] }));
+        if now["snapshots"] != saved_snaps {
+            assert_eq!(now["compared"][0]["step"], 105_000, "{now}");
+            assert_eq!(now["compared"][0]["summary"]["wins"], 1, "{now}");
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 30, "never saw new eval batch");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let pinned = a.tool("eval_matrix", json!({ "runs": ["base", "sparse"], "snapshots": saved_snaps }));
+    assert_eq!(pinned["snapshots"], saved_snaps);
+    assert_eq!(pinned["compared"][0]["step"], 100_000, "pinned step must come from snapshot data: {pinned}");
+    assert_eq!(pinned["compared"][0]["summary"]["losses"], 2, "pinned verdict must match original: {pinned}");
+
+    // Should-fix 2: six 60-char losing run names stay <= 1,500 B and report top_regressions_more.
+    a.end();
+    let mut long_names = vec![];
+    for idx in 0..6 {
+        let long = format!("very-long-experiment-run-identifier-for-budget-check-num-{idx:03}");
+        let (n, att, w) = make_run(&long).await;
+        let score = if idx == 0 { 80.0 } else { 20.0 };
+        post(
+            &format!("/{n}/batches"),
+            json!({
+                "attempt": att,
+                "writer": w,
+                "seq": 1,
+                "points": [
+                    { "metric": "eval/core/mmlu_5shot", "step": 1000, "value": score },
+                    { "metric": "eval/core/piqa", "step": 1000, "value": score }
+                ]
+            }),
+        )
+        .await;
+        long_names.push(n);
+    }
+    let mut a2 = Agent::greeted(dir.path());
+    let raw = a2.call("eval_matrix", json!({ "runs": long_names }));
+    assert_eq!(raw["result"]["isError"], json!(false), "{raw}");
+    let text = raw["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 1_500, "payload exceeded BRIEF 1500 B: {} bytes: {text}", text.len());
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert!(parsed["top_regressions_more"].as_u64().unwrap_or(0) > 0, "trimmed regressions must be flagged: {text}");
+
+    a2.end();
     server.kill().unwrap();
     server.wait().unwrap();
 }

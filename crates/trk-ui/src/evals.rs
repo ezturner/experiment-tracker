@@ -61,6 +61,17 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         filter_bar(cx, ui, matrix.as_deref(), sub_row);
 
         let rest = Rect::from_min_max(pos2(all.left(), sub_row.bottom()), all.max);
+        let errors = cx.session.evals_errors(cx.scene);
+        if !errors.is_empty() {
+            for (idx, msg) in errors.iter().enumerate() {
+                let line = Rect::from_min_size(
+                    rest.min + vec2(size::PAD, 4.0 + idx as f32 * ROW_H),
+                    vec2(rest.width() - size::PAD * 2.0, ROW_H),
+                );
+                place(ui.painter(), line, Align2::LEFT_CENTER, Spans::new(msg, font::mono(), t.nan_vermilion));
+            }
+            return;
+        }
         let Some(m) = matrix else {
             let note = if cx.session.problem(cx.time).is_some() {
                 ""
@@ -611,6 +622,9 @@ fn draw_scorecard(ui: &Ui, t: &WireframeTheme, m: &EvalMatrix, layout: &Layout, 
         if sc.missing > 0 {
             spans = spans.then(format!("·{}?", sc.missing), font::footer(), t.spike_amber);
         }
+        if sc.unscored > 0 {
+            spans = spans.then(format!("·{}u", sc.unscored), font::footer(), t.ink_muted);
+        }
         spans = spans.then(format!(" {}", format_z(sc.mean_z_delta)), font::footer(), z_color).then(
             ho_str,
             font::footer(),
@@ -657,7 +671,11 @@ fn draw_bench_row(
         paint::lock(p, pos2(name_left + 4.0, c0.center().y), 9.0, t.annotation_cyan);
         name_left += 13.0;
     }
-    let goal_str = if row.goal == Goal::Maximize { "(↑)" } else { "(↓)" };
+    let goal_str = match row.goal {
+        Some(Goal::Maximize) => "(↑)",
+        Some(Goal::Minimize) => "(↓)",
+        None => "(?)",
+    };
     let goal_w = 24.0;
     let name_rect = Rect::from_min_max(pos2(name_left, c0.top()), pos2(c0.right() - goal_w - 4.0, c0.bottom()));
     place(p, name_rect, Align2::LEFT_CENTER, Spans::new(&row.short_name, font::mono(), t.ink_primary));
@@ -733,7 +751,11 @@ fn draw_bench_row(
                 let split = (inner.left() + inner.width() * 0.48).round();
                 let left_slot = Rect::from_min_max(inner.min, pos2(split, inner.bottom()));
                 let right_slot = Rect::from_min_max(pos2(split + 4.0, inner.top()), inner.max);
-                let val_ink = if mode == EvalMode::Delta { t.ink_primary } else { t.ink_secondary };
+                let val_ink = if mode == EvalMode::Delta || cell.z_delta.is_some_and(|z| z.abs() > evals::TIE_SIGMA) {
+                    t.ink_primary
+                } else {
+                    t.ink_secondary
+                };
                 place(p, left_slot, Align2::RIGHT_CENTER, Spans::new(val_str, font::mono(), val_ink));
                 let diff_str = match mode {
                     EvalMode::Delta => cell.delta.map_or_else(|| "—".into(), |d| format_delta(d, base_val, row.goal)),
@@ -775,7 +797,11 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
         .flatten();
 
     let mut bar = Bar::new(ui, t, head);
-    let goal_str = if row.goal == Goal::Maximize { "(↑)" } else { "(↓)" };
+    let goal_str = match row.goal {
+        Some(Goal::Maximize) => "(↑)",
+        Some(Goal::Minimize) => "(↓)",
+        None => "(?)",
+    };
     let title = Spans::new("BENCHMARK PROGRESSION: ", font::small(), t.ink_secondary)
         .then(&row.short_name, font::footer(), t.ink_primary)
         .then(format!(" {goal_str}"), font::tick(), t.ink_muted);
@@ -1008,7 +1034,7 @@ fn draw_progression_plot(
         }
         if let (Some(Some(a)), Some(Some(b))) = (vals.first(), vals.get(1)) {
             let d = b - a;
-            let ink = match compare::improves(Some(row.goal), d) {
+            let ink = match compare::improves(row.goal, d) {
                 Some(true) => t.healthy_green,
                 Some(false) => t.nan_vermilion,
                 None => t.ink_secondary,
@@ -1072,7 +1098,8 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
         .button(Side::Left, "copy_eval_mcp", Spans::new("[Copy MCP]", font::footer(), t.ink_secondary))
         .is_some_and(|b| b.clicked())
     {
-        bar.ui.ctx().copy_text(m.mcp_command(cx.scene.project.as_deref(), cx.session.snapshot(cx.scene)));
+        let snaps = cx.session.eval_snapshots(cx.scene);
+        bar.ui.ctx().copy_text(m.mcp_command(cx.scene.project.as_deref(), snaps.as_deref()));
         cx.local.toast = Some(("MCP call copied".into(), cx.time + 1.5));
     }
 }

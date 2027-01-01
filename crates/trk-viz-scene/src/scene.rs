@@ -254,23 +254,36 @@ impl Scene {
                 diff: link.healthy.unwrap_or(false),
                 ..Rollouts::default()
             },
-            evals: EvalsState {
-                runs: if screen == Screen::Evals {
-                    link.runs.iter().filter_map(|r| RunRef::parse(r)).take(crate::evals::MOST).collect()
-                } else {
-                    vec![]
-                },
-                base: link.base.unwrap_or(0),
-                group: link.group.as_deref().and_then(EvalGroup::parse).unwrap_or_default(),
-                mode: link.eval_mode.unwrap_or_default(),
-                sort: link.sort.as_deref().and_then(EvalSort::parse).unwrap_or_default(),
-                selected: link.bench.clone(),
-                drawer: link.eval_drawer.unwrap_or(true),
-                align: match link.align {
-                    Some(Align::Step) => Align::Step,
-                    _ => Align::Fork,
-                },
-                ..EvalsState::default()
+            evals: {
+                let mut eval_runs = vec![];
+                let mut eval_errors = vec![];
+                if screen == Screen::Evals {
+                    for raw in link.runs.iter().take(crate::evals::MOST) {
+                        match RunRef::parse(raw) {
+                            Some(r) => eval_runs.push(r),
+                            None => eval_errors
+                                .push(format!("invalid run@step '{raw}'; expected non-negative integer step")),
+                        }
+                    }
+                    if !eval_errors.is_empty() {
+                        eval_runs.clear();
+                    }
+                }
+                EvalsState {
+                    runs: eval_runs,
+                    errors: eval_errors,
+                    base: link.base.unwrap_or(0),
+                    group: link.group.as_deref().and_then(EvalGroup::parse).unwrap_or_default(),
+                    mode: link.eval_mode.unwrap_or_default(),
+                    sort: link.sort.as_deref().and_then(EvalSort::parse).unwrap_or_default(),
+                    selected: link.bench.clone(),
+                    drawer: link.eval_drawer.unwrap_or(true),
+                    align: match link.align {
+                        Some(Align::Step) => Align::Step,
+                        _ => Align::Fork,
+                    },
+                    ..EvalsState::default()
+                }
             },
             ..Self::default()
         };

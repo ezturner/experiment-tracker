@@ -102,7 +102,7 @@ Other clients take the same as JSON:
 | `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
 | `straggler_summary(run, step)` | the slowest GPU against p50 and p99, and the five spans that cost it most |
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
-| `eval_matrix(runs, baseline, snapshot)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
+| `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
 
 Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of less than

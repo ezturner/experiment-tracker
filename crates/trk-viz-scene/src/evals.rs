@@ -275,6 +275,8 @@ pub struct EvalsState {
     pub zoom: Option<Viewport>,
     /// Collapsed group sections in `EvalSort::Grouped` mode.
     pub collapsed: Vec<EvalGroup>,
+    /// Validation errors from malformed `runs=` link entries (never silently drop the baseline).
+    pub errors: Vec<String>,
 }
 
 impl Default for EvalsState {
@@ -290,6 +292,7 @@ impl Default for EvalsState {
             align: Align::Fork,
             zoom: None,
             collapsed: vec![],
+            errors: vec![],
         }
     }
 }
@@ -379,8 +382,6 @@ pub fn classify(name: &str) -> Option<(EvalGroup, bool)> {
     {
         return None;
     }
-    // Metrics with no known optimization direction must not be scored as wins or losses.
-    compare::goal(name)?;
 
     let is_heldout = lower.contains("uncheatable_eval") || lower.contains("heldout") || lower.contains("held_out");
     if is_heldout {
@@ -391,6 +392,7 @@ pub fn classify(name: &str) -> Option<(EvalGroup, bool)> {
     }
     let is_math_code = lower.contains("math")
         || lower.contains("gsm8k")
+        || lower.contains("aime")
         || lower.contains("code")
         || lower.contains("humaneval")
         || lower.contains("mbpp");
@@ -399,6 +401,10 @@ pub fn classify(name: &str) -> Option<(EvalGroup, bool)> {
         || last == "arc"
         || lower.contains("bbh")
         || lower.contains("hellaswag")
+        || lower.contains("piqa")
+        || lower.contains("winogrande")
+        || lower.contains("truthfulqa")
+        || lower.contains("gpqa")
         || lower.starts_with("eval/core/");
     let is_eval = lower.starts_with("eval/") || lower.starts_with("eval_") || lower.contains("/eval/");
     if is_math_code
@@ -488,15 +494,16 @@ pub fn compact_step(step: i64) -> String {
 
 /// Precision (decimal places) for a benchmark value, consistent across score and delta columns.
 #[inline]
-fn decimals(reference: f64, goal: Goal) -> usize {
+fn decimals(reference: f64, goal: Option<Goal>) -> usize {
     match goal {
-        Goal::Maximize if reference.abs() >= 1.5 => 2,
+        Some(Goal::Minimize) => 4,
+        _ if reference.abs() >= 1.5 => 2,
         _ => 4,
     }
 }
 
 /// Formats a benchmark value with consistent tabular precision.
-pub fn format_score(v: f64, goal: Goal) -> String {
+pub fn format_score(v: f64, goal: Option<Goal>) -> String {
     if !v.is_finite() {
         return format::value(v);
     }
@@ -505,7 +512,7 @@ pub fn format_score(v: f64, goal: Goal) -> String {
 }
 
 /// Formats a signed delta matching the precision of `ref_val` (typically the baseline score).
-pub fn format_delta(d: f64, ref_val: Option<f64>, goal: Goal) -> String {
+pub fn format_delta(d: f64, ref_val: Option<f64>, goal: Option<Goal>) -> String {
     if !d.is_finite() {
         return format::value(d);
     }
@@ -528,6 +535,9 @@ pub struct ColumnMeta {
     pub name: String,
     pub tag: String,
     pub step: Option<i64>,
+    /// Explicit `@step` pin if the user asked for one; `None` when viewing the snapshot/run head.
+    pub pinned_step: Option<i64>,
+    pub snapshot: i64,
     pub provenance: String,
     /// Step where multi-checkpoint averaged weights were loaded (if any), for the ◆ progression marker.
     pub avg_step: Option<i64>,
@@ -551,7 +561,8 @@ pub struct EvalRow {
     pub short_name: String,
     pub group: EvalGroup,
     pub locked: bool,
-    pub goal: Goal,
+    /// Known optimization direction, or `None` for custom benchmarks shown unscored.
+    pub goal: Option<Goal>,
     pub hash: String,
     pub hash_status: HashStatus,
     pub hash_drift: bool,
@@ -566,9 +577,13 @@ pub struct Scorecard {
     pub losses: usize,
     /// Number of benchmarks in the matrix missing a comparable score for this column.
     pub missing: usize,
+    /// Number of benchmarks present with unknown optimization direction (shown, never scored as W/T/L).
+    pub unscored: usize,
     pub mean_z_delta: f64,
     pub heldout: HeldoutStatus,
     pub hash_drifts: usize,
+    /// Number of benchmarks in this column whose harness hash parity could not be verified.
+    pub unverified_hashes: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -611,15 +626,14 @@ impl EvalMatrix {
                 }
             }
         }
-        let mut eval_names: Vec<(String, EvalGroup, bool, Goal)> = all_names
+        let mut eval_names: Vec<(String, EvalGroup, bool, Option<Goal>)> = all_names
             .iter()
             .filter_map(|&name| {
                 let (group, locked) = classify(name)?;
                 if shadowed_by_bpb(name, &all_names) {
                     return None;
                 }
-                let goal = compare::goal(name)?;
-                Some((name.to_owned(), group, locked, goal))
+                Some((name.to_owned(), group, locked, compare::goal(name)))
             })
             .collect();
         eval_names.sort_by(|a, b| (a.1 as u8, &a.0).cmp(&(b.1 as u8, &b.0)));
@@ -641,6 +655,7 @@ impl EvalMatrix {
         for i in 0..n {
             let d = &runs[i];
             let at = at_steps.get(i).copied().flatten();
+            let allow_sum = allow_summary_fallback.get(i).copied().unwrap_or(false);
             let weights = d.run.checkpoint_inputs.iter().filter(|c| c.role == CheckpointRole::Weights).count();
             let avg_step = if weights > 1 {
                 d.run
@@ -651,10 +666,10 @@ impl EvalMatrix {
             } else {
                 None
             };
-            let eff_step = at.or_else(|| {
-                let last = last_step(d);
-                (last > 0).then_some(last)
-            });
+            // Always derive the displayed step from the actual eval data at this snapshot when
+            // available so unpinned and snapshot-pinned calls agree and historical snapshots
+            // never display the catalog's newer `run.last_step`.
+            let eff_step = at.or_else(|| snapshot_data_step(d, bands.get(i).and_then(|b| b.as_deref()), allow_sum));
             let is_avg_at_step = weights > 1 && avg_step.is_some() && eff_step == avg_step;
             let provenance = if is_avg_at_step { format!("{weights}-avg") } else { "ckpt".into() };
             let short_run = strip_common_prefix(&d.run.name, runs);
@@ -671,6 +686,8 @@ impl EvalMatrix {
                 name: d.run.name.clone(),
                 tag,
                 step: eff_step,
+                pinned_step: at,
+                snapshot: d.snapshot,
                 provenance,
                 avg_step,
                 dirty: d.run.git_dirty,
@@ -723,9 +740,11 @@ impl EvalMatrix {
             let empirical = base_strip.as_ref().map(eval_noise).unwrap_or(0.0);
             let max_mag = values.iter().copied().flatten().map(f64::abs).fold(0.0_f64, f64::max);
             let floor = match goal {
-                Goal::Maximize if max_mag > 1.0 => (max_mag * 0.002).max(0.25),
-                Goal::Maximize => (max_mag * 0.005).max(0.005),
-                Goal::Minimize => (max_mag * 0.002).max(0.001),
+                Some(Goal::Maximize) if max_mag > 1.0 => (max_mag * 0.002).max(0.25),
+                Some(Goal::Maximize) => (max_mag * 0.005).max(0.005),
+                Some(Goal::Minimize) => (max_mag * 0.002).max(0.001),
+                None if max_mag > 1.0 => (max_mag * 0.002).max(0.25),
+                None => (max_mag * 0.005).max(0.001),
             };
             let sigma = if empirical.is_finite() { empirical.max(floor) } else { floor };
 
@@ -755,12 +774,14 @@ impl EvalMatrix {
                     });
                 } else {
                     let delta = values[i].zip(base_val).map(|(v, b)| v - b);
-                    let z_delta = delta.map(|d| {
-                        let aligned = match goal {
-                            Goal::Maximize => d,
-                            Goal::Minimize => -d,
-                        };
-                        aligned / sigma
+                    let z_delta = goal.and_then(|g| {
+                        delta.map(|d| {
+                            let aligned = match g {
+                                Goal::Maximize => d,
+                                Goal::Minimize => -d,
+                            };
+                            aligned / sigma
+                        })
                     });
                     let verdict = match z_delta {
                         Some(z) if z > TIE_SIGMA => EvalVerdict::Win,
@@ -802,7 +823,8 @@ impl EvalMatrix {
             });
         }
 
-        // Compute per-column scorecards with clamped z-scores, missing counts, and tri-state held-out status.
+        // Compute per-column scorecards with clamped z-scores, missing/unscored/unverified counts,
+        // and tri-state held-out status.
         let total_locked = rows.iter().filter(|r| r.locked).count();
         let mut scorecards = vec![Scorecard::default(); n];
         for (i, sc) in scorecards.iter_mut().enumerate().skip(1) {
@@ -810,11 +832,25 @@ impl EvalMatrix {
             let (mut locked_failed, mut locked_missing) = (false, false);
             for row in &rows {
                 let c = &row.cells[i];
+                let base_has = row.cells[0].value.is_some();
                 if c.hash_drift {
                     sc.hash_drifts += 1;
                     if row.locked {
                         locked_failed = true;
                     }
+                } else if (c.value.is_some() || base_has) && row.hash_status == HashStatus::Unverified {
+                    sc.unverified_hashes += 1;
+                }
+                if row.goal.is_none() {
+                    if c.value.is_some() && base_has {
+                        sc.unscored += 1;
+                    } else {
+                        sc.missing += 1;
+                    }
+                    if row.locked {
+                        locked_missing = true;
+                    }
+                    continue;
                 }
                 if let Some(z) = c.z_delta {
                     z_sum += z.clamp(-Z_CLAMP, Z_CLAMP);
@@ -919,7 +955,11 @@ impl EvalMatrix {
         }
         out.push('\n');
         for row in &self.rows {
-            let goal = if row.goal == Goal::Maximize { "max" } else { "min" };
+            let goal = match row.goal {
+                Some(Goal::Maximize) => "max",
+                Some(Goal::Minimize) => "min",
+                None => "?",
+            };
             let status = match row.hash_status {
                 HashStatus::Verified => "verified",
                 HashStatus::Unverified => "unverified",
@@ -948,15 +988,19 @@ impl EvalMatrix {
     }
 
     /// Formats the equivalent `eval_matrix(...)` MCP call for `[Copy MCP]`.
-    pub fn mcp_command(&self, project: Option<&str>, snapshot: Option<i64>) -> String {
+    ///
+    /// Includes `@step` only for columns explicitly pinned to a step, and passes per-column
+    /// `snapshots=[...]` so every run is pinned to its own snapshot number.
+    pub fn mcp_command(&self, project: Option<&str>, snapshots: Option<&[i64]>) -> String {
+        let fmt_col = |c: &ColumnMeta| match c.pinned_step {
+            Some(step) => format!("{}@{step}", c.name),
+            None => c.name.clone(),
+        };
         let runs: Vec<String> = self
             .columns
             .iter()
             .map(|c| {
-                let s = match c.step {
-                    Some(step) => format!("{}@{step}", c.name),
-                    None => c.name.clone(),
-                };
+                let s = fmt_col(c);
                 serde_json::to_string(&s).unwrap_or_else(|_| format!("\"{s}\""))
             })
             .collect();
@@ -966,20 +1010,35 @@ impl EvalMatrix {
         }
         args.push(format!("runs=[{}]", runs.join(", ")));
         if let Some(base) = self.columns.first() {
-            let base_ref = match base.step {
-                Some(step) => format!("{}@{step}", base.name),
-                None => base.name.clone(),
-            };
+            let base_ref = fmt_col(base);
             args.push(format!(
                 "baseline={}",
                 serde_json::to_string(&base_ref).unwrap_or_else(|_| format!("\"{base_ref}\""))
             ));
         }
-        if let Some(snap) = snapshot {
-            args.push(format!("snapshot={snap}"));
+        if let Some(snaps) = snapshots.filter(|s| s.len() == self.columns.len()) {
+            let nums: Vec<String> = snaps.iter().map(i64::to_string).collect();
+            args.push(format!("snapshots=[{}]", nums.join(", ")));
         }
         format!("eval_matrix({})", args.join(", "))
     }
+}
+
+/// Last logged step actually present in `d` (at `d.snapshot`), ignoring catalog-wide `run.last_step`.
+pub fn snapshot_last_step(d: &RunDetail) -> Option<i64> {
+    d.metrics.iter().filter(|m| m.clock == Clock::Step && m.samples > 0).map(|m| m.last).max()
+}
+
+fn snapshot_data_step(d: &RunDetail, bands: Option<&Bands>, allow_latest_fallback: bool) -> Option<i64> {
+    let from_bands = bands.and_then(|b| b.series.iter().filter_map(|s| s.max_step.iter().copied().max()).max());
+    from_bands.or_else(|| {
+        if allow_latest_fallback {
+            let last = last_step(d);
+            (last > 0).then_some(last)
+        } else {
+            snapshot_last_step(d)
+        }
+    })
 }
 
 /// Picks `[marin-535b-v2-parent, marin-535b-hero, marin-535b-fork-lr2e4]` when present, else falls back
@@ -994,13 +1053,10 @@ pub fn default_runs(table: &RunsTable, own: Option<&str>) -> Vec<RunRef> {
 fn sample_at(strip: &Strip, at_step: Option<i64>) -> Option<f64> {
     let mut finite = strip.rows.iter().filter(|r| r.median.is_finite());
     match at_step {
-        // When bands were queried with `step_range = [0, step + 1]`, no sample > step exists in any bucket.
-        // For unclamped strips, reject any bucket that could span past `step` when width > 1.
-        Some(step) => {
-            let rows: Vec<_> = finite.filter(|r| r.bucket <= step).collect();
-            let exact = rows.iter().rev().find(|r| r.bucket.saturating_add(strip.width) - 1 <= step);
-            exact.or(rows.last()).map(|r| r.median)
-        }
+        // Every sample returned by `step_range = [0, step + 1]` has step <= `step`; never skip
+        // a bucket whose nominal `bucket + width` extends past `step`, while guarding unclamped
+        // test strips via `r.max_step <= step`.
+        Some(step) => finite.rfind(|r| r.bucket <= step && r.max_step <= step).map(|r| r.median),
         None => finite.next_back().map(|r| r.median),
     }
 }
@@ -1134,12 +1190,20 @@ mod tests {
         assert_eq!(classify("eval/wall_time_sec"), None);
         assert_eq!(classify("train/loss"), None);
 
-        // Existing loss/error_rate metrics under eval/ stay Minimize!
+        // Existing loss/error_rate metrics under eval/ stay Minimize; trailing accuracy/f1 stay Maximize.
         assert_eq!(compare::goal("eval/gsm8k/loss"), Some(Goal::Minimize));
         assert_eq!(compare::goal("eval/hellaswag/loss"), Some(Goal::Minimize));
         assert_eq!(compare::goal("eval/humaneval/error_rate"), Some(Goal::Minimize));
+        assert_eq!(compare::goal("eval/error_detection_f1"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/error_correction_accuracy"), Some(Goal::Maximize));
         assert_eq!(compare::goal("eval/math/gsm8k"), Some(Goal::Maximize));
         assert_eq!(compare::goal("eval/code/humaneval_plus"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/core/piqa"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/math/aime"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/core/winogrande"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/core/truthfulqa"), Some(Goal::Maximize));
+        assert_eq!(compare::goal("eval/custom/mystery_bench"), None);
+        assert_eq!(classify("eval/custom/mystery_bench"), Some((EvalGroup::Core, false)));
 
         let all: BTreeSet<&str> = [
             "eval_dropless/paloma/c4_en/bpb",
@@ -1210,15 +1274,68 @@ mod tests {
                 "eval/core/mmlu_5shot": "2222abcd",
             }),
         );
-        let b0 = bands_of(&[(0, &[(1000, 0.0)]), (1, &[(1000, 74.0)]), (2, &[(1000, 86.0)]), (3, &[(1000, 0.70)])]);
-        let b1 = bands_of(&[(0, &[(1000, 0.1)]), (1, &[(1000, 60.0)]), (2, &[(1000, 70.0)])]);
+        let b0 = bands_of(&[(1, &[(1000, 0.0)]), (2, &[(1000, 74.0)]), (3, &[(1000, 86.0)]), (4, &[(1000, 0.70)])]);
+        let b1 = bands_of(&[(1, &[(1000, 0.1)]), (2, &[(1000, 60.0)]), (3, &[(1000, 70.0)])]);
         let m = EvalMatrix::build(&[base, cand], &[None, None], &[Some(b0), Some(b1)]);
         let sc = &m.scorecards[1];
         assert!(sc.mean_z_delta < 0.0, "zero baseline must not swamp two large regressions: {sc:?}");
         assert_eq!(sc.missing, 1, "skipped held-out benchmark counted as missing");
+        assert_eq!(sc.unverified_hashes, 2, "arc + heldout lack verified hashes across both runs");
         assert_eq!(sc.heldout, HeldoutStatus::Missing, "skipped held-out is Missing, not Ok");
         let arc_row = m.rows.iter().find(|r| r.metric == "eval/core/arc_challenge").unwrap();
         assert_eq!(arc_row.hash_status, HashStatus::Unverified, "missing candidate hash is Unverified, not Verified");
+    }
+
+    #[test]
+    fn sample_at_wide_bucket_returns_exact_step_and_unknown_direction_stays_visible() {
+        let metrics = ["eval/core/mmlu_5shot", "eval/custom/mystery_bench"];
+        let base = run_with("base", &metrics, 100_000, 0, false, json!({}));
+        let cand = run_with("sparse", &metrics, 100_000, 0, false, json!({}));
+        // Wide bucket (width = 64): bucket starts at 99_968, nominal end 100_031 > 100_000,
+        // actual logged step is 100_000 with value 5.0 (previous bucket at 99_000 had 99.0).
+        let b0 = bands_of(&[(1, &[(100_000, 30.0)]), (2, &[(100_000, 80.0)])]);
+        let b1 = Arc::new(Bands {
+            width: 64,
+            series: vec![
+                Band {
+                    metric: 1,
+                    attempt: Some(1),
+                    bucket: vec![98_944, 99_968],
+                    min: vec![99.0, 5.0],
+                    max: vec![99.0, 5.0],
+                    median: vec![99.0, 5.0],
+                    count: vec![1, 1],
+                    nan_count: vec![0, 0],
+                    max_step: vec![99_000, 100_000],
+                    max_writer: vec![0, 0],
+                },
+                Band {
+                    metric: 2,
+                    attempt: Some(1),
+                    bucket: vec![99_968],
+                    min: vec![20.0],
+                    max: vec![20.0],
+                    median: vec![20.0],
+                    count: vec![1],
+                    nan_count: vec![0],
+                    max_step: vec![100_000],
+                    max_writer: vec![0],
+                },
+            ],
+        });
+        let m = EvalMatrix::build(&[base, cand], &[None, Some(100_000)], &[Some(b0), Some(b1)]);
+        let mmlu = m.rows.iter().find(|r| r.metric == "eval/core/mmlu_5shot").unwrap();
+        assert_eq!(mmlu.cells[1].value, Some(5.0), "must return 5.0 at step 100_000, not 99.0 from step 99_000");
+        assert_eq!(mmlu.cells[1].verdict, EvalVerdict::Loss);
+
+        let custom = m.rows.iter().find(|r| r.metric == "eval/custom/mystery_bench").unwrap();
+        assert_eq!(custom.goal, None);
+        assert_eq!(custom.cells[1].value, Some(20.0));
+        assert_eq!(custom.cells[1].delta, Some(-60.0));
+        assert_eq!(custom.cells[1].z_delta, None);
+        assert_eq!(m.scorecards[1].losses, 1);
+        assert_eq!(m.scorecards[1].unscored, 1);
+        assert_eq!(m.scorecards[1].unverified_hashes, 2);
     }
 
     #[test]
@@ -1330,13 +1447,14 @@ mod tests {
         let worst = m.visible_rows(EvalGroup::All, EvalSort::WorstFirst);
         assert_eq!(m.rows[worst[0]].metric, "eval/code/humaneval_plus");
 
-        assert_eq!(format_delta(0.02, Some(0.7420), Goal::Maximize), "+0.0200");
-        assert_eq!(format_delta(0.004, Some(74.20), Goal::Maximize), "+0.00");
+        assert_eq!(format_delta(0.02, Some(0.7420), Some(Goal::Maximize)), "+0.0200");
+        assert_eq!(format_delta(0.004, Some(74.20), Some(Goal::Maximize)), "+0.00");
 
         let tsv = m.to_tsv();
         assert!(tsv.contains("eval/code/humaneval_plus\tmath\tmax\t2b88\tdrift"));
         assert!(!tsv.contains('σ'), "TSV z column must be numeric without σ suffix");
-        let mcp = m.mcp_command(Some("east"), Some(42));
-        assert!(mcp.starts_with("eval_matrix(project=\"east\"") && mcp.contains("snapshot=42"));
+        let mcp = m.mcp_command(Some("east"), Some(&[74, 2, 2]));
+        assert!(mcp.starts_with("eval_matrix(project=\"east\"") && mcp.contains("snapshots=[74, 2, 2]"), "{mcp}");
+        assert!(!mcp.contains("@390250"), "unpinned columns should not force @step: {mcp}");
     }
 }

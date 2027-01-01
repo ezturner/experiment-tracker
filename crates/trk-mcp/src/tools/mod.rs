@@ -31,6 +31,7 @@ enum Kind {
     TextList,
     /// From this number on.
     Int(i64),
+    IntList(i64),
     Choice(&'static [&'static str]),
 }
 
@@ -130,7 +131,11 @@ const TOOLS: [Tool; 8] = [
             PROJECT,
             needed("runs", Kind::TextList, "Run names, optionally `@step`; baseline first unless `baseline` is set"),
             arg("baseline", Kind::Text, "Baseline run name; default first in `runs`"),
-            SNAPSHOT,
+            arg(
+                "snapshots",
+                Kind::IntList(0),
+                "Per-run snapshot numbers parallel to `runs`; default newest for each run",
+            ),
         ],
     },
 ];
@@ -142,6 +147,7 @@ pub fn list() -> Vec<Value> {
             Kind::Text => json!({ "type": "string" }),
             Kind::TextList => json!({ "type": "array", "items": { "type": "string" } }),
             Kind::Int(least) => json!({ "type": "integer", "minimum": least }),
+            Kind::IntList(least) => json!({ "type": "array", "items": { "type": "integer", "minimum": least } }),
             Kind::Choice(all) => json!({ "type": "string", "enum": all }),
         };
         s["description"] = json!(a.about);
@@ -189,6 +195,18 @@ impl Args {
                     let n = v.as_i64().or(whole).or_else(|| v.as_str()?.trim().parse().ok());
                     n.filter(|n| *n >= least).map(|n| json!(n)).ok_or(format!("an integer of at least {least}"))
                 }
+                Kind::IntList(least) => v
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .map(|x| {
+                                let whole = x.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64);
+                                x.as_i64().or(whole).or_else(|| x.as_str()?.trim().parse().ok()).filter(|n| *n >= least)
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .map(|list| json!(list))
+                    .ok_or(format!("a list of integers of at least {least}")),
                 Kind::Choice(all) => {
                     let known = v.as_str().map(str::to_lowercase).filter(|s| all.contains(&s.as_str()));
                     known.map(|s| json!(s)).ok_or(format!("one of {}", all.join(", ")))
@@ -213,6 +231,9 @@ impl Args {
     }
     fn int(&self, name: &str) -> Option<i64> {
         self.0.get(name)?.as_i64()
+    }
+    fn ints(&self, name: &str) -> Option<Vec<i64>> {
+        self.0.get(name)?.as_array().map(|a| a.iter().filter_map(Value::as_i64).collect())
     }
     /// Rows to show, and bytes to show them in.
     fn limit(&self, default: usize) -> (usize, usize) {
