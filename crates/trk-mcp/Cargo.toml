@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+arrow-array.workspace = true
 trk-core.workspace = true
 trk-sql.workspace = true
 trk-store.workspace = true

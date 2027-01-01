@@ -119,6 +119,31 @@ pub fn moon(painter: &Painter, center: Pos2, radius: f32, color: Color32, backgr
     painter.circle_filled(center + vec2(radius * 0.55, -radius * 0.35), radius * 0.85, background);
 }
 
+/// Geometric padlock icon (bundled fonts omit emoji `🔒`).
+pub fn lock(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let body_w = (size * 0.72).max(5.0);
+    let body_h = (size * 0.48).max(4.0);
+    let body = Rect::from_center_size(center + vec2(0.0, size * 0.16), vec2(body_w, body_h));
+    painter.rect_filled(body, 1.0, color);
+    let arch_r = (body_w * 0.30).max(1.8);
+    let arch_c = pos2(center.x, body.top() - arch_r * 0.35);
+    let mut pts: Vec<Pos2> = Vec::with_capacity(11);
+    pts.push(pos2(arch_c.x - arch_r, body.top()));
+    for i in 0..=8 {
+        let a = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 8.0);
+        pts.push(arch_c + arch_r * vec2(a.cos(), a.sin()));
+    }
+    pts.push(pos2(arch_c.x + arch_r, body.top()));
+    painter.add(Shape::line(pts, Stroke::new(1.2, color)));
+}
+
+/// Crisp filled diamond marker (`◆`), used for `11-avg` checkpoint-average points.
+pub fn diamond(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.5;
+    let points = vec![center + vec2(0.0, -r), center + vec2(r, 0.0), center + vec2(0.0, r), center + vec2(-r, 0.0)];
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,

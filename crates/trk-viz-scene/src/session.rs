@@ -4,6 +4,7 @@
 //! it wants. What it holds stays on screen until something better arrives, so panning, zooming and
 //! switching views never blank a plot.
 
+mod evals;
 mod files;
 mod sides;
 pub use sides::Versus;
@@ -64,6 +65,8 @@ pub enum Part {
     Sql,
     /// One of the runs being compared.
     Side(sides::Part),
+    /// Checkpoint eval matrix runs and progression curves.
+    Eval(evals::Part),
     /// Profiles and rollouts.
     File(files::Part),
 }
@@ -248,6 +251,7 @@ pub struct Session {
     health: Slot<Health>,
     sql: Slot<Rows>,
     sides: sides::Sides,
+    evals: evals::Evals,
     files: files::Files,
     /// `(sequence number, key of the bands it extends)`
     delta: Option<(u64, Key)>,
@@ -285,6 +289,7 @@ impl Session {
             health: Slot::default(),
             sql: Slot::default(),
             sides: sides::Sides::default(),
+            evals: evals::Evals::default(),
             files: files::Files::default(),
             delta: None,
             head: None,
@@ -310,6 +315,11 @@ impl Session {
         self.ask_tables(scene, now, &mut wake);
         if scene.screen == Screen::Compare {
             self.ask_sides(scene, now, &mut wake);
+            self.ask_sql(scene, now);
+            return wake;
+        }
+        if scene.screen == Screen::Evals {
+            self.ask_evals(scene, now, &mut wake);
             self.ask_sql(scene, now);
             return wake;
         }
@@ -365,6 +375,10 @@ impl Session {
                 let base = self.sides.base();
                 (scene.compare.runs.first().cloned(), base.map(|d| d.snapshot))
             }
+            Screen::Evals => {
+                let base = self.evals.base(&scene.evals.runs);
+                (scene.evals.runs.first().map(|r| r.name.clone()), base.map(|d| d.snapshot))
+            }
             _ => (scene.run.clone(), self.snapshot(scene)),
         };
         // The snapshot arrives with the run a moment after the screen opens.
@@ -419,6 +433,10 @@ impl Session {
                 self.sides.receive(part, seq, meta, r.answer, now);
                 continue;
             }
+            if let Part::Eval(part) = part {
+                self.evals.receive(part, seq, meta, r.answer, now);
+                continue;
+            }
             if let Part::File(part) = part {
                 self.files.receive(part, seq, meta, r.answer, now);
                 continue;
@@ -446,7 +464,7 @@ impl Session {
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
                 Part::Sql => file!(sql, Sql),
-                Part::Delta | Part::Side(_) | Part::File(_) => false,
+                Part::Delta | Part::Side(_) | Part::Eval(_) | Part::File(_) => false,
             };
             if part == Part::Run
                 && filed
@@ -695,6 +713,7 @@ impl Session {
         self.epochs.failed = None;
         self.health.failed = None;
         self.sides.retry();
+        self.evals.retry();
         self.files.retry();
     }
 
@@ -722,8 +741,13 @@ impl Session {
             of(&self.routing),
             of(&self.epochs),
         ];
-        let (failure, at) =
-            all.into_iter().flatten().next().or_else(|| self.sides.failure()).or_else(|| self.files.failure())?;
+        let (failure, at) = all
+            .into_iter()
+            .flatten()
+            .next()
+            .or_else(|| self.sides.failure())
+            .or_else(|| self.evals.failure())
+            .or_else(|| self.files.failure())?;
         let retry_in = failure.is_temporary().then(|| (at + RETRY - now).max(0.0));
         Some(Problem { failure: failure.clone(), retry_in })
     }
@@ -747,6 +771,7 @@ impl Session {
             || sent(&self.health)
             || sent(&self.sql)
             || self.sides.is_loading()
+            || self.evals.is_loading()
             || self.files.is_loading()
     }
 
@@ -785,6 +810,9 @@ impl Session {
     pub fn is_settled(&self, scene: &Scene) -> bool {
         if scene.screen == Screen::Compare {
             return self.sides.is_complete() && !self.is_loading();
+        }
+        if scene.screen == Screen::Evals {
+            return self.evals.is_complete(&scene.evals.runs) && !self.is_loading();
         }
         let layers = scene.group.is_none() || !scene.heatmap || self.grid.have.is_some();
         self.run.have.is_some() && self.bands.have.is_some() && self.hits_loaded() && layers && !self.is_loading()

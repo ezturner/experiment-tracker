@@ -1,5 +1,6 @@
 //! What an agent can ask, and how calls are checked and answered.
 
+mod evals;
 mod files;
 mod runs;
 mod sql;
@@ -27,8 +28,10 @@ pub enum Fault {
 #[derive(Clone, Copy)]
 enum Kind {
     Text,
+    TextList,
     /// From this number on.
     Int(i64),
+    IntList(i64),
     Choice(&'static [&'static str]),
 }
 
@@ -58,7 +61,7 @@ const RUN: Arg = needed("run", Kind::Text, "Name of the run");
 const SNAPSHOT: Arg = arg("snapshot", Kind::Int(0), "Read the run as of this snapshot; default newest");
 const LIMIT: Arg = arg("limit", Kind::Int(1), "Rows; allows a longer answer");
 
-const TOOLS: [Tool; 7] = [
+const TOOLS: [Tool; 8] = [
     Tool {
         name: "list_runs",
         about: "Runs of a project with step, loss, largest gradient norm, and counts of spikes and NaNs.",
@@ -120,6 +123,22 @@ const TOOLS: [Tool; 7] = [
             SNAPSHOT,
         ],
     },
+    Tool {
+        name: "eval_matrix",
+        about: "Scorecard across downstream and held-out evals: wins/ties/losses, mean z-delta, harness hash drifts, \
+                top regressions and gains.",
+        args: &[
+            PROJECT,
+            needed("runs", Kind::TextList, "Run names, optionally `@step`; baseline first unless `baseline` is set"),
+            arg("baseline", Kind::Text, "Baseline run name; default first in `runs`"),
+            arg(
+                "snapshots",
+                Kind::IntList(0),
+                "Per-run snapshot numbers parallel to `runs`; default newest for each run",
+            ),
+            arg("baseline_snapshot", Kind::Int(0), "Snapshot for `baseline` when `baseline` is not in `runs`"),
+        ],
+    },
 ];
 
 /// The answer to `tools/list`, always in the same order.
@@ -127,7 +146,9 @@ pub fn list() -> Vec<Value> {
     let schema = |a: &Arg| {
         let mut s = match a.kind {
             Kind::Text => json!({ "type": "string" }),
+            Kind::TextList => json!({ "type": "array", "items": { "type": "string" } }),
             Kind::Int(least) => json!({ "type": "integer", "minimum": least }),
+            Kind::IntList(least) => json!({ "type": "array", "items": { "type": "integer", "minimum": least } }),
             Kind::Choice(all) => json!({ "type": "string", "enum": all }),
         };
         s["description"] = json!(a.about);
@@ -164,12 +185,29 @@ impl Args {
             };
             let v = match a.kind {
                 Kind::Text => v.as_str().map(|s| json!(s)).ok_or("a string".to_owned()),
+                Kind::TextList => v
+                    .as_array()
+                    .and_then(|arr| arr.iter().map(|x| x.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+                    .map(|list| json!(list))
+                    .ok_or("a list of strings".to_owned()),
                 Kind::Int(least) => {
                     // Models write `4.0` and `"4"` too.
                     let whole = v.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64);
                     let n = v.as_i64().or(whole).or_else(|| v.as_str()?.trim().parse().ok());
                     n.filter(|n| *n >= least).map(|n| json!(n)).ok_or(format!("an integer of at least {least}"))
                 }
+                Kind::IntList(least) => v
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .map(|x| {
+                                let whole = x.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64);
+                                x.as_i64().or(whole).or_else(|| x.as_str()?.trim().parse().ok()).filter(|n| *n >= least)
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .map(|list| json!(list))
+                    .ok_or(format!("a list of integers of at least {least}")),
                 Kind::Choice(all) => {
                     let known = v.as_str().map(str::to_lowercase).filter(|s| all.contains(&s.as_str()));
                     known.map(|s| json!(s)).ok_or(format!("one of {}", all.join(", ")))
@@ -185,8 +223,18 @@ impl Args {
     fn text(&self, name: &str) -> Option<&str> {
         self.0.get(name)?.as_str()
     }
+    fn texts(&self, name: &str) -> Vec<String> {
+        self.0
+            .get(name)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    }
     fn int(&self, name: &str) -> Option<i64> {
         self.0.get(name)?.as_i64()
+    }
+    fn ints(&self, name: &str) -> Option<Vec<i64>> {
+        self.0.get(name)?.as_array().map(|a| a.iter().filter_map(Value::as_i64).collect())
     }
     /// Rows to show, and bytes to show them in.
     fn limit(&self, default: usize) -> (usize, usize) {
@@ -261,6 +309,7 @@ impl Tools {
             "compare_runs" => runs::compare(&s).await,
             "straggler_summary" => files::stragglers(&s).await,
             "rollout_failures" => files::rollouts(&s).await,
+            "eval_matrix" => evals::matrix(&s).await,
             _ => sql::query(&s).await,
         }
     }
@@ -320,13 +369,15 @@ mod tests {
     fn the_list_of_tools_is_small_and_complete() {
         let all = list();
         let names: Vec<&str> = all.iter().filter_map(|t| t["name"].as_str()).collect();
-        let want = "list_runs run_health find_anomalies compare_runs straggler_summary rollout_failures query_sql";
+        let want =
+            "list_runs run_health find_anomalies compare_runs straggler_summary rollout_failures query_sql eval_matrix";
         assert_eq!(names.join(" "), want);
         assert!(all.iter().all(|t| t["annotations"]["readOnlyHint"] == true && t["inputSchema"]["type"] == "object"));
         assert_eq!(all[3]["inputSchema"]["required"], json!(["run_a", "run_b"]));
+        assert_eq!(all[7]["inputSchema"]["required"], json!(["runs"]));
         // An agent carries this along in every conversation.
         let size = serde_json::to_string(&all).unwrap().len();
-        assert!(size < 6_500, "{size}");
+        assert!(size < 7_200, "{size}");
     }
 
     #[test]
@@ -346,5 +397,8 @@ mod tests {
         assert!(why(1, json!({ "run": "r", "snapshot": -1 })).contains("at least 0"));
         assert!(why(2, json!({ "run": "r", "kind": "inf" })).contains("one of all, nan, spike"));
         assert!(why(0, json!({ "limit": 0 })).contains("at least 1"));
+        assert!(why(7, json!({ "runs": "hero" })).contains("a list of strings"));
+        let ok_eval = check(7, json!({ "runs": ["a", "b@390000"], "baseline": "a" })).unwrap();
+        assert_eq!(ok_eval.texts("runs"), ["a", "b@390000"]);
     }
 }

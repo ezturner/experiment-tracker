@@ -102,6 +102,7 @@ Other clients take the same as JSON:
 | `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
 | `straggler_summary(run, step)` | the slowest GPU against p50 and p99, and the five spans that cost it most |
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
+| `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
 
 Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of less than
@@ -114,9 +115,10 @@ MCP over HTTP yet.
 
 ## Look at runs
 
-One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has six screens: all runs, one
+One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has seven screens: all runs, one
 run, expert routing with a table of every spike and NaN, a comparison of up to five runs, the traces of a step on
-every GPU, and the rollouts of a reinforcement learning run.
+every GPU, the rollouts of a reinforcement learning run, and a checkpoint eval matrix (`7:Evals`) across downstream
+and held-out suites.
 
 ```sh
 # Desktop. --dir reads a data directory without any server; no other trk process may have it open.
@@ -133,7 +135,7 @@ The browser's address always holds the current view, and the desktop app takes t
 
 | Part | Values |
 | --- | --- |
-| `screen`, `project`, `run` | `runs`, `run`, `routing`, `compare`, `traces` or `rollouts`; a project; a run |
+| `screen`, `project`, `run` | `runs`, `run`, `routing`, `compare`, `traces`, `rollouts` or `evals`; a project; a run |
 | `view` | `lineage` (default), `exec`, or `all` for abandoned attempts too |
 | `step` | `352068..352568`; one step for `rollouts` |
 | `trace_step`, `target`, `ref`, `mode` | the step of a trace; a rank such as `7`; a rank or `median`; `diff` or `abs` |

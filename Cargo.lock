@@ -5779,6 +5779,7 @@ dependencies = [
 name = "trk-mcp"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "futures",
  "serde",
  "serde_json",

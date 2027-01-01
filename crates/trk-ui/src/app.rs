@@ -1,7 +1,7 @@
 //! The frame loop: input, data, measurements, then whichever screen is open.
 
 use crate::{
-    chrome, compare,
+    chrome, compare, evals,
     gpu::{self, Gpu},
     rollouts, routing, run, runs, sql,
     theme::{self, WireframeTheme},
@@ -100,6 +100,8 @@ pub struct Local {
     pub state_menu: bool,
     /// Screen 4's `[+Run]`: what is typed there, and whether it just opened.
     pub add_run: Option<(String, bool)>,
+    /// Screen 7's `[+Ckpt]`: what is typed there, and whether it just opened.
+    pub add_ckpt: Option<(String, bool)>,
     /// The SQL drawer's result, laid out.
     pub sql: sql::View,
     pub focus_sql: bool,
@@ -161,6 +163,7 @@ impl Local {
         scene.go(screen);
         self.menu = None;
         self.add_run = None;
+        self.add_ckpt = None;
         self.brush = None;
         let Some(table) = session.runs().filter(|_| screen == Screen::Compare && scene.checked.len() >= 2) else {
             return;
@@ -246,6 +249,7 @@ impl App {
                 only_checked: false,
                 state_menu: false,
                 add_run: None,
+                add_ckpt: None,
                 sql: sql::View::default(),
                 focus_sql: false,
                 pointing: false,
@@ -361,7 +365,7 @@ impl App {
         let on_run = self.scene.screen == Screen::Run;
         // On plots, space is for panning.
         keys.space = self.scene.screen == Screen::Runs && pressed(Modifiers::NONE, Key::Space);
-        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7];
         // Over the episodes, the first digits filter by outcome.
         let taken = if self.scene.screen == Screen::Rollouts { 3 } else { 0 };
         for (key, screen) in digits.into_iter().zip(Screen::ALL).skip(taken) {
@@ -405,6 +409,20 @@ impl App {
                 c.reset_zoom();
             }
         }
+        if self.scene.screen == Screen::Evals {
+            let e = &mut self.scene.evals;
+            if pressed(Modifiers::NONE, Key::M) {
+                e.cycle_mode();
+            } else if pressed(Modifiers::NONE, Key::S) {
+                e.cycle_sort();
+            } else if pressed(Modifiers::NONE, Key::H) {
+                e.drawer = !e.drawer;
+            } else if pressed(Modifiers::NONE, Key::A) {
+                e.toggle_align();
+            } else if pressed(Modifiers::NONE, Key::Num0) {
+                e.reset_zoom();
+            }
+        }
         if on_run {
             if pressed(Modifiers::NONE, Key::I) {
                 self.scene.ledger = !self.scene.ledger;
@@ -430,7 +448,7 @@ impl App {
         let (s, l) = (&mut self.scene, &mut self.local);
         if s.palette {
             s.palette = false;
-        } else if l.menu.take().is_some() || l.add_run.take().is_some() {
+        } else if l.menu.take().is_some() || l.add_run.take().is_some() || l.add_ckpt.take().is_some() {
         } else if l.state_menu {
             l.state_menu = false;
         } else if l.brush.take().is_some() {
@@ -463,6 +481,11 @@ impl App {
                 }
                 Screen::Rollouts if s.rollouts.diff => s.rollouts.diff = false,
                 Screen::Rollouts => s.rollouts.filter.clear(),
+                Screen::Evals => {
+                    if s.evals.zoom.take().is_none() {
+                        s.evals.group = trk_viz_scene::evals::EvalGroup::All;
+                    }
+                }
             }
         }
     }
@@ -548,6 +571,7 @@ impl eframe::App for App {
             Screen::Compare => compare::show(&mut cx, ui),
             Screen::Traces => traces::show(&mut cx, ui),
             Screen::Rollouts => rollouts::show(&mut cx, ui),
+            Screen::Evals => evals::show(&mut cx, ui),
         }
         cx.local.menu_fresh = false;
         if cx.scene.profiler {
