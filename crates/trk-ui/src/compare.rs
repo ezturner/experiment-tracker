@@ -521,7 +521,6 @@ fn panel(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, axis: &Axis, p: &Panel, cell:
         };
         strips.iter().enumerate().map(under).sum()
     });
-    plot::crosshair(cx, &both, whole);
     plot::draw_brush(cx, &both, whole, r.dragged());
 
     let slots = readout(cx, axis, p, &strips, &deltas, view, &range);

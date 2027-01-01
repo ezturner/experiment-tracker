@@ -3,7 +3,7 @@
 use crate::{
     app::Cx,
     gpu::heat::{Heat, Source},
-    paint::{self, Bar, Side, Spans, place, vline},
+    paint::{self, Bar, Side, Spans, place},
     plot::{self, Axes, Mark},
     theme::{WireframeTheme, font, size},
 };
@@ -191,9 +191,6 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
     if let Some(row) = under {
         let y = axes.rect.top() + (row as f32 + 0.5) * each;
         paint::hline(&plot, axes.rect.left()..=axes.rect.right(), y, ON_CELLS);
-    }
-    if let Some(s) = cx.scene.cursor.filter(|s| v.contains(*s)) {
-        vline(&plot, axes.x(s), axes.rect.y_range().into(), ON_CELLS);
     }
     plot::draw_brush(cx, &plot, axes, r.dragged());
 
