@@ -289,7 +289,7 @@ pub(crate) fn settle(
                     counters.batches.fetch_add(1, Relaxed);
                     counters.points.fetch_add(decoded.scalars.len() as u64, Relaxed);
                     let p = Published { digest: *digest, revision: rev, received_ms: now };
-                    counters.live_bytes.fetch_add(job.hot.publish(p, decoded), Relaxed);
+                    job.hot.publish(p, decoded, counters);
                 } else {
                     job.hot.publish_bump(rev);
                 }

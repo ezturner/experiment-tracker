@@ -1010,6 +1010,7 @@ async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
         if let Err(e) = engine.refresh_live().await {
             tracing::warn!("could not refresh live summaries: {e}");
         }
+        engine.relieve();
         for run in engine.due() {
             if let Err(e) = store.seal(run).await {
                 tracing::error!("sealing run {run} failed and will be retried: {e}");

@@ -169,11 +169,12 @@ impl Hot {
         Watermarks { received_step: step, durable_step: step, visible_step: step, remote_step: None }
     }
 
-    fn publish(&self, p: Published, f: &Frame) -> usize {
+    fn publish(&self, p: Published, f: &Frame, counters: &Counters) {
         let dict = self.dict.read().clone();
         let mut s = self.state.write();
-        if p.revision <= s.applied {
-            return 0;
+        // Once it is evicted nobody takes its bytes off the count again.
+        if p.revision <= s.applied || self.stale.load(Relaxed) {
+            return;
         }
         s.applied = p.revision;
         let mut steps: Option<[i64; 2]> = None;
@@ -202,7 +203,7 @@ impl Hot {
         r.by_seq.insert(f.key.seq, (p.revision, p.digest));
         s.head = s.head.max(p.revision);
         self.dirty.store(true, Relaxed);
-        bytes
+        counters.live_bytes.fetch_add(bytes, Relaxed);
     }
 
     fn publish_bump(&self, revision: i64) {
@@ -319,8 +320,7 @@ impl Engine {
                 hot.publish_bump(revision);
                 continue;
             }
-            let bytes = hot.publish(Published { digest: f.digest, revision, received_ms }, &f);
-            counters.live_bytes.fetch_add(bytes, Relaxed);
+            hot.publish(Published { digest: f.digest, revision, received_ms }, &f, &counters);
         }
         if !read_only {
             engine.log = Some(Log::Local(Wal::start(wal_dir, files, last, counters)?));
@@ -414,18 +414,22 @@ impl Engine {
                 match b.frame {
                     Some(f) if graph.attempt(GlobalAttemptId(f.key.attempt)).is_some_and(|a| !a.deleted) => {
                         let p = Published { digest: f.digest, revision: b.revision, received_ms: b.received_ms };
-                        self.counters.live_bytes.fetch_add(hot.publish(p, &f), Relaxed);
+                        hot.publish(p, &f, &self.counters);
                     }
                     _ => hot.publish_bump(b.revision),
                 }
             }
         }
         *followed = crate::now_ms();
-        Ok(true)
+        // It may have been evicted since, and then it lacks these batches.
+        Ok(!hot.stale.load(Relaxed))
     }
 
+    /// Takes what a run holds off the count. Batches still queued for it must not land in memory
+    /// nobody looks at.
     fn release_memory(&self, hot: &Hot) {
-        let s = hot.state.read();
+        let s = hot.state.write();
+        hot.stale.store(true, Relaxed);
         let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
         self.counters.live_bytes.fetch_sub(bytes, Relaxed);
     }
@@ -433,9 +437,33 @@ impl Engine {
     fn evict(&self, run: RunId) {
         let old = self.hot.write().remove(&run);
         if let Some(old) = old {
-            // Batches still queued for it must not land in memory nobody looks at.
-            old.stale.store(true, Relaxed);
             self.release_memory(&old);
+        }
+    }
+
+    /// The live ring is filled up to here before anything has to go.
+    fn soft_limit(&self) -> usize {
+        self.options.live_ring_bytes / 10 * 7
+    }
+
+    /// Makes room by dropping the batches of other nodes' runs, least recently used first. They can
+    /// be read again, unlike what this node has to seal.
+    pub fn relieve(&self) {
+        let soft = self.soft_limit();
+        if self.node.is_none() || self.counters.live_bytes.load(Relaxed) <= soft {
+            return;
+        }
+        let mut map = self.hot.write();
+        let theirs = map.values().filter(|h| !self.mine(h.run) && h.needs_seal());
+        let mut theirs: Vec<(i64, RunId)> = theirs.map(|h| (h.used.load(Relaxed), h.run)).collect();
+        theirs.sort_unstable();
+        for (_, run) in theirs {
+            if self.counters.live_bytes.load(Relaxed) <= soft / 2 {
+                break;
+            }
+            if let Some(h) = map.remove(&run) {
+                self.release_memory(&h);
+            }
         }
     }
 
@@ -639,7 +667,7 @@ impl Engine {
                 sizes.push((t.bytes, h.run));
             }
         }
-        let soft = self.options.live_ring_bytes / 10 * 7;
+        let soft = self.soft_limit();
         let mut live = self.counters.live_bytes.load(Relaxed);
         if out.is_empty() && live > soft {
             sizes.sort_unstable();
@@ -987,12 +1015,12 @@ fn check_counts(dict: &MetricDict, graph: &RunGraph, c: &trk_core::FixedCountsBa
 #[async_trait]
 impl MetricStoreV4 for Engine {
     async fn append(&self, batch: BatchV4) -> Result<Receipt> {
+        self.relieve();
         let live = self.counters.live_bytes.load(Relaxed);
-        let ring = self.options.live_ring_bytes;
-        if live > ring / 10 * 7 {
+        if live > self.soft_limit() {
             self.pressure.notify_one();
         }
-        if live > ring / 100 * 95 {
+        if live > self.options.live_ring_bytes / 100 * 95 {
             return Err(Error::Busy("the live ring is full; retry shortly".into()));
         }
         let hot = self.own(batch.run).await?;

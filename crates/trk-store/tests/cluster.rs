@@ -227,6 +227,58 @@ async fn a_patch_keeps_what_another_node_has_written() {
     c.close().await;
 }
 
+/// What a node remembers of other nodes' runs makes room for its own, which stay where they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_of_other_nodes_never_hold_up_a_write() {
+    let Some(c) = Cluster::new("ring").await else { return };
+    let a = c.node().await;
+    let theirs = target(&a, "theirs").await;
+    for seq in 0..40 {
+        log(&a, theirs, seq, 1.0).await.unwrap();
+    }
+    let mut cfg = c.config();
+    cfg.engine.live_ring_bytes = 16 << 10;
+    let b = Store::open(cfg.clone()).await.unwrap();
+    let ours = target(&b, "ours").await;
+    log(&b, ours, 1, 2.0).await.unwrap();
+    let own = b.metrics.stats().live_bytes;
+    for seq in 2..5 {
+        assert_eq!(values(&b, theirs).await.len(), 400);
+        assert!(b.metrics.stats().live_bytes > 16 << 10);
+        log(&b, ours, seq, 2.0).await.unwrap();
+        assert_eq!(b.metrics.stats().live_bytes, own * seq as usize, "only what this node has to seal is left");
+    }
+    assert_eq!(values(&b, ours).await, tens(&[2.0; 4]));
+    // Its own rows are not let go of: they have to be sealed first.
+    let mut seq = 5;
+    let full = loop {
+        match log(&b, ours, seq, 2.0).await {
+            Ok(_) => seq += 1,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(full, Error::Busy(_)), "{full:?}");
+    assert_eq!(values(&b, ours).await.len() as i64, (seq - 1) * 10);
+    assert_eq!(b.engine().due(), [ours.run]);
+    b.seal(ours.run).await.unwrap();
+    log(&b, ours, seq, 2.0).await.unwrap();
+
+    // Without any write, maintenance does it.
+    let dir = tempfile::tempdir().unwrap();
+    let d = Store::open(StoreConfig { background: true, data: dir.path().into(), ..cfg }).await.unwrap();
+    assert_eq!(values(&d, theirs).await.len(), 400);
+    for _ in 0..500 {
+        if d.metrics.stats().live_bytes == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(d.metrics.stats().live_bytes, 0);
+    d.close().await.unwrap();
+    drop((a, b, d));
+    c.close().await;
+}
+
 /// The seal of a node that was overtaken while it uploaded: the objects exist, the manifest never
 /// mentions them, and `gc` finds them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
