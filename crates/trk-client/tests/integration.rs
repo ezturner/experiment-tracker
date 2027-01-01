@@ -2411,6 +2411,42 @@ async fn fork_child_follows_parent_token_order_mid_move_crash_and_upgraded_store
             305,
             "fork child must follow parent token order (job-2: 300 parent + 5 child), not jump to job-3 and hide 5..199"
         );
+
+        // 1b. Same scenario when the parent logged ZERO records during job-1 (only its forked child
+        //     logged before job-1 died): job-1 must stay in parent's token history so the child
+        //     lands in job-2 instead of jumping to job-3 and hiding job-2's steps!
+        let sp_empty_p = tempfile::tempdir().unwrap();
+        let open_ep = |srv: &str, dir: &std::path::Path, label: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, "fork-empty-parent", "r", dir);
+            c.writer_label = label.into();
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let hp1 = open_ep(&dead, sp_empty_p.path(), "rank-0", "job-1");
+        drop(hp1); // parent logged 0 records in job-1
+        let child_ep = sp_empty_p.path().join("fork-4444");
+        let hcp = open_ep(&dead, &child_ep, "rank-0-pid-4444", "job-1");
+        for s in 0..5i64 {
+            hcp.log_point(s, "loss", 1.5).unwrap();
+        }
+        drop(hcp);
+        let hp2 = open_ep(&url_a, sp_empty_p.path(), "rank-0", "job-2");
+        for s in 0..100i64 {
+            hp2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(hp2.flush(Duration::from_secs(10)).unwrap().is_drained());
+        drop(hp2);
+        let hp3 = open_ep(&url_a, sp_empty_p.path(), "rank-0", "job-3");
+        for s in 100..200i64 {
+            hp3.log_point(s, "loss", 3.0).unwrap();
+        }
+        let fin_ep = hp3.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin_ep.is_drained() && fin_ep.run_finished && fin_ep.last_error.is_none(), "{fin_ep:?}");
+        assert_eq!(
+            visible_lineage_samples(&url_a, "fork-empty-parent", "r", "loss").await,
+            205,
+            "empty parent attempt must remain in history so fork child lands in job-2 (200 parent + 5 child)"
+        );
     }
 
     // 2. Should-fix #2: Simulated crash (`kill -9`) between writing `cursor.json` (B's store_id)

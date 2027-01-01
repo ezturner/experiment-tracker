@@ -136,8 +136,12 @@ impl SpoolMeta {
                 started_at_ms: None,
             });
         }
-        // Replace any trailing entry at `>= from_seq` (no records were logged under it).
-        self.token_transitions.retain(|t| t.from_seq < from_seq);
+        // Keep earlier empty attempts in the history (clamped to `from_seq`) so forked child
+        // spools created during an attempt where the parent logged nothing still find their token
+        // in the parent's ordered token list.
+        for t in &mut self.token_transitions {
+            t.from_seq = t.from_seq.min(from_seq);
+        }
         if self.token_transitions.last().is_none_or(|last| last.token != token) {
             self.token_transitions.push(TokenTransition { from_seq, token, started_at_ms: Some(started_at_ms) });
         }
