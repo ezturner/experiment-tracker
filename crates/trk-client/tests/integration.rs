@@ -579,6 +579,7 @@ enum ProxyAction {
     Pass,
     Delay(u64),
     Status(u16, u64),
+    PlainStatus(u16),
     CommitThen503,
     StripStoreId,
 }
@@ -608,6 +609,9 @@ async fn adv_forward(State(p): State<AdvProxy>, req: Request<Body>) -> Response 
             "injected error",
         )
             .into_response();
+    }
+    if let ProxyAction::PlainStatus(status) = act {
+        return (StatusCode::from_u16(status).unwrap(), "injected plain error").into_response();
     }
     if let ProxyAction::Delay(ms) = act {
         tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1923,4 +1927,249 @@ async fn two_ranks_no_store_id_moves_and_return_to_finished_store_and_flush_on_m
     ptb.abort();
     sa.stop().await.unwrap();
     sb.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn store_rebuilt_with_token_backlog_and_nostore_aba_roundtrips() {
+    let dead = unused_local_url();
+
+    // 1. Store replaced at the SAME URL with unsent records crossing attempt token boundaries:
+    //    (a) job-1 uploaded, job-2 offline, server rebuilt at same URL, job-3 starts -> 30 of 30.
+    //    (b) job-1 offline, job-2 uploads partial, server rebuilt at same URL, plain `trk sync` -> 20 of 20.
+    let (_d1, s1, _u1) = start_server(None).await;
+    let addr = s1.addr;
+    let same_url = format!("http://{addr}");
+    let sp_a = tempfile::tempdir().unwrap();
+    let sp_b = tempfile::tempdir().unwrap();
+    let open_tok = |srv: &str, proj: &str, dir: &std::path::Path, tok: &str| {
+        let mut c = ClientConfig::new(srv, proj, "r", dir);
+        c.client_attempt_token = tok.into();
+        RunHandle::open(c).unwrap()
+    };
+    {
+        let h1 = open_tok(&same_url, "rebuild-a", sp_a.path(), "job-1");
+        for s in 0..10i64 {
+            h1.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        let h2 = open_tok(&dead, "rebuild-a", sp_a.path(), "job-2");
+        for s in 10..20i64 {
+            h2.log_point(s, "loss", 2.0).unwrap();
+        }
+        drop(h2);
+
+        let hb1 = open_tok(&dead, "rebuild-b", sp_b.path(), "job-1");
+        for s in 0..10i64 {
+            hb1.log_point(s, "loss", 1.0).unwrap();
+        }
+        drop(hb1);
+        let hb2 = open_tok(&same_url, "rebuild-b", sp_b.path(), "job-2");
+        for s in 10..20i64 {
+            hb2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(hb2.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    s1.stop().await.unwrap();
+
+    // Start a brand-new store on the EXACT same socket address.
+    let d2 = tempfile::tempdir().unwrap();
+    let s2 =
+        start(StoreConfig::new(Mode::File, d2.path()), Options { listen: addr, ..Options::default() }).await.unwrap();
+    {
+        let h3 = open_tok(&same_url, "rebuild-a", sp_a.path(), "job-3");
+        for s in 20..30i64 {
+            h3.log_point(s, "loss", 3.0).unwrap();
+        }
+        let fin = h3.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+        assert_eq!(visible_lineage_samples(&same_url, "rebuild-a", "r", "loss").await, 30);
+
+        // Plain `sync_spool` (no `--server` override) recovers `rebuild-b` on the rebuilt store too.
+        let sy = sync_spool(sp_b.path(), None, None).unwrap();
+        assert!(sy.is_drained() && sy.last_error.is_none(), "{sy:?}");
+        assert_eq!(visible_lineage_samples(&same_url, "rebuild-b", "r", "loss").await, 20);
+    }
+
+    // 2. A -> B -> A round-trip with every combination of missing `store_id`: A must get 20/20.
+    let (_db, sb, url_b) = start_server(None).await;
+    let (pa_no, _, pta) = start_adv_proxy(&same_url, |_, _| ProxyAction::StripStoreId).await;
+    let (pb_no, _, ptb) = start_adv_proxy(&url_b, |_, _| ProxyAction::StripStoreId).await;
+    for (name, ua_eff, ub_eff) in [
+        ("aba-id-noid", same_url.as_str(), pb_no.as_str()),
+        ("aba-noid-id", pa_no.as_str(), url_b.as_str()),
+        ("aba-noid-noid", pa_no.as_str(), pb_no.as_str()),
+    ] {
+        let sp = tempfile::tempdir().unwrap();
+        {
+            let h = RunHandle::open(ClientConfig::new(ua_eff, name, "r", sp.path())).unwrap();
+            for s in 0..10i64 {
+                h.log_point(s, "loss", 1.0).unwrap();
+            }
+            assert!(h.close(Duration::from_secs(10)).unwrap().is_drained());
+        }
+        {
+            let h = RunHandle::open(ClientConfig::new(ub_eff, name, "r", sp.path())).unwrap();
+            for s in 10..20i64 {
+                h.log_point(s, "loss", 2.0).unwrap();
+            }
+            assert!(h.close(Duration::from_secs(10)).unwrap().is_drained());
+        }
+        let back = sync_spool(sp.path(), Some(ua_eff), None).unwrap();
+        assert!(back.is_drained() && back.last_error.is_none(), "{name}: {back:?}");
+        let da = http_get_json(&format!("{same_url}/v1/projects/{name}/runs/r"), None).await;
+        assert_eq!(metric_samples(&da, "loss"), 20, "{name} left gap on A");
+    }
+
+    // 3. Explicit token: `finish()` on A -> job runs on B with SAME explicit token -> job returns
+    //    to A -> A must transition back to `running` while logging!
+    let sp_ret = tempfile::tempdir().unwrap();
+    {
+        let h = open_tok(&same_url, "ret-job-b", sp_ret.path(), "same-exp-tok");
+        for s in 0..10i64 {
+            h.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h.finish(Duration::from_secs(10)).unwrap().run_finished);
+    }
+    {
+        let h = open_tok(&url_b, "ret-job-b", sp_ret.path(), "same-exp-tok");
+        for s in 10..20i64 {
+            h.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(h.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    {
+        let h = open_tok(&same_url, "ret-job-b", sp_ret.path(), "same-exp-tok");
+        for s in 20..30i64 {
+            h.log_point(s, "loss", 3.0).unwrap();
+        }
+        assert!(h.flush(Duration::from_secs(10)).unwrap().is_drained());
+        let da = http_get_json(&format!("{same_url}/v1/projects/ret-job-b/runs/r"), None).await;
+        assert_eq!(da["run"]["state"], "running", "A stayed finished after running job on B");
+        assert_eq!(metric_samples(&da, "loss"), 30);
+        assert!(h.finish(Duration::from_secs(10)).unwrap().run_finished);
+    }
+
+    pta.abort();
+    ptb.abort();
+    s2.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn wall_clock_restart_merged_token_caching_empty_flush_and_child_backoff() {
+    let (_d, server, url) = start_server(None).await;
+    let dead = unused_local_url();
+    let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+
+    // 1. Wall-clock metrics logged during an offline restart AND an online restart stay visible
+    //    in the default lineage view because `started_at` is recorded when the attempt opens.
+    for (proj, offline) in [("wall-offline", true), ("wall-online", false)] {
+        let sp = tempfile::tempdir().unwrap();
+        let open_w = |srv: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, proj, "r", sp.path());
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let h1 = open_w(&url, "job-1");
+        for _ in 0..10 {
+            h1.log_wall_time(now_ms(), &[("gpu", 1.0)]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+
+        if offline {
+            let h2_off = open_w(&dead, "job-2");
+            for _ in 0..30 {
+                h2_off.log_wall_time(now_ms(), &[("gpu", 2.0)]).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(h2_off);
+            let sy = sync_spool(sp.path(), Some(&url), None).unwrap();
+            assert!(sy.is_drained() && sy.last_error.is_none(), "{sy:?}");
+            assert_eq!(visible_lineage_samples(&url, proj, "r", "gpu").await, 40);
+        } else {
+            let h2 = open_w(&url, "job-2");
+            for _ in 0..30 {
+                h2.log_wall_time(now_ms(), &[("gpu", 2.0)]).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(h2.close(Duration::from_secs(10)).unwrap().is_drained());
+            assert_eq!(visible_lineage_samples(&url, proj, "r", "gpu").await, 40);
+        }
+    }
+
+    // 2. Merging multiple batches of an offline older token into a newer token makes at most ONE
+    //    `GET /runs/{r}` detail request (cached in `merged_tokens`).
+    let run_gets = Arc::new(AtomicUsize::new(0));
+    let rg_c = run_gets.clone();
+    let (purl, _px, ptask) = start_adv_proxy(&url, move |_, path| {
+        if path == "/v1/projects/merge-cache/runs/r" {
+            rg_c.fetch_add(1, Ordering::SeqCst);
+        }
+        ProxyAction::Pass
+    })
+    .await;
+    let sp_m = tempfile::tempdir().unwrap();
+    {
+        let mut c1 = ClientConfig::new(&dead, "merge-cache", "r", sp_m.path());
+        c1.client_attempt_token = "job-1".into();
+        c1.max_batch_points = 5;
+        let h1 = RunHandle::open(c1).unwrap();
+        for s in 0..50i64 {
+            h1.log_point(s, "loss", 1.0).unwrap();
+        }
+        drop(h1);
+        let mut c2 = ClientConfig::new(&purl, "merge-cache", "r", sp_m.path());
+        c2.client_attempt_token = "job-2".into();
+        c2.max_batch_points = 5;
+        let h2 = RunHandle::open(c2).unwrap();
+        for s in 50..55i64 {
+            h2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(h2.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    assert_eq!(run_gets.load(Ordering::SeqCst), 1, "merged token lookup must be cached to 1 GET across 10+ batches");
+
+    // 3. `flush()` with nothing logged on a brand-new spool returns promptly even when server is down.
+    let sp_empty = tempfile::tempdir().unwrap();
+    let h_empty = RunHandle::open(ClientConfig::new(&dead, "empty-fl", "r", sp_empty.path())).unwrap();
+    let t0 = Instant::now();
+    let fl = h_empty.flush(Duration::from_secs(3)).unwrap();
+    assert!(
+        fl.is_drained() && t0.elapsed() < Duration::from_millis(500),
+        "empty flush stalled: {:?} {fl:?}",
+        t0.elapsed()
+    );
+    drop(h_empty);
+
+    // 4. Child drain retry during outage backs off exponentially instead of hammering every 100ms.
+    let child_reqs = Arc::new(AtomicUsize::new(0));
+    let cr_c = child_reqs.clone();
+    let down = Arc::new(AtomicUsize::new(0));
+    let down_c = down.clone();
+    let (purl2, _px2, ptask2) = start_adv_proxy(&url, move |_, _| {
+        if down_c.load(Ordering::SeqCst) == 1 {
+            cr_c.fetch_add(1, Ordering::SeqCst);
+            ProxyAction::PlainStatus(503)
+        } else {
+            ProxyAction::Pass
+        }
+    })
+    .await;
+    let sp_cb = tempfile::tempdir().unwrap();
+    let h_cb = RunHandle::open(ClientConfig::new(&purl2, "child-bo", "r", sp_cb.path())).unwrap();
+    h_cb.log_point(0, "loss", 1.0).unwrap();
+    assert!(h_cb.flush(Duration::from_secs(5)).unwrap().is_drained());
+    let child_dir = sp_cb.path().join("fork-8888");
+    let hc = RunHandle::open(ClientConfig::new(&dead, "child-bo", "r", &child_dir)).unwrap();
+    hc.log_point(0, "child_m", 1.0).unwrap();
+    drop(hc);
+    down.store(1, Ordering::SeqCst);
+    let _ = h_cb.finish(Duration::from_millis(1200)).unwrap();
+    let reqs = child_reqs.load(Ordering::SeqCst);
+    assert!(reqs <= 6, "child drain retry must back off exponentially; saw {reqs} requests in 1.2s");
+
+    ptask.abort();
+    ptask2.abort();
+    server.stop().await.unwrap();
 }

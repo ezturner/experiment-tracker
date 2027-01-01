@@ -259,6 +259,10 @@ If a training process crashes (`kill -9`) or runs offline while the server is un
 trk sync ./spool/my-run/rank-0 --server http://127.0.0.1:8080 --finish
 ```
 
+Two offline attempt-ordering notes:
+- If an attempt ran completely offline (never reached the server) and the same spool is later resumed with a new `client_attempt_token` from an earlier checkpoint, the offline backlog is uploaded under the newer attempt token so the older token is never registered after the newer one; any abandoned steps past the rewind point remain visible until the newer attempt passes them.
+- When syncing separate spool directories that belong to different attempts of the same run, run `trk sync` on older attempts before newer ones so an older token is not registered after a newer one.
+
 ## Crates
 
 | Crate | What it does |

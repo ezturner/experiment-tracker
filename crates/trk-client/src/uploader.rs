@@ -194,7 +194,6 @@ struct ParsedServerError {
 struct RemoteRunDetail {
     run_id: i64,
     attempt_tokens: Vec<(i32, String)>,
-    writers: Vec<(i32, String)>,
 }
 
 enum ChildDrainOutcome {
@@ -379,19 +378,7 @@ impl TrkHttp {
                         .collect()
                 })
                 .unwrap_or_default();
-            let writers = body["writers"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|w| {
-                            let id = w["id"].as_i64()? as i32;
-                            let label = w["label"].as_str()?.to_owned();
-                            Some((id, label))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Ok(Some(RemoteRunDetail { run_id, attempt_tokens, writers }));
+            return Ok(Some(RemoteRunDetail { run_id, attempt_tokens }));
         }
         let pe = Self::parse_error(resp).await;
         if pe.is_trk_json && matches!(&pe.err, ClientError::Server { status: 404, .. }) {
@@ -405,6 +392,7 @@ impl TrkHttp {
         &self,
         spool_dir: &Path,
         meta: &mut SpoolMeta,
+        started_at: Option<i64>,
     ) -> std::result::Result<(), ParsedServerError> {
         if meta.run_id.is_some() && meta.attempt_id.is_some() && meta.writer_id.is_some() {
             return Ok(());
@@ -429,14 +417,16 @@ impl TrkHttp {
         }
 
         if meta.attempt_id.is_none() {
-            let attempt_spec =
-                AttemptSpec { client_attempt_token: Some(meta.client_attempt_token.clone()), ..AttemptSpec::default() };
+            let attempt_spec = AttemptSpec {
+                client_attempt_token: Some(meta.client_attempt_token.clone()),
+                started_at,
+                ..AttemptSpec::default()
+            };
             let attempts_path = format!("/v1/projects/{}/runs/{}/attempts", meta.project, meta.run_name);
             let (attempt, sid): (AttemptCreated, Option<String>) =
                 self.send_json(Method::POST, &attempts_path, meta.store_id.as_deref(), &attempt_spec).await?;
             meta.attempt_id = Some(attempt.attempt_id);
             meta.run_finished = false;
-            meta.reopen_running = false;
             if let Some(sid) = sid {
                 meta.store_id = Some(sid);
             }
@@ -667,10 +657,16 @@ struct UploadEngine {
     in_flight: Option<PreparedBatch>,
     batch_record_cap: Option<usize>,
     store_checked: bool,
+    /// True when this open changed servers (or had a store mismatch) and has not yet checked the
+    /// target store; used to gate early `flush()` completion without blocking empty/unchanged spools.
+    needs_move_check: bool,
     /// True when driven by a live `RunHandle` background thread (as opposed to one-shot `sync_spool`).
     is_live_writer: bool,
     /// Attempt tokens already confirmed to exist on the current server store.
     confirmed_store_tokens: BTreeSet<String>,
+    /// Cached promotions from an unconfirmed older token to a newer token on the current store,
+    /// avoiding repeated `GET /runs/{r}` lookups on every batch of a merged backlog.
+    merged_tokens: BTreeMap<String, String>,
     /// Parent's latest attempt token when draining a `fork-*` child spool, so an offline child
     /// forked during an earlier attempt never registers that older token after a newer attempt.
     fallback_attempt_token: Option<String>,
@@ -714,11 +710,8 @@ impl UploadEngine {
 
         let server_differs = normalize_server(&meta.server) != target_server;
         let cursor_store_mismatch = cursor.acked_offset > 0 && cursor.store_id != meta.store_id;
-        let store_checked = !(needs_store_check
-            || server_differs
-            || cursor_store_mismatch
-            || meta.run_id.is_none()
-            || meta.store_id.is_none());
+        let needs_move_check = needs_store_check || server_differs || cursor_store_mismatch;
+        let store_checked = !(needs_move_check || meta.run_id.is_none() || meta.store_id.is_none());
 
         let rejected_error = if !meta.rejected_metrics.is_empty() {
             let names: Vec<&str> = meta.rejected_metrics.iter().map(String::as_str).collect();
@@ -738,8 +731,10 @@ impl UploadEngine {
             in_flight: None,
             batch_record_cap: None,
             store_checked,
+            needs_move_check,
             is_live_writer,
             confirmed_store_tokens: BTreeSet::new(),
+            merged_tokens: BTreeMap::new(),
             fallback_attempt_token: None,
             shared,
             uploaded_records: 0,
@@ -811,7 +806,7 @@ impl UploadEngine {
                     prev.as_ref().map(|p| p.rejected_metrics.clone()).unwrap_or_default()
                 },
                 run_finished: if same_meta {
-                    self.meta.run_finished
+                    self.meta.run_finished || self.meta.reopen_running
                 } else {
                     prev.as_ref().is_some_and(|p| p.run_finished)
                 },
@@ -828,6 +823,7 @@ impl UploadEngine {
         self.in_flight = None;
         self.batch_record_cap = None;
         self.confirmed_store_tokens.clear();
+        self.merged_tokens.clear();
         self.snapshot_current_store_progress();
 
         let restored = new_store_id.as_deref().and_then(|sid| self.cursor.per_store.get(sid).cloned());
@@ -915,27 +911,8 @@ impl UploadEngine {
             && self.cursor.acked_offset > 0
             && self.meta.run_id.is_none();
 
-        let unverified_server_move = if url_changed
-            && self.cursor.acked_offset > 0
-            && (self.cursor.store_id.is_none() || remote_sid.is_none())
-        {
-            match self.http.fetch_remote_run_detail(&self.meta, None).await? {
-                Some(remote) => {
-                    let run_matches = self.meta.run_id == Some(remote.run_id);
-                    let history = self.meta.attempt_history();
-                    let attempt_matches = remote.attempt_tokens.iter().any(|(_, tok)| {
-                        history.iter().any(|h| h.token == *tok) || *tok == self.meta.client_attempt_token
-                    });
-                    let writer_matches = self.meta.writer_id.is_some_and(|wid| {
-                        remote.writers.iter().any(|(id, label)| *id == wid && label == &self.meta.writer_label)
-                    });
-                    !(run_matches && attempt_matches && writer_matches)
-                }
-                None => true,
-            }
-        } else {
-            false
-        };
+        let unverified_server_move =
+            url_changed && self.cursor.acked_offset > 0 && (self.cursor.store_id.is_none() || remote_sid.is_none());
 
         if cursor_known_different || meta_known_different || unknown_after_switch || unverified_server_move {
             tracing::info!(
@@ -969,6 +946,7 @@ impl UploadEngine {
             }
         }
         self.store_checked = true;
+        self.needs_move_check = false;
         Ok(())
     }
 
@@ -996,27 +974,36 @@ impl UploadEngine {
         }
     }
 
-    /// Resolves `(effective_token, max_seq_for_batch)` for `first_seq` on THIS server store from
-    /// the immutable `(from_seq, token)` history, enforcing the registration-order guard:
-    /// never register an old token after a newer one already exists (or when the server knows
-    /// neither), so late offline backlogs can never become the newest attempt and hide new data.
-    async fn resolve_attempt_for_seq(&mut self, first_seq: u64) -> Result<Option<u64>> {
+    /// Resolves `(max_seq_for_batch, started_at_ms)` for `first_seq` on THIS server store from
+    /// the immutable `(from_seq, token, started_at_ms)` history, enforcing the registration-order
+    /// guard: never register an old token after a newer one already exists (or when the server
+    /// knows neither), so late offline backlogs can never become the newest attempt and hide new data.
+    async fn resolve_attempt_for_seq(&mut self, first_seq: u64) -> Result<(Option<u64>, Option<i64>)> {
         let mut history = self.meta.attempt_history();
         if let Some(ref fallback) = self.fallback_attempt_token
             && history.last().is_some_and(|last| last.token != *fallback)
         {
-            history.push(crate::spool::TokenTransition { from_seq: u64::MAX, token: fallback.clone() });
+            history.push(crate::spool::TokenTransition {
+                from_seq: u64::MAX,
+                token: fallback.clone(),
+                started_at_ms: None,
+            });
         }
         let idx = history.iter().rposition(|t| t.from_seq <= first_seq).unwrap_or(0);
 
-        let (effective_token, max_seq) = if idx + 1 >= history.len() {
-            (history[idx].token.clone(), None)
+        let (chosen, max_seq) = if idx + 1 >= history.len() {
+            (idx, None)
         } else {
             let cand_tok = &history[idx].token;
             let already_confirmed = self.confirmed_store_tokens.contains(cand_tok)
                 || (self.meta.attempt_id.is_some() && self.meta.client_attempt_token == *cand_tok);
             if already_confirmed {
-                (cand_tok.clone(), Some(history[idx + 1].from_seq - 1))
+                (idx, Some(history[idx + 1].from_seq - 1))
+            } else if let Some(j) =
+                self.merged_tokens.get(cand_tok).and_then(|t| history.iter().rposition(|h| h.token == *t))
+            {
+                let cap = (j + 1 < history.len()).then(|| history[j + 1].from_seq - 1);
+                (j, cap)
             } else {
                 let known: BTreeSet<String> =
                     match self.http.fetch_remote_run_detail(&self.meta, self.meta.store_id.as_deref()).await? {
@@ -1027,23 +1014,26 @@ impl UploadEngine {
                     self.confirmed_store_tokens.insert(t.clone());
                 }
                 if known.contains(cand_tok) {
-                    (cand_tok.clone(), Some(history[idx + 1].from_seq - 1))
+                    (idx, Some(history[idx + 1].from_seq - 1))
                 } else {
                     let chosen = ((idx + 1)..history.len())
                         .find(|&j| known.contains(&history[j].token))
                         .unwrap_or(history.len() - 1);
                     let cap = (chosen + 1 < history.len()).then(|| history[chosen + 1].from_seq - 1);
-                    (history[chosen].token.clone(), cap)
+                    self.merged_tokens.insert(cand_tok.clone(), history[chosen].token.clone());
+                    (chosen, cap)
                 }
             }
         };
 
+        let effective_token = history[chosen].token.clone();
+        let started_at_ms = history[chosen].started_at_ms.or(history[idx].started_at_ms);
         if self.meta.client_attempt_token != effective_token {
             self.meta.client_attempt_token = effective_token;
             self.meta.attempt_id = None;
             save_meta(&self.spool_dir, &self.meta)?;
         }
-        Ok(max_seq)
+        Ok((max_seq, started_at_ms))
     }
 
     fn read_next_wal_batch(&self, max_seq: Option<u64>) -> Result<WalBatch> {
@@ -1125,7 +1115,17 @@ impl UploadEngine {
                     return Ok(false);
                 }
                 let first_seq = peek.records[0].seq;
-                let max_seq = self.resolve_attempt_for_seq(first_seq).await?;
+                let (max_seq, attempt_started_at) = match self.resolve_attempt_for_seq(first_seq).await {
+                    Ok(res) => res,
+                    Err(ClientError::Server { status: 412, code, .. })
+                        if code == "StoreMismatch" && !store_reset_once =>
+                    {
+                        store_reset_once = true;
+                        self.store_checked = false;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
 
                 let batch = self.read_next_wal_batch(max_seq)?;
                 if batch.truncated_tail_bytes > 0 {
@@ -1146,8 +1146,9 @@ impl UploadEngine {
                 let end_offset = batch.next_offset;
                 let rec_count = batch.records.len();
                 let last_seq = batch.records.last().expect("non-empty batch").seq;
+                let started_at = attempt_started_at.or(batch.records[0].time_ms);
 
-                if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta).await {
+                if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta, started_at).await {
                     if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref())
                         && !store_reset_once
                     {
@@ -1368,6 +1369,7 @@ impl UploadEngine {
                                     store_reset_once = true;
                                     self.in_flight = None;
                                     self.confirmed_store_tokens.clear();
+                                    self.merged_tokens.clear();
                                     self.meta.run_id = Some(remote.run_id);
                                     self.meta.attempt_id = None;
                                     self.meta.writer_id = None;
@@ -1427,7 +1429,8 @@ impl UploadEngine {
         let mut store_reset_once = false;
         loop {
             self.ensure_store_identity().await?;
-            if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta).await {
+            let started_at = self.meta.attempt_history().last().and_then(|t| t.started_at_ms);
+            if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta, started_at).await {
                 if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref())
                     && !store_reset_once
                 {
@@ -1685,7 +1688,8 @@ async fn worker_loop(
         if complete_expired(&shared, &mut pending) {
             break;
         }
-        if engine.store_checked {
+        let has_any_records = shared.latest_seq.load(Ordering::Acquire) > 0;
+        if engine.store_checked || !has_any_records || !engine.needs_move_check {
             complete_satisfied_flushes(&shared, &mut pending);
         }
 
@@ -1739,7 +1743,6 @@ async fn worker_loop(
                     continue;
                 }
                 Cancellable::Done(Ok(false)) => {
-                    bo.reset();
                     first_pending_since = None;
                     cadence_target_seq = None;
                     let wal_caught_up = !shared.has_unacked();
@@ -1764,7 +1767,9 @@ async fn worker_loop(
                             break;
                         }
                         match drain_res {
-                            Cancellable::Done(ChildDrainOutcome::AllOk) => {}
+                            Cancellable::Done(ChildDrainOutcome::AllOk) => {
+                                bo.reset();
+                            }
                             Cancellable::Done(ChildDrainOutcome::Retryable(err)) => {
                                 let any_time_left = pending.iter().any(|p| p.exit_after && Instant::now() < p.deadline);
                                 if any_time_left {
@@ -1774,10 +1779,13 @@ async fn worker_loop(
                                 children_ok = false;
                             }
                             Cancellable::Done(ChildDrainOutcome::Permanent) => {
+                                bo.reset();
                                 children_ok = false;
                             }
                             Cancellable::Interrupted => continue,
                         }
+                    } else {
+                        bo.reset();
                     }
 
                     // Only mark the run `finished` if ALL forked child spools also drained cleanly.
@@ -2054,15 +2062,8 @@ async fn sync_single_spool_async(
         .into());
     }
     let _lock = crate::spool::SpoolLock::acquire(spool_dir)?;
-    let mut engine = UploadEngine::open(
-        spool_dir.to_path_buf(),
-        server,
-        token,
-        server.is_some(),
-        opts.retry_rejected_metrics,
-        false,
-        None,
-    )?;
+    let mut engine =
+        UploadEngine::open(spool_dir.to_path_buf(), server, token, true, opts.retry_rejected_metrics, false, None)?;
     engine.fallback_attempt_token = fallback_attempt_token.map(ToOwned::to_owned);
     let mut backoff = INITIAL_BACKOFF;
     let mut retries = 0usize;
@@ -2128,7 +2129,7 @@ pub async fn sync_spool_async_inner(
         spool_dir.to_path_buf(),
         server,
         token.clone(),
-        server.is_some(),
+        true,
         opts.retry_rejected_metrics,
         false,
         None,

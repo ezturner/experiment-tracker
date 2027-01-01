@@ -205,7 +205,7 @@ impl HandleInner {
                 // Always record `(from_seq, token)` in the non-destructive attempt history so
                 // every store (including after detours between servers) knows the exact token
                 // boundary for every sequence number in `spool.wal`.
-                existing.record_attempt_token(writer.next_seq(), new_tok.clone());
+                existing.record_attempt_token(writer.next_seq(), new_tok.clone(), now_ms());
                 if !has_unsent_backlog {
                     existing.client_attempt_token = new_tok;
                     existing.attempt_id = None;
@@ -232,7 +232,11 @@ impl HandleInner {
                 tags: cfg.tags.clone(),
                 writer_label: cfg.writer_label.clone(),
                 client_attempt_token: cfg.client_attempt_token.clone(),
-                token_transitions: vec![TokenTransition { from_seq: 1, token: cfg.client_attempt_token.clone() }],
+                token_transitions: vec![TokenTransition {
+                    from_seq: 1,
+                    token: cfg.client_attempt_token.clone(),
+                    started_at_ms: Some(now_ms()),
+                }],
                 max_batch_points: cfg.max_batch_points.clamp(1, trk_core::frame::MAX_POINTS),
                 run_id: None,
                 attempt_id: None,

@@ -43,6 +43,8 @@ pub enum MetricClock {
 pub struct TokenTransition {
     pub from_seq: u64,
     pub token: String,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
 }
 
 /// Persisted spool metadata (`meta.json`).
@@ -110,26 +112,34 @@ impl SpoolMeta {
     /// a `from_seq: 1` base entry if loaded from a legacy `meta.json` with empty `token_transitions`.
     pub fn attempt_history(&self) -> Vec<TokenTransition> {
         if self.token_transitions.is_empty() {
-            return vec![TokenTransition { from_seq: 1, token: self.client_attempt_token.clone() }];
+            return vec![TokenTransition {
+                from_seq: 1,
+                token: self.client_attempt_token.clone(),
+                started_at_ms: None,
+            }];
         }
         let mut out = Vec::with_capacity(self.token_transitions.len() + 1);
         if self.token_transitions[0].from_seq > 1 {
-            out.push(TokenTransition { from_seq: 1, token: self.client_attempt_token.clone() });
+            out.push(TokenTransition { from_seq: 1, token: self.client_attempt_token.clone(), started_at_ms: None });
         }
         out.extend(self.token_transitions.iter().cloned());
         out
     }
 
-    /// Appends a new `(from_seq, token)` entry to the immutable attempt history (preserving all
-    /// earlier sequence ranges so every store knows which attempt owned every record).
-    pub fn record_attempt_token(&mut self, from_seq: u64, token: String) {
+    /// Appends a new `(from_seq, token, started_at_ms)` entry to the immutable attempt history
+    /// (preserving all earlier sequence ranges so every store knows which attempt owned every record).
+    pub fn record_attempt_token(&mut self, from_seq: u64, token: String, started_at_ms: i64) {
         if self.token_transitions.is_empty() {
-            self.token_transitions.push(TokenTransition { from_seq: 1, token: self.client_attempt_token.clone() });
+            self.token_transitions.push(TokenTransition {
+                from_seq: 1,
+                token: self.client_attempt_token.clone(),
+                started_at_ms: None,
+            });
         }
         // Replace any trailing entry at `>= from_seq` (no records were logged under it).
         self.token_transitions.retain(|t| t.from_seq < from_seq);
         if self.token_transitions.last().is_none_or(|last| last.token != token) {
-            self.token_transitions.push(TokenTransition { from_seq, token });
+            self.token_transitions.push(TokenTransition { from_seq, token, started_at_ms: Some(started_at_ms) });
         }
     }
 }
