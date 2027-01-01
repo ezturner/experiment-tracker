@@ -2,7 +2,7 @@
 //!
 //! Columns are named `metric:rule` for summaries (`train/loss:lst`, `eval_dropless/bpb:ckpt`),
 //! `config.a.b` for configuration, and the fixed names in [`FIXED`]. Short aliases (`loss`, `lr`,
-//! `bpb`, ...) resolve to the first matching column the project has.
+//! `bpb`, ...) resolve to the first matching column the project has, see [`filter::ALIASES`].
 
 use crate::{
     now_ms,
@@ -37,27 +37,9 @@ pub const FIXED: [&str; 12] = [
 pub const DEFAULT_COLS: &str = "last_visible_ms,updated_at,group,loss_lst,bpb_ckpt,grad_max,lr";
 const DEFAULT_LIMIT: usize = 10_000;
 
-/// `(alias, candidates)`: the vocabulary of Marin, OLMo, prime-rl and TorchTitan.
-const ALIASES: [(&str, &[&str]); 14] = [
-    ("loss", &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"]),
-    ("loss_lst", &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"]),
-    ("bpb", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt", "eval_dropless/bpb:lst", "eval/bpb:lst"]),
-    ("eval_bpb", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt", "eval_dropless/bpb:lst", "eval/bpb:lst"]),
-    ("bpb_ckpt", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt"]),
-    ("grad", &["train/grad_norm:max", "grad_norm:max", "train/grad_norm:lst", "grad_norm:lst"]),
-    ("grad_norm", &["train/grad_norm:max", "grad_norm:max", "train/grad_norm:lst", "grad_norm:lst"]),
-    ("grad_max", &["train/grad_norm:max", "grad_norm:max"]),
-    ("lr", &["config.optim.learning_rate", "config.lr", "config.learning_rate", "optim/learning_rate:lst", "lr:lst"]),
-    ("mfu", &["throughput/mfu:lst", "mfu:lst"]),
-    ("mfu_max", &["throughput/mfu:max", "mfu:max"]),
-    ("reward", &["reward:lst"]),
-    ("spikes", &["spike_count"]),
-    ("nans", &["nan_count"]),
-];
-
 /// Metrics behind the short names, whose minimum and maximum the table can show.
 pub fn headline_metrics() -> std::collections::BTreeSet<&'static str> {
-    let columns = ALIASES.iter().flat_map(|(_, all)| all.iter());
+    let columns = filter::ALIASES.iter().flat_map(|(_, all)| all.iter());
     columns.filter_map(|c| c.rsplit_once(':')).map(|(metric, _)| metric).collect()
 }
 
@@ -261,7 +243,7 @@ impl SummaryCache {
             })
         };
         exact(name)
-            .or_else(|| ALIASES.iter().find(|(a, _)| *a == name).and_then(|(_, all)| all.iter().find_map(|c| exact(c))))
+            .or_else(|| filter::alias(name)?.iter().find_map(|c| exact(c)))
             // A bare metric name means its latest sample, and a bare config key its value.
             .or_else(|| SummaryValues::RULES.iter().find_map(|rule| exact(&format!("{name}:{rule}"))))
             .or_else(|| exact(&format!("config.{name}")))
@@ -269,7 +251,7 @@ impl SummaryCache {
 
     /// A name no run has set is not an error when it could have been: the column is just empty.
     fn known_shape(name: &str) -> bool {
-        ALIASES.iter().any(|(a, _)| *a == name)
+        filter::alias(name).is_some()
             || name.starts_with("config.")
             || name.rsplit_once(':').is_some_and(|(_, rule)| SummaryValues::RULES.contains(&rule))
     }

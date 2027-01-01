@@ -595,8 +595,13 @@ impl Session {
             }
         }
         let mut more = self.runs.have.as_ref().map(|h| h.key.more.clone()).unwrap_or_default();
-        if let (Some(table), Ok(filter)) = (self.runs(), trk_viz_data::Filter::parse(&scene.filter)) {
-            more.extend(filter.missing(table).into_iter().filter(|c| !more.contains(c)).collect::<Vec<_>>());
+        if let Some(table) = self.runs() {
+            let filter = trk_viz_data::Filter::parse(&scene.filter).unwrap_or_default();
+            for c in filter.missing(table).into_iter().chain(scene.sort.missing(table)) {
+                if !more.contains(&c) {
+                    more.push(c);
+                }
+            }
         }
         let key = Key { project: project.clone(), more: more.clone(), refresh: self.runs_round, ..Key::default() };
         // Typing a column's name asks for it once the typing pauses.

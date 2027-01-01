@@ -167,6 +167,10 @@ impl RunState {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_str() == s)
     }
+    /// Place in a list sorted by state: by name, as in SQL and any other column of text.
+    pub fn rank(self) -> usize {
+        Self::ALL.iter().filter(|s| s.as_str() < self.as_str()).count()
+    }
     pub fn is_terminal(self) -> bool {
         !matches!(self, Self::Created | Self::Running)
     }

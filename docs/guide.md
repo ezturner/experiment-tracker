@@ -200,9 +200,11 @@ text. `d` compares an episode with the nearest earlier one that passed on the sa
 
 A filter is a list of terms that must all hold: `lr<=3e-4 loss<2.2 state:run sweep`. States are `run`, `fin`,
 `fail`, `crash`, `pre`, `kill` and `stale` (running, but silent for 30 s); comma-separated lists like `state:run,stale`
-or `state:fail,crash` match any listed state. A bare word matches part of a name. Click **[Active Fleet]** on the runs
-table (or open `?fleet=1`) to filter to `state:run,stale`, triage by anomalies → staleness → MFU drop, and show the
-inline fleet summary strip with `MFU` and `HB AGE` columns.
+or `state:fail,crash` match any listed state. A bare word matches part of a name. Short names such as `loss`, `lr`,
+`grad` or `bpb` mean the same here, in the API and over MCP: `bpb` is the score of a checkpoint, or the newest score in
+a project that has none. Click **[Active Fleet]** on the runs table (or open `?fleet=1`) to filter to
+`state:run,stale`, triage by anomalies → staleness → MFU drop, and show the inline fleet summary strip with `MFU` and
+`HB AGE` columns.
 
 The curves, the heatmaps and the differences between runs are computed by the shaders in [`shaders/`](../shaders/), written
 in Rust. The same kernels also run on the CPU. `Auto` picks one of them for every frame that has something to compute:

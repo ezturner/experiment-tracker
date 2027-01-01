@@ -9,11 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 use trk_core::{
-    AttemptSpec, ProjectId, RunId, SchemaOrPlacementSpec, WriterSpec,
-    api::{AttemptCreated, CreateRun, PatchRun},
+    AttemptSpec, ProjectId, RunId, RunRecordV4, SchemaOrPlacementSpec, SummaryValues, WriterSpec,
+    api::{AttemptCreated, CreateRun, PatchRun, RunsTableQuery},
     rollout::{Rollout, RolloutUpload},
 };
-use trk_store::{Mode, Store, StoreConfig};
+use trk_store::{Mode, Store, StoreConfig, catalog::Op};
+use trk_viz_data::{Filter, Sort};
 
 /// A server with the run `tail` in project `live`.
 struct Lab {
@@ -430,5 +431,73 @@ fn episodes_of_one_run_are_not_read_as_those_of_another() {
     }
     t.drive(1.2, |_| true);
     assert_eq!(t.episode(), shown);
+    lab.stop();
+}
+
+/// The table filters and sorts by itself, and everyone else asks the server.
+#[test]
+fn the_runs_table_picks_and_sorts_like_the_store() {
+    let lab = Lab::new();
+    // One run per state. Nobody kept the largest gradient, and at first nobody saved a checkpoint.
+    let run = |i: usize, saved: bool| {
+        let v = i as f64;
+        let of = |name: &str, lst: Option<f64>| (name.to_owned(), SummaryValues { lst, ..SummaryValues::default() });
+        let score = SummaryValues { lst: Some(1.0 + v / 4.0), ckpt: saved.then_some(9.0 - v), ..Default::default() };
+        let loss = if i == 2 { None } else { Some(v) };
+        let summary = [of("grad_norm", Some(v)), of("loss", loss), of("mfu", Some(v / 10.0)), of("reward", Some(-v))];
+        Op::Run(Box::new(RunRecordV4 {
+            id: RunId(lab.run.0 + 1 + i as i64),
+            project: lab.project,
+            name: format!("r{i}"),
+            version: 1 + i64::from(saved),
+            state: RunState::ALL[i],
+            summary: summary.into_iter().chain([("eval/bpb".to_owned(), score)]).collect(),
+            last_step: Some(10 * i as i64),
+            spike_count: i as i32 % 3,
+            nan_count: i as i32 % 2,
+            updated_at: i as i64,
+            ..RunRecordV4::default()
+        }))
+    };
+    let mut t = Tab { s: Session::new(lab.http()), scene: Scene::open(Link::parse("project=live&screen=runs")) };
+    let mut now = 0.0;
+    for saved in [false, true] {
+        let all = (0..RunState::ALL.len()).map(|i| run(i, saved && i % 2 == 1)).collect();
+        lab.rt.block_on(lab.store().runs.import(all)).unwrap();
+        for (filter, sort) in [
+            ("bpb < 2", "bpb:asc"),
+            ("eval_bpb >= 1.5", "eval_bpb:desc"),
+            ("bpb_ckpt > 1", "bpb_ckpt:asc"),
+            ("eval/bpb < 2", "eval/bpb:lst:desc"),
+            ("grad > 2", "grad:desc"),
+            ("grad_norm <= 2", "grad_norm:asc"),
+            ("grad_max > 1", "grad_max:asc"),
+            ("loss < 5", "loss:desc"),
+            ("mfu > 0.1", "mfu:asc"),
+            ("mfu_lst > 0.1", "mfu_lst:desc"),
+            ("mfu_max > 0.1", "mfu_max:desc"),
+            ("reward < 0", "reward:asc"),
+            ("spikes > 0", "spikes:desc"),
+            ("anomalies > 0", "anomalies:asc"),
+            ("nans = 1", "nans:asc"),
+            ("last_step >= 20", "last_step:desc"),
+            ("run:r", "run:desc"),
+            ("state!=running", "state:asc"),
+            ("", "state:desc"),
+        ] {
+            (t.scene.filter, t.scene.sort) = (filter.into(), Sort::parse(sort));
+            for _ in 0..3 {
+                now += RUNS_REFRESH + 1.0;
+                t.drive(now, |_| true);
+            }
+            let table = t.s.runs().unwrap();
+            let rows = table.order(&t.scene.sort).and_then(|o| table.filter(&Filter::parse(filter)?, &o, 0)).unwrap();
+            let shown: Vec<&str> = rows.iter().map(|r| table.name(*r as usize)).collect();
+            let q = RunsTableQuery { filter: filter.into(), sort: Some(sort.into()), ..RunsTableQuery::default() };
+            let page = lab.rt.block_on(lab.store().runs.query_runs_columns(lab.project, &q)).unwrap();
+            let names = arrow_array::cast::AsArray::as_string::<i32>(page.batch.column(1)).clone();
+            assert_eq!(shown, names.iter().flatten().collect::<Vec<_>>(), "'{filter}' by {sort}, saved {saved}");
+        }
+    }
     lab.stop();
 }

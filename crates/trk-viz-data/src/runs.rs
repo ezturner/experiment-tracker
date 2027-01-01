@@ -25,21 +25,6 @@ pub const COLUMNS: [&str; 11] = [
     "lr",
 ];
 
-/// Other names for loaded columns, as the server would resolve them.
-const ALIASES: [(&str, &str); 11] = [
-    ("loss", "loss_lst"),
-    ("bpb", "bpb_ckpt"),
-    ("eval_bpb", "bpb_ckpt"),
-    ("grad", "grad_max"),
-    ("grad_norm", "grad_max"),
-    ("mfu_lst", "mfu"),
-    ("spikes", "spike_count"),
-    ("nans", "nan_count"),
-    ("anomalies", "spike_count"),
-    ("run", "name"),
-    ("last_step", "step"),
-];
-
 #[derive(Clone, Debug, Default)]
 struct Numbers {
     values: Vec<f64>,
@@ -90,6 +75,11 @@ impl Sort {
     pub fn parse(s: &str) -> Self {
         let (column, order) = s.rsplit_once(':').unwrap_or((s, "desc"));
         Self { column: column.into(), descending: order != "asc" }
+    }
+    /// The column that must be fetched before `table` can be sorted by it.
+    pub fn missing(&self, table: &RunsTable) -> Option<String> {
+        let known = self.column == "hb_age" || table.resolve(&self.column).is_some();
+        (!known).then(|| self.column.clone())
     }
     pub fn text(&self) -> String {
         format!("{}:{}", self.column, if self.descending { "desc" } else { "asc" })
@@ -214,9 +204,15 @@ impl RunsTable {
         filter::is_stale(self.state[row], some(self.last_visible_ms[row]), now_ms)
     }
 
+    /// A loaded column. Which of several columns a short name stands for depends on all the project has,
+    /// which only the server knows. So it has to be fetched under that name, or another one that always
+    /// means the same.
     fn resolve(&self, name: &str) -> Option<Column<'_>> {
         let exact = |n: &str| self.numbers.get(n).map(Column::Numbers).or_else(|| self.texts.get(n).map(Column::Text));
-        exact(name).or_else(|| ALIASES.iter().find(|(a, _)| *a == name).and_then(|(_, to)| exact(to)))
+        exact(name).or_else(|| match filter::alias(name)? {
+            [only] => exact(only),
+            all => filter::ALIASES.iter().filter(|(_, other)| *other == all).find_map(|(a, _)| exact(a)),
+        })
     }
 
     /// Every row, sorted. Runs without a value come last either way; ties go to the older run.
@@ -230,7 +226,10 @@ impl RunsTable {
             keyed.push(class << 96 | u128::from(key) << 32 | row);
         };
         match (sort.column.as_str(), self.resolve(&sort.column)) {
-            ("state", _) => self.state.iter().for_each(|s| push(0, *s as u64 ^ flip)),
+            ("state", _) => {
+                let rank = RunState::ALL.map(RunState::rank);
+                self.state.iter().for_each(|s| push(0, rank[*s as usize] as u64 ^ flip));
+            }
             ("name" | "run", _) => self.name_rank.iter().for_each(|r| push(0, u64::from(*r) ^ flip)),
             // Older heartbeat = larger age; invert last_visible_ms so hb_age:desc puts stalest first.
             ("hb_age", _) => {
@@ -422,6 +421,8 @@ mod tests {
                 floats(&|i| some(i, 10, if i % 11 == 0 { f64::NAN } else { 1.5 + (i * 7919 % 1000) as f64 / 1e3 })),
             ),
             ("lr", floats(&|i| Some(1e-4 * (1 + i % 6) as f64))),
+            ("bpb_ckpt", floats(&|_| None)),
+            ("grad_max", floats(&|_| None)),
         ];
         let batch = RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(n, a)| (n, a, true))).unwrap();
         let bytes = ipc::write_file(&batch, Compression::Lz4, &[]).unwrap();
@@ -510,6 +511,15 @@ mod tests {
         }
         let f = Filter::parse("mfu > 0.4 loss < 2 state:run").unwrap();
         assert_eq!(f.missing(&t), ["mfu"]);
+        // Loaded is the newest loss, which `loss` means too. `bpb` may be more than the score of a
+        // checkpoint, and only the server knows which.
+        let f = Filter::parse("bpb < 2 grad > 1 grad_norm > 1 loss_lst < 2 spikes > 0 run:x last_step > 1").unwrap();
+        assert_eq!(f.missing(&t), ["bpb", "grad", "grad_norm"]);
+        let missing = |s: &str| Sort::parse(s).missing(&t);
+        assert_eq!((missing("bpb:asc"), missing("mfu_lst:desc")), (Some("bpb".into()), Some("mfu_lst".into())));
+        for known in ["loss", "state", "name", "run", "hb_age", "spikes", "updated_at"] {
+            assert_eq!(missing(known), (known == "updated_at").then(|| known.to_owned()), "{known}");
+        }
         assert!(t.filter(&f, &[0], NOW).is_err());
         assert!(t.filter(&Filter::parse("lr < abc").unwrap(), &[0], NOW).is_err());
     }
