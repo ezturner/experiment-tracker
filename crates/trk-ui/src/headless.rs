@@ -427,3 +427,33 @@ fn a_late_fraction_shows_in_the_grid() {
     let row: Vec<&str> = ui.labels.iter().filter(|(_, p)| (p.y - y).abs() < 1.0).map(|(s, _)| s.as_str()).collect();
     assert!(row.contains(&"0.7500"), "{row:?}");
 }
+
+/// The renderer keeps buffers for every curve it has seen, so there may only be as many as places.
+#[test]
+fn a_plot_keeps_its_buffers_whatever_it_shows() {
+    let dir = data();
+    let seen = || crate::gpu::curves::tests::SEEN.take();
+    let mut ui = Headless::open(dir.path(), "screen=run&project=lab&run=sparse&tree=0&heatmap=0");
+    ui.wait(|s| s == "entropy");
+    ui.wait(|s| s.starts_with("med "));
+    seen();
+    for layer in 0..LAYERS {
+        ui.palette(&format!("grad/layer_{layer}/norm"));
+        ui.wait(|s| s == format!("grad/layer_{layer}/norm"));
+        for _ in 0..20 {
+            ui.draw(vec![]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(seen().len(), 2, "two plots");
+    let mut places = vec![];
+    for runs in ["base,other", "sparse,base"] {
+        let mut ui = Headless::open(dir.path(), &format!("screen=compare&project=lab&runs={runs}&align=step&delta=1"));
+        ui.wait(|s| s.starts_with("A "));
+        seen();
+        ui.draw(vec![]);
+        places.push(seen());
+    }
+    assert_eq!(places[0].len(), 3, "both runs and their difference");
+    assert!(!places[1].is_empty() && places[1].is_subset(&places[0]), "{places:?}");
+}

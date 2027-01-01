@@ -389,7 +389,9 @@ fn grid(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, grid: Rect) {
     let over = plots.find(|a| ui.rect_contains_pointer(*a)).zip(ui.input(|i| i.pointer.interact_pos()));
     cx.scene.point_at(over.map(|(rect, p)| Axes { rect, v: view }.step(p.x)));
     let mut moves = vec![];
-    for (p, cell) in v.panels.iter().zip(&cells) {
+    for (i, (p, cell)) in v.panels.iter().zip(&cells).enumerate() {
+        // Its own ids, by the place of the plot.
+        let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt(("plot", i)));
         moves.extend(panel(cx, ui, v, &axis, p, *cell));
     }
     for m in moves {
@@ -487,7 +489,7 @@ fn panel(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, axis: &Axis, p: &Panel, cell:
 
     for (i, s) in strips.iter().enumerate() {
         if let Some(s) = s {
-            curve(cx, ui, axis, i, p, s, axes, &range);
+            curve(cx, ui, axis, i, s, axes, &range);
         }
     }
     // Single samples as dots, once they are far enough apart to tell.
@@ -529,8 +531,7 @@ fn panel(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, axis: &Axis, p: &Panel, cell:
     plot::moves(cx, ui, &r, whole)
 }
 
-#[expect(clippy::too_many_arguments, reason = "all of it describes one draw")]
-fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, p: &Panel, strip: &Arc<Strip>, axes: Axes, range: &YRange) {
+fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, strip: &Arc<Strip>, axes: Axes, range: &YRange) {
     let t = cx.t;
     let ppp = ui.ctx().pixels_per_point();
     let color = t.series[run % 8];
@@ -541,7 +542,7 @@ fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, p: &Panel, strip: &Arc<S
     ui.painter().add(Callback::new_paint_callback(
         axes.rect,
         Curves {
-            id: ui.scope_id().with(("side", run, &p.name)),
+            id: Curves::place(ui, ("side", run)),
             frame: cx.frame,
             policy: cx.scene.compute,
             repeat: cx.repeat,
@@ -688,7 +689,7 @@ fn differences(
         plot.add(Callback::new_paint_callback(
             pane,
             Curves {
-                id: ui.scope_id().with(("difference", i, &p.name)),
+                id: Curves::place(ui, ("difference", i)),
                 frame: cx.frame,
                 policy: cx.scene.compute,
                 repeat: cx.repeat,

@@ -976,7 +976,7 @@ fn draw_progression_plot(
         ui.painter().add(Callback::new_paint_callback(
             axes.rect,
             Curves {
-                id: ui.scope_id().with(("eval_curve", i, &row.metric)),
+                id: Curves::place(ui, ("eval_curve", i)),
                 frame: cx.frame,
                 policy: cx.scene.compute,
                 repeat: cx.repeat,

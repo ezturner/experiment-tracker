@@ -458,7 +458,7 @@ fn curves(
     ui.painter().add(Callback::new_paint_callback(
         axes.rect,
         Curves {
-            id: ui.scope_id().with(("curves", p.metric)),
+            id: Curves::place(ui, ("curves", p.color)),
             frame: cx.frame,
             policy: cx.scene.compute,
             repeat: cx.repeat,
