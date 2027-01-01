@@ -78,15 +78,16 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                 crate::sql::toggle(cx.scene, cx.local);
             }
         }
-        if let Some(snap) = cx.scene.snap {
+        if cx.scene.is_pinned() {
             bar.separator(Side::Right);
-            let label = Spans::new(format!("snap={snap} ×"), font::mono(), t.spike_amber);
+            let snap = cx.scene.snap.filter(|_| cx.scene.screen != Screen::Evals);
+            let label = snap.map_or("pinned ×".into(), |s| format!("snap={s} ×"));
+            let label = Spans::new(label, font::mono(), t.spike_amber);
             if bar
                 .button(Side::Right, "unpin_snap", label)
                 .is_some_and(|r| r.on_hover_text("Pinned snapshot — click to resume live updates").clicked())
             {
-                cx.scene.snap = None;
-                cx.session.refresh_run();
+                cx.session.toggle_pin(cx.scene);
             }
         }
         bar.separator(Side::Left);
@@ -937,11 +938,7 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
         }
         Command::Telemetry => cx.scene.show_telemetry = !cx.scene.show_telemetry,
         Command::Profiler => cx.scene.profiler = !cx.scene.profiler,
-        Command::Pin if cx.scene.screen == Screen::Evals => cx.session.toggle_eval_pin(cx.scene),
-        Command::Pin => {
-            cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
-            cx.session.refresh_run();
-        }
+        Command::Pin => cx.session.toggle_pin(cx.scene),
         Command::Ledger => {
             let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
             cx.go(Screen::Run);
@@ -1146,18 +1143,10 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
         {
             let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
             row.text(Side::Left, Spans::new("Snapshot", font::ui(), t.ink_primary));
-            let snap_now = cx.session.snapshot(cx.scene);
-            let lbl = match cx.scene.snap {
-                Some(s) => format!("Pinned snap={s} · Resume Live"),
-                None => match snap_now {
-                    Some(s) => format!("Live (snap={s}) · Pin"),
-                    None => "Live (head)".into(),
-                },
-            };
-            let ink = if cx.scene.snap.is_some() { t.spike_amber } else { t.accent_active };
+            let lbl = cx.session.pin_label(cx.scene);
+            let ink = if cx.scene.is_pinned() { t.spike_amber } else { t.accent_active };
             if row.button(Side::Right, "set_snap", Spans::new(lbl, font::mono(), ink)).is_some_and(|b| b.clicked()) {
-                cx.scene.snap = if cx.scene.snap.is_some() { None } else { snap_now };
-                cx.session.refresh_run();
+                cx.session.toggle_pin(cx.scene);
             }
         }
 

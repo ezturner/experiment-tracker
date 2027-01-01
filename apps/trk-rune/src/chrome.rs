@@ -84,7 +84,9 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
 
     // Quiet right actions (Spotify / Linear inspired): [pinned snap] | SQL | Display ▾ | Settings
     let mut right = row().items_center().h_full().pr(8.0).gap(2.0);
-    if let Some(snap) = s.scene.snap {
+    if s.scene.is_pinned() {
+        let snap = s.scene.snap.filter(|_| s.scene.screen != Screen::Evals);
+        let label = snap.map_or("pinned ×".to_owned(), |n| format!("snap={n} ×"));
         right = right
             .child(
                 row()
@@ -97,11 +99,10 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
                     .border(1.0, c.spike_amber)
                     .hover(c.bg_hover)
                     .on_press(|s: &mut AppState| {
-                        s.scene.snap = None;
-                        s.session.refresh_run();
+                        s.session.toggle_pin(&mut s.scene);
                         s.mark_dirty();
                     })
-                    .child(text(format!("snap={snap} ×")).font(font::TICK).color(c.spike_amber)),
+                    .child(text(label).font(font::TICK).color(c.spike_amber)),
             )
             .child(vsep(c));
     }
@@ -176,15 +177,8 @@ pub fn settings_panel(s: &AppState, c: &Colors) -> Option<El> {
         _ => "File",
     };
     let mode_label = if s.direct { format!("{mode_word} · direct") } else { mode_word.to_owned() };
-    let snap_now = s.derived.status.snapshot;
-    let snap_label = match s.scene.snap {
-        Some(sn) => format!("Pinned snap={sn} · Resume Live"),
-        None => match snap_now {
-            Some(sn) => format!("Live (snap={sn}) · Pin"),
-            None => "Live (head)".to_owned(),
-        },
-    };
-    let snap_ink = if s.scene.snap.is_some() { c.spike_amber } else { c.accent_active };
+    let snap_label = s.session.pin_label(&s.scene);
+    let snap_ink = if s.scene.is_pinned() { c.spike_amber } else { c.accent_active };
 
     let theme_seg = row()
         .border(1.0, c.hairline)
@@ -286,9 +280,8 @@ pub fn settings_panel(s: &AppState, c: &Colors) -> Option<El> {
                 .border(1.0, c.hairline)
                 .fill(c.bg_canvas)
                 .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.snap = if s.scene.snap.is_some() { None } else { snap_now };
-                    s.session.refresh_run();
+                .on_press(|s: &mut AppState| {
+                    s.session.toggle_pin(&mut s.scene);
                     s.mark_dirty();
                 })
                 .child(text(snap_label).font(font::MONO).color(snap_ink)),

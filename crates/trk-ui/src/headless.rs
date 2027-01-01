@@ -322,6 +322,36 @@ fn the_transcript_is_the_one_of_the_run_on_screen() {
     assert!(ui.sees(|s| s == "ORCHID") && !ui.sees(|s| s == "LILAC"), "{:?}", ui.labels);
 }
 
+/// Each column of the matrix has a snapshot of its own, which is what every pin there has to set.
+#[test]
+fn whatever_pins_the_eval_matrix_pins_its_columns() {
+    let dir = data();
+    let mut ui = Headless::open(dir.path(), "screen=evals&project=lab&runs=base,other");
+    ui.wait(|s| s == "Copy TSV");
+    let link = |ui: &mut Headless, pinned: bool| {
+        ui.draw(vec![]);
+        ui.draw(vec![]);
+        assert_eq!(ui.link.borrow().contains("snap"), pinned, "{}", ui.link.borrow());
+        assert_eq!(ui.sees(|s| s.contains(" snap=")), pinned, "the columns say so: {:?}", ui.labels);
+    };
+    link(&mut ui, false);
+    // On the screen itself, where no footer has to be switched on first.
+    ui.click(ui.at("Pin"));
+    link(&mut ui, true);
+    ui.click(ui.at("Unpin"));
+    link(&mut ui, false);
+    // In the settings, and back in the header.
+    ui.click(ui.at("Settings"));
+    ui.wait(|s| s == "Snapshot");
+    ui.click(ui.at("Live · Pin"));
+    link(&mut ui, true);
+    ui.key(K::Escape, Modifiers::NONE);
+    ui.click(ui.at("pinned ×"));
+    link(&mut ui, false);
+    ui.palette("toggle: pin snapshot");
+    link(&mut ui, true);
+}
+
 /// Only scalars have curves. Expert counts are on the routing screen.
 #[test]
 fn expert_counts_open_where_they_are_drawn() {

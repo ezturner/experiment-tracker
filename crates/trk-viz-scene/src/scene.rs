@@ -609,6 +609,10 @@ impl Scene {
         self.ledger &= screen == Screen::Run;
         self.display_menu = false;
     }
+    /// Whether the screen stays at what it shows. Each column of the eval matrix has a pin of its own.
+    pub fn is_pinned(&self) -> bool {
+        if self.screen == Screen::Evals { self.evals.is_pinned() } else { self.snap.is_some() }
+    }
     /// From a marker on the step axis to the profile behind it.
     pub fn open_trace(&mut self, step: i64) {
         self.screen = Screen::Traces;

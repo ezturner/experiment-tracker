@@ -151,6 +151,18 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
             bar.ui.ctx().copy_text(m.to_tsv());
             cx.local.toast = Some(("TSV copied".into(), cx.time + 1.5));
         }
+        bar.separator(Side::Right);
+        let (label, ink, tip) = if cx.scene.is_pinned() {
+            ("Unpin", t.spike_amber, "Follow the runs again")
+        } else {
+            ("Pin", t.ink_secondary, "Pin these snapshots: every score and link stays reproducible")
+        };
+        if bar
+            .button(Side::Right, "eval_pin", Spans::new(label, font::small(), ink))
+            .is_some_and(|b| b.on_hover_text(tip).clicked())
+        {
+            cx.session.toggle_pin(cx.scene);
+        }
         bar.gap(Side::Right, 8.0);
     }
 
@@ -1125,15 +1137,6 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
         let snaps = cx.session.eval_snapshots(cx.scene);
         bar.ui.ctx().copy_text(m.mcp_command(cx.scene.project.as_deref(), snaps.as_deref()));
         cx.local.toast = Some(("MCP call copied".into(), cx.time + 1.5));
-    }
-    bar.gap(Side::Left, 4.0);
-    let (label, tip) = if cx.scene.evals.is_pinned() {
-        (mono("[pinned · Resume Live]".into(), t.spike_amber), "follow the runs again")
-    } else {
-        (mono("[Pin]".into(), t.ink_secondary), "pin these snapshots: every score and link stays reproducible")
-    };
-    if bar.button(Side::Left, "pin_evals", label).is_some_and(|b| b.on_hover_text(tip).clicked()) {
-        cx.session.toggle_eval_pin(cx.scene);
     }
 }
 

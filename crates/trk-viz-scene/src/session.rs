@@ -824,6 +824,28 @@ impl Session {
         self.activity
     }
 
+    /// Pins the screen to what it shows now, or lets it follow its runs again.
+    pub fn toggle_pin(&mut self, scene: &mut Scene) {
+        if scene.screen == Screen::Evals {
+            return self.toggle_eval_pin(scene);
+        }
+        scene.snap = if scene.snap.is_some() { None } else { self.snapshot(scene) };
+        self.refresh_run();
+    }
+
+    /// What the settings say about the pin, and what a click there does.
+    pub fn pin_label(&self, scene: &Scene) -> String {
+        // The columns of the eval matrix show their own snapshots.
+        let snap = self.snapshot(scene).filter(|_| scene.screen != Screen::Evals);
+        match (scene.is_pinned(), snap) {
+            (true, Some(s)) => format!("Pinned snap={s} · Resume Live"),
+            (true, None) => "Pinned · Resume Live".into(),
+            (false, Some(s)) => format!("Live (snap={s}) · Pin"),
+            (false, None) if scene.screen == Screen::Evals => "Live · Pin".into(),
+            (false, None) => "Live (head)".into(),
+        }
+    }
+
     /// Fetches the run again, as after resuming from a pinned snapshot.
     pub fn refresh_run(&mut self) {
         self.run_round += 1;
