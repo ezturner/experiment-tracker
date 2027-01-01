@@ -129,6 +129,11 @@ target/release/trk-ui --dir data/file --screen run --run marin-535b-hero
 # Web: build once with trunk and the wasm32-unknown-unknown target, then let trk serve it.
 (cd crates/trk-ui && trunk build --release)
 target/release/trk serve --mode file --web-dir crates/trk-ui/dist
+
+# Native desktop (Rune): standalone Rust desktop app sharing trk-viz-scene & trk-shaders across all 7 screens.
+(cd apps/trk-rune && cargo run --release -- --dir ../../data/file --screen evals)
+# Headless snapshot / tree inspection via Rune's built-in tooling:
+(cd apps/trk-rune && cargo run --release -- --dir ../../data/file --scene evals --snap /tmp/evals.png --settle --size 1440x900)
 ```
 
 The browser's address always holds the current view, and the desktop app takes the same text after `--link`:
@@ -153,7 +158,7 @@ The browser's address always holds the current view, and the desktop app takes t
 | `snap` | a pinned snapshot, so every number stays the same |
 | `theme`, `compute`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `webgl2` to try the fallback |
 
-`?` shows the keys of a screen. The main ones are `1` to `6` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
+`?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
 the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on `Auto`, the GPU or the CPU, `Shift+P` for
 the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
 

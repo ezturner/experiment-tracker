@@ -133,3 +133,36 @@ jobs:
           timeout 30 bash -c 'until curl -fsS http://127.0.0.1:8080/readyz >/dev/null; do sleep 1; done'
           TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
           docker stop tracker-ci
+
+  rune:
+    name: Rune native desktop app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/trk-rune
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rune toolchain and system libraries
+        run: |
+          rustc --version && cargo --version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev pkg-config
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rune-desktop
+          workspaces: "apps/trk-rune -> target"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy Rune desktop app
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test Rune desktop app (headless runtime)
+        run: cargo test --locked

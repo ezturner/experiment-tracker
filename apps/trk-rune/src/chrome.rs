@@ -464,7 +464,7 @@ pub fn footer(s: &AppState, c: &Colors) -> El {
     let right_text = if let Some((msg, _)) = &s.toast {
         msg.clone()
     } else {
-        "1-6:Screens  Shift+T:Theme  Shift+S:SQL  i:Ledger  v:View  g:Compute  Esc:Reset".to_owned()
+        "1-7:Screens  Shift+T:Theme  Shift+S:SQL  i:Ledger  v:View  g:Compute  Esc:Reset".to_owned()
     };
     let right_ink = if s.toast.is_some() { c.annotation_cyan } else { c.ink_muted };
 

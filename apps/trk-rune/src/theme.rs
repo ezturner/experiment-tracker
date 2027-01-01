@@ -87,6 +87,41 @@ impl Colors {
         let alpha = if wide { self.palette.band_wide_alpha } else { self.palette.band_fill_alpha };
         with_alpha(self.palette.series[idx % self.palette.series.len()], alpha)
     }
+
+    /// Subtle goal-aware heatmap tint (`<= 22%` alpha) for Screen 7 eval cells outside the `±2σ` tie band.
+    pub fn eval_tint(&self, z_delta: f64) -> Option<Color> {
+        const EVAL_TINT_MAX: f32 = 0.22;
+        if !z_delta.is_finite() || z_delta.abs() <= trk_viz_scene::evals::TIE_SIGMA {
+            return None;
+        }
+        let intensity = ((z_delta.abs() - trk_viz_scene::evals::TIE_SIGMA) / 5.0).clamp(0.0, 1.0) as f32;
+        let share = (0.06 + 0.16 * intensity).min(EVAL_TINT_MAX);
+        let alpha = (share * 255.0).round() as u8;
+        let base = if z_delta > 0.0 { self.palette.healthy_green } else { self.palette.nan_vermilion };
+        Some(with_alpha(base, alpha))
+    }
+
+    /// High-contrast ink (`>= 7:1` WCAG AAA over tinted cells) for Screen 7 delta / z-score values.
+    pub fn eval_delta_ink(&self, verdict: trk_viz_scene::evals::EvalVerdict) -> Color {
+        let dark = self.palette.bg_canvas[0] < 128;
+        match verdict {
+            trk_viz_scene::evals::EvalVerdict::Win => {
+                if dark {
+                    Color::srgba_u8(0x86, 0xEF, 0xAC, 0xFF)
+                } else {
+                    Color::srgba_u8(0x08, 0x3D, 0x22, 0xFF)
+                }
+            }
+            trk_viz_scene::evals::EvalVerdict::Loss => {
+                if dark {
+                    Color::srgba_u8(0xFD, 0xB4, 0xB4, 0xFF)
+                } else {
+                    Color::srgba_u8(0x6B, 0x10, 0x16, 0xFF)
+                }
+            }
+            trk_viz_scene::evals::EvalVerdict::Tie => self.ink_secondary,
+        }
+    }
 }
 
 /// Compact technical typography matching the wireframe spec.

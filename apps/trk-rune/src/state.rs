@@ -14,6 +14,7 @@ use trk_viz_data::{Client, Filter, RunsTable, Sort};
 use trk_viz_scene::{
     Link, Scene, Session, Viewport, anomaly,
     compare::{self, Axis, Delta, MOST},
+    evals::EvalMatrix,
     fleet::{self, FleetSummary},
     format, heat, ledger,
     link::{Colormap, Compute, Screen, Theme},
@@ -242,6 +243,30 @@ pub struct DerivedStatus {
     pub frame_ms: f64,
 }
 
+pub struct DerivedEvals {
+    pub matrix: Option<Arc<EvalMatrix>>,
+    pub snapshots: Option<Vec<i64>>,
+    pub errors: Vec<String>,
+    pub focus_axis: Option<Axis>,
+    pub focus_viewport: Viewport,
+    pub focus_strips: Vec<Option<Arc<Strip>>>,
+    pub focus_yrange: YRange,
+}
+
+impl Default for DerivedEvals {
+    fn default() -> Self {
+        Self {
+            matrix: None,
+            snapshots: None,
+            errors: Vec::new(),
+            focus_axis: None,
+            focus_viewport: Viewport::full(0),
+            focus_strips: Vec::new(),
+            focus_yrange: YRange { lo: 0.0, hi: 1.0, above: vec![], nonnegative: true },
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Derived {
     pub runs: DerivedRuns,
@@ -250,6 +275,7 @@ pub struct Derived {
     pub compare: DerivedCompare,
     pub traces: DerivedTraces,
     pub rollouts: DerivedRollouts,
+    pub evals: DerivedEvals,
     pub sql: DerivedSql,
     pub status: DerivedStatus,
 }
@@ -471,6 +497,10 @@ impl AppState {
                         || (self.session.knows_files()
                             && self.derived.run.detail.as_ref().is_some_and(|d| d.rollouts.is_empty())))
             }
+            Screen::Evals => {
+                !self.derived.evals.errors.is_empty()
+                    || (self.session.is_settled(&self.scene) && self.derived.evals.matrix.is_some())
+            }
         }
     }
 
@@ -547,6 +577,15 @@ impl AppState {
         (self.scene.rollouts.sort.0 as u8, self.scene.rollouts.sort.1).hash(&mut h);
         self.scene.rollouts.episode.hash(&mut h);
         self.scene.rollouts.diff.hash(&mut h);
+        self.scene.evals.runs.hash(&mut h);
+        (self.scene.evals.group as u8).hash(&mut h);
+        (self.scene.evals.mode as u8).hash(&mut h);
+        (self.scene.evals.sort as u8).hash(&mut h);
+        self.scene.evals.selected.hash(&mut h);
+        self.scene.evals.drawer.hash(&mut h);
+        (self.scene.evals.align as u8).hash(&mut h);
+        self.scene.evals.collapsed.hash(&mut h);
+        self.scene.evals.errors.hash(&mut h);
         // Session versions:
         self.session.runs_version().hash(&mut h);
         self.session.detail_version().hash(&mut h);
@@ -857,6 +896,51 @@ impl AppState {
             self.derived.compare.versus = versus;
         }
 
+        // Screen 7: Checkpoint Eval Matrix.
+        if self.scene.screen == Screen::Evals {
+            self.derived.evals.errors = self.session.evals_errors(&self.scene);
+            self.derived.evals.snapshots = self.session.eval_snapshots(&self.scene);
+            let matrix = self.session.eval_matrix(&self.scene);
+            let eval_runs = self.session.eval_runs(&self.scene);
+            if let (Some(m), Some(runs)) = (&matrix, &eval_runs) {
+                let axis = Axis::new(self.scene.evals.align, runs);
+                let vp = self.scene.evals.zoom.map_or(axis.full, |z| z.clamp(axis.full));
+                let sel_metric = self
+                    .scene
+                    .evals
+                    .selected
+                    .as_deref()
+                    .and_then(|sel| m.rows.iter().find(|r| r.metric == sel).map(|r| r.metric.as_str()))
+                    .or_else(|| m.rows.first().map(|r| r.metric.as_str()));
+                let mut strips = Vec::with_capacity(runs.len());
+                let mut yr: Option<YRange> = None;
+                if let Some(metric) = sel_metric {
+                    for col_idx in 0..runs.len() {
+                        let st = self.session.eval_focus_strip(&self.scene, col_idx, metric);
+                        if let Some(s) = &st {
+                            let own_v = axis.own(col_idx, vp);
+                            load.scalars += s.visible(own_v).len() as u64;
+                            let syr = YRange::of(s, own_v, false, false);
+                            match &mut yr {
+                                Some(acc) => acc.include(syr.lo, syr.hi),
+                                None => yr = Some(syr),
+                            }
+                        }
+                        strips.push(st);
+                    }
+                }
+                self.derived.evals.focus_axis = Some(axis);
+                self.derived.evals.focus_viewport = vp;
+                self.derived.evals.focus_strips = strips;
+                self.derived.evals.focus_yrange =
+                    yr.unwrap_or(YRange { lo: 0.0, hi: 1.0, above: vec![], nonnegative: true });
+            } else {
+                self.derived.evals.focus_axis = None;
+                self.derived.evals.focus_strips.clear();
+            }
+            self.derived.evals.matrix = matrix;
+        }
+
         // SQL Drawer.
         self.derived.sql.running = self.session.sql_running() || self.scene.sql.ask;
         let sql_ver = self.session.sql_version();
@@ -1003,6 +1087,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "6" => {
                 s.go(Screen::Rollouts);
+                true
+            }
+            "7" => {
+                s.go(Screen::Evals);
                 true
             }
             "T" => {

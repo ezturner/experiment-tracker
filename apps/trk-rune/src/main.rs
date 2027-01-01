@@ -5,6 +5,7 @@
 mod chart;
 mod chrome;
 mod compare;
+mod evals;
 mod rollouts;
 mod routing;
 mod run;
@@ -42,7 +43,7 @@ struct Args {
     /// Read a data directory directly, without any server.
     #[arg(long, env = "TRK_DIR", value_name = "DIR")]
     dir: Option<PathBuf>,
-    /// Initial screen: runs, run, routing, compare, traces, or rollouts.
+    /// Initial screen: runs, run, routing, compare, traces, rollouts, or evals.
     #[arg(long)]
     screen: Option<String>,
     /// Initial project name.
@@ -116,6 +117,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Screen::Compare => compare::view(s, &c),
         Screen::Traces => traces::view(s, &c),
         Screen::Rollouts => rollouts::view(s, &c),
+        Screen::Evals => evals::view(s, &c),
     };
 
     let mut root = col().key("trk-root").w_full().h_full().fill(c.bg_canvas).child(chrome::top_bar(s, &c));
@@ -169,6 +171,9 @@ const SCENES: &[SceneEntry] = &[
     }),
     ("rollouts", |s| {
         s.go(Screen::Rollouts);
+    }),
+    ("evals", |s| {
+        s.go(Screen::Evals);
     }),
     ("sql", |s| {
         if !s.scene.sql.open {
@@ -343,13 +348,14 @@ mod tests {
         press_key(&mut rt, Key::Escape, Mods::default());
         assert!(!rt.state.scene.sql.open);
 
-        // Switch screens 1..6 via keyboard shortcuts.
+        // Switch screens 1..7 via keyboard shortcuts.
         for (digit, expected) in [
             ("2", Screen::Run),
             ("3", Screen::Routing),
             ("4", Screen::Compare),
             ("5", Screen::Traces),
             ("6", Screen::Rollouts),
+            ("7", Screen::Evals),
             ("1", Screen::Runs),
         ] {
             press_key(&mut rt, Key::Text(digit.into()), Mods::default());
@@ -415,5 +421,20 @@ mod tests {
         drive_until_settled(&mut rt);
         assert!(rt.state.derived.rollouts.page.is_some(), "rollouts page loaded");
         assert!(rt.state.derived.rollouts.episode.is_some(), "rollout transcript loaded");
+
+        // Switch to Screen 7 (7:Evals) and verify Marin triple, hash drift, scorecard & progression drawer.
+        press_key(&mut rt, Key::Text("7".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        let m = rt.state.derived.evals.matrix.as_ref().expect("eval matrix loaded");
+        assert!(m.rows.len() >= 30, "expected >= 30 eval benchmarks, got {}", m.rows.len());
+        assert_eq!(m.total_hash_drifts, 1, "fork has 1 drifted eval harness hash");
+        assert!(rt.find("evals-scorecard-row").is_some(), "scorecard row mounted");
+        assert!(rt.find("evals-progression-drawer").is_some(), "progression drawer mounted");
+
+        // Toggle mode to z-σ and sort to Worst ↓ via toolbar buttons.
+        click(&mut rt, "eval-mode-zscore");
+        assert_eq!(rt.state.scene.evals.mode, trk_viz_scene::evals::EvalMode::ZScore);
+        click(&mut rt, "eval-sort-delta_asc");
+        assert_eq!(rt.state.scene.evals.sort, trk_viz_scene::evals::EvalSort::WorstFirst);
     }
 }

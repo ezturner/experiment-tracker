@@ -242,8 +242,8 @@ fn fleet_strip(s: &AppState, c: &Colors) -> El {
         .child(text(format!("⚠ {} NaN", f.with_nans)).font(font::MONO).color(nan_ink));
 
     if let Some(avg) = f.avg_mfu {
-        let delta_str = f.delta_vs_peak_pct.map_or(String::new(), |d| format!(" ({d:+.1}% vs peak)"));
-        let delta_ink = if f.delta_vs_peak_pct.is_some_and(|d| d < -2.0) { c.spike_amber } else { c.ink_secondary };
+        let delta_str = f.delta_vs_peak_pp.map_or(String::new(), |d| format!(" ({d:+.1} pp vs peak)"));
+        let delta_ink = if f.delta_vs_peak_pp.is_some_and(|d| d < -2.0) { c.spike_amber } else { c.ink_secondary };
         r = r
             .child(text("·").font(font::MONO).color(c.ink_muted))
             .child(text(format!("avg MFU {avg:.1}%{delta_str}")).font(font::MONO).color(delta_ink));
@@ -491,8 +491,8 @@ fn build_run_row(s: &AppState, idx: usize) -> El {
         let (mfu_txt, mfu_ink) = match table.number("mfu", r) {
             None => ("—".to_owned(), c.ink_muted),
             Some(v) if v.is_nan() => ("NaN".to_owned(), c.nan_vermilion),
-            Some(v) => {
-                let pct = fleet::mfu_percent(v);
+            Some(_) => {
+                let pct = fleet::mfu_percent(table, r).unwrap_or(0.0);
                 let dropped = fleet::mfu_drop_pct(table, r).is_some_and(|d| d > fleet::MFU_DROP_WARN);
                 (format!("{pct:.1}%"), if dropped { c.spike_amber } else { c.ink_primary })
             }

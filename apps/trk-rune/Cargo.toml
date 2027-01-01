@@ -25,3 +25,12 @@ web-time = "1.1"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 trk-store = { path = "../../crates/trk-store" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = 0
+
+[profile.dev]
+opt-level = 1
+debug = 0
