@@ -34,6 +34,9 @@ pub struct RunHead {
     pub covered_rev: i64,
     /// Oldest snapshot that still reads exactly.
     pub snapshot_floor: i64,
+    /// The newest segments are missing from the counts and extremes in the run's record.
+    #[serde(default)]
+    pub recount: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,9 +877,15 @@ impl State {
     pub fn plan_seal(&self, seal: &SealCommit) -> Result<Vec<Op>> {
         let entry = self.entry(seal.run)?;
         let covered = entry.head.covered_rev.max(seal.covered_rev);
+        let recount = match seal.counted_rev {
+            // Another seal came in between. Its own count is still to come.
+            Some(rev) if rev < covered => return Ok(vec![]),
+            Some(_) => false,
+            None => entry.head.recount || !seal.parts.is_empty(),
+        };
         let mut ops: Vec<Op> = seal.parts.iter().cloned().map(Op::Part).collect();
         ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
-        let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, ..entry.head };
+        let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, recount, ..entry.head };
         ops.push(Op::Head { run: seal.run, head });
         let mut record = entry.record.clone();
         merge_live(&mut record, &seal.live);

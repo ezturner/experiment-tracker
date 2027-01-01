@@ -335,7 +335,8 @@ impl Store {
         if cfg.background && !cfg.read_only {
             let ttl = cfg.lease_ttl;
             let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.clone(), ttl));
-            store.background.lock().push(task);
+            let counts = tokio::spawn(recount(Arc::downgrade(&store)));
+            store.background.lock().extend([task, counts]);
         }
         store
     }
@@ -807,15 +808,35 @@ impl Store {
     /// Seals a run and refreshes what the runs table shows about its history.
     pub async fn seal(&self, run: RunId) -> Result<usize> {
         let sealed = self.metrics.seal(run).await?;
-        if sealed > 0 {
+        // Also if an earlier count failed: the catalog remembers until one goes through.
+        if self.runs.run_head(run).await?.recount {
             self.recount(run).await?;
         }
         Ok(sealed)
     }
 
+    /// Repeats the counts that are missing after a seal, whichever process was to take them.
+    async fn recount_all(&self) -> Result<()> {
+        for (run, _) in self.runs.all_heads().await?.into_iter().filter(|(_, head)| head.recount) {
+            if self.runs.graph(run).await?.deleted {
+                continue;
+            }
+            let count = async {
+                // Another node may have done it by now.
+                if self.runs.run_head(run).await?.recount { self.recount(run).await } else { Ok(()) }
+            };
+            if let Err(e) = self.engine.borrow(run, count).await {
+                tracing::warn!("counting run {run} failed and will be retried: {e}");
+            }
+        }
+        Ok(())
+    }
+
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
-        let mut q = QueryRequest::new(QueryKind::Find);
+        let counted_rev = self.metrics.head(run).await?;
+        let ask = |kind| QueryRequest { snapshot: Some(counted_rev), ..QueryRequest::new(kind) };
+        let mut q = ask(QueryKind::Find);
         q.limit = Some(MAX_FIND);
         let mut counts = [0, 0];
         for (n, test) in counts.iter_mut().zip([Test::Spike(Spike::default()), Test::Nan]) {
@@ -823,7 +844,7 @@ impl Store {
             *n = self.query(run, &q).await?.1.batch.num_rows() as i32;
         }
         let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;
-        let mut q = QueryRequest::new(QueryKind::Summary);
+        let mut q = ask(QueryKind::Summary);
         let known = headline_metrics().into_iter().filter_map(|m| dict.by_name.get(m));
         let scalar = known.filter(|m| dict.by_id.get(*m).is_some_and(|d| d.spec.kind == MetricKind::Scalar));
         q.metrics = scalar.map(|m| MetricRef::Id(m.0)).collect();
@@ -851,7 +872,8 @@ impl Store {
                 .collect(),
             ..LiveSummary::default()
         };
-        self.runs.commit_seal(&SealCommit { run, live, ..SealCommit::default() }).await
+        let counted = SealCommit { run, live, counted_rev: Some(counted_rev), ..SealCommit::default() };
+        self.runs.commit_seal(&counted).await
     }
 
     /// Keeps a file that belongs to a run, such as its console log. A later upload replaces it.
@@ -1020,6 +1042,19 @@ async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
             if let Err(e) = store.metrics.compact(run, 8).await {
                 tracing::error!("compacting run {run} failed and will be retried: {e}");
             }
+        }
+    }
+}
+
+/// Takes the counts that failed or never came, without waiting for the next seal of their runs.
+async fn recount(store: Weak<Store>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(store) = store.upgrade() else { return };
+        if let Err(e) = store.recount_all().await {
+            tracing::warn!("could not look for runs to count: {e}");
         }
     }
 }

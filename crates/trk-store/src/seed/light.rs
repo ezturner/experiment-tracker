@@ -302,7 +302,7 @@ impl Small {
             last_heartbeat_at: r.last_visible_ms,
             step_finalized: r.last_step,
         };
-        let head = RunHead { head: self.head, covered_rev: self.head, snapshot_floor: 0 };
+        let head = RunHead { head: self.head, covered_rev: self.head, ..RunHead::default() };
         vec![Op::Run(Box::new(self.record)), Op::Attempt(attempt), Op::Writer(writer), Op::Head { run, head }]
     }
 }

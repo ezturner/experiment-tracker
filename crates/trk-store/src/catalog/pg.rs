@@ -26,7 +26,8 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 2] = [(1, include_str!("schema.sql")), (2, include_str!("schema2.sql"))];
+const MIGRATIONS: [(i32, &str); 3] =
+    [(1, include_str!("schema.sql")), (2, include_str!("schema2.sql")), (4, include_str!("schema4.sql"))];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
 pub(crate) fn db(e: sqlx::Error) -> Error {
@@ -361,6 +362,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "head": "bigint" => |h| h.1.head,
         "covered_rev": "bigint" => |h| h.1.covered_rev,
         "snapshot_floor": "bigint" => |h| h.1.snapshot_floor,
+        "recount": "boolean" => |h| h.1.recount,
     });
     for b in pick!(ops, Receipts) {
         upsert!(tx, latest(b.entries.iter(), |e| e.seq), "trk_receipts", "attempt_id, writer_id, seq", {
@@ -497,6 +499,8 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             head: col(r, "head")?,
             covered_rev: col(r, "covered_rev")?,
             snapshot_floor: col(r, "snapshot_floor")?,
+            // Opening a catalog for reading does not upgrade it.
+            recount: r.try_get("recount").unwrap_or_default(),
         };
         s.apply(Op::Head { run: RunId(col(r, "run_id")?), head });
         Ok(())
@@ -744,6 +748,34 @@ mod tests {
         assert!(matches!(c.ensure_project("local", "other").await, Err(Error::Unavailable(_))));
         assert!(c.get_project("other").await.is_err(), "a refused commit leaves memory alone");
         assert!(d.ensure_project("local", "other").await.is_ok());
+        pg.close().await;
+    }
+
+    /// A catalog from before migration 4 can be read as it is, and is upgraded when it is written.
+    #[tokio::test]
+    async fn an_older_catalog_gains_the_mark_for_due_counts() {
+        let Some(pg) = PgSchema::new("recount").await else { return };
+        let open = |migrate| load(&pg.url, Some(&pg.schema), migrate);
+        let o = open(true).await.unwrap();
+        let c = Catalog::new(o.state, Box::new(PgJournal::take_over(o.pool.clone(), "store").await.unwrap()));
+        let p = c.ensure_project("local", "east").await.unwrap().id;
+        let run = RunRecordV4 { project: p, name: "r".into(), ..RunRecordV4::default() };
+        let id = c.put_run(&run, None).await.unwrap().0;
+        let part = SegmentPart { path: "p".into(), run: id, ..SegmentPart::default() };
+        let seal = SealCommit { run: id, covered_rev: 2, parts: vec![part], ..SealCommit::default() };
+        c.commit_seal(&seal).await.unwrap();
+        assert!(open(false).await.unwrap().state.head(id).unwrap().recount);
+        let back = "ALTER TABLE trk_heads DROP COLUMN recount; DELETE FROM trk_schema_migrations WHERE version = 4";
+        sqlx::Executor::execute(&o.pool, sqlx::raw_sql(back)).await.unwrap();
+
+        let head = RunHead { head: 2, covered_rev: 2, ..RunHead::default() };
+        assert_eq!(open(false).await.unwrap().state.head(id).unwrap(), head);
+        let o = open(true).await.unwrap();
+        assert_eq!(o.state.head(id).unwrap(), head);
+        let c = Catalog::new(o.state, Box::new(PgJournal::take_over(o.pool, "store").await.unwrap()));
+        c.commit_seal(&seal).await.unwrap();
+        assert!(open(false).await.unwrap().state.head(id).unwrap().recount);
+        drop(c);
         pg.close().await;
     }
 }

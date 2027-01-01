@@ -154,8 +154,8 @@ impl Journal for FileJournal {
 mod tests {
     use super::*;
     use crate::{
-        catalog::Catalog,
-        traits::{NewAttempt, ReceiptBlock, ReceiptEntry, RunStoreV4, SealCommit},
+        catalog::{Catalog, RunHead},
+        traits::{LiveSummary, NewAttempt, ReceiptBlock, ReceiptEntry, RunStoreV4, SealCommit, SegmentPart},
     };
     use trk_core::{MetricSpec, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec};
 
@@ -225,6 +225,46 @@ mod tests {
         c.ensure_project("local", "three").await.unwrap();
         drop(c);
         assert!(open(dir.path(), u64::MAX).get_project("three").await.is_ok());
+    }
+
+    /// Counts that are due stay due, unless the ones that come in are older than the newest seal.
+    #[tokio::test]
+    async fn a_seal_is_uncounted_until_its_counts_arrive() {
+        // As written before there was a mark for it.
+        let old = r#"{"op":"head","v":{"run":1,"head":{"head":7,"covered_rev":7,"snapshot_floor":2}}}"#;
+        let head = RunHead { head: 7, covered_rev: 7, snapshot_floor: 2, recount: false };
+        assert!(matches!(serde_json::from_str(old).unwrap(), Op::Head { run: RunId(1), head: h } if h == head));
+
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path(), u64::MAX);
+        let p = c.ensure_project("local", "east").await.unwrap().id;
+        let run = RunRecordV4 { project: p, name: "r".into(), ..RunRecordV4::default() };
+        let id = c.put_run(&run, None).await.unwrap().0;
+        let seal = |covered_rev: i64, parts: Vec<SegmentPart>| SealCommit {
+            run: id,
+            covered_rev,
+            parts,
+            ..SealCommit::default()
+        };
+        let part = || vec![SegmentPart { path: "p".into(), run: id, ..SegmentPart::default() }];
+        let counts = |rev, n| {
+            let live = LiveSummary { nan_count: Some(n), ..LiveSummary::default() };
+            SealCommit { run: id, live, counted_rev: Some(rev), ..SealCommit::default() }
+        };
+        c.commit_seal(&seal(1, vec![])).await.unwrap();
+        assert!(!c.run_head(id).await.unwrap().recount, "nothing to count");
+        c.commit_seal(&seal(2, part())).await.unwrap();
+        c.commit_seal(&seal(3, vec![])).await.unwrap();
+        c.commit_seal(&counts(2, 5)).await.unwrap();
+        drop(c);
+        let c = open(dir.path(), 1);
+        assert!(c.run_head(id).await.unwrap().recount);
+        assert_eq!(c.get_run_by_id(id).await.unwrap().nan_count, 0);
+        c.commit_seal(&counts(3, 6)).await.unwrap();
+        drop(c);
+        let c = open(dir.path(), 1);
+        assert!(!c.run_head(id).await.unwrap().recount);
+        assert_eq!(c.get_run_by_id(id).await.unwrap().nan_count, 6);
     }
 
     #[tokio::test]

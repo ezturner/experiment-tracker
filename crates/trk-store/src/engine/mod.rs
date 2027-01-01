@@ -501,6 +501,22 @@ impl Engine {
         self.hot(run).await
     }
 
+    /// Does something to a run that may belong to nobody, and then leaves it as free as it was.
+    /// Another node's run is left to that node.
+    pub(crate) async fn borrow(&self, run: RunId, work: impl Future<Output = Result<()>>) -> Result<()> {
+        let had = self.mine(run);
+        let hot = match self.own(run).await {
+            Err(Error::Unavailable(_)) if !had => return Ok(()),
+            hot => hot?,
+        };
+        let before = crate::now_ms() + 1;
+        let done = work.await;
+        if let Some(node) = self.node.as_ref().filter(|_| !had && !hot.needs_seal()) {
+            node.release(run, before).await?;
+        }
+        done
+    }
+
     /// Passes an error on. If it says that another node took the run over, this one lets go of it.
     fn lost<T>(&self, run: RunId, result: Result<T>) -> Result<T> {
         if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
@@ -745,7 +761,14 @@ impl Engine {
         if live.last_visible_ms.is_none() {
             live.last_visible_ms = Some(crate::now_ms());
         }
-        let commit = SealCommit { run: hot.run, covered_rev: covered, parts: parts.clone(), receipts, live };
+        let commit = SealCommit {
+            run: hot.run,
+            covered_rev: covered,
+            parts: parts.clone(),
+            receipts,
+            live,
+            ..SealCommit::default()
+        };
         self.lost(hot.run, self.runs.commit_seal(&commit).await)?;
         let freed = table.read().bytes;
         {

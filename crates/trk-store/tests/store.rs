@@ -438,6 +438,44 @@ every_mode!(an_interrupted_seal_does_not_bring_back_a_deleted_attempt, env, {
     assert!(lab.lineage(lab.run).await.is_empty());
 });
 
+every_mode!(counts_that_failed_are_taken_again, env, {
+    let mut lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let nans = async |lab: &Lab| lab.store.runs.get_run_by_id(lab.run).await.unwrap().nan_count;
+    for (i, repair) in ["by the next seal", "after a restart"].into_iter().enumerate() {
+        // Nothing of the history is in memory yet, and the oldest segment cannot be read for a while.
+        lab = lab.reopen(&env).await;
+        let io = lab.store.engine().io().clone();
+        let path = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0).path;
+        let whole = io.size(&path).and_then(|n| io.get_ranges(&path, std::slice::from_ref(&(0..n)))).unwrap();
+        io.remove(std::slice::from_ref(&path)).unwrap();
+        let seq = i as i64 + 2;
+        lab.log(lab.key(0, seq), line(seq * 10..seq * 10 + 1, f64::NAN)).await.unwrap();
+        assert!(lab.store.seal(lab.run).await.is_err());
+        io.put(&path, &whole[0]).unwrap();
+        let segments = lab.store.runs.list_parts(lab.run).await.unwrap().len();
+        assert_eq!((segments, nans(&lab).await), (i + 2, i as i32), "the seal went through, the counts did not");
+
+        if i == 0 {
+            assert_eq!(lab.store.seal(lab.run).await.unwrap(), 0);
+        } else {
+            drop((io, lab.store));
+            tokio::time::sleep(env.config().lease_ttl + Duration::from_millis(50)).await;
+            lab.store = Store::open(StoreConfig { background: true, ..env.config() }).await.unwrap();
+            for _ in 0..500 {
+                if nans(&lab).await > i as i32 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert_eq!(nans(&lab).await, i as i32 + 1, "{repair}");
+        assert_eq!(lab.store.runs.list_parts(lab.run).await.unwrap().len(), segments, "{repair}");
+    }
+    lab.store.close().await.unwrap();
+});
+
 every_mode!(reading_a_run_does_not_put_off_its_seal, env, {
     let mut cfg = env.config();
     cfg.engine.seal_age_ms = 300;

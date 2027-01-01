@@ -309,6 +309,9 @@ pub struct SealCommit {
     pub parts: Vec<SegmentPart>,
     pub receipts: Vec<ReceiptBlock>,
     pub live: LiveSummary,
+    /// Set if `live` has the counts and extremes of everything up to this revision. They are due
+    /// after every commit of segments.
+    pub counted_rev: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
