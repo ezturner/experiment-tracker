@@ -314,13 +314,18 @@ pub async fn open_watch(app: Shared, req: WatchRequest, client_key: String) -> A
                 _ = run_tick.tick() => {
                     // Reserve channel slots BEFORE taking items from `pending_runs`, so slow clients
                     // coalesce remaining items in place instead of silently dropping updates.
-                    while let Some(&rid) = pending_runs.keys().next() {
+                    // Snapshot keys so one transiently failing run never starves sibling runs.
+                    let ready_ids: Vec<RunId> = pending_runs.keys().copied().collect();
+                    for rid in ready_ids {
                         let permit = match tx.try_reserve() {
                             Ok(p) => p,
                             Err(mpsc::error::TrySendError::Full(_)) => break,
                             Err(mpsc::error::TrySendError::Closed(_)) => return,
                         };
-                        let dirty = pending_runs.remove(&rid).unwrap_or_default();
+                        let Some(dirty) = pending_runs.remove(&rid) else {
+                            drop(permit);
+                            continue;
+                        };
                         match app_task.store.run_tick(rid, dirty).await {
                             Ok(mut tick) => {
                                 let prev_epoch = last_lineage.insert(rid, tick.lineage_epoch);
@@ -345,10 +350,9 @@ pub async fn open_watch(app: Shared, req: WatchRequest, client_key: String) -> A
                                 last_lineage.remove(&rid);
                             }
                             Err(_) => {
-                                // Transient failure: restore dirty bits to retry on the next tick.
+                                // Transient failure: restore dirty bits and continue flushing other runs.
                                 drop(permit);
                                 pending_runs.entry(rid).or_default().merge(dirty);
-                                break;
                             }
                         }
                     }

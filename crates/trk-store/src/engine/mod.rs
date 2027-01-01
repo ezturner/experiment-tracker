@@ -138,6 +138,10 @@ impl Hot {
         self.state.read().head
     }
 
+    pub fn applied(&self) -> i64 {
+        self.state.read().applied
+    }
+
     /// The receipt of an earlier batch, or an error when it is too old to tell.
     fn receipt(&self, attempt: i32, writer: i32, seq: i64) -> Result<Option<(i64, [u8; 32])>> {
         let s = self.state.read();
@@ -494,8 +498,9 @@ impl Engine {
         let mut touched: FxHashMap<RunId, Arc<Hot>> = FxHashMap::default();
         for (run, revision, received_ms, frame) in records {
             let hot = self.hot(run).await?;
-            // Skip revisions already published in memory (idempotent across eviction/unknown-run replays).
-            if revision <= hot.head() {
+            // Compare against `applied` (not `head`): `Op::Attempt` raises catalog `head` ahead of
+            // unsealed WAL revisions, while `applied` tracks what is actually loaded in memory/segments.
+            if revision <= hot.applied() {
                 continue;
             }
             match frame {

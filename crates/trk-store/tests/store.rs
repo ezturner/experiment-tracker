@@ -836,3 +836,47 @@ async fn read_only_sync_tail_preserves_unsealed_points_across_compaction_and_rec
     assert!(saw_detail, "recount must emit StoreEvent::RunDetail");
     writer.close().await.unwrap();
 }
+
+/// Regression test for B1: a read-only `--dir` / MCP reader syncing a run that resumed across
+/// multiple unsealed attempts (where `Op::Attempt` raises catalog `head` ahead of unsealed WAL
+/// batches) must load ALL attempt-1 and attempt-2 points without skipping revisions <= head.
+#[tokio::test]
+async fn read_only_sync_tail_preserves_all_points_across_unsealed_resumed_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let lab = Lab::new(writer.clone(), 1).await;
+
+    // Open read-only reader BEFORE the resumed run is created.
+    let reader =
+        Store::open(StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) })
+            .await
+            .unwrap();
+
+    // Writer creates a new run, logs attempt 1 (steps 0..4, including a NaN at step 2),
+    // then resumes as attempt 2 (bumping catalog head!) and logs steps 3..6 — all unsealed.
+    let run = lab.child("resumed-live", None).await;
+    let att1 = lab.attempt(run, None).await;
+    let w1 = lab.writers(run, 1).await[0];
+    lab.log_to(run, Key { attempt: att1, writer: w1, seq: 1 }, [(0, 1.0), (1, 1.1), (2, f64::NAN), (3, 1.3)])
+        .await
+        .unwrap();
+    let att2 = lab.attempt(run, Some(3)).await;
+    let w2 = lab.writers(run, 1).await[0];
+    lab.log_to(run, Key { attempt: att2, writer: w2, seq: 1 }, [(3, 1.2), (4, 1.1), (5, 1.0)]).await.unwrap();
+
+    let _ = reader.sync_tail().await.unwrap();
+
+    // Every attempt-1 point before the resume step (including the NaN at step 2) AND every
+    // attempt-2 point must be present on the reader!
+    let mut q = QueryRequest::new(QueryKind::Scan);
+    q.metrics = vec![MetricRef::Id(lab.loss)];
+    let (_, ans) = reader.query(run, &q).await.unwrap();
+    let steps = ans.batch.column_by_name("step").unwrap().as_primitive::<Int64Type>();
+    let got_steps: Vec<i64> = (0..steps.len()).map(|i| steps.value(i)).collect();
+    assert_eq!(got_steps, vec![0, 1, 2, 3, 4, 5], "attempt-1 points must not be skipped after resume");
+    let health = reader.health(run, None).await.unwrap();
+    assert_eq!(health.nans.count, 1, "NaN in unsealed attempt 1 must be detected by reader");
+
+    writer.close().await.unwrap();
+}

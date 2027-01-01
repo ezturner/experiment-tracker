@@ -26,6 +26,10 @@ data:
 
     frontend api
         bind :8080
+        # Strip client-supplied forwarding headers and stamp the true peer IP for per-client watch caps.
+        http-request del-header x-forwarded-for
+        http-request del-header x-real-ip
+        option forwardfor
         acl is_watch path -i /v1/watch
         acl is_run_stream path_reg ^/v1/projects/[^/]+/runs/[^/]+/stream$
         use_backend trackers_watch if is_watch or is_run_stream

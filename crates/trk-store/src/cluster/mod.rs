@@ -591,10 +591,17 @@ pub(crate) async fn notify_live_loop(node: Weak<Node>) {
             let payload = if batch.len() > 200 {
                 "*".to_owned()
             } else {
-                batch.into_iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join(",")
+                batch.iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join(",")
             };
-            let _ =
-                sqlx::query("SELECT pg_notify(current_schema() || ':live', $1)").bind(payload).execute(&n.pool).await;
+            if sqlx::query("SELECT pg_notify(current_schema() || ':live', $1)")
+                .bind(payload)
+                .execute(&n.pool)
+                .await
+                .is_err()
+            {
+                // Transient DB hiccup: put the batch back so the next wakeup retries it.
+                n.live_pending.lock().extend(batch);
+            }
             drop(n);
             tokio::time::sleep(Duration::from_millis(LIVE_NOTIFY_MS as u64)).await;
         }

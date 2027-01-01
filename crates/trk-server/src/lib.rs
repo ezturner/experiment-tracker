@@ -209,7 +209,9 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         let stopped = async move {
             let _ = stopped.await;
         };
-        axum::serve(listener, service).with_graceful_shutdown(stopped).await
+        axum::serve(listener, service.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(stopped)
+            .await
     });
     Ok(Running { addr, store, draining, stop, task })
 }

@@ -89,11 +89,13 @@ impl SharedStatus {
 /// Idle timeout before reconnecting a silent SSE stream (server emits `: keepalive` every 15 s).
 const IDLE_TIMEOUT_MS: u64 = 45_000;
 
-/// Adds deterministic 0–25% jitter to reconnect backoffs without needing an external RNG crate.
-fn jittered_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
+/// Adds per-client 0–25% jitter to reconnect backoffs (seeded from object address + attempt)
+/// without needing an external RNG crate, so concurrent viewers don't reconnect in lockstep.
+fn jittered_backoff_ms(base_ms: u64, attempt: u32, salt: usize) -> u64 {
     let spread = (base_ms / 4).max(1);
-    let mix = ((attempt as u64).wrapping_mul(37).wrapping_add(13)) % spread;
-    base_ms.saturating_add(mix)
+    let mix = (salt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add((attempt as u64).wrapping_mul(37))
+        ^ ((salt as u64) >> 17);
+    base_ms.saturating_add(mix % spread)
 }
 
 fn is_missing_endpoint(status: u16, body: &str) -> bool {
@@ -264,7 +266,7 @@ mod native {
                             LiveStatus::Reconnecting
                         });
                         wake();
-                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
                         backoff_ms = (backoff_ms * 2).min(5_000);
                         let sleep = tokio::time::sleep(Duration::from_millis(wait));
                         tokio::select! {
@@ -286,7 +288,7 @@ mod native {
                         LiveStatus::Reconnecting
                     });
                     wake();
-                    let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                    let wait = jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     let sleep = tokio::time::sleep(Duration::from_millis(wait));
                     tokio::select! {
@@ -318,7 +320,8 @@ mod native {
                         msgs.clear();
                         if parser.push(&bytes, &mut msgs).is_err() {
                             consecutive_failures += 1;
-                            let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                            let wait =
+                                jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
                             backoff_ms = (backoff_ms * 2).min(5_000);
                             reconnect_wait = Some(wait);
                             break;
@@ -336,7 +339,7 @@ mod native {
                                 wake();
                                 if let Some(ms) = drain_ms {
                                     backoff_ms = 250;
-                                    reconnect_wait = Some(jittered_backoff_ms(ms, 1));
+                                    reconnect_wait = Some(jittered_backoff_ms(ms, 1, Arc::as_ptr(&status) as usize));
                                     drained = true;
                                     break;
                                 }
@@ -348,7 +351,7 @@ mod native {
                     }
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                         consecutive_failures += 1;
-                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
                         backoff_ms = (backoff_ms * 2).min(5_000);
                         reconnect_wait = Some(wait);
                         break;
@@ -559,7 +562,7 @@ mod wasm {
                         failures += 1;
                         status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
                         wake();
-                        sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
+                        sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures, Arc::as_ptr(&status) as usize) as i32).await;
                         backoff_ms = (backoff_ms * 2).min(5_000);
                     }
                     continue;
@@ -568,7 +571,8 @@ mod wasm {
                     failures += 1;
                     status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
                     wake();
-                    sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
+                    sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures, Arc::as_ptr(&status) as usize) as i32)
+                        .await;
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     continue;
                 }
@@ -656,7 +660,7 @@ mod wasm {
             failures += 1;
             status.set(LiveStatus::Reconnecting);
             wake();
-            sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
+            sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures, Arc::as_ptr(&status) as usize) as i32).await;
             backoff_ms = (backoff_ms * 2).min(5_000);
         }
     }

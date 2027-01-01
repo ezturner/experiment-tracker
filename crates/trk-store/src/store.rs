@@ -114,6 +114,9 @@ struct TailState {
     catalog_gen: u64,
     catalog_offset: u64,
     wal_offsets: BTreeMap<u64, u64>,
+    /// Retained across transient `tail_wal` errors so unsealed batches are still replayed on retry.
+    pending_evicted: rustc_hash::FxHashSet<RunId>,
+    pending_evict_all: bool,
 }
 
 pub struct Store {
@@ -265,6 +268,8 @@ impl Store {
                 catalog_gen: catalog_cursor.0,
                 catalog_offset: catalog_cursor.1,
                 wal_offsets: engine.initial_wal_offsets(),
+                pending_evicted: rustc_hash::FxHashSet::default(),
+                pending_evict_all: false,
             }))
         });
         Ok(Self::start(cfg, id, runs, engine, None, tail, guard))
@@ -658,8 +663,6 @@ impl Store {
         };
         let mut cursor = tail.lock().await;
         let mut events = vec![];
-        let mut evicted_runs: rustc_hash::FxHashSet<RunId> = rustc_hash::FxHashSet::default();
-        let mut evict_all = false;
         if self.mode == Mode::File {
             let dir = self.data.join("catalog");
             let generation = blocking({
@@ -672,7 +675,8 @@ impl Store {
                 self.runs.replace_catalog_state(state).await?;
                 cursor.catalog_gen = new_gen;
                 cursor.catalog_offset = extent.valid;
-                evict_all = true;
+                cursor.pending_evict_all = true;
+                cursor.pending_evicted.clear();
                 if let Ok(projects) = self.runs.list_projects().await {
                     for (p, _) in projects {
                         let ev = StoreEvent::FleetReset { project: p.id };
@@ -708,7 +712,7 @@ impl Store {
                     sealed_runs.dedup();
                     for run in sealed_runs {
                         self.engine.evict_run(run);
-                        evicted_runs.insert(run);
+                        cursor.pending_evicted.insert(run);
                         touched_runs.push((run, false, false));
                     }
                     if purged && let Ok(projects) = self.runs.list_projects().await {
@@ -756,8 +760,12 @@ impl Store {
                 }
             }
         }
+        let evicted = cursor.pending_evicted.clone();
+        let evict_all = cursor.pending_evict_all;
         let wal_events =
-            self.engine.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets, &evicted_runs, evict_all).await?;
+            self.engine.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets, &evicted, evict_all).await?;
+        cursor.pending_evicted.clear();
+        cursor.pending_evict_all = false;
         events.extend(wal_events);
         Ok(events)
     }
