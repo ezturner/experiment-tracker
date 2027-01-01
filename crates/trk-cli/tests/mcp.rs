@@ -546,8 +546,47 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     assert_eq!(pinned["compared"][0]["step"], 100_000, "pinned step must come from snapshot data: {pinned}");
     assert_eq!(pinned["compared"][0]["summary"]["losses"], 2, "pinned verdict must match original: {pinned}");
 
-    // Should-fix 2: six 60-char losing run names stay <= 1,500 B and report top_regressions_more.
+    // Round-3 regression tests:
+    // 1. Multi-sample final bucket where every eval peaked BEFORE the last step: step must be
+    //    the true final step (399,950), never the peak's step (399,900).
     a.end();
+    let (c_name, c_att, c_w) = make_run("collapse").await;
+    let mut cpts: Vec<Value> = Vec::new();
+    let mut cst = 0_i64;
+    while cst <= 399_900 {
+        cpts.push(json!({ "metric": "eval/core/mmlu_5shot", "step": cst, "value": 60.0 }));
+        cst += 50;
+    }
+    cpts.push(json!({ "metric": "eval/core/mmlu_5shot", "step": 399_950, "value": 5.0 }));
+    post(&format!("/{c_name}/batches"), json!({ "attempt": c_att, "writer": c_w, "seq": 1, "points": cpts })).await;
+
+    // 2. Two writers logging different values (10 and 90) at the exact same step:
+    //    lower median (10) matches Screen 7 and pinned == unpinned.
+    let (tw_name, tw_att, tw_w0) = make_run("twowriter").await;
+    let tw_w1 =
+        post(&format!("/{tw_name}/attempts/{tw_att}/writers"), json!({ "label": "w1" })).await["writer_id"].clone();
+    post(
+        &format!("/{tw_name}/batches"),
+        json!({
+            "attempt": tw_att,
+            "writer": tw_w0,
+            "seq": 1,
+            "points": [{ "metric": "eval/core/mmlu_5shot", "step": 1000, "value": 10.0 }]
+        }),
+    )
+    .await;
+    post(
+        &format!("/{tw_name}/batches"),
+        json!({
+            "attempt": tw_att,
+            "writer": tw_w1,
+            "seq": 1,
+            "points": [{ "metric": "eval/core/mmlu_5shot", "step": 1000, "value": 90.0 }]
+        }),
+    )
+    .await;
+
+    // 3. Six 60-char losing runs differing only at the end stay <= 1,500 B AND stay distinct.
     let mut long_names = vec![];
     for idx in 0..6 {
         let long = format!("very-long-experiment-run-identifier-for-budget-check-num-{idx:03}");
@@ -568,13 +607,57 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
         .await;
         long_names.push(n);
     }
+
     let mut a2 = Agent::greeted(dir.path());
+
+    // Check collapse step == 399_950 (not peak step 399_900) and value == 5.0 (loss).
+    let r_col = a2.tool("eval_matrix", json!({ "runs": ["base", "collapse"] }));
+    assert_eq!(r_col["compared"][0]["step"], 399_950, "must report last step 399,950, not peak 399,900: {r_col}");
+    assert_eq!(r_col["compared"][0]["summary"]["losses"], 1, "{r_col}");
+    let r_col_pin = a2.tool("eval_matrix", json!({ "runs": ["base", "collapse@399900"] }));
+    assert_eq!(r_col_pin["compared"][0]["summary"]["wins"], 1, "at 399,900 score was 60 (win): {r_col_pin}");
+
+    // Check snapshots order when baseline is listed second AND when baseline is omitted from `runs`.
+    let r_rev = a2.tool("eval_matrix", json!({ "runs": ["sparse", "base"], "baseline": "base" }));
+    let rev_snaps = r_rev["snapshots"].clone();
+    assert_eq!(rev_snaps[0], r_rev["compared"][0]["snapshot"], "snapshots[0] must match runs[0]: {r_rev}");
+    assert_eq!(rev_snaps[1], r_rev["baseline"]["snapshot"], "snapshots[1] must match runs[1]: {r_rev}");
+    let r_rev_repeat =
+        a2.tool("eval_matrix", json!({ "runs": ["sparse", "base"], "baseline": "base", "snapshots": rev_snaps }));
+    assert_eq!(r_rev_repeat["compared"][0]["step"], r_rev["compared"][0]["step"], "{r_rev_repeat}");
+    assert_eq!(r_rev_repeat["compared"][0]["summary"], r_rev["compared"][0]["summary"], "{r_rev_repeat}");
+
+    let r_extra = a2.tool("eval_matrix", json!({ "runs": ["sparse", "dense"], "baseline": "base" }));
+    assert_eq!(r_extra["snapshots"].as_array().unwrap().len(), 2, "snapshots must match runs.len(): {r_extra}");
+    let r_extra_repeat = a2.tool(
+        "eval_matrix",
+        json!({
+            "runs": ["sparse", "dense"],
+            "baseline": "base",
+            "snapshots": r_extra["snapshots"],
+            "baseline_snapshot": r_extra["baseline_snapshot"]
+        }),
+    );
+    assert_eq!(r_extra_repeat["compared"][0]["summary"], r_extra["compared"][0]["summary"], "{r_extra_repeat}");
+    assert_eq!(r_extra_repeat["baseline"]["snapshot"], r_extra["baseline"]["snapshot"], "{r_extra_repeat}");
+
+    // Check two writers (10 and 90 at step 1000): lower median = 10 (loss vs 30), pinned == unpinned.
+    let r_tw = a2.tool("eval_matrix", json!({ "runs": ["base", "twowriter"] }));
+    let r_tw_pin = a2.tool("eval_matrix", json!({ "runs": ["base", "twowriter"], "snapshots": r_tw["snapshots"] }));
+    assert_eq!(r_tw["compared"][0]["summary"]["losses"], 1, "lower median of [10, 90] is 10 (loss): {r_tw}");
+    assert_eq!(r_tw["top_regressions"][0][2].as_f64().unwrap(), 10.0, "{r_tw}");
+    assert_eq!(r_tw_pin["compared"][0]["summary"], r_tw["compared"][0]["summary"], "pinned must match unpinned");
+
+    // Check six 60-char runs: <= 1,500 B, distinct names, and regressions flagged via top_regressions_more.
     let raw = a2.call("eval_matrix", json!({ "runs": long_names }));
     assert_eq!(raw["result"]["isError"], json!(false), "{raw}");
     let text = raw["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.len() <= 1_500, "payload exceeded BRIEF 1500 B: {} bytes: {text}", text.len());
     let parsed: Value = serde_json::from_str(text).unwrap();
     assert!(parsed["top_regressions_more"].as_u64().unwrap_or(0) > 0, "trimmed regressions must be flagged: {text}");
+    let names: std::collections::BTreeSet<&str> =
+        parsed["compared"].as_array().unwrap().iter().filter_map(|c| c["run"].as_str()).collect();
+    assert_eq!(names.len(), 5, "compacted run names must stay distinct: {names:?}");
 
     a2.end();
     server.kill().unwrap();

@@ -136,6 +136,7 @@ const TOOLS: [Tool; 8] = [
                 Kind::IntList(0),
                 "Per-run snapshot numbers parallel to `runs`; default newest for each run",
             ),
+            arg("baseline_snapshot", Kind::Int(0), "Snapshot for `baseline` when `baseline` is not in `runs`"),
         ],
     },
 ];

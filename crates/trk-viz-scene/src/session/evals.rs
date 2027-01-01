@@ -3,7 +3,7 @@
 use super::{BUCKETS, HEARTBEAT, Key, Memo, Pace, Session, Slot};
 use crate::{
     anomaly,
-    evals::{self, EvalMatrix, ExactSamples, RunRef},
+    evals::{self, EvalMatrix, ExactSample, ExactSamples, RunRef},
     panels::Strip,
     scene::Scene,
 };
@@ -319,15 +319,8 @@ impl Session {
             return;
         }
         let at_step = self.evals.sides[i].key.at_step;
-        let id_to_name: std::collections::HashMap<i32, &str> =
-            d.metrics.iter().map(|m| (m.id.0, m.name.as_str())).collect();
         let mut groups: std::collections::BTreeMap<(i64, i64), Vec<i32>> = std::collections::BTreeMap::new();
         for ser in &b.series {
-            let need_exact =
-                at_step.is_some() || id_to_name.get(&ser.metric).is_none_or(|name| !d.run.summary.contains_key(*name));
-            if !need_exact {
-                continue;
-            }
             if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
                 && ser.count.get(pos).copied().unwrap_or(1) > 1
             {
@@ -441,10 +434,9 @@ impl Session {
             return None;
         }
         let runs = self.eval_runs(scene)?;
-        let mut inputs = Vec::with_capacity(runs.len() * 4 + 1);
+        let mut inputs = Vec::with_capacity(runs.len() * 4);
         let mut at_steps = Vec::with_capacity(runs.len());
         let mut bands = Vec::with_capacity(runs.len());
-        let mut allow_summary = Vec::with_capacity(runs.len());
         let mut exact = ExactSamples::new();
         for (col_idx, r) in scene.evals.runs.iter().enumerate() {
             let side = self.evals.side(&RunRefKey::from(r))?;
@@ -460,7 +452,6 @@ impl Session {
             inputs.push(h.finish());
             at_steps.push(r.at_step);
             bands.push(side.bands.value().cloned());
-            allow_summary.push(r.at_step.is_none());
 
             let id_to_name: std::collections::HashMap<i32, &str> =
                 runs[col_idx].metrics.iter().map(|m| (m.id.0, m.name.as_str())).collect();
@@ -470,13 +461,14 @@ impl Session {
                         if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
                             && let Some(&name) = id_to_name.get(&ser.metric)
                         {
-                            exact.insert((col_idx, name.to_owned()), ser.median[pos]);
+                            let step = if nb.width == 1 { ser.bucket[pos] } else { ser.max_step[pos] };
+                            exact.insert((col_idx, name.to_owned()), ExactSample { step, value: ser.median[pos] });
                         }
                     }
                 }
             }
         }
-        let make = || Arc::new(EvalMatrix::build_with_options(&runs, &at_steps, &bands, &allow_summary, &exact));
+        let make = || Arc::new(EvalMatrix::build_with_exact(&runs, &at_steps, &bands, &exact));
         Some(self.evals.matrix.get(0, &inputs, make))
     }
 
@@ -569,9 +561,11 @@ mod tests {
 
     #[test]
     fn evals_screen_rejects_malformed_and_out_of_range_run_refs() {
-        let bad_link = Scene::open(Link::parse("screen=evals&runs=long@oops,other,exp"));
+        let mut bad_link = Scene::open(Link::parse("screen=evals&runs=long@oops,other,exp"));
         assert!(!bad_link.evals.errors.is_empty(), "malformed run@step must produce an error");
         assert!(bad_link.evals.runs.is_empty(), "must not silently promote `other` to baseline");
+        bad_link.evals.add(RunRef::new("marin-535b-v2-parent", None));
+        assert!(bad_link.evals.errors.is_empty(), "adding a valid run must clear stale link errors");
 
         let mut s = Session::new(Client::open(seeded(), || ()).unwrap());
         let mut scene = Scene::open(Link::parse("screen=evals&runs=marin-535b-hero@99999999,marin-535b-v2-parent"));

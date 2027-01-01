@@ -1,7 +1,7 @@
 //! `eval_matrix`: anti-cherry-picking checkpoint eval scorecard across downstream & held-out suites.
 
 use super::Scope;
-use crate::answer::{Answer, BRIEF, clip, rounded};
+use crate::answer::{Answer, BRIEF, rounded};
 use arrow_array::{
     Array,
     cast::AsArray,
@@ -20,7 +20,7 @@ use trk_core::{
 };
 use trk_viz_data::{Bands, Meta};
 use trk_viz_scene::{
-    evals::{self, EvalMatrix, ExactSamples, RunRef},
+    evals::{self, EvalMatrix, ExactSample, ExactSamples, RunRef},
     scene::last_step,
 };
 
@@ -47,10 +47,25 @@ async fn resolve_run_ref(s: &Scope<'_>, raw: &str) -> Result<(RunId, RunRef)> {
     Ok((rec.id, RunRef::new(rec.name, None)))
 }
 
-fn median_f64(vals: &mut [f64]) -> f64 {
+/// Lower median matching `trk-store`'s band aggregation so Screen 7 and MCP agree for even writer counts.
+fn lower_median_f64(vals: &mut [f64]) -> f64 {
     vals.sort_by(f64::total_cmp);
-    let mid = vals.len() / 2;
-    if vals.len().is_multiple_of(2) { (vals[mid - 1] + vals[mid]) * 0.5 } else { vals[mid] }
+    vals[(vals.len() - 1) / 2]
+}
+
+/// Tail-preserving clip (`…<suffix>`) so long run names that differ only at the end stay distinct.
+fn clip_tail(text: &str, most: usize) -> String {
+    let chars: Vec<char> = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if chars.len() <= most {
+        return chars.into_iter().collect();
+    }
+    let keep = most.saturating_sub(1);
+    let mut out = String::with_capacity(most + 2);
+    out.push('…');
+    for ch in &chars[chars.len() - keep..] {
+        out.push(*ch);
+    }
+    out
 }
 
 async fn fetch_eval_bands_and_exact(
@@ -58,7 +73,6 @@ async fn fetch_eval_bands_and_exact(
     col_idx: usize,
     d: &RunDetail,
     at_step: Option<i64>,
-    pinned_snapshot: bool,
 ) -> Result<(Option<Arc<Bands>>, ExactSamples)> {
     let ids = evals::eval_metric_ids(d);
     if ids.is_empty() {
@@ -76,27 +90,23 @@ async fn fetch_eval_bands_and_exact(
     let b = Bands::decode(&a.batch, &Meta { snapshot: Some(d.snapshot), width: a.width, ..Meta::default() })?;
     let mut exact = ExactSamples::new();
 
-    // Resolve the exact last logged point at or before `at_step` whenever a final bucket aggregates
-    // multiple samples (either when pinned to `@step`/`snapshot` or when `run.summary` lacks the metric).
+    // Always resolve the exact last logged step & value whenever a final wide bucket aggregates
+    // multiple samples, so both pinned and unpinned calls return the true last step and lower median.
     let id_to_name: HashMap<i32, &str> = d.metrics.iter().map(|m| (m.id.0, m.name.as_str())).collect();
     let mut scan_groups: BTreeMap<(i64, i64), Vec<i32>> = BTreeMap::new();
-    for ser in &b.series {
-        let need_exact = at_step.is_some()
-            || pinned_snapshot
-            || id_to_name.get(&ser.metric).is_none_or(|name| !d.run.summary.contains_key(*name));
-        if !need_exact {
-            continue;
-        }
-        if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
-            && ser.count.get(pos).copied().unwrap_or(1) > 1
-        {
-            let bkt = ser.bucket[pos];
-            let hi = match at_step {
-                Some(st) => bkt.saturating_add(b.width).min(st.saturating_add(1)),
-                None => bkt.saturating_add(b.width),
-            };
-            if hi > bkt {
-                scan_groups.entry((bkt, hi)).or_default().push(ser.metric);
+    if b.width > 1 {
+        for ser in &b.series {
+            if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
+                && ser.count.get(pos).copied().unwrap_or(1) > 1
+            {
+                let bkt = ser.bucket[pos];
+                let hi = match at_step {
+                    Some(st) => bkt.saturating_add(b.width).min(st.saturating_add(1)),
+                    None => bkt.saturating_add(b.width),
+                };
+                if hi > bkt {
+                    scan_groups.entry((bkt, hi)).or_default().push(ser.metric);
+                }
             }
         }
     }
@@ -127,8 +137,7 @@ async fn fetch_eval_bands_and_exact(
             continue;
         }
 
-        // Group finite samples at the maximum step <= `at_step` per metric so multi-rank evals take
-        // the exact single-step median and single-rank evals return the exact value.
+        // Group finite samples at the maximum step <= `at_step` per metric.
         let mut best: HashMap<i32, (i64, Vec<f64>)> = HashMap::new();
         for r in 0..scan.num_rows() {
             if steps.is_null(r) || val_col.is_null(r) {
@@ -157,11 +166,11 @@ async fn fetch_eval_bands_and_exact(
                 _ => {}
             }
         }
-        for (mid, (_, mut list)) in best {
+        for (mid, (st, mut list)) in best {
             if !list.is_empty()
                 && let Some(&name) = id_to_name.get(&mid)
             {
-                exact.insert((col_idx, name.to_owned()), median_f64(&mut list));
+                exact.insert((col_idx, name.to_owned()), ExactSample { step: st, value: lower_median_f64(&mut list) });
             }
         }
     }
@@ -172,6 +181,7 @@ async fn fetch_eval_bands_and_exact(
 pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     let raw_runs = s.args.texts("runs");
     let raw_snaps = s.args.ints("snapshots");
+    let base_snap_arg = s.args.int("baseline_snapshot");
     if let Some(snaps) = &raw_snaps
         && snaps.len() != raw_runs.len()
     {
@@ -182,32 +192,35 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         )));
     }
 
-    let mut resolved: Vec<(RunId, RunRef, Option<i64>)> = Vec::with_capacity(raw_runs.len());
+    // Track `orig_idx` (index in caller's `runs`) so top-level `snapshots` is always returned in
+    // the caller's exact `runs` order even when `baseline` is rotated to column 0.
+    let mut resolved: Vec<(RunId, RunRef, Option<i64>, Option<usize>)> = Vec::with_capacity(raw_runs.len() + 1);
     for (idx, raw) in raw_runs.iter().enumerate() {
         let (id, rref) = resolve_run_ref(s, raw).await?;
         let snap = raw_snaps.as_ref().and_then(|v| v.get(idx).copied());
-        resolved.push((id, rref, snap));
+        resolved.push((id, rref, snap, Some(idx)));
     }
 
+    let mut extra_baseline = false;
     if let Some(base) = s.args.text("baseline") {
         let (base_id, base_ref) = resolve_run_ref(s, base).await?;
-        // Match exact `(name, at_step)` first; only match by name when baseline itself has no `@step`
-        // AND the existing entry also has no `@step`.
-        let pos = resolved.iter().position(|(_, r, _)| *r == base_ref).or_else(|| {
+        let pos = resolved.iter().position(|(_, r, _, _)| *r == base_ref).or_else(|| {
             base_ref
                 .at_step
                 .is_none()
-                .then(|| resolved.iter().position(|(_, r, _)| r.name == base_ref.name && r.at_step.is_none()))
+                .then(|| resolved.iter().position(|(_, r, _, _)| r.name == base_ref.name && r.at_step.is_none()))
                 .flatten()
         });
         if let Some(pos) = pos {
+            if let Some(bs) = base_snap_arg {
+                resolved[pos].2 = Some(bs);
+            }
             if pos > 0 {
                 resolved[..=pos].rotate_right(1);
             }
-        } else if raw_snaps.is_some() {
-            return Err(Error::invalid("when `snapshots` is given, `baseline` must be one of `runs`"));
         } else {
-            resolved.insert(0, (base_id, base_ref, None));
+            extra_baseline = true;
+            resolved.insert(0, (base_id, base_ref, base_snap_arg, None));
         }
     }
 
@@ -218,12 +231,12 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         return Err(Error::invalid(format!("eval_matrix accepts at most {} runs at once", evals::MOST)));
     }
     for i in 0..resolved.len() {
-        if resolved[i + 1..].iter().any(|(_, r, _)| *r == resolved[i].1) {
+        if resolved[i + 1..].iter().any(|(_, r, _, _)| *r == resolved[i].1) {
             return Err(Error::invalid(format!("duplicate run '{}'", resolved[i].1.format())));
         }
     }
 
-    let detail_futs = resolved.iter().map(|(id, rref, snap)| {
+    let detail_futs = resolved.iter().map(|(id, rref, snap, _)| {
         let id = *id;
         let at_step = rref.at_step;
         let snap = *snap;
@@ -243,10 +256,7 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     });
     let details: Vec<Arc<RunDetail>> = try_join_all(detail_futs).await?;
 
-    let band_futs = details
-        .iter()
-        .enumerate()
-        .map(|(i, d)| fetch_eval_bands_and_exact(s, i, d, resolved[i].1.at_step, resolved[i].2.is_some()));
+    let band_futs = details.iter().enumerate().map(|(i, d)| fetch_eval_bands_and_exact(s, i, d, resolved[i].1.at_step));
     let fetched = try_join_all(band_futs).await?;
     let mut bands = Vec::with_capacity(fetched.len());
     let mut exact = ExactSamples::new();
@@ -255,11 +265,18 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         exact.extend(ex);
     }
 
-    let at_steps: Vec<Option<i64>> = resolved.iter().map(|(_, r, _)| r.at_step).collect();
-    let allow_summary: Vec<bool> = resolved.iter().map(|(_, r, snap)| r.at_step.is_none() && snap.is_none()).collect();
-    let m = EvalMatrix::build_with_options(&details, &at_steps, &bands, &allow_summary, &exact);
+    let at_steps: Vec<Option<i64>> = resolved.iter().map(|(_, r, _, _)| r.at_step).collect();
+    let m = EvalMatrix::build_with_exact(&details, &at_steps, &bands, &exact);
 
-    let snapshots: Vec<i64> = details.iter().map(|d| d.snapshot).collect();
+    // Emit `snapshots` in the caller's exact `runs` order so repeating the call with the returned
+    // `snapshots` (and `baseline_snapshot` when `baseline` wasn't in `runs`) always pins identically.
+    let mut caller_snapshots = vec![0_i64; raw_runs.len()];
+    for (col_idx, (_, _, _, orig)) in resolved.iter().enumerate() {
+        if let Some(orig_idx) = *orig {
+            caller_snapshots[orig_idx] = details[col_idx].snapshot;
+        }
+    }
+
     let col0 = &m.columns[0];
     let baseline_full = json!({
         "run": col0.name,
@@ -268,14 +285,15 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         "provenance": col0.provenance,
     });
 
-    let build_compared = |clip_name: Option<usize>| -> Vec<Value> {
+    let build_compared = |name_mode: Option<usize>| -> Vec<Value> {
         (1..m.columns.len())
             .map(|i| {
                 let col = &m.columns[i];
                 let sc = &m.scorecards[i];
-                let run_name = match clip_name {
-                    Some(max_c) => clip(&col.name, max_c),
+                let run_name = match name_mode {
                     None => col.name.clone(),
+                    Some(0) => col.tag.clone(),
+                    Some(max_c) => clip_tail(&col.tag, max_c),
                 };
                 json!({
                     "run": run_name,
@@ -344,9 +362,11 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     let build_answer =
         |base: &Value, compared: &[Value], regs: &[Value], gains: &[Value], include_hint: bool| -> String {
             let mut out = Answer::default();
-            out.put("project", s.slug.clone())
-                .put("snapshots", snapshots.clone())
-                .put("evals", m.rows.len())
+            out.put("project", s.slug.clone()).put("snapshots", caller_snapshots.clone());
+            if extra_baseline {
+                out.put("baseline_snapshot", details[0].snapshot);
+            }
+            out.put("evals", m.rows.len())
                 .put("baseline", base.clone())
                 .put("compared", compared.to_vec())
                 .put("cols", json!(["run", "bench", "val", "delta", "z"]))
@@ -364,25 +384,28 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     let compared_full = build_compared(None);
     let mut text = build_answer(&baseline_full, &compared_full, &all_regs, &all_gains, true);
     if text.len() > BRIEF {
-        // Trim gains first (already handled by `Answer::list`), then regressions with explicit
-        // `top_regressions_more`, then compact long run names so `BRIEF` (1,500 B) is never exceeded.
+        // Trim gains first (via `Answer::list`), then regressions with explicit `top_regressions_more`,
+        // then switch to prefix-stripped column tags / tail-clipped tags so differing suffixes stay distinct.
         for r_keep in (0..=all_regs.len()).rev() {
             text = build_answer(&baseline_full, &compared_full, &all_regs[..r_keep], &[], true);
             if text.len() <= BRIEF {
                 return Ok(text);
             }
         }
-        for max_c in [32usize, 20, 14] {
+        for (mode, include_hint) in [(0usize, true), (0, false), (20, false), (14, false)] {
+            let base_name = if mode == 0 { col0.tag.clone() } else { clip_tail(&col0.tag, mode) };
             let base_c = json!({
-                "run": clip(&col0.name, max_c),
+                "run": base_name,
                 "step": col0.step,
                 "snapshot": details[0].snapshot,
                 "provenance": col0.provenance,
             });
-            let comp_c = build_compared(Some(max_c));
-            text = build_answer(&base_c, &comp_c, &[], &[], false);
-            if text.len() <= BRIEF {
-                return Ok(text);
+            let comp_c = build_compared(Some(mode));
+            for r_keep in (0..=all_regs.len()).rev() {
+                text = build_answer(&base_c, &comp_c, &all_regs[..r_keep], &[], include_hint);
+                if text.len() <= BRIEF {
+                    return Ok(text);
+                }
             }
         }
     }

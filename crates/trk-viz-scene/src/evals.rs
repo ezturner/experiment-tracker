@@ -299,6 +299,7 @@ impl Default for EvalsState {
 
 impl EvalsState {
     pub fn add(&mut self, r: RunRef) {
+        self.errors.clear();
         if self.runs.len() < MOST && !self.runs.contains(&r) {
             self.runs.push(r);
         }
@@ -306,6 +307,7 @@ impl EvalsState {
 
     /// Two columns always stay so there is something to compare.
     pub fn remove(&mut self, col: usize) {
+        self.errors.clear();
         if self.runs.len() > 2 && col < self.runs.len() {
             self.runs.remove(col);
             self.base = 0;
@@ -314,6 +316,7 @@ impl EvalsState {
 
     /// Moves column `col` to slot `A` (baseline).
     pub fn promote(&mut self, col: usize) {
+        self.errors.clear();
         if col > 0 && col < self.runs.len() {
             self.runs[..=col].rotate_right(1);
             self.base = 0;
@@ -595,23 +598,29 @@ pub struct EvalMatrix {
     pub verified_hashes: usize,
 }
 
-/// Optional exact sample overrides per `(column_index, metric_name)` (used by MCP when resolving exact last samples).
-pub type ExactSamples = BTreeMap<(usize, String), f64>;
+/// Exact last logged sample `(step, value)` resolved for a multi-sample final bucket.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExactSample {
+    pub step: i64,
+    pub value: f64,
+}
+
+/// Optional exact sample overrides per `(column_index, metric_name)` (used by MCP Scan and Screen 7 Narrow).
+pub type ExactSamples = BTreeMap<(usize, String), ExactSample>;
 
 impl EvalMatrix {
     /// Builds the full eval comparison matrix across `runs` (column 0 is baseline `A`).
     pub fn build(runs: &[Arc<RunDetail>], at_steps: &[Option<i64>], bands: &[Option<Arc<Bands>>]) -> Self {
-        let allow_summary: Vec<bool> = (0..runs.len()).map(|i| at_steps.get(i).copied().flatten().is_none()).collect();
-        Self::build_with_options(runs, at_steps, bands, &allow_summary, &ExactSamples::new())
+        Self::build_with_exact(runs, at_steps, bands, &ExactSamples::new())
     }
 
-    /// Builds the matrix with explicit control over summary fallback (disabled when snapshot-pinned)
-    /// and exact per-column sample overrides.
-    pub fn build_with_options(
+    /// Builds the matrix using logged band samples plus exact last-sample overrides for multi-sample
+    /// final buckets. Never substitutes unhistorical `run.summary` values so pinned and unpinned
+    /// views at the same snapshot always agree.
+    pub fn build_with_exact(
         runs: &[Arc<RunDetail>],
         at_steps: &[Option<i64>],
         bands: &[Option<Arc<Bands>>],
-        allow_summary_fallback: &[bool],
         exact_samples: &ExactSamples,
     ) -> Self {
         if runs.is_empty() {
@@ -655,7 +664,6 @@ impl EvalMatrix {
         for i in 0..n {
             let d = &runs[i];
             let at = at_steps.get(i).copied().flatten();
-            let allow_sum = allow_summary_fallback.get(i).copied().unwrap_or(false);
             let weights = d.run.checkpoint_inputs.iter().filter(|c| c.role == CheckpointRole::Weights).count();
             let avg_step = if weights > 1 {
                 d.run
@@ -666,10 +674,12 @@ impl EvalMatrix {
             } else {
                 None
             };
-            // Always derive the displayed step from the actual eval data at this snapshot when
-            // available so unpinned and snapshot-pinned calls agree and historical snapshots
-            // never display the catalog's newer `run.last_step`.
-            let eff_step = at.or_else(|| snapshot_data_step(d, bands.get(i).and_then(|b| b.as_deref()), allow_sum));
+            // Always derive the displayed step from the actual last logged eval sample at this
+            // snapshot (`exact_samples` for multi-sample wide buckets, `bucket`/`max_step` for
+            // single-sample or width-1 buckets) so historical snapshots never show a newer step
+            // and multi-sample final buckets never show an earlier peak step.
+            let eff_step =
+                at.or_else(|| snapshot_data_step(i, d, bands.get(i).and_then(|b| b.as_deref()), exact_samples));
             let is_avg_at_step = weights > 1 && avg_step.is_some() && eff_step == avg_step;
             let provenance = if is_avg_at_step { format!("{weights}-avg") } else { "ckpt".into() };
             let short_run = strip_common_prefix(&d.run.name, runs);
@@ -705,7 +715,6 @@ impl EvalMatrix {
 
             for i in 0..n {
                 let at = at_steps.get(i).copied().flatten();
-                let allow_sum = allow_summary_fallback.get(i).copied().unwrap_or(false) && at.is_none();
                 let mid = id_maps[i].get(metric.as_str()).copied();
                 let strip = mid.and_then(|id| {
                     let b = bands.get(i)?.as_ref()?;
@@ -714,15 +723,7 @@ impl EvalMatrix {
                 });
                 let val = exact_samples
                     .get(&(i, metric.clone()))
-                    .copied()
-                    .or_else(|| {
-                        if allow_sum {
-                            // Unpinned latest column: prefer exact summary (`ckpt` / `lst`) over bucket median.
-                            runs[i].run.summary.get(&metric).and_then(|sv| sv.ckpt.or(sv.lst).or(sv.sum))
-                        } else {
-                            None
-                        }
-                    })
+                    .map(|s| s.value)
                     .or_else(|| strip.as_ref().and_then(|s| sample_at(s, at)))
                     .filter(|v| v.is_finite());
                 if i == 0 {
@@ -1029,16 +1030,45 @@ pub fn snapshot_last_step(d: &RunDetail) -> Option<i64> {
     d.metrics.iter().filter(|m| m.clock == Clock::Step && m.samples > 0).map(|m| m.last).max()
 }
 
-fn snapshot_data_step(d: &RunDetail, bands: Option<&Bands>, allow_latest_fallback: bool) -> Option<i64> {
-    let from_bands = bands.and_then(|b| b.series.iter().filter_map(|s| s.max_step.iter().copied().max()).max());
-    from_bands.or_else(|| {
-        if allow_latest_fallback {
-            let last = last_step(d);
-            (last > 0).then_some(last)
-        } else {
-            snapshot_last_step(d)
+fn snapshot_data_step(
+    col_idx: usize,
+    d: &RunDetail,
+    bands: Option<&Bands>,
+    exact_samples: &ExactSamples,
+) -> Option<i64> {
+    let from_exact = exact_samples.iter().filter(|&((c, _), _)| *c == col_idx).map(|(_, s)| s.step).max();
+    let from_bands = bands.and_then(|b| {
+        b.series
+            .iter()
+            .filter_map(|s| {
+                let pos = s.median.iter().rposition(|v| v.is_finite())?;
+                if b.width == 1 {
+                    s.bucket.get(pos).copied()
+                } else if s.count.get(pos).copied().unwrap_or(1) == 1 {
+                    // Single sample in the bucket: `max_step` is that sample's exact step.
+                    s.max_step.get(pos).copied()
+                } else {
+                    // Multi-sample wide bucket: `max_step` is the peak's step, not the last step;
+                    // exact step comes from `exact_samples` (Scan / Narrow).
+                    None
+                }
+            })
+            .max()
+    });
+    match (from_exact, from_bands) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => {
+            // Fallback only if no bands or exact samples were loaded.
+            let from_any_band =
+                bands.and_then(|b| b.series.iter().filter_map(|s| s.max_step.iter().copied().max()).max());
+            from_any_band.or_else(|| snapshot_last_step(d)).or_else(|| {
+                let last = last_step(d);
+                (last > 0).then_some(last)
+            })
         }
-    })
+    }
 }
 
 /// Picks `[marin-535b-v2-parent, marin-535b-hero, marin-535b-fork-lr2e4]` when present, else falls back
@@ -1339,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_snapshot_skips_current_summary_fallback() {
+    fn pinned_and_unpinned_both_read_logged_samples_not_unhistorical_summary() {
         let metrics = ["eval/core/mmlu_5shot"];
         let mut base = (*run_with("base", &metrics, 1000, 0, false, json!({}))).clone();
         base.run
@@ -1350,20 +1380,14 @@ mod tests {
         let b0 = bands_of(&[(1, &[(500, 50.0)])]);
         let b1 = bands_of(&[(1, &[(500, 55.0)])]);
 
-        // Unpinned: summary fallback (99.0) is used for latest score.
         let unpinned =
             EvalMatrix::build(&[base.clone(), cand.clone()], &[None, None], &[Some(b0.clone()), Some(b1.clone())]);
-        assert_eq!(unpinned.rows[0].cells[0].value, Some(99.0));
-
-        // Snapshot-pinned: summary fallback is disabled, so snapshot band (50.0) is used.
-        let pinned = EvalMatrix::build_with_options(
-            &[base, cand],
-            &[None, None],
-            &[Some(b0), Some(b1)],
-            &[false, false],
-            &ExactSamples::new(),
-        );
+        let pinned =
+            EvalMatrix::build_with_exact(&[base, cand], &[None, None], &[Some(b0), Some(b1)], &ExactSamples::new());
+        assert_eq!(unpinned.rows[0].cells[0].value, Some(50.0));
         assert_eq!(pinned.rows[0].cells[0].value, Some(50.0));
+        assert_eq!(unpinned.columns[0].step, Some(500));
+        assert_eq!(pinned.columns[0].step, Some(500));
     }
 
     #[test]
