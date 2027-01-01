@@ -311,12 +311,6 @@ pub fn draw_brush(cx: &Cx<'_>, painter: &egui::Painter, axes: Axes, label: bool)
     }
 }
 
-pub fn crosshair(cx: &Cx<'_>, painter: &egui::Painter, axes: Axes) {
-    if let Some(s) = cx.scene.cursor.filter(|s| axes.v.contains(*s)) {
-        vline(painter, axes.x(s), axes.rect.y_range().into(), cx.t.crosshair);
-    }
-}
-
 /// One slot of the readout: its text, and the characters it keeps free for longer ones.
 #[derive(Clone)]
 pub struct Slot {
@@ -401,7 +395,6 @@ pub fn panel(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, p: &Panel, cell: Rect,
         draw_ghosts(&plot, t, axes, &drawn.collect::<Vec<_>>(), &mut taken, covers);
     }
     label_marks(&plot, t, axes, marks, &mut taken, covers);
-    crosshair(cx, &plot, axes);
     draw_brush(cx, &plot, axes, r.dragged());
 
     let slots = readout(cx, d, &strip, ranks.as_deref(), &outliers, v, &range);
