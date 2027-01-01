@@ -1307,4 +1307,16 @@ mod tests {
         drop(s);
         rt.block_on(running.stop()).unwrap();
     }
+
+    #[test]
+    fn heartbeat_refresh_sends_run_request_in_same_update() {
+        let mut s = Session::new(Client::open(seeded(), || ()).unwrap());
+        let mut scene = Scene::open(Link::parse("screen=run&run=marin-535b-hero"));
+        let start = Instant::now();
+        drive(&mut s, &mut scene, start, |s, sc| s.is_settled(sc) && s.health().unwrap().is_some());
+        assert!(!s.is_loading(), "settled before heartbeat jump");
+        // Advance past HEARTBEAT on a running run: the same update() must dispatch Part::Run immediately.
+        s.update(&mut scene, HEARTBEAT + 10.0);
+        assert!(s.is_loading(), "follow() heartbeat bump must dispatch Part::Run in the same update()");
+    }
 }

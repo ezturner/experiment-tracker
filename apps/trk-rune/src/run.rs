@@ -103,8 +103,9 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
         )
         .child(text(start_lbl).font(font::TICK).color(c.ink_muted))
         .child(
-            el().grow(1.0)
-                .min_w(80.0)
+            el().key("run-scrubber-track")
+                .grow(1.0)
+                .min_w(64.0)
                 .h(10.0)
                 .fill(c.bg_input)
                 .border(1.0, c.hairline)
@@ -112,7 +113,8 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
         )
         .child(text(end_lbl).font(font::TICK).color(c.ink_muted));
 
-    // Unified `28 px` context bar: Tree toggle + step scrubber + compact zoom controls + marks + anomaly jumps + Trust/Ledger pill.
+    // Unified `28 px` context bar: Tree toggle + step scrubber + compact zoom controls +
+    // shrinking/clipped optional marks & anomaly jumps + fixed Trust/Ledger pill (never pushed off-edge).
     let d_in = detail.clone();
     let d_out = detail.clone();
     bar = bar
@@ -170,10 +172,13 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
         );
     }
 
+    let mut chips = row().key("run-context-chips").gap(6.0).items_center().min_w(0.0).shrink().clip_x();
+    let mut has_chips = false;
+
     if let Some(parent) = &detail.parent {
         let d_fork = detail.clone();
         let fork_step = parent.link.fork_step;
-        bar = bar.child(
+        chips = chips.child(
             row()
                 .key("btn-fork-mark")
                 .role("button")
@@ -185,36 +190,43 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
                     s.scene.zoom_to(Viewport::around(fork_step, 200), &d_fork);
                     s.mark_dirty();
                 })
-                .child(
-                    text(format!("fork@{}", format::steps(fork_step)))
-                        .font(font::TICK)
-                        .color(c.annotation_cyan)
-                        .truncate(),
-                ),
+                .child(text(format!("fork@{}", format::steps(fork_step))).font(font::TICK).color(c.annotation_cyan)),
         );
+        has_chips = true;
     }
-    for (idx, step) in detail.attempts.iter().filter_map(|a| a.abandoned_from).enumerate() {
+
+    let rewinds: Vec<i64> = detail.attempts.iter().filter_map(|a| a.abandoned_from).collect();
+    if !rewinds.is_empty() {
         let d_rew = detail.clone();
-        bar = bar.child(
+        let lbl = if rewinds.len() == 1 {
+            format!("rewind@{}", format::steps(rewinds[0]))
+        } else {
+            format!("{} rewinds", rewinds.len())
+        };
+        chips = chips.child(
             row()
-                .key(format!("btn-rewind-mark-{idx}"))
+                .key("btn-rewind-mark-0")
                 .role("button")
                 .px(5.0)
                 .h(18.0)
                 .items_center()
                 .hover(c.bg_hover)
                 .on_press(move |s: &mut AppState| {
+                    let step = rewinds[s.rewind_cycle % rewinds.len()];
+                    s.rewind_cycle = s.rewind_cycle.wrapping_add(1);
                     s.scene.open_rewind(step, &d_rew);
                     s.mark_dirty();
                 })
-                .child(text(format!("rewind@{}", format::steps(step))).font(font::TICK).color(c.spike_amber)),
+                .child(text(lbl).font(font::TICK).color(c.spike_amber)),
         );
+        has_chips = true;
     }
 
     let (_, spikes, nans) = s.derived.run.hits_counts;
     let hits_loaded = s.session.hits_loaded();
+    let more = if spikes + nans >= trk_viz_scene::anomaly::LIMIT { "+" } else { "" };
     if hits_loaded && spikes > 0 {
-        bar = bar.child(
+        chips = chips.child(
             row()
                 .key("btn-anom-spikes")
                 .role("button")
@@ -228,14 +240,19 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
                     s.go(Screen::Routing);
                 })
                 .child(
-                    text(format!("▲ {} spike{}", format::steps(spikes as i64), if spikes == 1 { "" } else { "s" }))
-                        .font(font::TICK)
-                        .color(c.spike_amber),
+                    text(format!(
+                        "▲ {}{more} spike{}",
+                        format::steps(spikes as i64),
+                        if spikes == 1 { "" } else { "s" }
+                    ))
+                    .font(font::TICK)
+                    .color(c.spike_amber),
                 ),
         );
+        has_chips = true;
     }
     if hits_loaded && nans > 0 {
-        bar = bar.child(
+        chips = chips.child(
             row()
                 .key("btn-anom-nans")
                 .role("button")
@@ -249,11 +266,15 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
                     s.go(Screen::Routing);
                 })
                 .child(
-                    text(format!("⚠ {} NaN{}", format::steps(nans as i64), if nans == 1 { "" } else { "s" }))
+                    text(format!("⚠ {}{more} NaN{}", format::steps(nans as i64), if nans == 1 { "" } else { "s" }))
                         .font(font::TICK)
                         .color(c.nan_vermilion),
                 ),
         );
+        has_chips = true;
+    }
+    if has_chips {
+        bar = bar.child(chips);
     }
 
     let health_arg = match s.session.health() {

@@ -802,4 +802,83 @@ mod tests {
         assert_eq!(pill.label, "× Anomaly (2) · Ledger");
         assert_eq!(pill.tone, trk_viz_scene::ledger::Tone::Bad);
     }
+
+    #[test]
+    fn curves_context_bar_keeps_ledger_pill_inside_960px_zoomed_and_with_many_rewinds() {
+        use trk_core::{AttemptSpec, WriterSpec, api::CreateRun};
+        use trk_store::{Mode, Store, StoreConfig};
+
+        // Case 1: hero run at minimum 960x600 window, zoomed in (shows Reset + fork + rewind + spikes + NaNs).
+        let cfg = LaunchConfig {
+            source: DataSource::Dir(seeded_dir().to_path_buf()),
+            link: Link::parse("run=marin-535b-hero"),
+        };
+        let state = AppState::from_config(cfg).expect("open seeded store");
+        let mut rt = build_app(state).headless_runtime((960.0, 600.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+
+        click(&mut rt, "btn-zoom-in");
+        rt.frame(0.3);
+        assert!(rt.state.scene.is_zoomed());
+        assert!(rt.find("btn-reset-zoom").is_some(), "Reset visible at 960x600");
+        let (lx, ly) = rt.find("btn-ledger").expect("btn-ledger present at 960x600 zoomed");
+        assert!(lx > 0.0 && lx < 960.0 && ly > 0.0 && ly < 600.0, "btn-ledger center ({lx}, {ly}) escaped 960x600");
+        click(&mut rt, "btn-ledger");
+        assert!(rt.state.scene.ledger, "btn-ledger must remain clickable at 960x600 zoomed");
+
+        // Case 2: a run with 12 rewinds at 960x600 and 1440x900 must collapse rewinds and keep btn-ledger inside.
+        let dir = tempfile::tempdir().expect("tempdir");
+        tokio::runtime::Runtime::new().expect("tokio").block_on(async {
+            let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.expect("open store");
+            let proj = store.runs.ensure_project("rew", "rew").await.expect("proj").id;
+            let run = trk_core::RunId(
+                store
+                    .create_run(proj, CreateRun { name: "many-rewinds".into(), ..CreateRun::default() })
+                    .await
+                    .expect("run")
+                    .run_id,
+            );
+            let w = store
+                .runs
+                .register_writer(run, &WriterSpec { label: "r0".into(), rank: Some(0), ..WriterSpec::default() })
+                .await
+                .expect("writer")
+                .id
+                .0;
+            for i in 0..13i64 {
+                let spec =
+                    AttemptSpec { resume_step: if i == 0 { None } else { Some(i * 100) }, ..AttemptSpec::default() };
+                let att = store.create_attempt(run, spec).await.expect("att").attempt_id;
+                let steps: Vec<i64> = (i * 100..(i + 1) * 100 + 20).collect();
+                let values: Vec<f64> = steps.iter().map(|s| 2.0 - (*s as f64) * 1e-4).collect();
+                let body = serde_json::from_value(serde_json::json!({
+                    "attempt": att,
+                    "writer": w,
+                    "seq": i + 1,
+                    "series": [{ "metric": "train/loss", "steps": steps, "values": values }]
+                }))
+                .unwrap();
+                store.append_json(proj, run, body).await.expect("append");
+            }
+            store.close().await.expect("close");
+        });
+
+        for (w, h) in [(960.0f32, 600.0f32), (1440.0, 900.0)] {
+            let cfg = LaunchConfig {
+                source: DataSource::Dir(dir.path().to_path_buf()),
+                link: Link::parse("project=rew&run=many-rewinds"),
+            };
+            let state = AppState::from_config(cfg).expect("open store");
+            let mut rt = build_app(state).headless_runtime((w, h), Env { system_dark: true, scale: 1.0 });
+            drive_until_settled(&mut rt);
+
+            let (lx, ly) = rt.find("btn-ledger").expect("btn-ledger present with 12 rewinds");
+            assert!(lx > 0.0 && lx < w && ly > 0.0 && ly < h, "btn-ledger ({lx}, {ly}) escaped {w}x{h}");
+            let (tx, _) = rt.find("btn-toggle-tree").expect("Tree toggle present");
+            let (zx, _) = rt.find("btn-zoom-in").expect("Zoom button present");
+            assert!(tx < zx && zx < lx, "expected Tree ({tx}) < Zoom ({zx}) < Ledger ({lx})");
+            click(&mut rt, "btn-ledger");
+            assert!(rt.state.scene.ledger, "btn-ledger must be clickable with 12 rewinds at {w}x{h}");
+        }
+    }
 }

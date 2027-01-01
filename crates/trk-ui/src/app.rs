@@ -87,6 +87,8 @@ pub enum Menu {
     Sort,
     /// Other runs with something to show.
     Run,
+    /// Abandoned-attempt rewind steps when a run has several.
+    Rewinds,
 }
 
 type Save = Box<dyn Fn(&File) -> Result<String, String>>;
@@ -141,6 +143,43 @@ pub struct Local {
 }
 
 impl Local {
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            runs: runs::RunsView::default(),
+            runs_row: None,
+            scroll_to: None,
+            only_checked: false,
+            state_menu: false,
+            add_run: None,
+            add_ckpt: None,
+            sql: sql::View::default(),
+            focus_sql: false,
+            pointing: false,
+            tree_row: None,
+            tree_offset: 0.0,
+            anomaly_row: None,
+            focus_filter: false,
+            brush: None,
+            palette_text: String::new(),
+            palette_row: 0,
+            palette_fresh: false,
+            start_sweep: false,
+            provenance: false,
+            menu: None,
+            menu_fresh: false,
+            rollouts: rollouts::View::default(),
+            layouts: VecDeque::new(),
+            toast: None,
+            fps: None,
+            frames: VecDeque::new(),
+            direct: false,
+            link: Box::new(|_| String::new()),
+            page: Box::new(|_| false),
+            save: Box::new(|_| Ok(String::new())),
+        }
+    }
+
     /// Opens a menu, or closes it when it is the one already open.
     pub fn open_menu(&mut self, menu: Menu, at: Pos2) {
         self.menu = if self.menu.is_some_and(|m| m.0 == menu) { None } else { Some((menu, at)) };

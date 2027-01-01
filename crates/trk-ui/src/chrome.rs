@@ -1578,14 +1578,79 @@ mod tests {
 
     #[test]
     fn the_settings_modal_fits_its_rows() {
-        // Header + 4 section headers + 7 section gaps + 6 regular rows + 2 compact rows + bottom padding.
-        let used = SETTINGS_HEAD
-            + SETTINGS_SEC_GAP * 7.0
-            + SETTINGS_SEC_HEAD * 4.0
-            + SETTINGS_ROW * 6.0
-            + SETTINGS_ROW_SM * 2.0;
-        assert!(used + SETTINGS_PAD_BOTTOM <= SETTINGS_H, "used={used}, box={SETTINGS_H}");
-        assert!(used < SETTINGS_H, "last row must stay strictly inside click hit-test rect");
+        use crate::{app::Local, gpu::Gpu};
+        use std::sync::Arc;
+        use trk_viz_data::Client;
+        use trk_viz_scene::{Link, Scene, Session};
+
+        let ctx = egui::Context::default();
+        let mut scene = Scene::open(Link::default());
+        scene.settings = true;
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut local = Local::for_test();
+
+        // Frame 1: render settings modal at minimum 960x600 window; `debug_assert!(y <= r.bottom())`
+        // verifies every drawn row fits strictly inside the modal box.
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let at = pos2((960.0 - SETTINGS_W - 12.0).max(12.0), size::TOP_BAR + 8.0);
+        let p = pos2(at.x + SETTINGS_W - 36.0, at.y + SETTINGS_H - SETTINGS_PAD_BOTTOM - SETTINGS_ROW_SM * 0.5);
+        for (step, events) in [
+            vec![],
+            vec![egui::Event::PointerMoved(p)],
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            input.time = Some(step as f64 * 0.05);
+            input.events = events;
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                let mut cx = Cx {
+                    t: &crate::theme::WireframeTheme::DARK,
+                    scene: &mut scene,
+                    session: &mut session,
+                    gpu: &gpu,
+                    local: &mut local,
+                    keys: Default::default(),
+                    frame: step as u64 + 1,
+                    repeat: None,
+                    now_ms: 0,
+                    time: step as f64 * 0.05,
+                };
+                settings_modal(&mut cx, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        assert!(scene.settings, "clicking bottom row must be inside modal rect, not outside");
+        assert!(scene.help, "clicking 'Show (?)' on bottom row must toggle keyboard shortcuts bar");
     }
 
     #[test]
