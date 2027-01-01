@@ -330,4 +330,39 @@ async fn watch_subcommand_streams_run_until_done() {
     let events: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(events.iter().any(|e| e["type"] == "hello"), "{text}");
     assert!(events.iter().any(|e| e["type"] == "run_tick" && e["state"] == "finished"), "{text}");
+
+    // CI-gate safety (H8): `--until-done` and `--fail-on-anomaly` require `--run` and fail fast.
+    let bad =
+        trk(dir.path()).args(["watch", "--server", &server.base, "--project", "p", "--until-done"]).output().unwrap();
+    assert!(!bad.status.success(), "must reject --until-done without --run");
+    let bad2 = trk(dir.path())
+        .args(["watch", "--server", &server.base, "--project", "p", "--fail-on-anomaly"])
+        .output()
+        .unwrap();
+    assert!(!bad2.status.success(), "must reject --fail-on-anomaly without --run");
+
+    // Deleted run with `--until-done` exits non-zero promptly instead of hanging.
+    server.call("/v1/projects/p/runs", Some(json!({ "name": "del-me" }))).await;
+    let del_watcher = trk(dir.path())
+        .args([
+            "watch",
+            "--server",
+            &server.base,
+            "--project",
+            "p",
+            "--run",
+            "del-me",
+            "--interval-ms",
+            "50",
+            "--until-done",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let del = http.delete(format!("{}/v1/projects/p/runs/del-me", server.base)).send().await.unwrap();
+    assert!(del.status().is_success(), "{}", del.text().await.unwrap());
+    let del_out = tokio::task::spawn_blocking(move || del_watcher.wait_with_output().unwrap()).await.unwrap();
+    assert!(!del_out.status.success(), "deleted run must exit non-zero");
 }

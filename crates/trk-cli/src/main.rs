@@ -191,8 +191,8 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
 }
 
-/// `Ok(false)` is a completed check that found problems.
-async fn run(cli: Cli) -> Result<bool> {
+/// Returns the process exit code (`ExitCode::FAILURE` for completed checks that found problems).
+async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve { store, listen, token, web_dir, cors_origin, perfetto_url } => {
             let perfetto = perfetto_url.trim_end_matches('/').to_owned();
@@ -200,7 +200,9 @@ async fn run(cli: Cli) -> Result<bool> {
                 trk_server::Options { listen, token, web_dir, cors_origin, perfetto, ..trk_server::Options::default() };
             trk_server::serve(store.config(), options).await?;
         }
-        Command::Query(q) => return query::run(q).await,
+        Command::Query(q) => {
+            return Ok(if query::run(q).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
         Command::Watch(w) => return watch::run(w).await,
         Command::Mcp { store, project } => {
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -229,7 +231,9 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             say!("next: trk serve --mode {} --data {}", mode.as_str(), data.display());
         }
-        Command::Store { what: StoreCommand::Check { store, rounds } } => return check_store(&store, rounds).await,
+        Command::Store { what: StoreCommand::Check { store, rounds } } => {
+            return Ok(if check_store(&store, rounds).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
         Command::Store { what: StoreCommand::Gc { store, dry_run, grace } } => {
             if !dry_run {
                 return Err(trk_core::Error::Unsupported("only `trk store gc --dry-run` exists so far".into()));
@@ -306,11 +310,11 @@ async fn run(cli: Cli) -> Result<bool> {
                 if let Some(err) = stats.last_error {
                     eprintln!("trk: sync completed with rejected data: {err}");
                 }
-                return Ok(false);
+                return Ok(ExitCode::FAILURE);
             }
         }
     }
-    Ok(true)
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn check_store(args: &StoreArgs, rounds: usize) -> Result<bool> {
@@ -361,8 +365,7 @@ fn main() -> ExitCode {
         }
     };
     match runtime.block_on(run(cli)) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("trk: {e}");
             ExitCode::FAILURE

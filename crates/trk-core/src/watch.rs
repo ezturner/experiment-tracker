@@ -68,6 +68,8 @@ pub struct RunTick {
     pub last_visible_ms: Option<i64>,
     #[serde(default)]
     pub dirty: Dirty,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
 }
 
 /// Compact in-place patch for one active run row in Screen 1's `RunsTable`.
@@ -181,6 +183,7 @@ pub struct SseParser {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
+    data_bytes: usize,
     /// True if the previous chunk ended with `\r` so a leading `\n` is skipped.
     last_cr: bool,
 }
@@ -221,7 +224,7 @@ impl SseParser {
             if b == b'\n' || b == b'\r' {
                 let line = std::str::from_utf8(&self.buf[start..i])
                     .map_err(|e| Error::Corrupt(format!("invalid UTF-8 in SSE stream: {e}")))?;
-                Self::feed_line(&mut self.event, &mut self.data, line, out);
+                Self::feed_line(&mut self.event, &mut self.data, &mut self.data_bytes, line, out)?;
                 if b == b'\r' {
                     if i + 1 < len {
                         if self.buf[i + 1] == b'\n' {
@@ -243,31 +246,52 @@ impl SseParser {
         Ok(())
     }
 
-    fn feed_line(event: &mut Option<String>, data: &mut Vec<String>, line: &str, out: &mut Vec<SseMessage>) {
+    fn feed_line(
+        event: &mut Option<String>,
+        data: &mut Vec<String>,
+        data_bytes: &mut usize,
+        line: &str,
+        out: &mut Vec<SseMessage>,
+    ) -> Result<()> {
         if line.is_empty() {
             if !data.is_empty() {
                 let joined = data.join("\n");
                 data.clear();
+                *data_bytes = 0;
                 let ev = event.take();
                 out.push(SseMessage { event: ev, data: joined });
             } else {
                 *event = None;
+                *data_bytes = 0;
             }
-            return;
+            return Ok(());
         }
         // Comments (such as `: keepalive`) are ignored.
         if line.starts_with(':') {
-            return;
+            return Ok(());
         }
         let (field, value) = match line.split_once(':') {
             Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
             None => (line, ""),
         };
         match field {
-            "event" => *event = Some(value.to_owned()),
-            "data" => data.push(value.to_owned()),
+            "event" => {
+                if value.len() > 256 {
+                    return Err(Error::TooLarge("SSE event name exceeded 256 bytes".into()));
+                }
+                *event = Some(value.to_owned());
+            }
+            "data" => {
+                let added = value.len().saturating_add(1);
+                if data_bytes.saturating_add(added) > MAX_SSE_BUFFER {
+                    return Err(Error::TooLarge("SSE event data exceeded 4 MiB limit".into()));
+                }
+                *data_bytes += added;
+                data.push(value.to_owned());
+            }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -324,5 +348,20 @@ mod tests {
         assert!(back.loss_lst.unwrap().is_nan());
         assert!(back.grad_max.unwrap().is_infinite());
         assert_eq!(back.mfu, Some(0.45));
+    }
+
+    #[test]
+    fn sse_parser_rejects_oversized_multiline_data() {
+        let mut p = SseParser::new();
+        let mut out = vec![];
+        let line = format!("data: {}\n", "x".repeat(65_536));
+        let mut errored = false;
+        for _ in 0..80 {
+            if p.push(line.as_bytes(), &mut out).is_err() {
+                errored = true;
+                break;
+            }
+        }
+        assert!(errored, "multi-line data exceeding 4 MiB must return TooLarge");
     }
 }

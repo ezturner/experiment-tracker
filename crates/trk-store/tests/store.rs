@@ -789,3 +789,50 @@ async fn read_only_store_sync_tail_picks_up_new_wal_and_catalog_writes() {
     assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(3));
     writer.close().await.unwrap();
 }
+
+/// Regression test for H7 & M2: compacting/recounting sealed segments while newer unsealed WAL
+/// batches already exist must never drop those unsealed points on a read-only `--dir` reader,
+/// and `recount()` must emit a `StoreEvent::RunDetail` for spike/NaN count updates.
+#[tokio::test]
+async fn read_only_sync_tail_preserves_unsealed_points_across_compaction_and_recount_emits_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let lab = Lab::new(writer.clone(), 1).await;
+
+    // Create two sealed segments, then log unsealed steps 4 & 5 into the WAL.
+    lab.log(lab.key(0, 1), [(0, 1.0), (1, 1.0)]).await.unwrap();
+    writer.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 2), [(2, 1.0), (3, 1.0)]).await.unwrap();
+    writer.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 3), [(4, 1.0), (5, 1.0)]).await.unwrap();
+
+    // Open read-only observer and advance its WAL cursor past steps 4 & 5.
+    let reader =
+        Store::open(StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) })
+            .await
+            .unwrap();
+    let _ = reader.sync_tail().await.unwrap();
+    assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(5));
+
+    // Compact the 2 sealed segments (writing Op::Part to catalog) while steps 4 & 5 remain unsealed.
+    let compacted = writer.metrics.compact(lab.run, 2).await.unwrap();
+    assert!(compacted > 0);
+    let _ = reader.sync_tail().await.unwrap();
+
+    // Unsealed steps 4 & 5 must still be intact on the reader (H7).
+    assert_eq!(reader.metrics.head(lab.run).await.unwrap(), writer.metrics.head(lab.run).await.unwrap());
+    assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(5));
+
+    // `recount()` must emit a `StoreEvent::RunDetail` so fleet viewers pick up final spike/NaN counts (M2).
+    let mut rx = writer.subscribe_events();
+    writer.recount(lab.run).await.unwrap();
+    let mut saw_detail = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, trk_store::StoreEvent::RunDetail { run, .. } if run == lab.run) {
+            saw_detail = true;
+        }
+    }
+    assert!(saw_detail, "recount must emit StoreEvent::RunDetail");
+    writer.close().await.unwrap();
+}

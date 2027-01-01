@@ -86,6 +86,20 @@ impl SharedStatus {
     }
 }
 
+/// Idle timeout before reconnecting a silent SSE stream (server emits `: keepalive` every 15 s).
+const IDLE_TIMEOUT_MS: u64 = 45_000;
+
+/// Adds deterministic 0–25% jitter to reconnect backoffs without needing an external RNG crate.
+fn jittered_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
+    let spread = (base_ms / 4).max(1);
+    let mix = ((attempt as u64).wrapping_mul(37).wrapping_add(13)) % spread;
+    base_ms.saturating_add(mix)
+}
+
+fn is_missing_endpoint(status: u16, body: &str) -> bool {
+    matches!(status, 405 | 501) || (status == 404 && (body.contains("no such route") || !body.contains("not found")))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::HttpWatcher;
 
@@ -230,13 +244,37 @@ mod native {
                     r
                 }
                 Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => {
-                    // Older server or proxy without `/v1/watch`: degrade cleanly to HTTP polling.
-                    status.set(LiveStatus::PollingFallback);
-                    wake();
-                    let sleep = tokio::time::sleep(Duration::from_secs(60));
-                    tokio::select! {
-                        _ = sleep => {}
-                        c = desired.changed() => { if c.is_err() { return; } }
+                    let code = r.status().as_u16();
+                    let body = r.text().await.unwrap_or_default();
+                    if is_missing_endpoint(code, &body) {
+                        // Older server or proxy without `/v1/watch`: degrade cleanly to HTTP polling.
+                        status.set(LiveStatus::PollingFallback);
+                        wake();
+                        let sleep = tokio::time::sleep(Duration::from_secs(60));
+                        tokio::select! {
+                            _ = sleep => {}
+                            c = desired.changed() => { if c.is_err() { return; } }
+                        }
+                    } else {
+                        // Transient 404 (e.g. project not yet created): retry with normal backoff.
+                        consecutive_failures += 1;
+                        status.set(if consecutive_failures >= 3 {
+                            LiveStatus::PollingFallback
+                        } else {
+                            LiveStatus::Reconnecting
+                        });
+                        wake();
+                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        let sleep = tokio::time::sleep(Duration::from_millis(wait));
+                        tokio::select! {
+                            _ = sleep => {}
+                            c = desired.changed() => {
+                                if c.is_err() { return; }
+                                backoff_ms = 250;
+                                consecutive_failures = 0;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -248,8 +286,9 @@ mod native {
                         LiveStatus::Reconnecting
                     });
                     wake();
-                    let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                    let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
                     backoff_ms = (backoff_ms * 2).min(5_000);
+                    let sleep = tokio::time::sleep(Duration::from_millis(wait));
                     tokio::select! {
                         _ = sleep => {}
                         c = desired.changed() => {
@@ -264,9 +303,10 @@ mod native {
 
             let mut parser = SseParser::new();
             let mut msgs = Vec::new();
+            let mut reconnect_wait: Option<u64> = None;
             loop {
                 let chunk = tokio::select! {
-                    c = resp.chunk() => c,
+                    c = tokio::time::timeout(Duration::from_millis(IDLE_TIMEOUT_MS), resp.chunk()) => c,
                     ch = desired.changed() => {
                         if ch.is_err() { return; }
                         backoff_ms = 250;
@@ -274,39 +314,56 @@ mod native {
                     }
                 };
                 match chunk {
-                    Ok(Some(bytes)) => {
+                    Ok(Ok(Some(bytes))) => {
                         msgs.clear();
                         if parser.push(&bytes, &mut msgs).is_err() {
+                            consecutive_failures += 1;
+                            let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                            backoff_ms = (backoff_ms * 2).min(5_000);
+                            reconnect_wait = Some(wait);
                             break;
                         }
+                        let mut drained = false;
                         for msg in msgs.drain(..) {
                             if let Ok(ev) = serde_json::from_str::<WatchEvent>(&msg.data) {
-                                let draining = matches!(ev, WatchEvent::Draining { .. });
+                                let drain_ms = match &ev {
+                                    WatchEvent::Draining { retry_after_ms } => Some((*retry_after_ms).max(100)),
+                                    _ => None,
+                                };
                                 if tx.send(ev).is_err() {
                                     return;
                                 }
                                 wake();
-                                if draining {
+                                if let Some(ms) = drain_ms {
                                     backoff_ms = 250;
+                                    reconnect_wait = Some(jittered_backoff_ms(ms, 1));
+                                    drained = true;
                                     break;
                                 }
                             }
                         }
-                    }
-                    Ok(None) | Err(_) => {
-                        consecutive_failures += 1;
-                        status.set(LiveStatus::Reconnecting);
-                        wake();
-                        let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
-                        backoff_ms = (backoff_ms * 2).min(5_000);
-                        tokio::select! {
-                            _ = sleep => {}
-                            c = desired.changed() => {
-                                if c.is_err() { return; }
-                                backoff_ms = 250;
-                            }
+                        if drained {
+                            break;
                         }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                        consecutive_failures += 1;
+                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        reconnect_wait = Some(wait);
                         break;
+                    }
+                }
+            }
+            if let Some(wait) = reconnect_wait {
+                status.set(LiveStatus::Reconnecting);
+                wake();
+                let sleep = tokio::time::sleep(Duration::from_millis(wait));
+                tokio::select! {
+                    _ = sleep => {}
+                    c = desired.changed() => {
+                        if c.is_err() { return; }
+                        backoff_ms = 250;
                     }
                 }
             }
@@ -489,16 +546,29 @@ mod wasm {
             let resp: Response = match resp_val.and_then(|v| v.dyn_into::<Response>()) {
                 Ok(r) if r.ok() => r,
                 Ok(r) if matches!(r.status(), 404 | 405 | 501) => {
-                    status.set(LiveStatus::PollingFallback);
-                    wake();
-                    sleep_ms(60_000).await;
+                    let code = r.status();
+                    let body = match r.text() {
+                        Ok(p) => JsFuture::from(p).await.ok().and_then(|v| v.as_string()).unwrap_or_default(),
+                        Err(_) => String::new(),
+                    };
+                    if is_missing_endpoint(code, &body) {
+                        status.set(LiveStatus::PollingFallback);
+                        wake();
+                        sleep_ms(60_000).await;
+                    } else {
+                        failures += 1;
+                        status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
+                        wake();
+                        sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                    }
                     continue;
                 }
                 _ => {
                     failures += 1;
                     status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
                     wake();
-                    sleep_ms(backoff_ms).await;
+                    sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     continue;
                 }
@@ -523,7 +593,27 @@ mod wasm {
             let mut parser = SseParser::new();
             let mut msgs = Vec::new();
             loop {
+                // Idle timeout: abort half-open connections if 45 s pass without data or keepalive.
+                let timer = abort.as_ref().and_then(|ctrl| {
+                    let ctrl = ctrl.clone();
+                    let cb = wasm_bindgen::closure::Closure::once(move || {
+                        ctrl.abort();
+                    });
+                    let handle = web_sys::window().and_then(|w| {
+                        w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            cb.as_ref().unchecked_ref(),
+                            IDLE_TIMEOUT_MS as i32,
+                        )
+                        .ok()
+                    })?;
+                    Some((handle, cb))
+                });
                 let next = JsFuture::from(reader.read()).await;
+                if let Some((h, _cb)) = timer
+                    && let Some(w) = web_sys::window()
+                {
+                    w.clear_timeout_with_handle(h);
+                }
                 if state.borrow().generation != gen_id {
                     let _ = reader.cancel();
                     return;
@@ -542,21 +632,31 @@ mod wasm {
                     if parser.push(&bytes, &mut msgs).is_err() {
                         break;
                     }
+                    let mut drained = false;
                     for msg in msgs.drain(..) {
                         if let Ok(ev) = serde_json::from_str::<WatchEvent>(&msg.data) {
+                            let is_drain = matches!(ev, WatchEvent::Draining { .. });
                             if tx.send(ev).is_err() {
                                 let _ = reader.cancel();
                                 return;
                             }
                             wake();
+                            if is_drain {
+                                drained = true;
+                                break;
+                            }
                         }
+                    }
+                    if drained {
+                        let _ = reader.cancel();
+                        break;
                     }
                 }
             }
             failures += 1;
             status.set(LiveStatus::Reconnecting);
             wake();
-            sleep_ms(backoff_ms).await;
+            sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
             backoff_ms = (backoff_ms * 2).min(5_000);
         }
     }

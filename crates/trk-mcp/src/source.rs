@@ -52,17 +52,21 @@ impl Source {
                 return Ok(o.clone());
             }
             // In Mode::File, incrementally tail newly appended WAL & catalog frames in place instead
-            // of tearing down and reopening the entire store from scratch.
-            if self.cfg.mode == Mode::File && o.store.sync_tail().await.is_ok() {
-                o.store.runs.touch_samples().await;
-                let refreshed = Arc::new(Opened {
-                    sql: Sql::new(o.store.clone()),
-                    store: o.store.clone(),
-                    at: Instant::now(),
-                    stamp: stamp(&self.cfg.data),
-                });
-                *open = Some(refreshed.clone());
-                return Ok(refreshed);
+            // of tearing down and reopening the entire store from scratch. Take the stamp BEFORE
+            // syncing so any write arriving concurrently counts as new on the next call.
+            if self.cfg.mode == Mode::File {
+                let next_stamp = stamp(&self.cfg.data);
+                if o.store.sync_tail().await.is_ok() {
+                    o.store.runs.touch_samples().await;
+                    let refreshed = Arc::new(Opened {
+                        sql: Sql::new(o.store.clone()),
+                        store: o.store.clone(),
+                        at: Instant::now(),
+                        stamp: next_stamp,
+                    });
+                    *open = Some(refreshed.clone());
+                    return Ok(refreshed);
+                }
             }
         }
         // Taken first: what is written while the store opens counts as new next time.

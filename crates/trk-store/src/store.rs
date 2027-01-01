@@ -316,7 +316,12 @@ impl Store {
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
         let engine = Engine::join(runs.clone(), Arc::new(io), node.clone(), cfg.engine.clone(), cfg.read_only);
         let listen = cfg.background || cfg.read_only;
+        let start_notifier = !cfg.read_only;
+        let node_weak = Arc::downgrade(&node);
         let store = Self::start(cfg, id, runs, engine, Some(node), None, None);
+        if start_notifier {
+            store.background.lock().push(tokio::spawn(cluster::notify_live_loop(node_weak)));
+        }
         if listen {
             let runs = Arc::downgrade(&store.runs);
             let engine = Arc::downgrade(&store.engine);
@@ -335,6 +340,7 @@ impl Store {
         guard: Option<File>,
     ) -> Arc<Self> {
         let events = engine.events().clone();
+        runs.attach_events(events.clone());
         let store = Arc::new(Self {
             mode: cfg.mode,
             store_id,
@@ -377,6 +383,11 @@ impl Store {
 
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
+    }
+
+    /// True when [`Self::sync_tail`] observes both catalog and WAL changes incrementally on disk.
+    pub fn supports_local_tail(&self) -> bool {
+        self.mode == Mode::File
     }
 
     /// Seals every live tail, so the next start has nothing to replay.
@@ -594,14 +605,7 @@ impl Store {
     /// Builds a control-plane [`RunTick`] for `run` as of its current head.
     pub async fn run_tick(&self, run: RunId, dirty: Dirty) -> Result<RunTick> {
         let r = self.runs.get_run_by_id(run).await?;
-        let project = self
-            .runs
-            .list_projects()
-            .await?
-            .into_iter()
-            .find(|(p, _)| p.id == r.project)
-            .map(|(p, _)| p.slug)
-            .unwrap_or_default();
+        let project = self.runs.project_slug(r.project).await?.unwrap_or_default();
         let snapshot = self.metrics.head(run).await?;
         let lineage = self.lineage(run, snapshot).await?;
         let watermarks = self.metrics.watermarks(run).await?;
@@ -616,6 +620,7 @@ impl Store {
             watermarks,
             last_visible_ms: r.last_visible_ms,
             dirty,
+            deleted: r.deleted_at.is_some(),
         })
     }
 
@@ -632,8 +637,8 @@ impl Store {
             return Ok(FleetPatch { project: slug.to_owned(), upserts: vec![], deleted, resync_required: true });
         }
         if !runs.is_empty() {
-            // Pull the latest unsealed WAL summaries into SummaryCache before emitting fleet rows.
-            let _ = self.engine.refresh_live().await;
+            // Rate-limited across concurrent fleet viewers so 100 watchers share one live summary pass.
+            let _ = self.engine.refresh_live_throttled(100).await;
         }
         let mut upserts = Vec::with_capacity(runs.len());
         for &run in runs {
@@ -653,6 +658,8 @@ impl Store {
         };
         let mut cursor = tail.lock().await;
         let mut events = vec![];
+        let mut evicted_runs: rustc_hash::FxHashSet<RunId> = rustc_hash::FxHashSet::default();
+        let mut evict_all = false;
         if self.mode == Mode::File {
             let dir = self.data.join("catalog");
             let generation = blocking({
@@ -665,6 +672,7 @@ impl Store {
                 self.runs.replace_catalog_state(state).await?;
                 cursor.catalog_gen = new_gen;
                 cursor.catalog_offset = extent.valid;
+                evict_all = true;
                 if let Ok(projects) = self.runs.list_projects().await {
                     for (p, _) in projects {
                         let ev = StoreEvent::FleetReset { project: p.id };
@@ -700,6 +708,8 @@ impl Store {
                     sealed_runs.dedup();
                     for run in sealed_runs {
                         self.engine.evict_run(run);
+                        evicted_runs.insert(run);
+                        touched_runs.push((run, false, false));
                     }
                     if purged && let Ok(projects) = self.runs.list_projects().await {
                         for (p, _) in projects {
@@ -715,7 +725,7 @@ impl Store {
                                 run,
                                 lineage_changed,
                                 state: r.state,
-                                deleted,
+                                deleted: deleted || r.deleted_at.is_some(),
                             };
                             self.events.emit(ev.clone());
                             events.push(ev);
@@ -746,7 +756,8 @@ impl Store {
                 }
             }
         }
-        let wal_events = self.engine.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets).await?;
+        let wal_events =
+            self.engine.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets, &evicted_runs, evict_all).await?;
         events.extend(wal_events);
         Ok(events)
     }
@@ -1122,7 +1133,17 @@ impl Store {
                 .collect(),
             ..LiveSummary::default()
         };
-        self.runs.commit_seal(&SealCommit { run, live, ..SealCommit::default() }).await
+        self.runs.commit_seal(&SealCommit { run, live, ..SealCommit::default() }).await?;
+        if let Ok(r) = self.runs.get_run_by_id(run).await {
+            self.events.emit(StoreEvent::RunDetail {
+                project: r.project,
+                run,
+                lineage_changed: false,
+                state: r.state,
+                deleted: r.deleted_at.is_some(),
+            });
+        }
+        Ok(())
     }
 
     /// Keeps a file that belongs to a run, such as its console log. A later upload replaces it.

@@ -73,6 +73,7 @@ pub(crate) struct App {
     pub ingest: Semaphore,
     /// Long-lived SSE control-plane watch streams have their own bounded pool.
     pub watch_slots: Arc<Semaphore>,
+    pub watch_clients: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
     pub watch_stats: Arc<watch::WatchStats>,
     pub draining: tokio::sync::watch::Sender<bool>,
     pub instance: String,
@@ -95,6 +96,7 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
         sql: trk_sql::Sql::new(store.clone()),
         ingest: Semaphore::new(1024),
         watch_slots: Arc::new(Semaphore::new(2048)),
+        watch_clients: parking_lot::Mutex::default(),
         watch_stats: Arc::default(),
         draining,
         instance: format!("{}-{:x}", std::process::id(), trk_store::now_ms()),

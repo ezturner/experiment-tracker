@@ -198,7 +198,7 @@ In between it stays where it was, so zooming does not flicker. The opt-in render
 profiler (`Shift+P`) the reason, as in `Auto→GPU (47,830 pts >= 4k)`. Its A/B sweep times both on the screen you are on: one
 run, or a comparison. Without WebGPU everything runs on the CPU and Settings says so.
 
-The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live, `trk-ui` and `trk-rune` subscribe to the server's multiplexed SSE control plane (`POST /v1/watch`, or incremental WAL tailing in `--dir` mode) and pull snapshot-pinned Arrow IPC deltas immediately on each tick, updating the runs table in place and showing a `[Live →]` button whenever new points arrive while zoomed. From a terminal or Slurm/CI job, run `trk watch --project <p> --run <r> --until-done --fail-on-anomaly` to stream live ticks in text or `--format jsonl`.
+The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live, `trk-ui` and `trk-rune` subscribe to the server's multiplexed SSE control plane (`POST /v1/watch`, or incremental WAL tailing in `--dir` mode) and pull snapshot-pinned Arrow IPC deltas immediately on each tick, updating the runs table in place (with `trk-ui` showing a `[Live →]` button whenever new points arrive while zoomed). From a terminal or Slurm/CI job, run `trk watch --project <p> --run <r> --until-done --fail-on-anomaly` to stream live ticks in text or `--format jsonl`.
 
 <details><summary>Screenshots without a display</summary>
 

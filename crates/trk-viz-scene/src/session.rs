@@ -263,6 +263,8 @@ pub struct Session {
     polled_at: f64,
     runs_round: u64,
     run_round: u64,
+    runs_dirty: bool,
+    run_dirty: bool,
     derived: Derived,
     panels: Arc<Vec<Panel>>,
     /// Size of the last live update.
@@ -309,6 +311,8 @@ impl Session {
             polled_at: 0.0,
             runs_round: 0,
             run_round: 0,
+            runs_dirty: false,
+            run_dirty: false,
             derived: Derived::default(),
             panels: Arc::default(),
             delta_bytes: None,
@@ -351,11 +355,9 @@ impl Session {
         // once so we don't miss rows that changed while unsubscribed from the fleet stream.
         if self.last_screen.is_some_and(|prev| prev != scene.screen)
             && scene.screen == Screen::Runs
-            && self.runs.have.is_some()
-            && self.runs.sent.is_none()
-            && self.runs.failed.is_none()
+            && (self.runs.have.is_some() || self.runs.sent.is_some())
         {
-            self.runs_round += 1;
+            self.runs_dirty = true;
         }
         self.last_screen = Some(scene.screen);
         // Another project's table or runs must never leak across a project switch.
@@ -595,28 +597,39 @@ impl Session {
                     let restarted = self.store_id.as_ref().is_some_and(|prev| prev != &store_id);
                     if restarted {
                         self.forget_project();
-                    } else if scene.screen == Screen::Runs && self.runs.have.is_some() && self.runs.sent.is_none() {
-                        self.runs_round += 1;
+                    } else {
+                        if scene.screen == Screen::Runs && (self.runs.have.is_some() || self.runs.sent.is_some()) {
+                            self.runs_dirty = true;
+                        }
+                        if matches!(scene.screen, Screen::Traces | Screen::Rollouts) {
+                            self.files.bump();
+                        }
                     }
                     self.store_id = Some(store_id);
                 }
                 WatchEvent::RunTick(tick) => self.on_run_tick(scene, &tick, now),
                 WatchEvent::FleetPatch(patch) => {
-                    let version = self.next();
-                    if let Some(have) = self.runs.have.as_mut().filter(|h| h.key.project == patch.project) {
-                        if Arc::make_mut(&mut have.value).apply_patch(&patch) {
-                            have.version = version;
-                            have.at = now;
-                        } else if self.runs.sent.is_none() {
-                            self.runs_round += 1;
+                    // If a `/runs/columns` fetch is already in flight, its older reply will overwrite
+                    // any in-place patch we apply now; mark dirty so a fresh fetch follows when it lands.
+                    if self.runs.sent.is_some() {
+                        self.runs_dirty = true;
+                    } else {
+                        let version = self.next();
+                        if let Some(have) = self.runs.have.as_mut().filter(|h| h.key.project == patch.project) {
+                            if Arc::make_mut(&mut have.value).apply_patch(&patch) {
+                                have.version = version;
+                                have.at = now;
+                            } else {
+                                self.runs_dirty = true;
+                            }
                         }
                     }
                 }
                 WatchEvent::TablesChanged(t) => {
                     if scene.project.as_deref() == Some(t.project.as_str()) {
                         self.files.bump();
-                        if scene.run.as_deref() == Some(t.run.as_str()) && self.run.sent.is_none() {
-                            self.run_round += 1;
+                        if t.run == "*" || scene.run.as_deref() == Some(t.run.as_str()) {
+                            self.run_dirty = true;
                         }
                     }
                 }
@@ -640,7 +653,7 @@ impl Session {
         if scene.snap.is_some() || scene.sweep_progress().is_some() {
             return;
         }
-        let mut need_detail = tick.dirty.detail || tick.dirty.events || tick.dirty.tables;
+        let mut need_detail = tick.dirty.detail || tick.dirty.events || tick.dirty.tables || tick.deleted;
         if let Some(have) = self.run.have.as_mut() {
             if have.value.lineage_epoch != tick.lineage_epoch || have.value.run.state != tick.state {
                 need_detail = true;
@@ -652,8 +665,8 @@ impl Session {
             }
             detail.run.state = tick.state;
         }
-        if need_detail && self.run.sent.is_none() {
-            self.run_round += 1;
+        if need_detail {
+            self.run_dirty = true;
             self.followed_at = now;
         }
         let cur_snap = self.bands.have.as_ref().and_then(|h| h.key.snapshot).or(self.head);
@@ -740,13 +753,18 @@ impl Session {
         }
         let Some(project) = scene.project.clone() else { return };
 
-        if let Some(h) = &self.runs.have
+        if self.runs_dirty && self.runs.sent.is_none() && self.runs.failed.is_none() {
+            self.runs_dirty = false;
+            self.runs_round += 1;
+        } else if let Some(h) = &self.runs.have
             && scene.screen == Screen::Runs
             && self.runs.sent.is_none()
             && self.runs.failed.is_none()
-            && self.client.live_status() != LiveStatus::Live
         {
-            let due = h.at + RUNS_REFRESH;
+            // Keep a slow 30 s safety poll even when Live so silent staleness can never persist
+            // and stale-run heartbeat badges continue ticking in `trk-rune`.
+            let period = if self.client.live_status() == LiveStatus::Live { 30.0 } else { RUNS_REFRESH };
+            let due = h.at + period;
             if now < due {
                 *wake = wake.min(due - now);
             } else if h.key.refresh == self.runs_round {
@@ -775,10 +793,15 @@ impl Session {
 
     fn ask_run(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
+        if self.run_dirty && self.run.sent.is_none() {
+            self.run_dirty = false;
+            self.run_round += 1;
+        }
         // Loaded from the table screen too, so opening the pinned run is instant.
         let key = Key { project: project.clone(), run: run.clone(), refresh: self.run_round, ..Key::default() };
         if self.run.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
+            self.run_dirty = false;
             self.run.send(seq, key, now);
             self.client.ask((Part::Run, seq), Ask::Run { project, run });
         }
@@ -808,15 +831,13 @@ impl Session {
         }
         let pushed_snap = self.pending_delta_snapshot.take();
         if pushed_snap.is_none() {
-            // When the SSE / local WAL watch stream is live, wait for push ticks instead of blind 1.5s polling.
-            if self.client.live_status() == LiveStatus::Live {
+            // When the SSE / local WAL watch stream is live, rely on push ticks with a 30 s safety poll.
+            let period = if self.client.live_status() == LiveStatus::Live { 30.0 } else { LIVE };
+            if now < self.polled_at + period {
+                *wake = wake.min(self.polled_at + period - now);
                 return;
             }
-            if now < self.polled_at + LIVE {
-                *wake = wake.min(self.polled_at + LIVE - now);
-                return;
-            }
-            *wake = wake.min(LIVE);
+            *wake = wake.min(period);
         }
         let Some(key) = self.bands.have.as_ref().map(|h| h.key.clone()) else {
             self.pending_delta_snapshot = pushed_snap;

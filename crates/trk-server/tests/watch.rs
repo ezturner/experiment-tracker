@@ -160,3 +160,66 @@ async fn multiplexed_watch_streams_fleet_patches_and_enforces_auth() {
     drop(resp);
     api.server.stop().await.unwrap();
 }
+
+/// Regression test for H1 & H8: watching 64 runs (> 32 outbound buffer) delivers all 64 initial
+/// ticks and all 64 terminal updates without dropping, and deleting a watched run emits `deleted: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sixty_four_watched_runs_never_drop_under_backpressure_and_delete_signals() {
+    use std::collections::HashSet;
+    let env = common::Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let api = env.serve(Options::default()).await;
+
+    let names: Vec<String> = (0..64).map(|i| format!("r-{i:02}")).collect();
+    for name in &names {
+        api.post("/v1/projects/demo/runs", json!({ "name": name })).await.ok();
+    }
+
+    let mut resp = api
+        .request(Method::POST, "/v1/watch")
+        .header("accept", "text/event-stream")
+        .json(&json!({ "project": "demo", "runs": names, "min_interval_ms": 50 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Every single one of the 64 initial ticks must arrive (even though OUTBOUND_CAPACITY is 32).
+    let mut initial_seen: HashSet<String> = HashSet::new();
+    let _ = read_events_until(&mut resp, Duration::from_secs(10), |ev| {
+        if let WatchEvent::RunTick(t) = ev {
+            initial_seen.insert(t.run.clone());
+        }
+        initial_seen.len() == 64
+    })
+    .await;
+    assert_eq!(initial_seen.len(), 64);
+
+    // Finish 63 runs and delete the 64th concurrently; all 64 terminal/delete ticks must arrive.
+    for name in &names[..63] {
+        api.send(
+            api.request(Method::PATCH, &format!("/v1/projects/demo/runs/{name}")).json(&json!({ "state": "finished" })),
+        )
+        .await
+        .ok();
+    }
+    api.send(api.request(Method::DELETE, &format!("/v1/projects/demo/runs/{}", names[63]))).await.ok();
+
+    let mut finished_seen: HashSet<String> = HashSet::new();
+    let mut deleted_seen = false;
+    let _ = read_events_until(&mut resp, Duration::from_secs(10), |ev| {
+        if let WatchEvent::RunTick(t) = ev {
+            if t.deleted && t.run == names[63] {
+                deleted_seen = true;
+            } else if t.state == RunState::Finished {
+                finished_seen.insert(t.run.clone());
+            }
+        }
+        finished_seen.len() == 63 && deleted_seen
+    })
+    .await;
+    assert_eq!(finished_seen.len(), 63);
+    assert!(deleted_seen);
+
+    drop(resp);
+    api.server.stop().await.unwrap();
+}

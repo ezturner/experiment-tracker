@@ -18,6 +18,8 @@ use trk_viz_data::{Ask, File, Of};
 
 /// Other runs may log profiles at any time; the list of them is this old at most, in seconds.
 const LIST_REFRESH: f64 = 10.0;
+/// Slow safety poll while the live control plane is connected, so nothing stays stale permanently.
+const LIVE_LIST_REFRESH: f64 = 30.0;
 /// Transcripts are fetched this many rows ahead, and more of them once this few are left.
 const AHEAD: usize = 24;
 const LOW: usize = 8;
@@ -42,6 +44,7 @@ type Counterpart = Option<Arc<Healthy>>;
 pub(super) struct Files {
     list: Slot<TableList>,
     round: u64,
+    dirty: bool,
     summary: Slot<TraceSummary>,
     flame: Slot<Flame>,
     page: Slot<RolloutPage>,
@@ -61,6 +64,7 @@ impl Files {
         *self = Self {
             list: std::mem::take(&mut self.list),
             round: self.round,
+            dirty: self.dirty,
             fetching: std::mem::take(&mut self.fetching),
             ready: std::mem::take(&mut self.ready),
             ..Self::default()
@@ -82,9 +86,7 @@ impl Files {
         self.healthy.failed = None;
     }
     pub fn bump(&mut self) {
-        if self.list.sent.is_none() {
-            self.round += 1;
-        }
+        self.dirty = true;
     }
     pub fn is_loading(&self) -> bool {
         self.summary.sent.is_some()
@@ -165,11 +167,18 @@ impl Session {
     }
 
     pub(super) fn ask_table_list(&mut self, project: &str, now: f64, wake: &mut f64) {
-        if let Some(h) = &self.files.list.have
+        if self.files.dirty && self.files.list.sent.is_none() {
+            self.files.dirty = false;
+            self.files.round += 1;
+        } else if let Some(h) = &self.files.list.have
             && self.files.list.sent.is_none()
-            && self.client.live_status() != trk_viz_data::LiveStatus::Live
         {
-            let due = h.at + LIST_REFRESH;
+            let period = if self.client.live_status() == trk_viz_data::LiveStatus::Live {
+                LIVE_LIST_REFRESH
+            } else {
+                LIST_REFRESH
+            };
+            let due = h.at + period;
             if now >= due && h.key.refresh == self.files.round {
                 self.files.round += 1;
             } else if now < due {

@@ -25,12 +25,12 @@ use crate::{
         Engine,
         wal::{self, Body, Counters, Job, Outcome},
     },
-    events::{EventBus, StoreEvent},
+    events::EventBus,
     now_ms,
     traits::{LiveSummary, RunStoreV4, SegmentPart},
 };
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use pg::{col, db};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -85,8 +85,9 @@ pub struct Node {
     /// Newest entry of `trk_live` this node has read, by the clock of the database.
     live_ms: AtomicI64,
     exchanged_ms: AtomicI64,
-    /// Last time this node emitted a coalesced `<schema>:live` pg_notify.
-    notified_ms: AtomicI64,
+    /// Runs committed to `trk_wal` waiting to be announced on `<schema>:live` by the trailing notifier.
+    live_pending: Mutex<FxHashSet<RunId>>,
+    live_wake: Arc<tokio::sync::Notify>,
 }
 
 /// Batches of a run that are not in a segment, and the revision up to which the rest are.
@@ -126,7 +127,18 @@ impl Node {
             acquiring: tokio::sync::Mutex::default(),
             live_ms: AtomicI64::new(0),
             exchanged_ms: AtomicI64::new(0),
-            notified_ms: AtomicI64::new(0),
+            live_pending: Mutex::default(),
+            live_wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn queue_live_notify(&self, runs: impl IntoIterator<Item = RunId>) {
+        let mut pending = self.live_pending.lock();
+        let before = pending.len();
+        pending.extend(runs);
+        if pending.len() > before || before > 0 {
+            drop(pending);
+            self.live_wake.notify_one();
         }
     }
 
@@ -387,20 +399,9 @@ async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<
                 }
             }
         }
-        // Coalesced cross-pod wakeup so peer nodes serving multi-run watches catch up within ~150 ms.
+        // Queue trailing coalesced `<schema>:live` wakeup off the hot ingest ack path.
         if !stored.is_empty() {
-            let prev = node.notified_ms.load(Relaxed);
-            if now - prev >= LIVE_NOTIFY_MS && node.notified_ms.compare_exchange(prev, now, Relaxed, Relaxed).is_ok() {
-                let payload = if stored.len() > 200 {
-                    "*".to_owned()
-                } else {
-                    stored.keys().map(|r| r.0.to_string()).collect::<Vec<_>>().join(",")
-                };
-                let _ = sqlx::query("SELECT pg_notify(current_schema() || ':live', $1)")
-                    .bind(payload)
-                    .execute(&node.pool)
-                    .await;
-            }
+            node.queue_live_notify(stored.keys().copied());
         }
     }
     wal::settle(group, outcomes, counters, events, now, |run| match &failure {
@@ -571,6 +572,35 @@ impl Journal for Shared {
     }
 }
 
+/// Coalesces `trk_wal` commit notifications into trailing `<schema>:live` `pg_notify` calls
+/// spaced by at least `LIVE_NOTIFY_MS` (150 ms), so the final commit in any burst is never lost
+/// and the hot ingest commit path never awaits `pg_notify`.
+pub(crate) async fn notify_live_loop(node: Weak<Node>) {
+    loop {
+        let wake = {
+            let Some(n) = node.upgrade() else { return };
+            n.live_wake.clone()
+        };
+        wake.notified().await;
+        loop {
+            let Some(n) = node.upgrade() else { return };
+            let batch: Vec<RunId> = n.live_pending.lock().drain().collect();
+            if batch.is_empty() {
+                break;
+            }
+            let payload = if batch.len() > 200 {
+                "*".to_owned()
+            } else {
+                batch.into_iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join(",")
+            };
+            let _ =
+                sqlx::query("SELECT pg_notify(current_schema() || ':live', $1)").bind(payload).execute(&n.pool).await;
+            drop(n);
+            tokio::time::sleep(Duration::from_millis(LIVE_NOTIFY_MS as u64)).await;
+        }
+    }
+}
+
 /// Applies the commits of other nodes as they are announced, and asks every other second in case an
 /// announcement got lost.
 pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, engine: Weak<Engine>, pool: PgPool) {
@@ -608,18 +638,8 @@ pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, engine: Weak<Engine>, poo
             }
             continue;
         }
-        match runs.sync_changed().await {
-            Err(e) => tracing::warn!("could not read what other nodes changed: {e}"),
-            Ok(true) => {
-                if let Some(engine) = engine.upgrade()
-                    && let Ok(projects) = runs.list_projects().await
-                {
-                    for (p, _) in projects {
-                        engine.events().emit(StoreEvent::FleetReset { project: p.id });
-                    }
-                }
-            }
-            Ok(false) => {}
+        if let Err(e) = runs.sync_changed().await {
+            tracing::warn!("could not read what other nodes changed: {e}");
         }
     }
 }

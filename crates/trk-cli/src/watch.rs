@@ -1,12 +1,19 @@
 //! `trk watch`: live terminal & CI/Slurm monitoring over the SSE control plane.
 
 use clap::{Args, ValueEnum};
-use std::{sync::Arc, time::Duration};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 use trk_core::{
     Error, Result, RunState,
     api::{Health, RunDetail, Verdict},
     watch::{SseParser, WatchEvent, WatchRequest},
 };
+
+/// Max silence on an open SSE stream before reconnecting (server sends `: keepalive` every 15 s).
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Timeout for `/health` and `/runs/{run}` verification requests.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Exit code for SIGINT (Ctrl-C).
+const EXIT_SIGINT: u8 = 130;
 
 #[derive(Args)]
 pub struct Watch {
@@ -29,10 +36,10 @@ pub struct Watch {
     #[arg(long, default_value_t = 200)]
     interval_ms: u64,
     /// Exit once the watched run reaches a terminal state (finished/failed/crashed/killed).
-    #[arg(long)]
+    #[arg(long, requires = "run")]
     until_done: bool,
-    /// Check `/health` on each snapshot advance and exit 1 if the run reports an anomaly.
-    #[arg(long)]
+    /// Check `/health` on each snapshot advance and exit 1 if the run reports an anomaly or cannot be verified.
+    #[arg(long, requires = "run")]
     fail_on_anomaly: bool,
 }
 
@@ -77,8 +84,12 @@ fn encode(s: &str) -> String {
     out
 }
 
-/// Returns `Ok(true)` for exit 0, `Ok(false)` for exit 1 (failed run or anomaly).
-pub async fn run(w: Watch) -> Result<bool> {
+fn interrupted_exit(until_done: bool) -> ExitCode {
+    if until_done { ExitCode::from(EXIT_SIGINT) } else { ExitCode::SUCCESS }
+}
+
+/// Streams live control-plane events and returns the CLI exit code.
+pub async fn run(w: Watch) -> Result<ExitCode> {
     let base = w.server.trim().trim_end_matches('/').to_owned();
     let http = build_http(&base)?;
     let req = WatchRequest {
@@ -89,13 +100,18 @@ pub async fn run(w: Watch) -> Result<bool> {
         min_interval_ms: Some(w.interval_ms),
     };
     req.check()?;
+    let clamped_interval = req.interval_ms();
 
     let mut backoff_ms = 250u64;
-    let mut last_checked_snap: Option<i64> = None;
+    let mut last_verified_snap: Option<i64> = None;
 
     loop {
         let mut builder = if let Some(run_name) = &w.run {
-            let url = format!("{base}/v1/projects/{}/runs/{}/stream", encode(&w.project), encode(run_name));
+            let url = format!(
+                "{base}/v1/projects/{}/runs/{}/stream?min_interval_ms={clamped_interval}",
+                encode(&w.project),
+                encode(run_name)
+            );
             http.get(url).header(reqwest::header::ACCEPT, "text/event-stream")
         } else {
             http.post(format!("{base}/v1/watch"))
@@ -108,15 +124,15 @@ pub async fn run(w: Watch) -> Result<bool> {
         }
 
         let resp = tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(true),
-            r = builder.send() => r,
+            _ = tokio::signal::ctrl_c() => return Ok(interrupted_exit(w.until_done)),
+            r = tokio::time::timeout(HEALTH_TIMEOUT, builder.send()) => r,
         };
         let mut resp = match resp {
-            Ok(r) if r.status().is_success() => {
+            Ok(Ok(r)) if r.status().is_success() => {
                 backoff_ms = 250;
                 r
             }
-            Ok(r) => {
+            Ok(Ok(r)) => {
                 let status = r.status();
                 let text = r.text().await.unwrap_or_default();
                 if matches!(status.as_u16(), 400 | 401 | 403 | 404) {
@@ -124,16 +140,25 @@ pub async fn run(w: Watch) -> Result<bool> {
                 }
                 eprintln!("trk watch: {status} — retrying in {backoff_ms}ms");
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => return Ok(true),
+                    _ = tokio::signal::ctrl_c() => return Ok(interrupted_exit(w.until_done)),
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
                 backoff_ms = (backoff_ms * 2).min(5_000);
                 continue;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 eprintln!("trk watch: connection failed ({e}) — retrying in {backoff_ms}ms");
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => return Ok(true),
+                    _ = tokio::signal::ctrl_c() => return Ok(interrupted_exit(w.until_done)),
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(5_000);
+                continue;
+            }
+            Err(_) => {
+                eprintln!("trk watch: connect/header timed out — retrying in {backoff_ms}ms");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Ok(interrupted_exit(w.until_done)),
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
                 backoff_ms = (backoff_ms * 2).min(5_000);
@@ -145,11 +170,11 @@ pub async fn run(w: Watch) -> Result<bool> {
         let mut msgs = Vec::new();
         loop {
             let chunk = tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(true),
-                c = resp.chunk() => c,
+                _ = tokio::signal::ctrl_c() => return Ok(interrupted_exit(w.until_done)),
+                c = tokio::time::timeout(STREAM_IDLE_TIMEOUT, resp.chunk()) => c,
             };
             match chunk {
-                Ok(Some(bytes)) => {
+                Ok(Ok(Some(bytes))) => {
                     msgs.clear();
                     parser.push(&bytes, &mut msgs)?;
                     for msg in msgs.drain(..) {
@@ -159,27 +184,47 @@ pub async fn run(w: Watch) -> Result<bool> {
                             Format::Text => print_event(&ev),
                         }
                         if let WatchEvent::RunTick(tick) = &ev {
-                            if w.fail_on_anomaly && last_checked_snap != Some(tick.snapshot) {
-                                last_checked_snap = Some(tick.snapshot);
-                                if let Some(Verdict::Anomaly) = check_verdict(
+                            if tick.deleted {
+                                eprintln!("trk watch: run {}/{} was deleted", tick.project, tick.run);
+                                return Ok(ExitCode::FAILURE);
+                            }
+                            if w.fail_on_anomaly && last_verified_snap != Some(tick.snapshot) {
+                                match check_verdict_with_retry(
                                     &http,
                                     &base,
                                     w.token.as_deref(),
                                     &tick.project,
                                     &tick.run,
                                     tick.snapshot,
+                                    tick.state.is_terminal(),
                                 )
                                 .await
                                 {
-                                    eprintln!(
-                                        "trk watch: ANOMALY detected on {}/{} at snap={}",
-                                        tick.project, tick.run, tick.snapshot
-                                    );
-                                    return Ok(false);
+                                    Ok(Verdict::Anomaly) => {
+                                        eprintln!(
+                                            "trk watch: ANOMALY detected on {}/{} at snap={}",
+                                            tick.project, tick.run, tick.snapshot
+                                        );
+                                        return Ok(ExitCode::FAILURE);
+                                    }
+                                    Ok(_) => {
+                                        last_verified_snap = Some(tick.snapshot);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("trk watch: health check failed at snap={}: {err}", tick.snapshot);
+                                        // Fail closed on terminal exit: never return 0 if final health is unverified.
+                                        if w.until_done && tick.state.is_terminal() {
+                                            return Ok(ExitCode::FAILURE);
+                                        }
+                                    }
                                 }
                             }
                             if w.until_done && tick.state.is_terminal() {
-                                return Ok(tick.state == RunState::Finished);
+                                return Ok(if tick.state == RunState::Finished {
+                                    ExitCode::SUCCESS
+                                } else {
+                                    ExitCode::FAILURE
+                                });
                             }
                         }
                         if let WatchEvent::Draining { retry_after_ms } = ev {
@@ -188,9 +233,9 @@ pub async fn run(w: Watch) -> Result<bool> {
                         }
                     }
                 }
-                Ok(None) | Err(_) => {
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                     tokio::select! {
-                        _ = tokio::signal::ctrl_c() => return Ok(true),
+                        _ = tokio::signal::ctrl_c() => return Ok(interrupted_exit(w.until_done)),
                         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                     }
                     backoff_ms = (backoff_ms * 2).min(5_000);
@@ -209,7 +254,16 @@ fn print_event(ev: &WatchEvent) {
         WatchEvent::RunTick(t) => {
             let vis = t.watermarks.visible_step.map_or("—".into(), |s| s.to_string());
             let dur = t.watermarks.durable_step.map_or("—".into(), |s| s.to_string());
-            say!("[{}/{}] state={} snap={} vis={} dur={}", t.project, t.run, t.state.as_str(), t.snapshot, vis, dur);
+            let del = if t.deleted { " [deleted]" } else { "" };
+            say!(
+                "[{}/{}] state={} snap={} vis={} dur={}{del}",
+                t.project,
+                t.run,
+                t.state.as_str(),
+                t.snapshot,
+                vis,
+                dur
+            );
         }
         WatchEvent::FleetPatch(p) => {
             if p.resync_required {
@@ -242,6 +296,31 @@ fn print_event(ev: &WatchEvent) {
     }
 }
 
+async fn check_verdict_with_retry(
+    http: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    project: &str,
+    run: &str,
+    snapshot: i64,
+    is_terminal: bool,
+) -> std::result::Result<Verdict, String> {
+    let attempts = if is_terminal { 3 } else { 1 };
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        match check_verdict(http, base, token, project, run, snapshot).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn check_verdict(
     http: &reqwest::Client,
     base: &str,
@@ -249,26 +328,30 @@ async fn check_verdict(
     project: &str,
     run: &str,
     snapshot: i64,
-) -> Option<Verdict> {
+) -> std::result::Result<Verdict, String> {
     let url = format!("{base}/v1/projects/{}/runs/{}/health?snapshot={snapshot}", encode(project), encode(run));
-    let mut req = http.get(url);
+    let mut req = http.get(url).timeout(HEALTH_TIMEOUT);
     if let Some(tok) = token {
         req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
     }
-    let resp = req.send().await.ok()?;
+    let resp = req.send().await.map_err(|e| format!("request error: {e}"))?;
     if !resp.status().is_success() {
-        return None;
+        return Err(format!("HTTP {}", resp.status()));
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = resp.json().await.map_err(|e| format!("invalid JSON: {e}"))?;
     if let Some(v) = body.get("verdict").and_then(|v| serde_json::from_value::<Verdict>(v.clone()).ok()) {
-        return Some(v);
+        return Ok(v);
     }
-    let h: Health = serde_json::from_value(body).ok()?;
+    let h: Health = serde_json::from_value(body).map_err(|e| format!("unexpected health payload: {e}"))?;
     let detail_url = format!("{base}/v1/projects/{}/runs/{}", encode(project), encode(run));
-    let mut dreq = http.get(detail_url);
+    let mut dreq = http.get(detail_url).timeout(HEALTH_TIMEOUT);
     if let Some(tok) = token {
         dreq = dreq.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
     }
-    let detail: RunDetail = dreq.send().await.ok()?.json().await.ok()?;
-    Some(h.verdict(&detail.run, trk_store::now_ms()).0)
+    let dresp = dreq.send().await.map_err(|e| format!("detail request error: {e}"))?;
+    if !dresp.status().is_success() {
+        return Err(format!("detail HTTP {}", dresp.status()));
+    }
+    let detail: RunDetail = dresp.json().await.map_err(|e| format!("invalid detail JSON: {e}"))?;
+    Ok(h.verdict(&detail.run, trk_store::now_ms()).0)
 }

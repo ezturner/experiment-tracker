@@ -114,16 +114,29 @@ async fn tail_loop(
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut consecutive_errors: u32 = 0;
     loop {
         let req = desired.borrow_and_update().clone();
         let Some(req) = req else {
             status.set(LiveStatus::Inactive);
+            consecutive_errors = 0;
             if desired.changed().await.is_err() {
                 return;
             }
             continue;
         };
-        status.set(LiveStatus::Live);
+        if !store.supports_local_tail() {
+            // `--dir` in Mode::Local stores catalog mutations in Postgres, not on disk; fall back to polling.
+            status.set(LiveStatus::PollingFallback);
+            wake();
+            if desired.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if consecutive_errors == 0 {
+            status.set(LiveStatus::Live);
+        }
         tokio::select! {
             c = desired.changed() => {
                 if c.is_err() { return; }
@@ -132,8 +145,27 @@ async fn tail_loop(
             _ = tick.tick() => {}
         }
         let events = match store.sync_tail().await {
-            Ok(e) if !e.is_empty() => e,
-            _ => continue,
+            Ok(e) => {
+                if consecutive_errors > 0 {
+                    consecutive_errors = 0;
+                    status.set(LiveStatus::Live);
+                    wake();
+                }
+                if e.is_empty() {
+                    continue;
+                }
+                e
+            }
+            Err(_) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                status.set(if consecutive_errors >= 3 {
+                    LiveStatus::PollingFallback
+                } else {
+                    LiveStatus::Reconnecting
+                });
+                wake();
+                continue;
+            }
         };
         let Ok(project) = store.project(&req.project).await else { continue };
         let wanted: HashSet<&str> = req.runs.iter().map(String::as_str).collect();
@@ -141,6 +173,7 @@ async fn tail_loop(
         let mut fleet_upserts: HashSet<RunId> = HashSet::new();
         let mut fleet_deleted: Vec<i64> = vec![];
         let mut fleet_reset = false;
+        let mut reset_all_watched = false;
         let mut tables: Vec<TablesTick> = vec![];
 
         for ev in events {
@@ -161,7 +194,7 @@ async fn tail_loop(
                             fleet_upserts.remove(&run);
                             fleet_deleted.push(run.0);
                         } else {
-                            fleet_upserts.insert(run);
+                            fleet_reset = true;
                         }
                     }
                 }
@@ -192,9 +225,25 @@ async fn tail_loop(
                     }
                 }
                 StoreEvent::FleetReset { .. } => {
+                    reset_all_watched = true;
                     if req.fleet {
                         fleet_reset = true;
                     }
+                    if req.tables {
+                        tables.push(TablesTick {
+                            project: project.slug.clone(),
+                            run: "*".into(),
+                            kind: "any".into(),
+                            step: 0,
+                        });
+                    }
+                }
+            }
+        }
+        if reset_all_watched {
+            for name in &req.runs {
+                if let Ok((r, _)) = store.runs.get_run(project.id, name).await {
+                    run_dirty.entry(r.id).or_default().merge(Dirty::ALL);
                 }
             }
         }

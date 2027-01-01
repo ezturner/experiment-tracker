@@ -9,7 +9,7 @@ metadata:
 data:
   haproxy.cfg: |
     global
-        maxconn 2048
+        maxconn 4096
 
     defaults
         mode http
@@ -26,19 +26,34 @@ data:
 
     frontend api
         bind :8080
+        acl is_watch path -i /v1/watch
+        acl is_run_stream path_reg ^/v1/projects/[^/]+/runs/[^/]+/stream$
+        use_backend trackers_watch if is_watch or is_run_stream
         default_backend trackers
 
     backend trackers
         # /v1/projects/<project>/runs/<run>/... has an empty first field.
-        # Keep writes and single-run live streams together on the lease-owner pod.
-        # Missing keys (including general GETs, SQL and multiplexed /v1/watch) fall back to round robin.
+        # Keep writes and queries on the lease-owner pod with their own connection budget,
+        # isolated from long-lived SSE watch streams.
         http-request set-var(txn.run) path,field(4,/,3),url_dec if { path_reg ^/v1/projects/[^/]+/runs/[^/]+ } !{ method GET HEAD OPTIONS }
+        balance hash var(txn.run)
+        hash-type consistent
+        option httpchk GET /readyz
+        http-check expect status 200
+        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none maxconn 1024
+        {{- range $i := until (int .Values.replicaCount) }}
+        server trk-{{ $i }} {{ $.Release.Name }}-{{ $i }}.{{ $.Release.Name }}-peers.{{ $.Release.Namespace }}.svc.{{ $.Values.router.clusterDomain }}:8080 id {{ add1 $i }}
+        {{- end }}
+
+    backend trackers_watch
+        # Dedicated pool for long-lived SSE control-plane streams so viewers cannot starve ingest.
+        # Single-run streams hash to the lease-owner pod; multiplexed /v1/watch falls back to round robin.
         http-request set-var(txn.run) path,field(4,/,3),url_dec if { path_reg ^/v1/projects/[^/]+/runs/[^/]+/stream$ }
         balance hash var(txn.run)
         hash-type consistent
         option httpchk GET /readyz
         http-check expect status 200
-        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none
+        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none maxconn 512
         {{- range $i := until (int .Values.replicaCount) }}
         server trk-{{ $i }} {{ $.Release.Name }}-{{ $i }}.{{ $.Release.Name }}-peers.{{ $.Release.Namespace }}.svc.{{ $.Values.router.clusterDomain }}:8080 id {{ add1 $i }}
         {{- end }}

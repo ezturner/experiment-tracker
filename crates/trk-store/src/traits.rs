@@ -437,6 +437,12 @@ pub trait RunStoreV4: Send + Sync {
     async fn replace_catalog_state(&self, _state: crate::catalog::State) -> Result<()> {
         Ok(())
     }
+    /// O(1) lookup of a project's slug by ID.
+    async fn project_slug(&self, project: ProjectId) -> Result<Option<String>> {
+        Ok(self.list_projects().await?.into_iter().find(|(p, _)| p.id == project).map(|(p, _)| p.slug))
+    }
+    /// Attaches the store's [`EventBus`] so remote catalog syncs emit typed [`StoreEvent`]s.
+    fn attach_events(&self, _events: Arc<crate::events::EventBus>) {}
     fn now_ms(&self) -> i64 {
         crate::now_ms()
     }

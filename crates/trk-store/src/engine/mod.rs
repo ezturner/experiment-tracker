@@ -29,7 +29,7 @@ use futures::stream::BoxStream;
 use io::SegmentIo;
 use mem::{LiveCounts, LiveScalars, MemTable};
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use segment::{Segment, TileCache};
 use std::{
     collections::BTreeMap,
@@ -231,6 +231,8 @@ pub struct Engine {
     events: Arc<EventBus>,
     /// Initial valid byte offsets of WAL files replayed at startup (used by read-only tailing).
     initial_wal_offsets: RwLock<BTreeMap<u64, u64>>,
+    /// Timestamp of the last `refresh_live` run, used to coalesce concurrent fleet-patch refreshes.
+    last_live_refresh_ms: AtomicI64,
 }
 
 /// Where batches become durable before they are acknowledged.
@@ -270,6 +272,7 @@ impl Engine {
             pressure: Notify::new(),
             events: Arc::new(EventBus::new()),
             initial_wal_offsets: RwLock::default(),
+            last_live_refresh_ms: AtomicI64::new(0),
         }
     }
 
@@ -359,6 +362,10 @@ impl Engine {
         self.evict(run);
     }
 
+    pub(crate) fn evict_all(&self) {
+        self.hot.write().clear();
+    }
+
     /// Wakes remote-pod subscribers when another cluster node commits batches to `trk_wal`.
     pub(crate) async fn notify_remote(&self, runs: &[RunId]) {
         let Some(node) = &self.node else { return };
@@ -423,20 +430,60 @@ impl Engine {
     }
 
     /// Reads newly appended local WAL records in read-only `--dir` mode and applies them in place.
-    pub(crate) async fn tail_wal(&self, wal_dir: PathBuf, offsets: &mut BTreeMap<u64, u64>) -> Result<Vec<StoreEvent>> {
+    ///
+    /// When `evict_all` is true (catalog journal rollover), clears all hot state and replays WAL
+    /// files from offset 0 so unsealed batches are never dropped. When `evicted_runs` is non-empty
+    /// (seal/compaction), replays WAL files from offset 0 for those runs before advancing `offsets`,
+    /// preserving any unsealed batches written between the seal cut and publish.
+    pub(crate) async fn tail_wal(
+        &self,
+        wal_dir: PathBuf,
+        offsets: &mut BTreeMap<u64, u64>,
+        evicted_runs: &FxHashSet<RunId>,
+        evict_all: bool,
+    ) -> Result<Vec<StoreEvent>> {
+        if evict_all {
+            self.evict_all();
+            offsets.clear();
+        }
         let heads = self.runs.all_heads().await?;
         let mut cur = offsets.clone();
+        let replay_filter = (!evict_all && !evicted_runs.is_empty()).then(|| evicted_runs.clone());
         type Tailed = (Vec<(RunId, i64, i64, Option<Frame>)>, BTreeMap<u64, u64>);
         let (records, next_offsets): Tailed = blocking(move || {
             let mut records = vec![];
+            if let Some(filter) = replay_filter {
+                let mut from_zero = BTreeMap::new();
+                wal::tail(&wal_dir, &mut from_zero, |r| {
+                    if filter.contains(&r.run) && heads.get(&r.run).is_some_and(|h| r.revision > h.covered_rev) {
+                        let f = r.frame.map(frame::decode).transpose();
+                        let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
+                        records.push((r.run, r.revision, r.received_ms, f));
+                    }
+                    Ok(())
+                })?;
+            }
+            let prev_offsets = cur.clone();
+            let mut saw_unknown_run = false;
             wal::tail(&wal_dir, &mut cur, |r| {
-                if heads.get(&r.run).is_some_and(|h| r.revision > h.covered_rev) {
-                    let f = r.frame.map(frame::decode).transpose();
-                    let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
-                    records.push((r.run, r.revision, r.received_ms, f));
+                match heads.get(&r.run) {
+                    Some(h) if r.revision > h.covered_rev => {
+                        let f = r.frame.map(frame::decode).transpose();
+                        let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
+                        records.push((r.run, r.revision, r.received_ms, f));
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Writer may have logged to WAL right before our catalog read saw the new run;
+                        // hold the previous offsets so the next tail picks up the batch once catalog catches up.
+                        saw_unknown_run = true;
+                    }
                 }
                 Ok(())
             })?;
+            if saw_unknown_run {
+                cur = prev_offsets;
+            }
             Ok((records, cur))
         })
         .await?;
@@ -447,6 +494,10 @@ impl Engine {
         let mut touched: FxHashMap<RunId, Arc<Hot>> = FxHashMap::default();
         for (run, revision, received_ms, frame) in records {
             let hot = self.hot(run).await?;
+            // Skip revisions already published in memory (idempotent across eviction/unknown-run replays).
+            if revision <= hot.head() {
+                continue;
+            }
             match frame {
                 None => hot.publish_bump(revision),
                 Some(f) => {
@@ -804,6 +855,7 @@ impl Engine {
 
     /// Pushes the newest values of runs that changed since the last call into the runs table.
     pub async fn refresh_live(&self) -> Result<()> {
+        self.last_live_refresh_ms.store(crate::now_ms(), Relaxed);
         let dirty: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| h.dirty.swap(false, Relaxed)).cloned().collect();
         let mut told = vec![];
         for h in dirty {
@@ -819,6 +871,16 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Rate-limited [`Self::refresh_live`] shared across concurrent fleet watch streams.
+    pub async fn refresh_live_throttled(&self, min_interval_ms: i64) -> Result<()> {
+        let now = crate::now_ms();
+        let prev = self.last_live_refresh_ms.load(Relaxed);
+        if now - prev < min_interval_ms {
+            return Ok(());
+        }
+        self.refresh_live().await
     }
 
     /// Writes the frozen table out and publishes it. The caller holds the maintenance lock.

@@ -370,15 +370,42 @@ async fn heartbeat(
     Ok(Json(app.store.metrics.watermarks(run).await?))
 }
 
-async fn watch_stream(
-    State(app): State<Shared>,
-    Body(req): Body<trk_core::watch::WatchRequest>,
-) -> ApiResult<Response> {
-    watch::open_watch(app, req).await
+#[derive(Deserialize)]
+struct StreamQuery {
+    min_interval_ms: Option<u64>,
 }
 
-async fn run_stream(State(app): State<Shared>, Named((project, run)): RunPath) -> ApiResult<Response> {
-    watch::run_stream(app, project, run).await
+fn watch_client_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return format!("ip:{first}");
+    }
+    if let Some(ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("ip:{ip}");
+    }
+    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let hash = blake3::hash(auth.as_bytes());
+        return format!("auth:{}", &hash.to_hex()[..16]);
+    }
+    "local".into()
+}
+
+async fn watch_stream(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Body(req): Body<trk_core::watch::WatchRequest>,
+) -> ApiResult<Response> {
+    watch::open_watch(app, req, watch_client_key(&headers)).await
+}
+
+async fn run_stream(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Named((project, run)): RunPath,
+    Params(q): Params<StreamQuery>,
+) -> ApiResult<Response> {
+    watch::run_stream(app, project, run, q.min_interval_ms, watch_client_key(&headers)).await
 }
 
 async fn seal(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<SealResponse>> {

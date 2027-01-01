@@ -36,7 +36,8 @@ pub async fn watch(s: &Scope<'_>) -> Result<String> {
     let id = s.run("run").await?;
     let initial = store.metrics.head(id).await?;
     let since = s.args.int("since_snapshot").unwrap_or(initial);
-    let timeout_s = s.args.int("timeout_s").unwrap_or(15).clamp(1, 60) as u64;
+    // Default 8 s fits cleanly inside RPC's 10 s shutdown drain grace window.
+    let timeout_s = s.args.int("timeout_s").unwrap_or(8).clamp(1, 60) as u64;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
     let mut rx = store.subscribe_events();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
@@ -45,7 +46,11 @@ pub async fn watch(s: &Scope<'_>) -> Result<String> {
     loop {
         let head = store.metrics.head(id).await?;
         let rec = store.runs.get_run_by_id(id).await?;
-        if head > since || rec.state.is_terminal() || tokio::time::Instant::now() >= deadline {
+        if head > since
+            || rec.state.is_terminal()
+            || rec.deleted_at.is_some()
+            || tokio::time::Instant::now() >= deadline
+        {
             let h = store.health(id, Some(head)).await?;
             let (verdict, findings) = h.verdict(&rec, now_ms());
             let watermarks = store.metrics.watermarks(id).await?;
