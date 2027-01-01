@@ -391,6 +391,12 @@ impl Store {
         for run in self.engine.unsealed() {
             self.seal(run).await?;
         }
+        // What no seal has recorded, such as the newest values once an attempt is deleted.
+        if !self.read_only
+            && let Err(e) = self.engine.refresh_live().await
+        {
+            tracing::warn!("could not refresh live summaries: {e}");
+        }
         self.engine.leave().await
     }
 

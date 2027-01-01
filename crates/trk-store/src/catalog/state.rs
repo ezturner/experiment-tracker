@@ -856,6 +856,8 @@ impl State {
         let now = now_ms();
         let parts = entry.parts.values().filter(|p| p.attempt == attempt && p.retired_at.is_none());
         ops.extend(parts.map(|p| Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() })));
+        // The runs table still counts its spikes, and its extremes may be among the run's.
+        ops.push(Op::Head { run, head: RunHead { recount: true, ..entry.head } });
         Ok(ops)
     }
 

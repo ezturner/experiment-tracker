@@ -714,6 +714,28 @@ every_mode!(an_interrupted_seal_does_not_bring_back_a_deleted_attempt, env, {
     assert!(lab.lineage(lab.run).await.is_empty());
 });
 
+every_mode!(a_deleted_attempt_is_not_counted_any_more, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    let attempt = lab.attempt(lab.run, None).await;
+    let key = Key { attempt, ..lab.key(0, 1) };
+    lab.log(key, line(10..12, f64::NAN).into_iter().chain([(12, 50.0)])).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let shown = async |lab: &Lab| {
+        let r = lab.store.runs.get_run_by_id(lab.run).await.unwrap();
+        (r.nan_count, r.summary["loss"].lst)
+    };
+    assert_eq!(shown(&lab).await, (2, Some(50.0)));
+    lab.store.metrics.delete_attempt(lab.run, GlobalAttemptId(attempt)).await.unwrap();
+    assert!(lab.store.runs.run_head(lab.run).await.unwrap().recount);
+    // No round of maintenance comes before the end.
+    lab.store.close().await.unwrap();
+    let lab = lab.reopen(&env).await;
+    assert_eq!(shown(&lab).await.1, Some(1.0));
+    lab.store.seal(lab.run).await.unwrap();
+    assert_eq!(shown(&lab).await, (0, Some(1.0)));
+});
+
 every_mode!(counts_that_failed_are_taken_again, env, {
     let mut lab = Lab::new(env.open().await, 1).await;
     lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
