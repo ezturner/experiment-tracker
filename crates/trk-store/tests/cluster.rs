@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 use trk_core::{
-    AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricSpec, ProjectId, RunId,
-    ScalarColumns, SchemaOrPlacementSpec, WriterSpec,
+    AttemptRecord, AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricSpec,
+    ProjectId, RunId, RunRecordV4, ScalarColumns, SchemaOrPlacementSpec, WriterId, WriterRecord, WriterSpec,
     api::*,
     frame::Key,
     ingest::MetricRef,
@@ -18,6 +18,7 @@ use trk_core::{
 };
 use trk_store::{
     Mode, SealCommit, SegmentPart, Store, StoreConfig,
+    catalog::Op,
     cluster::{FENCED, ObjectIo, S3Config},
     seed,
     testing::PgSchema,
@@ -482,6 +483,35 @@ async fn a_fork_made_elsewhere_has_all_it_inherits() {
     }
     let head = a.metrics.head(t.run).await.unwrap();
     assert!(matches!(b.metrics.pin(t.run, Some(head + 1)).await, Err(Error::Invalid(_))));
+    drop((a, b));
+    c.close().await;
+}
+
+/// A node is still sent something for a sample that another one has just replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_for_a_sample_deleted_elsewhere_is_refused() {
+    let Some(c) = Cluster::new("replaced").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let t = target(&a, "mine").await;
+    let p = a.runs.ensure_project("local", "sample").await.unwrap().id;
+    let sample = |id: i64| {
+        let run = RunId(1_000 + id);
+        let record = RunRecordV4 { id: run, project: p, name: "s".into(), version: 1, ..RunRecordV4::default() };
+        let attempt = AttemptRecord { id: GlobalAttemptId(1_000), run, number: 1, ..AttemptRecord::default() };
+        let writer = WriterRecord { id: WriterId(1_000), run, ..WriterRecord::default() };
+        vec![Op::Run(Box::new(record)), Op::Attempt(attempt), Op::Writer(writer)]
+    };
+    a.runs.replace_sample(p, sample(1)).await.unwrap();
+    let old = Target { project: p, run: RunId(1_001), key: Key { attempt: 1_000, writer: 1_000, seq: 0 }, ..t };
+    b.runs.sync().await.unwrap();
+    let old = Target { loss: b.runs.intern_metrics(p, &[MetricSpec::scalar("loss")]).await.unwrap()[0].id.0, ..old };
+    b.metrics.bump_revision(old.run).await.unwrap();
+    assert_eq!(a.runs.replace_sample(p, sample(2)).await.unwrap().runs, [old.run]);
+    assert!(b.runs.graph(old.run).await.unwrap().sample, "nobody has told the other node");
+    let refused = b.save_file(old.run, "console.log", "done".into()).await;
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    let refused = log(&b, old, 1, 1.0).await;
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
     drop((a, b));
     c.close().await;
 }

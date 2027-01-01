@@ -601,6 +601,7 @@ mod tests {
             }
             let old = c.replace_sample(untouched, vec![Op::Run(Box::new(run(101)))]).await.unwrap();
             assert_eq!((old.runs, c.sample(untouched).await.unwrap()), (vec![RunId(100)], vec![RunId(101)]));
+            assert!(matches!(c.claim(RunId(100)).await, Err(Error::NotFound(_))), "it is gone");
         }
     }
 

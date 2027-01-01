@@ -454,10 +454,12 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn claim(&self, run: RunId) -> Result<()> {
-        if !self.read(|s| Ok(s.plan_claim(run).is_some()))? {
-            return Ok(());
+        // A sample that was replaced meanwhile, perhaps through another node, is nobody's any more.
+        let claim = |s: &State| s.run(run).map(|_| s.plan_claim(run));
+        match self.find(claim).await? {
+            None => Ok(()),
+            Some(_) => self.write(|s| Ok(((), claim(s)?.into_iter().collect()))).await,
         }
-        self.write(|s| Ok(((), s.plan_claim(run).into_iter().collect()))).await
     }
 
     async fn all_parts(&self) -> Result<Vec<SegmentPart>> {
