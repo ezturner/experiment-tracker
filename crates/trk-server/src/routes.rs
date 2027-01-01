@@ -3,7 +3,7 @@
 use crate::{
     MAX_BODY, MAX_UPLOAD, Shared,
     error::{ApiError, ApiResult},
-    header, query,
+    header, query, watch,
 };
 use axum::{
     Json, Router,
@@ -65,8 +65,9 @@ pub fn router() -> Router<Shared> {
         .route(&run("/rollouts/export.parquet"), get(export_rollouts))
         .route("/perfetto", get(perfetto_page))
         .route("/v1/query/sql", post(sql))
+        .route("/v1/watch", post(watch_stream))
+        .route(&run("/stream"), get(run_stream).post(run_stream))
         // Specified, but not part of this release.
-        .route(&run("/stream"), any(later))
         .route(&run("/tables/{table}/query"), any(later))
         .route("/v1/projects/{project}/blobs/{*rest}", any(later))
         .route("/v1/projects/{project}/artifacts", any(later))
@@ -185,6 +186,7 @@ async fn stats(State(app): State<Shared>) -> Json<Value> {
             "computed": load(&q.computed), "joined": load(&q.joined), "cached": load(&q.hits), "cache_bytes": q.cached_bytes(),
             "listed": load(&app.store.listed),
         },
+        "watch": app.watch_stats.snapshot(),
     }))
 }
 
@@ -261,7 +263,7 @@ async fn delete_run(
         Some("detach") => true,
         Some(_) => return Err(Error::invalid("the only force option is 'detach'").into()),
     };
-    app.store.runs.soft_delete_run(run, force).await?;
+    app.store.delete_run(run, force).await?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -309,7 +311,7 @@ async fn events(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Js
 
 async fn add_event(State(app): State<Shared>, Named(path): RunPath, Body(e): Body<Event>) -> ApiResult<Json<Event>> {
     let (_, run) = find(&app, &path).await?;
-    Ok(Json(app.store.runs.add_event(run, &e).await?))
+    Ok(Json(app.store.add_event(run, &e).await?))
 }
 
 // ------------------------------------------------------------------------------------ ingest
@@ -364,8 +366,19 @@ async fn heartbeat(
     Body(h): Body<Heartbeat>,
 ) -> ApiResult<Json<Watermarks>> {
     let (_, run) = find(&app, &path).await?;
-    app.store.runs.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
+    app.store.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
     Ok(Json(app.store.metrics.watermarks(run).await?))
+}
+
+async fn watch_stream(
+    State(app): State<Shared>,
+    Body(req): Body<trk_core::watch::WatchRequest>,
+) -> ApiResult<Response> {
+    watch::open_watch(app, req).await
+}
+
+async fn run_stream(State(app): State<Shared>, Named((project, run)): RunPath) -> ApiResult<Response> {
+    watch::run_stream(app, project, run).await
 }
 
 async fn seal(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<SealResponse>> {

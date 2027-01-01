@@ -402,6 +402,11 @@ pub trait RunStoreV4: Send + Sync {
     async fn sync(&self) -> Result<()> {
         Ok(())
     }
+    /// Like [`Self::sync`], returning `true` when remote catalog changes were applied.
+    async fn sync_changed(&self) -> Result<bool> {
+        self.sync().await?;
+        Ok(false)
+    }
     /// Changes whenever the segments, the head or an attempt of the run do.
     async fn manifest_version(&self, run: RunId) -> Result<u64>;
 
@@ -420,6 +425,18 @@ pub trait RunStoreV4: Send + Sync {
     async fn all_parts(&self) -> Result<Vec<SegmentPart>>;
     async fn all_heads(&self) -> Result<HashMap<RunId, RunHead>>;
     async fn ping(&self) -> Result<()>;
+    /// Compact row patch for one active run, matching `/runs/columns` headline aliases.
+    async fn run_row_patch(&self, _run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
+        Ok(None)
+    }
+    /// Applies catalog operations tailed incrementally from disk in read-only `--dir` mode.
+    async fn apply_tail_ops(&self, _ops: Vec<Op>) -> Result<()> {
+        Ok(())
+    }
+    /// Replaces the in-memory catalog state after a Mode 1 generation rollover in read-only `--dir` mode.
+    async fn replace_catalog_state(&self, _state: crate::catalog::State) -> Result<()> {
+        Ok(())
+    }
     fn now_ms(&self) -> i64 {
         crate::now_ms()
     }

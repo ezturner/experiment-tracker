@@ -20,6 +20,7 @@ pub mod write;
 use crate::{
     catalog::RunGraph,
     cluster::{self, Node},
+    events::{EventBus, StoreEvent},
     traits::*,
 };
 use arrow_array::RecordBatch;
@@ -94,6 +95,7 @@ struct HotState {
 
 /// One run held in memory.
 pub struct Hot {
+    pub project: trk_core::ProjectId,
     pub run: RunId,
     state: RwLock<HotState>,
     /// Clocks of the metrics seen so far.
@@ -226,6 +228,9 @@ pub struct Engine {
     serial: AtomicU64,
     /// Signalled when the live ring passes its soft limit.
     pub pressure: Notify,
+    events: Arc<EventBus>,
+    /// Initial valid byte offsets of WAL files replayed at startup (used by read-only tailing).
+    initial_wal_offsets: RwLock<BTreeMap<u64, u64>>,
 }
 
 /// Where batches become durable before they are acknowledged.
@@ -263,6 +268,8 @@ impl Engine {
             compactions: AtomicU64::new(0),
             serial: AtomicU64::new(0),
             pressure: Notify::new(),
+            events: Arc::new(EventBus::new()),
+            initial_wal_offsets: RwLock::default(),
         }
     }
 
@@ -313,8 +320,9 @@ impl Engine {
             let bytes = hot.publish(Published { digest: f.digest, revision, received_ms }, &f);
             counters.live_bytes.fetch_add(bytes, Relaxed);
         }
+        *engine.initial_wal_offsets.write() = files.offsets();
         if !read_only {
-            engine.log = Some(Log::Local(Wal::start(wal_dir, files, last, counters)?));
+            engine.log = Some(Log::Local(Wal::start(wal_dir, files, last, counters, engine.events.clone())?));
         }
         Ok(Arc::new(engine))
     }
@@ -329,10 +337,147 @@ impl Engine {
     ) -> Arc<Self> {
         let mut engine = Self::new(runs, io, options);
         if !read_only {
-            engine.log = Some(Log::Shared(cluster::BatchLog::start(node.clone(), engine.counters.clone())));
+            engine.log = Some(Log::Shared(cluster::BatchLog::start(
+                node.clone(),
+                engine.counters.clone(),
+                engine.events.clone(),
+            )));
         }
         engine.node = Some(node);
         Arc::new(engine)
+    }
+
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.events
+    }
+
+    pub(crate) fn initial_wal_offsets(&self) -> BTreeMap<u64, u64> {
+        self.initial_wal_offsets.read().clone()
+    }
+
+    pub(crate) fn evict_run(&self, run: RunId) {
+        self.evict(run);
+    }
+
+    /// Wakes remote-pod subscribers when another cluster node commits batches to `trk_wal`.
+    pub(crate) async fn notify_remote(&self, runs: &[RunId]) {
+        let Some(node) = &self.node else { return };
+        let targets: Vec<Arc<Hot>> = if runs.is_empty() {
+            self.hot.read().values().filter(|h| !node.holds(h.run)).cloned().collect()
+        } else {
+            let hot = self.hot.read();
+            runs.iter().filter(|r| !node.holds(**r)).filter_map(|r| hot.get(r).cloned()).collect()
+        };
+        let now = crate::now_ms();
+        for h in targets {
+            let before = h.head();
+            // Force immediate follow instead of waiting FOLLOW_MS.
+            *h.followed.lock().await = 0;
+            match self.follow(node, &h).await {
+                Ok(true) => {
+                    let after = h.head();
+                    if after > before {
+                        self.events.emit(StoreEvent::RunMetrics {
+                            project: h.project,
+                            run: h.run,
+                            snapshot: after,
+                            watermarks: h.watermarks(),
+                            received_ms: now,
+                        });
+                    }
+                }
+                Ok(false) => {
+                    // Sealed by owner; evict so the next read reloads segments, and notify listeners.
+                    self.evict(h.run);
+                    if let Ok(fresh) = self.hot(h.run).await {
+                        self.events.emit(StoreEvent::RunMetrics {
+                            project: fresh.project,
+                            run: fresh.run,
+                            snapshot: fresh.head(),
+                            watermarks: fresh.watermarks(),
+                            received_ms: now,
+                        });
+                    }
+                }
+                Err(e) => tracing::warn!("following remote run {} failed: {e}", h.run),
+            }
+        }
+        // Runs not hot on this node yet (e.g. a viewer watching a run whose segments weren't loaded):
+        if !runs.is_empty() && self.events.subscribers() > 0 {
+            let missing: Vec<RunId> = {
+                let hot = self.hot.read();
+                runs.iter().copied().filter(|r| !node.holds(*r) && !hot.contains_key(r)).collect()
+            };
+            for run in missing {
+                if let Ok(fresh) = self.hot(run).await {
+                    self.events.emit(StoreEvent::RunMetrics {
+                        project: fresh.project,
+                        run: fresh.run,
+                        snapshot: fresh.head(),
+                        watermarks: fresh.watermarks(),
+                        received_ms: now,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Reads newly appended local WAL records in read-only `--dir` mode and applies them in place.
+    pub(crate) async fn tail_wal(&self, wal_dir: PathBuf, offsets: &mut BTreeMap<u64, u64>) -> Result<Vec<StoreEvent>> {
+        let heads = self.runs.all_heads().await?;
+        let mut cur = offsets.clone();
+        type Tailed = (Vec<(RunId, i64, i64, Option<Frame>)>, BTreeMap<u64, u64>);
+        let (records, next_offsets): Tailed = blocking(move || {
+            let mut records = vec![];
+            wal::tail(&wal_dir, &mut cur, |r| {
+                if heads.get(&r.run).is_some_and(|h| r.revision > h.covered_rev) {
+                    let f = r.frame.map(frame::decode).transpose();
+                    let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
+                    records.push((r.run, r.revision, r.received_ms, f));
+                }
+                Ok(())
+            })?;
+            Ok((records, cur))
+        })
+        .await?;
+        *offsets = next_offsets;
+        if records.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut touched: FxHashMap<RunId, Arc<Hot>> = FxHashMap::default();
+        for (run, revision, received_ms, frame) in records {
+            let hot = self.hot(run).await?;
+            match frame {
+                None => hot.publish_bump(revision),
+                Some(f) => {
+                    let graph = self.runs.graph(run).await?;
+                    *hot.dict.write() = self.runs.metrics(graph.project).await?;
+                    if graph.attempt(GlobalAttemptId(f.key.attempt)).is_none_or(|a| a.deleted) {
+                        hot.publish_bump(revision);
+                    } else {
+                        let bytes = hot.publish(Published { digest: f.digest, revision, received_ms }, &f);
+                        self.counters.live_bytes.fetch_add(bytes, Relaxed);
+                    }
+                }
+            }
+            touched.insert(run, hot);
+        }
+        let now = crate::now_ms();
+        let mut emitted = Vec::with_capacity(touched.len());
+        for (run, hot) in touched {
+            let live = hot.live_summary();
+            let _ = self.runs.update_live(run, &live).await;
+            let ev = StoreEvent::RunMetrics {
+                project: hot.project,
+                run,
+                snapshot: hot.head(),
+                watermarks: hot.watermarks(),
+                received_ms: now,
+            };
+            self.events.emit(ev.clone());
+            emitted.push(ev);
+        }
+        Ok(emitted)
     }
 
     /// The in-memory state of a run, loaded from the catalog on first use.
@@ -516,6 +661,7 @@ impl Engine {
             }
         }
         let hot = Arc::new(Hot {
+            project: graph.project,
             run,
             state: RwLock::new(HotState {
                 head: head.head,

@@ -16,6 +16,7 @@ data:
         timeout connect 3s
         timeout client 120s
         timeout server 120s
+        timeout tunnel 3600s
         timeout check 3s
 
     resolvers kube
@@ -29,9 +30,10 @@ data:
 
     backend trackers
         # /v1/projects/<project>/runs/<run>/... has an empty first field.
-        # Keep writes for each run together across clients and HTTP connections.
-        # Missing keys (including GETs and SQL) fall back to round robin.
+        # Keep writes and single-run live streams together on the lease-owner pod.
+        # Missing keys (including general GETs, SQL and multiplexed /v1/watch) fall back to round robin.
         http-request set-var(txn.run) path,field(4,/,3),url_dec if { path_reg ^/v1/projects/[^/]+/runs/[^/]+ } !{ method GET HEAD OPTIONS }
+        http-request set-var(txn.run) path,field(4,/,3),url_dec if { path_reg ^/v1/projects/[^/]+/runs/[^/]+/stream$ }
         balance hash var(txn.run)
         hash-type consistent
         option httpchk GET /readyz

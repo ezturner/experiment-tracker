@@ -241,10 +241,10 @@ impl Adapter {
         );
         history.and(system)?;
         let writer = self.store.runs.register_writer(run.id, &history_writer()).await?.id;
-        self.store.runs.heartbeat(run.id, writer, last_step).await?;
+        self.store.heartbeat(run.id, writer, last_step).await?;
         if sampled {
             let writer = self.store.runs.register_writer(run.id, &system_writer()).await?.id;
-            self.store.runs.heartbeat(run.id, writer, None).await?;
+            self.store.heartbeat(run.id, writer, None).await?;
         }
 
         let state = p.ended.map(|code| if code == 0 { RunState::Finished } else { RunState::Failed });

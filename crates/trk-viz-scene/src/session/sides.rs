@@ -153,6 +153,15 @@ impl Sides {
                 (None, None, None, None, None);
         }
     }
+
+    pub fn on_tick(&mut self, tick: &trk_core::watch::RunTick) {
+        if let Some(side) = self.all.iter_mut().find(|s| s.name == tick.run) {
+            let stale = side.run.value().is_some_and(|d| tick.snapshot > d.snapshot || tick.dirty.detail);
+            if stale && side.run.sent.is_none() {
+                side.round += 1;
+            }
+        }
+    }
     pub fn failure(&self) -> Option<(&Failure, f64)> {
         self.all.iter().find_map(|s| {
             let bands = [&s.whole, &s.near, &s.window].into_iter().find_map(|b| b.failed.as_ref().map(|f| (&f.1, f.2)));

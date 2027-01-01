@@ -337,10 +337,16 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn sync(&self) -> Result<()> {
+        let _ = self.sync_changed().await?;
+        Ok(())
+    }
+
+    async fn sync_changed(&self) -> Result<bool> {
         let _guard = self.writer.lock().await;
         let missed = self.inner.journal.missed().await?;
+        let changed = !matches!(missed, Missed::Nothing);
         self.inner.take(missed);
-        Ok(())
+        Ok(changed)
     }
 
     async fn manifest_version(&self, run: RunId) -> Result<u64> {
@@ -415,5 +421,27 @@ impl RunStoreV4 for Catalog {
 
     async fn ping(&self) -> Result<()> {
         self.inner.journal.ping().await
+    }
+
+    async fn run_row_patch(&self, run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
+        self.read(|s| {
+            let Ok(r) = s.run(run) else { return Ok(None) };
+            Ok(s.summary(r.project).ok().and_then(|c| c.row_patch(run)))
+        })
+    }
+
+    async fn apply_tail_ops(&self, ops: Vec<Op>) -> Result<()> {
+        if !ops.is_empty() {
+            let mut state = self.inner.state.write();
+            ops.into_iter().for_each(|op| state.apply(op));
+        }
+        Ok(())
+    }
+
+    async fn replace_catalog_state(&self, mut state: State) -> Result<()> {
+        let mut cur = self.inner.state.write();
+        state.succeed(&cur);
+        *cur = state;
+        Ok(())
     }
 }

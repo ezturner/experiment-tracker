@@ -754,3 +754,38 @@ every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
         store.rollout_index(run).await.unwrap().iter().map(|r| (r.0, r.1.episode_id)).collect();
     assert_eq!(index, [(10, 1), (10, 2), (20, 5), (30, 6), (30, 7), (30, 8), (30, 9)]);
 });
+
+#[tokio::test]
+async fn read_only_store_sync_tail_picks_up_new_wal_and_catalog_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let lab = Lab::new(writer.clone(), 1).await;
+    lab.log(lab.key(0, 1), [(0, 2.0), (1, 1.5)]).await.unwrap();
+
+    // Open a read-only observer on the same directory (just like `trk-ui --dir` / `trk mcp`).
+    let reader =
+        Store::open(StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) })
+            .await
+            .unwrap();
+    let head0 = reader.metrics.head(lab.run).await.unwrap();
+    assert_eq!(reader.sync_tail().await.unwrap().len(), 0);
+
+    // Append new WAL metrics and a state transition on the writer without reopening `reader`.
+    lab.log(lab.key(0, 2), [(2, 1.1), (3, 0.9)]).await.unwrap();
+    writer
+        .patch_run(
+            lab.run,
+            trk_core::api::PatchRun { state: Some(trk_core::RunState::Finished), ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let events = reader.sync_tail().await.unwrap();
+    assert!(!events.is_empty(), "sync_tail must report appended catalog & WAL events");
+    assert!(reader.metrics.head(lab.run).await.unwrap() > head0);
+    assert_eq!(reader.runs.get_run_by_id(lab.run).await.unwrap().state, trk_core::RunState::Finished);
+    assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(3));
+    writer.close().await.unwrap();
+}

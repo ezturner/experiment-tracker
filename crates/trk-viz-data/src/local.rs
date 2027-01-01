@@ -1,24 +1,32 @@
 //! Reads a data directory in-process, so the desktop app needs no server.
 
-use crate::client::{Answer, Ask, File, Meta, Of, Rows, columns, decode};
+use crate::{
+    client::{Answer, Ask, File, Meta, Of, Rows, columns, decode},
+    watch::{LiveStatus, SharedStatus},
+};
 use std::{
+    collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
+use tokio::sync::watch as tokio_watch;
 use trk_core::{
-    Error, Result,
+    Error, Result, RunId,
     api::{ProjectInfo, ProjectList, RunsTableQuery},
     rollout::RolloutQuery,
     trace::{self, Pick},
+    watch::{Dirty, FleetPatch, TablesTick, WatchEvent, WatchRequest},
 };
 use trk_sql::Sql;
-use trk_store::{Mode, Store, StoreConfig};
+use trk_store::{Mode, Store, StoreConfig, StoreEvent, TableKind};
 
 pub struct Local {
     runtime: tokio::runtime::Runtime,
     store: Arc<Store>,
     sql: Arc<Sql>,
+    desired: tokio_watch::Sender<Option<WatchRequest>>,
+    status: Arc<SharedStatus>,
 }
 
 /// `store.json` says which catalog describes the directory.
@@ -37,7 +45,7 @@ fn mode(dir: &Path) -> Result<Mode> {
 }
 
 impl Local {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, watch_tx: mpsc::Sender<WatchEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         let mut config = StoreConfig { read_only: true, background: false, ..StoreConfig::new(mode(dir)?, dir) };
         if let Ok(url) = std::env::var("DATABASE_URL") {
             config.database_url = url;
@@ -59,13 +67,174 @@ impl Local {
                 runs.touch_samples().await;
             }
         });
+        let (desired, desired_rx) = tokio_watch::channel::<Option<WatchRequest>>(None);
+        let status = Arc::new(SharedStatus::default());
+        runtime.spawn(tail_loop(store.clone(), desired_rx, watch_tx, wake, status.clone()));
         let sql = Arc::new(Sql::new(store.clone()));
-        Ok(Self { runtime, store, sql })
+        Ok(Self { runtime, store, sql, desired, status })
     }
 
     pub fn ask(&self, ask: Ask, done: impl FnOnce(Result<(Meta, Answer)>) + Send + 'static) {
         let (store, sql) = (self.store.clone(), self.sql.clone());
         self.runtime.spawn(async move { done(answer(&store, &sql, ask).await) });
+    }
+
+    pub fn set_desired(&self, req: Option<WatchRequest>) {
+        let effective = if self.status.is_disabled() || self.status.is_paused() { None } else { req };
+        if *self.desired.borrow() != effective {
+            let _ = self.desired.send(effective);
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.status.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
+        if paused {
+            let _ = self.desired.send(None);
+        }
+    }
+
+    pub fn disable(&self) {
+        self.status.disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.status.set(LiveStatus::Inactive);
+        let _ = self.desired.send(None);
+    }
+
+    pub fn status(&self) -> LiveStatus {
+        self.status.get()
+    }
+}
+
+/// Incrementally tails on-disk WAL & catalog appends for `--dir` mode and emits `WatchEvent`s.
+async fn tail_loop(
+    store: Arc<Store>,
+    mut desired: tokio_watch::Receiver<Option<WatchRequest>>,
+    tx: mpsc::Sender<WatchEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    status: Arc<SharedStatus>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let req = desired.borrow_and_update().clone();
+        let Some(req) = req else {
+            status.set(LiveStatus::Inactive);
+            if desired.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        status.set(LiveStatus::Live);
+        tokio::select! {
+            c = desired.changed() => {
+                if c.is_err() { return; }
+                continue;
+            }
+            _ = tick.tick() => {}
+        }
+        let events = match store.sync_tail().await {
+            Ok(e) if !e.is_empty() => e,
+            _ => continue,
+        };
+        let Ok(project) = store.project(&req.project).await else { continue };
+        let wanted: HashSet<&str> = req.runs.iter().map(String::as_str).collect();
+        let mut run_dirty: HashMap<RunId, Dirty> = HashMap::new();
+        let mut fleet_upserts: HashSet<RunId> = HashSet::new();
+        let mut fleet_deleted: Vec<i64> = vec![];
+        let mut fleet_reset = false;
+        let mut tables: Vec<TablesTick> = vec![];
+
+        for ev in events {
+            if ev.project() != project.id {
+                continue;
+            }
+            match ev {
+                StoreEvent::RunMetrics { run, .. } => {
+                    run_dirty.entry(run).or_default().merge(Dirty::SCALARS);
+                    if req.fleet {
+                        fleet_upserts.insert(run);
+                    }
+                }
+                StoreEvent::RunDetail { run, deleted, .. } => {
+                    run_dirty.entry(run).or_default().merge(Dirty::DETAIL);
+                    if req.fleet {
+                        if deleted {
+                            fleet_upserts.remove(&run);
+                            fleet_deleted.push(run.0);
+                        } else {
+                            fleet_upserts.insert(run);
+                        }
+                    }
+                }
+                StoreEvent::RunHeartbeat { run, .. } => {
+                    run_dirty.entry(run).or_default().merge(Dirty::HEARTBEAT);
+                    if req.fleet {
+                        fleet_upserts.insert(run);
+                    }
+                }
+                StoreEvent::RunEvent { run, .. } => {
+                    run_dirty.entry(run).or_default().merge(Dirty::EVENTS);
+                }
+                StoreEvent::RunTable { run, kind, step, .. } => {
+                    run_dirty.entry(run).or_default().merge(Dirty::TABLES);
+                    if req.tables
+                        && let Ok(r) = store.runs.get_run_by_id(run).await
+                    {
+                        let kind = match kind {
+                            TableKind::Trace => "trace",
+                            TableKind::Rollouts => "rollout",
+                        };
+                        tables.push(TablesTick {
+                            project: project.slug.clone(),
+                            run: r.name,
+                            kind: kind.to_owned(),
+                            step,
+                        });
+                    }
+                }
+                StoreEvent::FleetReset { .. } => {
+                    if req.fleet {
+                        fleet_reset = true;
+                    }
+                }
+            }
+        }
+        let mut sent_any = false;
+        for (run, dirty) in run_dirty {
+            if let Ok(r) = store.runs.get_run_by_id(run).await
+                && wanted.contains(r.name.as_str())
+                && let Ok(t) = store.run_tick(run, dirty).await
+            {
+                if tx.send(WatchEvent::RunTick(t)).is_err() {
+                    return;
+                }
+                sent_any = true;
+            }
+        }
+        for t in tables {
+            if tx.send(WatchEvent::TablesChanged(t)).is_err() {
+                return;
+            }
+            sent_any = true;
+        }
+        if req.fleet && (fleet_reset || !fleet_upserts.is_empty() || !fleet_deleted.is_empty()) {
+            let upserts: Vec<RunId> = fleet_upserts.into_iter().collect();
+            let patch = store
+                .fleet_patch(project.id, &project.slug, &upserts, fleet_deleted, fleet_reset)
+                .await
+                .unwrap_or(FleetPatch {
+                    project: project.slug.clone(),
+                    upserts: vec![],
+                    deleted: vec![],
+                    resync_required: true,
+                });
+            if tx.send(WatchEvent::FleetPatch(patch)).is_err() {
+                return;
+            }
+            sent_any = true;
+        }
+        if sent_any {
+            wake();
+        }
     }
 }
 

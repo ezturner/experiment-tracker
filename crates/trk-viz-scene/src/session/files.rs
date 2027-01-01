@@ -81,6 +81,11 @@ impl Files {
         self.texts.failed = None;
         self.healthy.failed = None;
     }
+    pub fn bump(&mut self) {
+        if self.list.sent.is_none() {
+            self.round += 1;
+        }
+    }
     pub fn is_loading(&self) -> bool {
         self.summary.sent.is_some()
             || self.flame.sent.is_some()
@@ -162,6 +167,7 @@ impl Session {
     pub(super) fn ask_table_list(&mut self, project: &str, now: f64, wake: &mut f64) {
         if let Some(h) = &self.files.list.have
             && self.files.list.sent.is_none()
+            && self.client.live_status() != trk_viz_data::LiveStatus::Live
         {
             let due = h.at + LIST_REFRESH;
             if now >= due && h.key.refresh == self.files.round {

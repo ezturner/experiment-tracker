@@ -14,6 +14,7 @@ macro_rules! say {
 }
 
 mod query;
+mod watch;
 
 #[derive(Parser)]
 #[command(name = "trk", version, about = "An experiment tracker for very long, very wide training runs")]
@@ -69,6 +70,10 @@ enum Command {
         #[command(subcommand)]
         what: StoreCommand,
     },
+    /// Watch a live run or project fleet over the server's SSE control plane.
+    ///
+    /// Exits with 1 if `--fail-on-anomaly` detects an anomaly or `--until-done` sees a failed run.
+    Watch(watch::Watch),
     /// Upload unacknowledged records from a local client spool directory to a server.
     Sync {
         /// Local spool directory created by `trk-client`.
@@ -196,6 +201,7 @@ async fn run(cli: Cli) -> Result<bool> {
             trk_server::serve(store.config(), options).await?;
         }
         Command::Query(q) => return query::run(q).await,
+        Command::Watch(w) => return watch::run(w).await,
         Command::Mcp { store, project } => {
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 eprintln!("trk mcp talks JSON-RPC to an agent, not to a terminal; Ctrl-D ends it");

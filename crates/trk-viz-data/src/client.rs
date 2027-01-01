@@ -3,6 +3,7 @@
 use crate::{
     runs::{COLUMNS, RunsTable},
     series::{Bands, Hit, LayerGrid, Ranks, Routing},
+    watch::{HttpWatcher, LiveStatus},
 };
 use std::sync::{Arc, mpsc};
 use trk_core::{
@@ -11,6 +12,7 @@ use trk_core::{
     ipc,
     rollout::{self, Healthy, RolloutPage, RolloutQuery},
     trace::{self, Flame, Pick, TraceSummary},
+    watch::{WatchEvent, WatchRequest},
 };
 use web_time::Instant;
 
@@ -230,6 +232,7 @@ enum Source {
         /// Without a trailing slash; empty on the web, where the page and the API share an origin.
         base: String,
         token: Option<String>,
+        watcher: HttpWatcher,
     },
     #[cfg(not(target_arch = "wasm32"))]
     Local(crate::local::Local),
@@ -239,29 +242,85 @@ pub struct Client<T> {
     source: Source,
     send: mpsc::Sender<Reply<T>>,
     replies: mpsc::Receiver<Reply<T>>,
-    /// Called after each reply lands, so an idle window repaints.
+    watch_events: mpsc::Receiver<WatchEvent>,
+    /// Called after each reply or watch event lands, so an idle window repaints.
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl<T: Send + 'static> Client<T> {
     pub fn http(base: &str, token: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::new(Source::Http { base: base.trim_end_matches('/').to_owned(), token }, wake)
+        let base = base.trim_end_matches('/').to_owned();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (watch_tx, watch_events) = mpsc::channel();
+        let watcher = HttpWatcher::new(base.clone(), token.clone(), watch_tx, wake.clone());
+        Self::new(Source::Http { base, token, watcher }, watch_events, wake)
     }
 
     /// Opens a data directory without a server, read-only and without locking it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(dir: &std::path::Path, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
-        Ok(Self::new(Source::Local(crate::local::Local::open(dir)?), wake))
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (watch_tx, watch_events) = mpsc::channel();
+        let local = crate::local::Local::open(dir, watch_tx, wake.clone())?;
+        Ok(Self::new(Source::Local(local), watch_events, wake))
     }
 
-    fn new(source: Source, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    fn new(source: Source, watch_events: mpsc::Receiver<WatchEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (send, replies) = mpsc::channel();
-        Self { source, send, replies, wake: Arc::new(wake) }
+        Self { source, send, replies, watch_events, wake }
     }
 
     /// Everything that arrived since the last call.
     pub fn replies(&self) -> impl Iterator<Item = Reply<T>> + '_ {
         self.replies.try_iter()
+    }
+
+    /// Control-plane live events (`RunTick`, `FleetPatch`, `TablesChanged`) arrived since the last call.
+    pub fn watch_events(&self) -> impl Iterator<Item = WatchEvent> + '_ {
+        self.watch_events.try_iter()
+    }
+
+    /// Sets the desired live watch subscription (or `None` when idle/pinned/sweeping).
+    pub fn watch(&self, req: Option<WatchRequest>) {
+        match &self.source {
+            Source::Http { watcher, .. } => watcher.set_desired(req),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Local(local) => local.set_desired(req),
+        }
+    }
+
+    /// Temporarily pauses live streaming (e.g. when a browser tab is hidden).
+    pub fn set_watch_paused(&self, paused: bool) {
+        match &self.source {
+            Source::Http { watcher, .. } => watcher.set_paused(paused),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Local(local) => local.set_paused(paused),
+        }
+    }
+
+    /// Returns a callback that pauses/resumes live SSE streaming from browser lifecycle events.
+    #[cfg(target_arch = "wasm32")]
+    pub fn watch_pauser(&self) -> std::rc::Rc<dyn Fn(bool)> {
+        match &self.source {
+            Source::Http { watcher, .. } => watcher.pauser(),
+        }
+    }
+
+    /// Disables background live streaming (e.g. deterministic headless snapshots).
+    pub fn disable_watch(&self) {
+        match &self.source {
+            Source::Http { watcher, .. } => watcher.disable(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Local(local) => local.disable(),
+        }
+    }
+
+    pub fn live_status(&self) -> LiveStatus {
+        match &self.source {
+            Source::Http { watcher, .. } => watcher.status(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Local(local) => local.status(),
+        }
     }
 
     pub fn ask(&self, tag: T, ask: Ask) {
@@ -274,7 +333,7 @@ impl<T: Send + 'static> Client<T> {
             wake();
         };
         match &self.source {
-            Source::Http { base, token } => {
+            Source::Http { base, token, .. } => {
                 let request = request(base, token.as_deref(), &ask);
                 // On native this closure runs on ehttp's thread, which keeps decoding off the UI's.
                 ehttp::fetch(request, move |response| {

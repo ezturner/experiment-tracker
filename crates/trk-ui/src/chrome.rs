@@ -468,6 +468,28 @@ fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
         .then("vis=", font::footer(), t.ink_muted)
         .then(step(marks.visible_step), font::footer(), t.ink_primary);
     bar.text(Side::Left, s);
+    let live_status = cx.session.live_status();
+    if cx.scene.snap.is_none() && live_status != trk_viz_data::LiveStatus::Inactive {
+        bar.separator(Side::Left);
+        let (label, color) = match live_status {
+            trk_viz_data::LiveStatus::Live => (if cx.local.direct { "dir" } else { "sse" }, t.healthy_green),
+            trk_viz_data::LiveStatus::Connecting | trk_viz_data::LiveStatus::Reconnecting => {
+                (live_status.label(), t.spike_amber)
+            }
+            trk_viz_data::LiveStatus::PollingFallback => ("poll", t.ink_muted),
+            trk_viz_data::LiveStatus::Inactive => ("", t.ink_muted),
+        };
+        bar.text(Side::Left, mono(label.into(), color));
+    }
+    if cx.session.has_unseen_tail() && cx.scene.is_zoomed() {
+        bar.gap(Side::Left, 8.0);
+        if bar
+            .button(Side::Left, "live_tail", mono("[Live →]".into(), t.healthy_green))
+            .is_some_and(|r| r.on_hover_text("jump to the latest live steps").clicked())
+        {
+            cx.scene.reset_zoom();
+        }
+    }
 }
 
 /// Returns where it begins.

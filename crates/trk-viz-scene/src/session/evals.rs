@@ -190,6 +190,17 @@ impl Evals {
         }
     }
 
+    pub fn on_tick(&mut self, tick: &trk_core::watch::RunTick) {
+        for side in &mut self.sides {
+            if side.key.name == tick.run && side.key.at_step.is_none() {
+                let stale = side.run.value().is_some_and(|d| tick.snapshot > d.snapshot || tick.dirty.detail);
+                if stale && side.run.sent.is_none() {
+                    side.round += 1;
+                }
+            }
+        }
+    }
+
     pub fn failure(&self) -> Option<(&Failure, f64)> {
         self.sides.iter().find_map(|s| {
             s.run

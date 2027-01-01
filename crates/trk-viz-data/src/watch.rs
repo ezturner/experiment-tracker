@@ -1,0 +1,563 @@
+//! Cross-platform control-plane SSE watcher (`POST /v1/watch`) for native and `wasm32`.
+//!
+//! Runs off the UI thread (Tokio task on native, `fetch()` + `ReadableStream` on WASM), feeds
+//! bytes through [`trk_core::watch::SseParser`], delivers decoded [`WatchEvent`]s over an `mpsc`
+//! channel, and calls `wake()` so idle windows repaint immediately.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+    mpsc,
+};
+use trk_core::watch::{WatchEvent, WatchRequest};
+
+/// Health of the live control-plane transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LiveStatus {
+    /// No active live subscription (e.g. pinned snapshot, sweep, or disabled in headless tests).
+    #[default]
+    Inactive,
+    /// Opening initial `POST /v1/watch` stream.
+    Connecting,
+    /// Receiving live control-plane events (`SSE` over HTTP or incremental WAL tail in `--dir`).
+    Live,
+    /// Transient disconnect; backing off and reconnecting.
+    Reconnecting,
+    /// Server or proxy does not support `/v1/watch`; `Session` uses HTTP polling fallback.
+    PollingFallback,
+}
+
+impl LiveStatus {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Inactive => 0,
+            Self::Connecting => 1,
+            Self::Live => 2,
+            Self::Reconnecting => 3,
+            Self::PollingFallback => 4,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Connecting,
+            2 => Self::Live,
+            3 => Self::Reconnecting,
+            4 => Self::PollingFallback,
+            _ => Self::Inactive,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inactive => "idle",
+            Self::Connecting => "connecting",
+            Self::Live => "live",
+            Self::Reconnecting => "reconnecting",
+            Self::PollingFallback => "poll",
+        }
+    }
+}
+
+pub(crate) struct SharedStatus {
+    code: AtomicU8,
+    pub(crate) paused: AtomicBool,
+    pub(crate) disabled: AtomicBool,
+}
+
+impl Default for SharedStatus {
+    fn default() -> Self {
+        Self { code: AtomicU8::new(0), paused: AtomicBool::new(false), disabled: AtomicBool::new(false) }
+    }
+}
+
+impl SharedStatus {
+    pub fn get(&self) -> LiveStatus {
+        LiveStatus::from_u8(self.code.load(Ordering::Relaxed))
+    }
+    pub fn set(&self, s: LiveStatus) {
+        self.code.store(s.as_u8(), Ordering::Relaxed);
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::HttpWatcher;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use wasm::HttpWatcher;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use trk_core::watch::SseParser;
+
+    pub(crate) struct HttpWatcher {
+        desired: watch::Sender<Option<WatchRequest>>,
+        status: Arc<SharedStatus>,
+    }
+
+    impl HttpWatcher {
+        pub fn new(
+            base: String,
+            token: Option<String>,
+            tx: mpsc::Sender<WatchEvent>,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            let status = Arc::new(SharedStatus::default());
+            let (desired, desired_rx) = watch::channel::<Option<WatchRequest>>(None);
+            let st = status.clone();
+            let _ = std::thread::Builder::new().name("trk-watch".into()).spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    rt.block_on(run_loop(base, token, desired_rx, tx, wake, st));
+                }
+            });
+            Self { desired, status }
+        }
+
+        pub fn set_desired(&self, req: Option<WatchRequest>) {
+            let effective = if self.status.is_disabled() || self.status.is_paused() { None } else { req };
+            if *self.desired.borrow() != effective {
+                let _ = self.desired.send(effective);
+            }
+        }
+
+        pub fn set_paused(&self, paused: bool) {
+            self.status.paused.store(paused, Ordering::Relaxed);
+            if paused {
+                let _ = self.desired.send(None);
+            }
+        }
+
+        pub fn disable(&self) {
+            self.status.disabled.store(true, Ordering::Relaxed);
+            self.status.set(LiveStatus::Inactive);
+            let _ = self.desired.send(None);
+        }
+
+        pub fn status(&self) -> LiveStatus {
+            self.status.get()
+        }
+    }
+
+    fn build_http(base: &str) -> Option<reqwest::Client> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        if let Ok(c) = reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build() {
+            return Some(c);
+        }
+        if base.starts_with("http://") {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            return reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .tls_backend_preconfigured(tls)
+                .build()
+                .ok();
+        }
+        None
+    }
+
+    async fn run_loop(
+        base: String,
+        token: Option<String>,
+        mut desired: watch::Receiver<Option<WatchRequest>>,
+        tx: mpsc::Sender<WatchEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        status: Arc<SharedStatus>,
+    ) {
+        let Some(http) = build_http(&base) else {
+            status.set(LiveStatus::PollingFallback);
+            wake();
+            return;
+        };
+        let url = format!("{base}/v1/watch");
+        let mut backoff_ms: u64 = 250;
+        let mut consecutive_failures: u32 = 0;
+
+        loop {
+            let req = desired.borrow_and_update().clone();
+            let Some(watch_req) = req else {
+                status.set(LiveStatus::Inactive);
+                wake();
+                if desired.changed().await.is_err() {
+                    return;
+                }
+                backoff_ms = 250;
+                consecutive_failures = 0;
+                continue;
+            };
+            status.set(if consecutive_failures == 0 { LiveStatus::Connecting } else { LiveStatus::Reconnecting });
+            wake();
+
+            let mut builder = http
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .json(&watch_req);
+            if let Some(tok) = &token {
+                builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+
+            let resp = tokio::select! {
+                r = builder.send() => r,
+                c = desired.changed() => {
+                    if c.is_err() { return; }
+                    backoff_ms = 250;
+                    consecutive_failures = 0;
+                    continue;
+                }
+            };
+
+            let mut resp = match resp {
+                Ok(r) if r.status().is_success() => {
+                    backoff_ms = 250;
+                    consecutive_failures = 0;
+                    status.set(LiveStatus::Live);
+                    wake();
+                    r
+                }
+                Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => {
+                    // Older server or proxy without `/v1/watch`: degrade cleanly to HTTP polling.
+                    status.set(LiveStatus::PollingFallback);
+                    wake();
+                    let sleep = tokio::time::sleep(Duration::from_secs(60));
+                    tokio::select! {
+                        _ = sleep => {}
+                        c = desired.changed() => { if c.is_err() { return; } }
+                    }
+                    continue;
+                }
+                _ => {
+                    consecutive_failures += 1;
+                    status.set(if consecutive_failures >= 3 {
+                        LiveStatus::PollingFallback
+                    } else {
+                        LiveStatus::Reconnecting
+                    });
+                    wake();
+                    let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(5_000);
+                    tokio::select! {
+                        _ = sleep => {}
+                        c = desired.changed() => {
+                            if c.is_err() { return; }
+                            backoff_ms = 250;
+                            consecutive_failures = 0;
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            let mut parser = SseParser::new();
+            let mut msgs = Vec::new();
+            loop {
+                let chunk = tokio::select! {
+                    c = resp.chunk() => c,
+                    ch = desired.changed() => {
+                        if ch.is_err() { return; }
+                        backoff_ms = 250;
+                        break;
+                    }
+                };
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        msgs.clear();
+                        if parser.push(&bytes, &mut msgs).is_err() {
+                            break;
+                        }
+                        for msg in msgs.drain(..) {
+                            if let Ok(ev) = serde_json::from_str::<WatchEvent>(&msg.data) {
+                                let draining = matches!(ev, WatchEvent::Draining { .. });
+                                if tx.send(ev).is_err() {
+                                    return;
+                                }
+                                wake();
+                                if draining {
+                                    backoff_ms = 250;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        consecutive_failures += 1;
+                        status.set(LiveStatus::Reconnecting);
+                        wake();
+                        let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        tokio::select! {
+                            _ = sleep => {}
+                            c = desired.changed() => {
+                                if c.is_err() { return; }
+                                backoff_ms = 250;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use super::*;
+    use js_sys::{Promise, Reflect, Uint8Array};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use trk_core::watch::SseParser;
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{AbortController, Headers, ReadableStreamDefaultReader, Request, RequestInit, Response};
+
+    struct Inner {
+        base: String,
+        token: Option<String>,
+        tx: mpsc::Sender<WatchEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        status: Arc<SharedStatus>,
+        desired: Option<WatchRequest>,
+        generation: u64,
+        abort: Option<AbortController>,
+    }
+
+    pub(crate) struct HttpWatcher {
+        inner: Rc<RefCell<Inner>>,
+        status: Arc<SharedStatus>,
+    }
+
+    // SAFETY: wasm32 is single-threaded; `Client` is never sent across OS threads on wasm32.
+    unsafe impl Send for HttpWatcher {}
+    unsafe impl Sync for HttpWatcher {}
+
+    impl HttpWatcher {
+        pub fn new(
+            base: String,
+            token: Option<String>,
+            tx: mpsc::Sender<WatchEvent>,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            let status = Arc::new(SharedStatus::default());
+            let inner = Rc::new(RefCell::new(Inner {
+                base,
+                token,
+                tx,
+                wake,
+                status: status.clone(),
+                desired: None,
+                generation: 0,
+                abort: None,
+            }));
+            Self { inner, status }
+        }
+
+        pub fn set_desired(&self, req: Option<WatchRequest>) {
+            let effective = if self.status.is_disabled() || self.status.is_paused() { None } else { req };
+            let mut inner = self.inner.borrow_mut();
+            if inner.desired == effective {
+                return;
+            }
+            inner.desired = effective.clone();
+            inner.generation = inner.generation.wrapping_add(1);
+            if let Some(ctrl) = inner.abort.take() {
+                ctrl.abort();
+            }
+            let gen_id = inner.generation;
+            drop(inner);
+            if let Some(watch_req) = effective {
+                let state = self.inner.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    stream_loop(state, gen_id, watch_req).await;
+                });
+            } else {
+                self.status.set(LiveStatus::Inactive);
+            }
+        }
+
+        pub fn set_paused(&self, paused: bool) {
+            self.status.paused.store(paused, Ordering::Relaxed);
+            if paused {
+                let mut inner = self.inner.borrow_mut();
+                inner.generation = inner.generation.wrapping_add(1);
+                if let Some(ctrl) = inner.abort.take() {
+                    ctrl.abort();
+                }
+                inner.desired = None;
+                self.status.set(LiveStatus::Inactive);
+            }
+        }
+
+        pub fn pauser(&self) -> Rc<dyn Fn(bool)> {
+            let status = self.status.clone();
+            let inner = self.inner.clone();
+            Rc::new(move |paused: bool| {
+                status.paused.store(paused, Ordering::Relaxed);
+                let mut inner = inner.borrow_mut();
+                if paused {
+                    inner.generation = inner.generation.wrapping_add(1);
+                    if let Some(ctrl) = inner.abort.take() {
+                        ctrl.abort();
+                    }
+                    inner.desired = None;
+                    status.set(LiveStatus::Inactive);
+                } else {
+                    (inner.wake)();
+                }
+            })
+        }
+
+        pub fn disable(&self) {
+            self.status.disabled.store(true, Ordering::Relaxed);
+            self.set_paused(true);
+        }
+
+        pub fn status(&self) -> LiveStatus {
+            self.status.get()
+        }
+    }
+
+    async fn sleep_ms(ms: i32) {
+        let p = Promise::new(&mut |resolve, _| {
+            if let Some(w) = web_sys::window() {
+                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+            }
+        });
+        let _ = JsFuture::from(p).await;
+    }
+
+    async fn stream_loop(state: Rc<RefCell<Inner>>, gen_id: u64, watch_req: WatchRequest) {
+        let mut backoff_ms: i32 = 250;
+        let mut failures: u32 = 0;
+
+        loop {
+            let (url, token, tx, wake, status, abort) = {
+                let mut inner = state.borrow_mut();
+                if inner.generation != gen_id {
+                    return;
+                }
+                let ctrl = AbortController::new().ok();
+                inner.abort = ctrl.clone();
+                (
+                    format!("{}/v1/watch", inner.base),
+                    inner.token.clone(),
+                    inner.tx.clone(),
+                    inner.wake.clone(),
+                    inner.status.clone(),
+                    ctrl,
+                )
+            };
+
+            status.set(if failures == 0 { LiveStatus::Connecting } else { LiveStatus::Reconnecting });
+            wake();
+
+            let Ok(body) = serde_json::to_string(&watch_req) else { return };
+            let init = RequestInit::new();
+            init.set_method("POST");
+            init.set_body(&JsValue::from_str(&body));
+            if let Some(ctrl) = &abort {
+                init.set_signal(Some(&ctrl.signal()));
+            }
+            if let Ok(headers) = Headers::new() {
+                let _ = headers.set("Content-Type", "application/json");
+                let _ = headers.set("Accept", "text/event-stream");
+                if let Some(tok) = &token {
+                    let _ = headers.set("Authorization", &format!("Bearer {tok}"));
+                }
+                init.set_headers(&headers);
+            }
+            let Some(window) = web_sys::window() else { return };
+            let Ok(request) = Request::new_with_str_and_init(&url, &init) else { return };
+            let resp_val = JsFuture::from(window.fetch_with_request(&request)).await;
+            if state.borrow().generation != gen_id {
+                return;
+            }
+            let resp: Response = match resp_val.and_then(|v| v.dyn_into::<Response>()) {
+                Ok(r) if r.ok() => r,
+                Ok(r) if matches!(r.status(), 404 | 405 | 501) => {
+                    status.set(LiveStatus::PollingFallback);
+                    wake();
+                    sleep_ms(60_000).await;
+                    continue;
+                }
+                _ => {
+                    failures += 1;
+                    status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
+                    wake();
+                    sleep_ms(backoff_ms).await;
+                    backoff_ms = (backoff_ms * 2).min(5_000);
+                    continue;
+                }
+            };
+
+            let Some(stream) = resp.body() else {
+                status.set(LiveStatus::PollingFallback);
+                wake();
+                return;
+            };
+            let Ok(reader) = stream.get_reader().dyn_into::<ReadableStreamDefaultReader>() else {
+                status.set(LiveStatus::PollingFallback);
+                wake();
+                return;
+            };
+
+            backoff_ms = 250;
+            failures = 0;
+            status.set(LiveStatus::Live);
+            wake();
+
+            let mut parser = SseParser::new();
+            let mut msgs = Vec::new();
+            loop {
+                let next = JsFuture::from(reader.read()).await;
+                if state.borrow().generation != gen_id {
+                    let _ = reader.cancel();
+                    return;
+                }
+                let Ok(chunk_obj) = next else { break };
+                let done =
+                    Reflect::get(&chunk_obj, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);
+                if done {
+                    break;
+                }
+                if let Ok(val) = Reflect::get(&chunk_obj, &JsValue::from_str("value"))
+                    && let Ok(arr) = val.dyn_into::<Uint8Array>()
+                {
+                    let bytes = arr.to_vec();
+                    msgs.clear();
+                    if parser.push(&bytes, &mut msgs).is_err() {
+                        break;
+                    }
+                    for msg in msgs.drain(..) {
+                        if let Ok(ev) = serde_json::from_str::<WatchEvent>(&msg.data) {
+                            if tx.send(ev).is_err() {
+                                let _ = reader.cancel();
+                                return;
+                            }
+                            wake();
+                        }
+                    }
+                }
+            }
+            failures += 1;
+            status.set(LiveStatus::Reconnecting);
+            wake();
+            sleep_ms(backoff_ms).await;
+            backoff_ms = (backoff_ms * 2).min(5_000);
+        }
+    }
+}

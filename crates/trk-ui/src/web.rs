@@ -47,7 +47,28 @@ async fn run() -> Result<(), JsValue> {
     let site = base.clone();
     let kept: String = param("server").map(|s| format!("&server={s}")).unwrap_or_default();
     let launch = Launch {
-        client: Box::new(move |ctx| Client::http(&base, token, move || ctx.request_repaint())),
+        client: Box::new(move |ctx| {
+            let client = Client::http(&base, token, {
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+            // Pause SSE when the browser tab is hidden so background tabs never hold HTTP/1.1 sockets.
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let pauser = client.watch_pauser();
+                if doc.hidden() {
+                    pauser(true);
+                }
+                let doc_clone = doc.clone();
+                let ctx_wake = ctx.clone();
+                let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                    pauser(doc_clone.hidden());
+                    ctx_wake.request_repaint();
+                });
+                let _ = doc.add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
+            client
+        }),
         direct: false,
         provenance: param("provenance").as_deref() == Some("1"),
         link,

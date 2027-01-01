@@ -44,6 +44,8 @@ impl Served {
         Self { base: base.to_owned(), child }
     }
     async fn call(&self, path: &str, body: Option<Value>) -> Value {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let (http, url) = (reqwest::Client::new(), format!("{}{path}", self.base));
         let r = match body {
             Some(b) => http.post(url).json(&b).send().await,
@@ -261,4 +263,71 @@ async fn sync_subcommand_uploads_offline_spool() {
     assert!(err_corrupt.contains("corrupt"), "{err_corrupt}");
     let bad_detail = server.call("/v1/projects/cli-proj/runs/corrupt-run", None).await;
     assert_ne!(bad_detail["run"]["state"], "finished");
+}
+
+#[tokio::test]
+async fn watch_subcommand_streams_run_until_done() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let server = Served::new(dir.path());
+    server.call("/v1/projects/p/runs", Some(json!({ "name": "r" }))).await;
+    let attempt = server.call("/v1/projects/p/runs/r/attempts", Some(json!({}))).await["attempt_id"].clone();
+    let writer = server
+        .call(&format!("/v1/projects/p/runs/r/attempts/{attempt}/writers"), Some(json!({ "label": "w" })))
+        .await["writer_id"]
+        .clone();
+
+    let watcher = trk(dir.path())
+        .args([
+            "watch",
+            "--server",
+            &server.base,
+            "--project",
+            "p",
+            "--run",
+            "r",
+            "--format",
+            "jsonl",
+            "--interval-ms",
+            "50",
+            "--until-done",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Give the SSE stream a brief moment to connect, then log points and finish the run.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    server
+        .call(
+            "/v1/projects/p/runs/r/batches",
+            Some(json!({
+                "attempt": attempt,
+                "writer": writer,
+                "seq": 1,
+                "points": [
+                    { "metric": "loss", "step": 1, "value": 2.0 },
+                    { "metric": "loss", "step": 2, "value": 1.5 }
+                ]
+            })),
+        )
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let http = reqwest::Client::new();
+    let patch = http
+        .patch(format!("{}/v1/projects/p/runs/r", server.base))
+        .json(&json!({ "state": "finished" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(patch.status().is_success(), "{}", patch.text().await.unwrap());
+
+    let out = tokio::task::spawn_blocking(move || watcher.wait_with_output().unwrap()).await.unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let events: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(events.iter().any(|e| e["type"] == "hello"), "{text}");
+    assert!(events.iter().any(|e| e["type"] == "run_tick" && e["state"] == "finished"), "{text}");
 }

@@ -21,7 +21,11 @@ pub use objects::{ObjectIo, S3Config};
 
 use crate::{
     catalog::{Journal, Missed, Op, RunHead, State, Turn, pg},
-    engine::wal::{self, Body, Counters, Job, Outcome},
+    engine::{
+        Engine,
+        wal::{self, Body, Counters, Job, Outcome},
+    },
+    events::{EventBus, StoreEvent},
     now_ms,
     traits::{LiveSummary, RunStoreV4, SegmentPart},
 };
@@ -81,6 +85,8 @@ pub struct Node {
     /// Newest entry of `trk_live` this node has read, by the clock of the database.
     live_ms: AtomicI64,
     exchanged_ms: AtomicI64,
+    /// Last time this node emitted a coalesced `<schema>:live` pg_notify.
+    notified_ms: AtomicI64,
 }
 
 /// Batches of a run that are not in a segment, and the revision up to which the rest are.
@@ -120,6 +126,7 @@ impl Node {
             acquiring: tokio::sync::Mutex::default(),
             live_ms: AtomicI64::new(0),
             exchanged_ms: AtomicI64::new(0),
+            notified_ms: AtomicI64::new(0),
         }
     }
 
@@ -309,11 +316,11 @@ pub(crate) struct BatchLog {
 
 impl BatchLog {
     /// The task ends once this is dropped and everything in the queue is committed.
-    pub fn start(node: Arc<Node>, counters: Arc<Counters>) -> Self {
+    pub fn start(node: Arc<Node>, counters: Arc<Counters>, events: Arc<EventBus>) -> Self {
         let (queue, mut jobs) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(first) = jobs.recv().await {
-                commit(&node, &counters, wal::group(first, || jobs.try_recv().ok())).await;
+                commit(&node, &counters, &events, wal::group(first, || jobs.try_recv().ok())).await;
             }
         });
         Self { queue }
@@ -324,7 +331,10 @@ impl BatchLog {
     }
 }
 
-async fn commit(node: &Node, counters: &Counters, group: Vec<Job>) {
+/// Minimum gap between cross-pod `<schema>:live` WAL notifications emitted by one node.
+const LIVE_NOTIFY_MS: i64 = 150;
+
+async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<Job>) {
     // Their run was let go of while they waited.
     let (group, late): (Vec<Job>, Vec<Job>) =
         group.into_iter().partition(|j| !j.hot.stale.load(Relaxed) && node.holds(j.hot.run));
@@ -369,14 +379,31 @@ async fn commit(node: &Node, counters: &Counters, group: Vec<Job>) {
             }
         }
         counters.commits.fetch_add(1, Relaxed);
-        let mut held = node.held.write();
-        for run in stored.keys() {
-            if let Some(h) = held.get_mut(run) {
-                h.wrote_ms = now;
+        {
+            let mut held = node.held.write();
+            for run in stored.keys() {
+                if let Some(h) = held.get_mut(run) {
+                    h.wrote_ms = now;
+                }
+            }
+        }
+        // Coalesced cross-pod wakeup so peer nodes serving multi-run watches catch up within ~150 ms.
+        if !stored.is_empty() {
+            let prev = node.notified_ms.load(Relaxed);
+            if now - prev >= LIVE_NOTIFY_MS && node.notified_ms.compare_exchange(prev, now, Relaxed, Relaxed).is_ok() {
+                let payload = if stored.len() > 200 {
+                    "*".to_owned()
+                } else {
+                    stored.keys().map(|r| r.0.to_string()).collect::<Vec<_>>().join(",")
+                };
+                let _ = sqlx::query("SELECT pg_notify(current_schema() || ':live', $1)")
+                    .bind(payload)
+                    .execute(&node.pool)
+                    .await;
             }
         }
     }
-    wal::settle(group, outcomes, counters, now, |run| match &failure {
+    wal::settle(group, outcomes, counters, events, now, |run| match &failure {
         Some(_) => Err(Error::Unavailable("the commit log is unavailable".into())),
         None if stored.get(&run) != sent.get(&run) => Err(fenced()),
         None => Ok(()),
@@ -546,25 +573,53 @@ impl Journal for Shared {
 
 /// Applies the commits of other nodes as they are announced, and asks every other second in case an
 /// announcement got lost.
-pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, pool: PgPool) {
+pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, engine: Weak<Engine>, pool: PgPool) {
     let mut listener = None;
     loop {
         if listener.is_none() {
             listener = subscribe(&pool).await.inspect_err(|e| tracing::warn!("cannot listen for changes: {e}")).ok();
         }
         let wait = Duration::from_secs(2);
+        let mut live_payload: Option<String> = None;
         match &mut listener {
-            Some(l) => {
-                if let Ok(Err(e)) = tokio::time::timeout(wait, l.recv()).await {
+            Some(l) => match tokio::time::timeout(wait, l.recv()).await {
+                Ok(Ok(note)) => {
+                    if note.channel().ends_with(":live") {
+                        live_payload = Some(note.payload().to_owned());
+                    }
+                }
+                Ok(Err(e)) => {
                     tracing::warn!("stopped hearing of changes: {e}");
                     listener = None;
                 }
-            }
+                Err(_) => {}
+            },
             None => tokio::time::sleep(wait).await,
         }
         let Some(runs) = runs.upgrade() else { return };
-        if let Err(e) = runs.sync().await {
-            tracing::warn!("could not read what other nodes changed: {e}");
+        if let Some(payload) = live_payload {
+            if let Some(engine) = engine.upgrade() {
+                let ids: Vec<RunId> = if payload == "*" {
+                    vec![]
+                } else {
+                    payload.split(',').filter_map(|s| s.parse::<i64>().ok().map(RunId)).collect()
+                };
+                engine.notify_remote(&ids).await;
+            }
+            continue;
+        }
+        match runs.sync_changed().await {
+            Err(e) => tracing::warn!("could not read what other nodes changed: {e}"),
+            Ok(true) => {
+                if let Some(engine) = engine.upgrade()
+                    && let Ok(projects) = runs.list_projects().await
+                {
+                    for (p, _) in projects {
+                        engine.events().emit(StoreEvent::FleetReset { project: p.id });
+                    }
+                }
+            }
+            Ok(false) => {}
         }
     }
 }
@@ -573,6 +628,7 @@ async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
     let channel: String = sqlx::query_scalar("SELECT current_schema()::text").fetch_one(pool).await?;
     let mut listener = PgListener::connect_with(pool).await?;
     listener.listen(&channel).await?;
+    listener.listen(&format!("{channel}:live")).await?;
     Ok(listener)
 }
 
