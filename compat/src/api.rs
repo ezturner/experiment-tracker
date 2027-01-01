@@ -8,8 +8,9 @@ use crate::{
 use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use trk_core::{
-    AttemptSpec, Error, Event, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
+    AttemptRecord, Error, Event, GlobalAttemptId, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
     api::{CreateRun, PatchRun},
 };
 
@@ -89,12 +90,17 @@ impl Adapter {
         check_name("run", &run.name, run.external_name.as_deref(), &raw)?;
 
         // Only a process that is starting says where it runs. One that starts over a run with data
-        // is a restart, with its own line numbers.
+        // is a restart, with its own line numbers. The same startup sent again finds no data yet.
         let starting = text(input, "host").is_some() || text(input, "jobProgram").is_some();
-        let attempts = self.store.runs.graph(id).await?.attempts.iter().filter(|a| !a.deleted).count();
-        if attempts == 0 || (starting && (run.state.is_terminal() || self.line_count(id, &history_writer()).await? > 0))
-        {
-            self.store.create_attempt(id, AttemptSpec::default()).await?;
+        let graph = self.store.runs.graph(id).await?;
+        // Read after the attempts: a new one also sets the run running.
+        let run = self.store.runs.get_run_by_id(id).await?;
+        let over = match graph.attempts.iter().rev().find(|a| !a.deleted) {
+            Some(a) => starting && (run.state.is_terminal() || self.is_used(a).await?),
+            None => true,
+        };
+        if over {
+            self.next_attempt(&graph).await?;
         }
         let mut summary = vec![];
         if let Some(row) = text(input, "summaryMetrics").and_then(rows::object) {
@@ -127,13 +133,29 @@ impl Adapter {
         Ok(json!({ "bucket": bucket, "inserted": made.created }))
     }
 
-    /// How many lines a file of this run has, whichever process sent them.
-    async fn line_count(&self, run: RunId, writer: &WriterSpec) -> Result<i64> {
+    /// The newest line of a file in each attempt that has any.
+    async fn lines(&self, run: RunId, writer: &WriterSpec) -> Result<HashMap<GlobalAttemptId, i64>> {
         let slot = writer.logical_slot();
         let graph = self.store.runs.graph(run).await?;
-        let Some(w) = graph.writers.iter().find(|w| w.logical_slot == slot) else { return Ok(0) };
+        let Some(w) = graph.writers.iter().find(|w| w.logical_slot == slot) else { return Ok(HashMap::new()) };
         let seqs = self.store.metrics.seqs(run, w.id).await?;
-        Ok(seqs.iter().map(|(_, [_, newest])| *newest).max().unwrap_or(0))
+        Ok(seqs.into_iter().map(|(attempt, [_, newest])| (attempt, newest)).collect())
+    }
+
+    /// How many lines a file of this run has. An attempt that started over replaced the lines of
+    /// those before it; one without lines goes on from there.
+    async fn line_count(&self, run: RunId, writer: &WriterSpec) -> Result<i64> {
+        let lines = self.lines(run, writer).await?;
+        let graph = self.store.runs.graph(run).await?;
+        let mut attempts = graph.attempts.iter().rev().filter(|a| !a.deleted);
+        Ok(attempts.find_map(|a| lines.get(&a.id).copied()).unwrap_or(0))
+    }
+
+    /// Whether an attempt has lines of its own, or has ended and takes no more.
+    async fn is_used(&self, a: &AttemptRecord) -> Result<bool> {
+        Ok(a.ended_at.is_some()
+            || self.lines(a.run, &history_writer()).await?.contains_key(&a.id)
+            || self.lines(a.run, &system_writer()).await?.contains_key(&a.id))
     }
 
     /// A run in the client's terms, with what it needs to resume: line counts, the last step, the

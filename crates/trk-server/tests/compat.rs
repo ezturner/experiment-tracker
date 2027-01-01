@@ -374,3 +374,70 @@ both_modes!(projects_from_before_names_were_kept_still_resume, env, {
     }
     api.server.stop().await.unwrap();
 });
+
+async fn attempts_and_restarts(api: &Api) -> (usize, usize) {
+    let d = api.get(RUN_PATH).await.ok().json();
+    let restarts = d["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "restart").count();
+    (d["attempts"].as_array().unwrap().len(), restarts)
+}
+
+/// What a process that resumes is told: how many lines there are, and the last step.
+async fn resume_point(api: &Api) -> (i64, i64) {
+    let vars = json!({ "project": "demo", "entity": "team", "name": "abc" });
+    let b = gql(api, &RESUME.replace("CONFIG_FIELD", wire::CONFIG), vars).await["model"]["bucket"].clone();
+    let tail: Vec<String> = serde_json::from_str(b["historyTail"].as_str().unwrap()).unwrap();
+    let step = serde_json::from_str::<Value>(&tail[0]).unwrap()["_step"].as_i64().unwrap();
+    (b["historyLineCount"].as_i64().unwrap(), step)
+}
+
+both_modes!(a_startup_sent_again_is_one_restart, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    api.post(STREAM, history(0, &[r#"{"loss":3}"#, r#"{"loss":2}"#])).await.ok();
+    // The answer was lost, or is slow: the same startup comes again before its first line.
+    let (a, b) = tokio::join!(init(&api), init(&api));
+    assert_eq!((&a, &b), (&b, &init(&api).await));
+    assert_eq!(attempts_and_restarts(&api).await, (2, 1));
+    // The new attempt is empty, so the lines to continue from are still those before it.
+    assert_eq!(resume_point(&api).await, (2, 1));
+    api.server.stop().await.unwrap();
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    assert_eq!((attempts_and_restarts(&api).await, resume_point(&api).await), ((2, 1), (2, 1)));
+    api.post(STREAM, history(2, &[r#"{"loss":1}"#])).await.ok();
+    assert_eq!(values(&api, "loss").await, [(0, 3.0), (1, 2.0), (2, 1.0)]);
+
+    // Hardware samples are data too. A process that starts after them has its own line numbers.
+    let sample = |v: i64, more: Value| {
+        let row = json!({ "system.cpu": v, "_timestamp": 1_700_000_000 + v }).to_string();
+        let mut post = json!({ "files": { (wire::EVENTS): { "offset": 0, "content": [row] } } });
+        post.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post
+    };
+    init(&api).await;
+    api.post(STREAM, sample(1, json!({}))).await.ok();
+    init(&api).await;
+    api.post(STREAM, sample(2, json!({ "complete": true }))).await.ok();
+    assert_eq!(attempts_and_restarts(&api).await, (4, 3));
+    // An ended attempt takes no more lines, even if it never had any.
+    init(&api).await;
+    api.post(STREAM, json!({ "complete": true })).await.ok();
+    init(&api).await;
+    assert_eq!(attempts_and_restarts(&api).await, (6, 5));
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(a_shorter_rerun_resumes_from_its_own_lines, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    api.post(STREAM, history(0, &[r#"{"loss":4}"#, r#"{"loss":3}"#, r#"{"loss":2}"#])).await.ok();
+    init(&api).await;
+    api.post(STREAM, history(0, &[r#"{"loss":6}"#])).await.ok();
+    assert_eq!(resume_point(&api).await, (1, 0));
+    api.post(STREAM, json!({ "complete": true })).await.ok();
+    assert_eq!(init(&api).await["bucket"]["historyLineCount"], 1);
+    // Without a step of its own, a line counts from the offset the client was given.
+    api.post(STREAM, history(1, &[r#"{"loss":5}"#])).await.ok();
+    assert_eq!(values(&api, "loss").await, [(0, 6.0), (1, 5.0)]);
+    api.server.stop().await.unwrap();
+});

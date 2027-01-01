@@ -54,8 +54,18 @@ the persisted writer labels needed to resume runs from earlier builds.
 | Log | Flatten nested scalar keys with dots and preserve non-finite values |
 | Retry | Assign a sequence number per line so an overlapping retry can append new records without duplicating the earlier ones |
 | Monitor | Record hardware samples on a separate writer and accept heartbeats and alerts |
-| Finish and resume | Store the summary and exit state, then resume at the recorded history offset in a new attempt |
+| Finish and resume | Store the summary and exit state, then resume at the newest attempt's history offset in a new attempt |
 | Upload | Save run files on the tracker server |
+
+A process that resumes is told how many lines the newest attempt with any has.
+An attempt that starts over from line 0 replaces the lines of those before it,
+even if it has fewer.
+
+The client sends no id for a process, so a startup that arrives again cannot be
+told from a new process. Until the newest attempt has a line of history or a
+hardware sample, every startup joins it. This makes a retry harmless, and a
+process that dies before its first line leaves no attempt of its own. A startup
+that arrives after the first line counts as a restart.
 
 The adapter skips unsupported values such as images, tables and histograms in the
 scalar stream and reports a warning. Artifact creation, sweeps and concurrent
