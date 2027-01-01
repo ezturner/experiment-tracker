@@ -4,11 +4,13 @@ use crate::io_err;
 use bytes::Bytes;
 use parquet::file::reader::{ChunkReader, Length};
 use rayon::prelude::*;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::{
     fs::File,
     io::Write,
     ops::Range,
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
@@ -90,6 +92,7 @@ impl SegmentIo for LocalIo {
 
     fn sync(&self, paths: &[&str]) -> Result<()> {
         // Many small files: one filesystem-wide flush beats thousands of individual ones.
+        #[cfg(target_os = "linux")]
         if paths.len() > 256 {
             let root = File::open(&self.root).map_err(io_err("open data directory"))?;
             // SAFETY: the descriptor is open for the duration of the call.
