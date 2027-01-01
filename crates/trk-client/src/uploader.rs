@@ -654,9 +654,11 @@ struct UploadEngine {
     meta: SpoolMeta,
     cursor: SpoolCursor,
     batch_plan: BTreeMap<u64, PlannedBatch>,
+    store_batch_plan: BTreeMap<u64, PlannedBatch>,
     in_flight: Option<PreparedBatch>,
     batch_record_cap: Option<usize>,
     store_checked: bool,
+    plan_loaded: bool,
     /// True when this open changed servers (or had a store mismatch) and has not yet checked the
     /// target store; used to gate early `flush()` completion without blocking empty/unchanged spools.
     needs_move_check: bool,
@@ -705,7 +707,7 @@ impl UploadEngine {
         let raw_target = server_override.unwrap_or(&meta.server);
         let target_server = validate_server_url(raw_target)?;
         let cursor = load_cursor_checked(&spool_dir)?;
-        let batch_plan = load_batch_plan(&spool_dir)?;
+        let batch_plan = load_batch_plan(&spool_dir, None)?;
         let http = TrkHttp::new(&target_server, token.clone())?;
 
         let server_differs = normalize_server(&meta.server) != target_server;
@@ -728,9 +730,11 @@ impl UploadEngine {
             meta,
             cursor,
             batch_plan,
+            store_batch_plan: BTreeMap::new(),
             in_flight: None,
             batch_record_cap: None,
             store_checked,
+            plan_loaded: false,
             needs_move_check,
             is_live_writer,
             confirmed_store_tokens: BTreeSet::new(),
@@ -749,6 +753,20 @@ impl UploadEngine {
             child_error: None,
             run_finished: false,
         })
+    }
+
+    /// Batch boundaries this store has already seen win over boundaries cut for other stores.
+    fn plan_key(&self) -> String {
+        self.meta.store_id.clone().unwrap_or_else(|| self.target_server.clone())
+    }
+
+    fn reload_batch_plan(&mut self) -> Result<()> {
+        let key = self.plan_key();
+        self.batch_plan = load_batch_plan(&self.spool_dir, None)?;
+        self.store_batch_plan = load_batch_plan(&self.spool_dir, Some(&key))?;
+        self.batch_plan.extend(self.store_batch_plan.iter().map(|(&k, &v)| (k, v)));
+        self.plan_loaded = true;
+        Ok(())
     }
 
     fn effective_last_error(&self) -> Option<String> {
@@ -884,6 +902,7 @@ impl UploadEngine {
         } else {
             None
         };
+        self.reload_batch_plan()?;
         self.sync_shared();
         Ok(())
     }
@@ -893,6 +912,9 @@ impl UploadEngine {
     /// `run_id`, attempt token, AND `(writer_id, writer_label)` before keeping the cursor.
     async fn ensure_store_identity(&mut self) -> Result<()> {
         if self.store_checked {
+            if !self.plan_loaded {
+                self.reload_batch_plan()?;
+            }
             return Ok(());
         }
         let remote_sid = self.http.fetch_store_id().await?;
@@ -911,8 +933,9 @@ impl UploadEngine {
             && self.cursor.acked_offset > 0
             && self.meta.run_id.is_none();
 
-        let unverified_server_move =
-            url_changed && self.cursor.acked_offset > 0 && (self.cursor.store_id.is_none() || remote_sid.is_none());
+        let unverified_server_move = url_changed
+            && (self.cursor.acked_offset > 0 || self.meta.run_id.is_some())
+            && (self.cursor.store_id.is_none() || remote_sid.is_none());
 
         if cursor_known_different || meta_known_different || unknown_after_switch || unverified_server_move {
             tracing::info!(
@@ -945,6 +968,7 @@ impl UploadEngine {
                 save_cursor(&self.spool_dir, &self.cursor)?;
             }
         }
+        self.reload_batch_plan()?;
         self.store_checked = true;
         self.needs_move_check = false;
         Ok(())
@@ -1027,7 +1051,7 @@ impl UploadEngine {
         };
 
         let effective_token = history[chosen].token.clone();
-        let started_at_ms = history[chosen].started_at_ms.or(history[idx].started_at_ms);
+        let started_at_ms = history[idx].started_at_ms;
         if self.meta.client_attempt_token != effective_token {
             self.meta.client_attempt_token = effective_token;
             self.meta.attempt_id = None;
@@ -1259,8 +1283,13 @@ impl UploadEngine {
 
                 sync_wal_file(&self.spool_dir)?;
                 let planned = PlannedBatch { start_offset, end_offset, last_seq };
+                let key = self.plan_key();
+                if self.store_batch_plan.get(&start_offset).copied() != Some(planned) {
+                    append_batch_plan(&self.spool_dir, Some(&key), planned)?;
+                    self.store_batch_plan.insert(start_offset, planned);
+                }
                 if self.batch_plan.get(&start_offset).copied() != Some(planned) {
-                    append_batch_plan(&self.spool_dir, planned)?;
+                    append_batch_plan(&self.spool_dir, None, planned)?;
                     self.batch_plan.insert(start_offset, planned);
                 }
 
@@ -1425,41 +1454,42 @@ impl UploadEngine {
         self.child_error.clone().or_else(|| self.rejected_error.clone())
     }
 
-    async fn finish_run(&mut self) -> Result<()> {
-        let mut store_reset_once = false;
-        loop {
-            self.ensure_store_identity().await?;
-            let started_at = self.meta.attempt_history().last().and_then(|t| t.started_at_ms);
-            if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta, started_at).await {
-                if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref())
-                    && !store_reset_once
-                {
-                    store_reset_once = true;
-                    self.switch_to_store(Some(new_sid))?;
-                    continue;
-                }
-                return Err(pe.into_client_error());
+    /// Marks the run `finished` on the server. Returns `Ok(true)` if marked finished, or
+    /// `Ok(false)` if the server store changed/reset during the call (so the caller must replay
+    /// any now-unacked WAL records and fork children before marking finished).
+    async fn finish_run(&mut self) -> Result<bool> {
+        let acked_before = self.cursor.acked_seq;
+        let offset_before = self.cursor.acked_offset;
+        self.ensure_store_identity().await?;
+        if self.cursor.acked_seq < acked_before || self.cursor.acked_offset < offset_before {
+            return Ok(false);
+        }
+        let started_at = self.meta.attempt_history().last().and_then(|t| t.started_at_ms);
+        if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta, started_at).await {
+            if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
+                self.switch_to_store(Some(new_sid))?;
+                return Ok(false);
             }
-            match self.http.patch_run_state(&self.meta, RunState::Finished).await {
-                Ok(_) => {
-                    self.meta.run_finished = true;
-                    self.meta.reopen_running = false;
-                    save_meta(&self.spool_dir, &self.meta)?;
-                    self.snapshot_current_store_progress();
-                    save_cursor(&self.spool_dir, &self.cursor)?;
-                    self.run_finished = true;
-                    self.last_error = self.effective_last_error_without_transient();
-                    self.sync_shared();
-                    return Ok(());
-                }
-                Err(pe)
-                    if confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()).is_some() && !store_reset_once =>
-                {
-                    let new_sid = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()).unwrap();
-                    store_reset_once = true;
+            return Err(pe.into_client_error());
+        }
+        match self.http.patch_run_state(&self.meta, RunState::Finished).await {
+            Ok(_) => {
+                self.meta.run_finished = true;
+                self.meta.reopen_running = false;
+                save_meta(&self.spool_dir, &self.meta)?;
+                self.snapshot_current_store_progress();
+                save_cursor(&self.spool_dir, &self.cursor)?;
+                self.run_finished = true;
+                self.last_error = self.effective_last_error_without_transient();
+                self.sync_shared();
+                Ok(true)
+            }
+            Err(pe) => {
+                if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
                     self.switch_to_store(Some(new_sid))?;
+                    return Ok(false);
                 }
-                Err(pe) => return Err(pe.into_client_error()),
+                Err(pe.into_client_error())
             }
         }
     }
@@ -1767,9 +1797,7 @@ async fn worker_loop(
                             break;
                         }
                         match drain_res {
-                            Cancellable::Done(ChildDrainOutcome::AllOk) => {
-                                bo.reset();
-                            }
+                            Cancellable::Done(ChildDrainOutcome::AllOk) => {}
                             Cancellable::Done(ChildDrainOutcome::Retryable(err)) => {
                                 let any_time_left = pending.iter().any(|p| p.exit_after && Instant::now() < p.deadline);
                                 if any_time_left {
@@ -1810,7 +1838,11 @@ async fn worker_loop(
                             break;
                         }
                         match finish_res {
-                            Cancellable::Done(Ok(())) => {}
+                            Cancellable::Done(Ok(true)) => bo.reset(),
+                            Cancellable::Done(Ok(false)) => {
+                                bo.reset();
+                                continue;
+                            }
                             Cancellable::Done(Err(e)) => {
                                 engine.last_error = Some(e.to_string());
                                 engine.sync_shared();
@@ -2065,44 +2097,53 @@ async fn sync_single_spool_async(
     let mut engine =
         UploadEngine::open(spool_dir.to_path_buf(), server, token, true, opts.retry_rejected_metrics, false, None)?;
     engine.fallback_attempt_token = fallback_attempt_token.map(ToOwned::to_owned);
-    let mut backoff = INITIAL_BACKOFF;
-    let mut retries = 0usize;
-
-    loop {
-        match engine.upload_next_batch().await {
-            Ok(true) => {
-                backoff = INITIAL_BACKOFF;
-                retries = 0;
-            }
-            Ok(false) => break,
-            Err(e) => {
-                engine.last_error = Some(e.to_string());
-                if e.is_retryable() && retries < opts.max_retries {
-                    retries += 1;
-                    let delay = e.retry_after().unwrap_or(backoff);
-                    tokio::time::sleep(delay).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                } else {
-                    return Err(e);
+    let mut store_replays = 0usize;
+    'sync_cycle: loop {
+        let mut backoff = INITIAL_BACKOFF;
+        let mut retries = 0usize;
+        loop {
+            match engine.upload_next_batch().await {
+                Ok(true) => {
+                    backoff = INITIAL_BACKOFF;
+                    retries = 0;
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    engine.last_error = Some(e.to_string());
+                    if e.is_retryable() && retries < opts.max_retries {
+                        retries += 1;
+                        let delay = e.retry_after().unwrap_or(backoff);
+                        tokio::time::sleep(delay).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    } else {
+                        return Err(e);
+                    }
                 }
             }
         }
-    }
 
-    if opts.mark_finished {
-        let mut finish_retries = 0usize;
-        let mut finish_backoff = INITIAL_BACKOFF;
-        loop {
-            match engine.finish_run().await {
-                Ok(()) => break,
-                Err(e) if e.is_retryable() && finish_retries < opts.max_retries => {
-                    finish_retries += 1;
-                    let delay = e.retry_after().unwrap_or(finish_backoff);
-                    tokio::time::sleep(delay).await;
-                    finish_backoff = (finish_backoff * 2).min(MAX_BACKOFF);
+        if opts.mark_finished {
+            let mut finish_retries = 0usize;
+            let mut finish_backoff = INITIAL_BACKOFF;
+            loop {
+                match engine.finish_run().await {
+                    Ok(true) => break 'sync_cycle,
+                    Ok(false) if store_replays < 2 => {
+                        store_replays += 1;
+                        continue 'sync_cycle;
+                    }
+                    Ok(false) => break 'sync_cycle,
+                    Err(e) if e.is_retryable() && finish_retries < opts.max_retries => {
+                        finish_retries += 1;
+                        let delay = e.retry_after().unwrap_or(finish_backoff);
+                        tokio::time::sleep(delay).await;
+                        finish_backoff = (finish_backoff * 2).min(MAX_BACKOFF);
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
+        } else {
+            break 'sync_cycle;
         }
     }
 
@@ -2134,76 +2175,85 @@ pub async fn sync_spool_async_inner(
         false,
         None,
     )?;
-    let mut backoff = INITIAL_BACKOFF;
-    let mut retries = 0usize;
-
-    loop {
-        match engine.upload_next_batch().await {
-            Ok(true) => {
-                backoff = INITIAL_BACKOFF;
-                retries = 0;
-            }
-            Ok(false) => break,
-            Err(e) => {
-                engine.last_error = Some(e.to_string());
-                if e.is_retryable() && retries < opts.max_retries {
-                    retries += 1;
-                    let delay = e.retry_after().unwrap_or(backoff);
-                    tokio::time::sleep(delay).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    // Drain any pending `fork-*` child spool directories before marking the run finished.
-    let child_opts = SyncOptions {
-        max_retries: opts.max_retries,
-        mark_finished: false,
-        retry_rejected_metrics: opts.retry_rejected_metrics,
-    };
-    let target_server = engine.target_server.clone();
-    let current_sid = engine.meta.store_id.clone();
-    let parent_latest_tok = engine.meta.attempt_history().last().map(|t| t.token.clone());
-    for child_dir in list_fork_spools(spool_dir) {
-        if !opts.retry_rejected_metrics && is_child_spool_already_drained(&child_dir, current_sid.as_deref()) {
-            continue;
-        }
-        let (child_stats, new_q, new_d) = sync_single_spool_async(
-            &child_dir,
-            Some(&target_server),
-            token.clone(),
-            child_opts,
-            parent_latest_tok.as_deref(),
-        )
-        .await?;
-        engine.uploaded_records += child_stats.uploaded_records;
-        engine.uploaded_points += child_stats.uploaded_points;
-        engine.duplicates += child_stats.duplicates;
-        engine.truncated_tail_bytes += child_stats.truncated_tail_bytes;
-        engine.cursor.quarantined_records += new_q;
-        engine.cursor.dropped_points += new_d;
-        if let Some(err) = child_stats.last_error {
-            engine.record_rejection(format!("fork spool {}: {err}", child_dir.display()));
-        }
-    }
-
-    if opts.mark_finished {
-        let mut finish_retries = 0usize;
-        let mut finish_backoff = INITIAL_BACKOFF;
+    let mut store_replays = 0usize;
+    'outer_sync: loop {
+        let mut backoff = INITIAL_BACKOFF;
+        let mut retries = 0usize;
         loop {
-            match engine.finish_run().await {
-                Ok(()) => break,
-                Err(e) if e.is_retryable() && finish_retries < opts.max_retries => {
-                    finish_retries += 1;
-                    let delay = e.retry_after().unwrap_or(finish_backoff);
-                    tokio::time::sleep(delay).await;
-                    finish_backoff = (finish_backoff * 2).min(MAX_BACKOFF);
+            match engine.upload_next_batch().await {
+                Ok(true) => {
+                    backoff = INITIAL_BACKOFF;
+                    retries = 0;
                 }
-                Err(e) => return Err(e),
+                Ok(false) => break,
+                Err(e) => {
+                    engine.last_error = Some(e.to_string());
+                    if e.is_retryable() && retries < opts.max_retries {
+                        retries += 1;
+                        let delay = e.retry_after().unwrap_or(backoff);
+                        tokio::time::sleep(delay).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
+        }
+
+        // Drain any pending `fork-*` child spool directories before marking the run finished.
+        let child_opts = SyncOptions {
+            max_retries: opts.max_retries,
+            mark_finished: false,
+            retry_rejected_metrics: opts.retry_rejected_metrics,
+        };
+        let target_server = engine.target_server.clone();
+        let current_sid = engine.meta.store_id.clone();
+        let parent_latest_tok = engine.meta.attempt_history().last().map(|t| t.token.clone());
+        for child_dir in list_fork_spools(spool_dir) {
+            if !opts.retry_rejected_metrics && is_child_spool_already_drained(&child_dir, current_sid.as_deref()) {
+                continue;
+            }
+            let (child_stats, new_q, new_d) = sync_single_spool_async(
+                &child_dir,
+                Some(&target_server),
+                token.clone(),
+                child_opts,
+                parent_latest_tok.as_deref(),
+            )
+            .await?;
+            engine.uploaded_records += child_stats.uploaded_records;
+            engine.uploaded_points += child_stats.uploaded_points;
+            engine.duplicates += child_stats.duplicates;
+            engine.truncated_tail_bytes += child_stats.truncated_tail_bytes;
+            engine.cursor.quarantined_records += new_q;
+            engine.cursor.dropped_points += new_d;
+            if let Some(err) = child_stats.last_error {
+                engine.record_rejection(format!("fork spool {}: {err}", child_dir.display()));
+            }
+        }
+
+        if opts.mark_finished {
+            let mut finish_retries = 0usize;
+            let mut finish_backoff = INITIAL_BACKOFF;
+            loop {
+                match engine.finish_run().await {
+                    Ok(true) => break 'outer_sync,
+                    Ok(false) if store_replays < 2 => {
+                        store_replays += 1;
+                        continue 'outer_sync;
+                    }
+                    Ok(false) => break 'outer_sync,
+                    Err(e) if e.is_retryable() && finish_retries < opts.max_retries => {
+                        finish_retries += 1;
+                        let delay = e.retry_after().unwrap_or(finish_backoff);
+                        tokio::time::sleep(delay).await;
+                        finish_backoff = (finish_backoff * 2).min(MAX_BACKOFF);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            break 'outer_sync;
         }
     }
 

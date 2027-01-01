@@ -249,8 +249,11 @@ pub fn wal_path(spool_dir: &Path) -> PathBuf {
     spool_dir.join(WAL_FILE)
 }
 
-pub fn batches_path(spool_dir: &Path) -> PathBuf {
-    spool_dir.join(BATCHES_FILE)
+pub fn batches_path(spool_dir: &Path, key: Option<&str>) -> PathBuf {
+    match key {
+        Some(k) => spool_dir.join(format!("batches-{}.log", &blake3::hash(k.as_bytes()).to_hex()[..16])),
+        None => spool_dir.join(BATCHES_FILE),
+    }
 }
 
 pub fn quarantine_path(spool_dir: &Path) -> PathBuf {
@@ -447,9 +450,10 @@ pub fn save_cursor(spool_dir: &Path, cursor: &SpoolCursor) -> Result<()> {
     write_json_atomic(&cursor_path(spool_dir), cursor)
 }
 
-/// Loads previously planned batch boundaries from `batches.log`, ignoring any truncated tail.
-pub fn load_batch_plan(spool_dir: &Path) -> Result<BTreeMap<u64, PlannedBatch>> {
-    let bytes = match std::fs::read(batches_path(spool_dir)) {
+/// Loads previously planned batch boundaries from `batches.log` (or a per-store plan file),
+/// ignoring any truncated tail.
+pub fn load_batch_plan(spool_dir: &Path, key: Option<&str>) -> Result<BTreeMap<u64, PlannedBatch>> {
+    let bytes = match std::fs::read(batches_path(spool_dir, key)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(e.into()),
@@ -472,14 +476,14 @@ pub fn load_batch_plan(spool_dir: &Path) -> Result<BTreeMap<u64, PlannedBatch>> 
 
 /// Appends one planned batch boundary to `batches.log` and syncs it to disk before transmitting
 /// the HTTP frame so power loss after a lost ACK cannot drop the boundary or reuse seq numbers.
-pub fn append_batch_plan(spool_dir: &Path, entry: PlannedBatch) -> Result<()> {
+pub fn append_batch_plan(spool_dir: &Path, key: Option<&str>, entry: PlannedBatch) -> Result<()> {
     let mut buf = [0u8; BATCH_PLAN_ENTRY_LEN];
     buf[0..8].copy_from_slice(&entry.start_offset.to_le_bytes());
     buf[8..16].copy_from_slice(&entry.end_offset.to_le_bytes());
     buf[16..24].copy_from_slice(&entry.last_seq.to_le_bytes());
     let digest = blake3::hash(&buf[0..24]);
     buf[24..32].copy_from_slice(&digest.as_bytes()[0..8]);
-    let mut f = OpenOptions::new().create(true).append(true).open(batches_path(spool_dir))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(batches_path(spool_dir, key))?;
     f.write_all(&buf)?;
     f.sync_data()?;
     Ok(())
@@ -980,7 +984,7 @@ impl SpoolWriter {
             file.sync_data()?;
         }
         let wal_len = file.seek(SeekFrom::End(0))?;
-        let max_planned_seq = load_batch_plan(spool_dir)?.values().map(|p| p.last_seq).max().unwrap_or(0);
+        let max_planned_seq = load_batch_plan(spool_dir, None)?.values().map(|p| p.last_seq).max().unwrap_or(0);
         let wal_last_seq = scan.last_seq.max(cursor.acked_seq);
         let next_seq_floor = wal_last_seq.max(max_planned_seq);
         let logged_points = cursor.acked_points.saturating_add(scan.points);

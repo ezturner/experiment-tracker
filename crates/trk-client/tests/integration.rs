@@ -2173,3 +2173,193 @@ async fn wall_clock_restart_merged_token_caching_empty_flush_and_child_backoff()
     ptask2.abort();
     server.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn zero_acked_nostore_move_per_store_batch_plan_double_offline_wall_clock_and_finish_rebuild() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+    let dead = unused_local_url();
+    let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+
+    // 1. Blocking #1: Spool registers on a no-`store_id` server A, gets ZERO batches acknowledged
+    //    (batches return 503), then moves to B where another rank already logs `acc` (and also to a
+    //    project that doesn't exist on B). `loss` must NEVER be filed under `acc` or fail with 404!
+    let (pa_fail_batch, _, pta_fb) = start_adv_proxy(&url_a, |_, path| {
+        if path.ends_with("/batches") { ProxyAction::PlainStatus(503) } else { ProxyAction::StripStoreId }
+    })
+    .await;
+    {
+        // Another rank logs `acc` on B first (so metric_id 1 on B is `acc`, whereas on A metric_id 1 is `loss`).
+        let r1_dir = tempfile::tempdir().unwrap();
+        let mut c1 = ClientConfig::new(&url_b, "zero-ack-mv", "r", r1_dir.path());
+        c1.writer_label = "rank-1".into();
+        c1.client_attempt_token = "tok-za".into();
+        let h1 = RunHandle::open(c1).unwrap();
+        for s in 0..5i64 {
+            h1.log_point(s, "acc", 0.5).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+
+        let r0_dir = tempfile::tempdir().unwrap();
+        let mut c0 = ClientConfig::new(&pa_fail_batch, "zero-ack-mv", "r", r0_dir.path());
+        c0.writer_label = "rank-0".into();
+        c0.client_attempt_token = "tok-za".into();
+        let h0 = RunHandle::open(c0).unwrap();
+        for s in 0..10i64 {
+            h0.log_point(s, "loss", 1.0).unwrap();
+        }
+        let _ = h0.flush(Duration::from_millis(400));
+        drop(h0);
+        // Move to B: must reset A's cached IDs and intern `loss` properly on B!
+        let sy = sync_spool(r0_dir.path(), Some(&url_b), None).unwrap();
+        assert!(sy.is_drained() && sy.last_error.is_none(), "{sy:?}");
+        let db = http_get_json(&format!("{url_b}/v1/projects/zero-ack-mv/runs/r"), None).await;
+        assert_eq!(metric_samples(&db, "acc"), 5, "loss must never be stored under rank-1's acc metric");
+        assert_eq!(metric_samples(&db, "loss"), 10, "all 10 loss points must be stored under loss on B");
+
+        // Also when the run does not exist yet on B: must create run on B instead of 404!
+        let sp_new = tempfile::tempdir().unwrap();
+        let h_new = RunHandle::open(ClientConfig::new(&pa_fail_batch, "zero-ack-new", "r", sp_new.path())).unwrap();
+        for s in 0..5i64 {
+            h_new.log_point(s, "loss", 1.0).unwrap();
+        }
+        let _ = h_new.flush(Duration::from_millis(400));
+        drop(h_new);
+        let sy_new = sync_spool(sp_new.path(), Some(&url_b), None).unwrap();
+        assert!(sy_new.is_drained() && sy_new.last_error.is_none(), "{sy_new:?}");
+        let db_new = http_get_json(&format!("{url_b}/v1/projects/zero-ack-new/runs/r"), None).await;
+        assert_eq!(metric_samples(&db_new, "loss"), 5);
+    }
+
+    // 2. Should-fix #2: Returning to a no-`store_id` server A after B split a batch at a token
+    //    boundary must keep per-store batch boundaries and never fail with 409!
+    let (pa_nostore, _, pta_ns) = start_adv_proxy(&url_a, |_, _| ProxyAction::StripStoreId).await;
+    {
+        let sp = tempfile::tempdir().unwrap();
+        let open_t = |srv: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, "per-store-plan", "r", sp.path());
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let h1 = open_t(&url_b, "job-1");
+        for s in 0..10i64 {
+            h1.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        let h1_off = open_t(&dead, "job-1");
+        for s in 10..15i64 {
+            h1_off.log_point(s, "loss", 1.0).unwrap();
+        }
+        drop(h1_off);
+        // job-2 uploads records 1..25 to no-store-id A (records 11..25 in one merged batch).
+        let h2 = open_t(&pa_nostore, "job-2");
+        for s in 15..25i64 {
+            h2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(h2.close(Duration::from_secs(10)).unwrap().is_drained());
+        // Sync to B splits records 11..25 at the job-1/job-2 boundary (11..15 vs 16..25).
+        assert!(sync_spool(sp.path(), Some(&url_b), None).unwrap().is_drained());
+        // job-3 returns to no-store-id A and logs 10 more -> A must replay its own batch boundaries and get 35/35!
+        let h3 = open_t(&pa_nostore, "job-3");
+        for s in 25..35i64 {
+            h3.log_point(s, "loss", 3.0).unwrap();
+        }
+        let fin = h3.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+        assert_eq!(visible_lineage_samples(&url_a, "per-store-plan", "r", "loss").await, 35);
+    }
+
+    // 3. Should-fix #3: Double offline restart for wall-clock metrics (`job-1` online -> `job-2`
+    //    offline -> `job-3` online) must keep ALL 70 wall-clock samples visible in default lineage!
+    {
+        let sp = tempfile::tempdir().unwrap();
+        let open_w = |srv: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, "wall-double", "r", sp.path());
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let h1 = open_w(&url_a, "job-1");
+        for _ in 0..10 {
+            h1.log_wall_time(now_ms(), &[("gpu", 1.0)]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        let h2 = open_w(&dead, "job-2");
+        for _ in 0..30 {
+            h2.log_wall_time(now_ms(), &[("gpu", 2.0)]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(h2);
+        let h3 = open_w(&url_a, "job-3");
+        for _ in 0..30 {
+            h3.log_wall_time(now_ms(), &[("gpu", 3.0)]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(h3.close(Duration::from_secs(10)).unwrap().is_drained());
+        assert_eq!(visible_lineage_samples(&url_a, "wall-double", "r", "gpu").await, 70);
+    }
+
+    // 4. Should-fix #4: Rebuilding the store at the SAME URL after `flush()` and then calling
+    //    `finish()` must NOT mark an empty run finished — it must replay all 30 records + child!
+    {
+        let (_dr1, sr1, _) = start_server(None).await;
+        let addr = sr1.addr;
+        let rurl = format!("http://{addr}");
+        let sp = tempfile::tempdir().unwrap();
+        let h = RunHandle::open(ClientConfig::new(&rurl, "fin-rebuild", "r", sp.path())).unwrap();
+        for s in 0..30i64 {
+            h.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h.flush(Duration::from_secs(10)).unwrap().is_drained());
+        let child_dir = sp.path().join("fork-9999");
+        let hc = RunHandle::open(ClientConfig::new(&dead, "fin-rebuild", "r", &child_dir)).unwrap();
+        for s in 0..5i64 {
+            hc.log_point(s, "child_loss", 1.0).unwrap();
+        }
+        drop(hc);
+        sr1.stop().await.unwrap();
+
+        let dr2 = tempfile::tempdir().unwrap();
+        let sr2 = start(StoreConfig::new(Mode::File, dr2.path()), Options { listen: addr, ..Options::default() })
+            .await
+            .unwrap();
+        let fin = h.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+        let d = http_get_json(&format!("{rurl}/v1/projects/fin-rebuild/runs/r"), None).await;
+        assert_eq!(d["run"]["state"], "finished");
+        assert_eq!(metric_samples(&d, "loss"), 30, "finish() must replay all 30 records onto rebuilt store");
+        assert_eq!(metric_samples(&d, "child_loss"), 5, "finish() must also upload child spool onto rebuilt store");
+        sr2.stop().await.unwrap();
+    }
+
+    // 5. Minor #1: `finish()` with NO fork children while server is down backs off exponentially.
+    {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_c = reqs.clone();
+        let down = Arc::new(AtomicUsize::new(0));
+        let down_c = down.clone();
+        let (pfin, _, ptfin) = start_adv_proxy(&url_a, move |_, _| {
+            if down_c.load(Ordering::SeqCst) == 1 {
+                reqs_c.fetch_add(1, Ordering::SeqCst);
+                ProxyAction::PlainStatus(503)
+            } else {
+                ProxyAction::Pass
+            }
+        })
+        .await;
+        let sp = tempfile::tempdir().unwrap();
+        let h = RunHandle::open(ClientConfig::new(&pfin, "fin-bo", "r", sp.path())).unwrap();
+        h.log_point(0, "loss", 1.0).unwrap();
+        assert!(h.flush(Duration::from_secs(5)).unwrap().is_drained());
+        down.store(1, Ordering::SeqCst);
+        let _ = h.finish(Duration::from_millis(1200)).unwrap();
+        let n = reqs.load(Ordering::SeqCst);
+        assert!(n <= 6, "finish_run retry without children must back off exponentially; saw {n} requests in 1.2s");
+        ptfin.abort();
+    }
+
+    pta_fb.abort();
+    pta_ns.abort();
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
