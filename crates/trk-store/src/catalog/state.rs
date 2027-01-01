@@ -331,7 +331,9 @@ impl State {
                     Entry::Occupied(mut e) => {
                         let old = e.get_mut();
                         old.min_retained_seq = b.min_retained_seq;
-                        old.entries.retain(|x| x.seq >= b.min_retained_seq);
+                        // A seal that is repeated brings its receipts again.
+                        let again: HashSet<i64> = b.entries.iter().map(|e| e.seq).collect();
+                        old.entries.retain(|x| x.seq >= b.min_retained_seq && !again.contains(&x.seq));
                         old.entries.extend(b.entries);
                     }
                 }

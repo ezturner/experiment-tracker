@@ -1,8 +1,10 @@
 //! Scenarios with answers worked out by hand, each in every storage mode.
 
 use arrow_array::{Array, cast::AsArray, types::*};
+use futures::FutureExt;
 use std::{
     sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 use trk_core::{
@@ -386,6 +388,54 @@ every_mode!(a_hidden_run_keeps_what_its_forks_still_read, env, {
     lab.store.runs.soft_delete_run(leaf, false).await.unwrap();
     assert!(lab.store.runs.fork_pins(lab.run).await.unwrap().is_empty());
     assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 1);
+});
+
+/// Seals a run and walks away as soon as the catalog has the segments, as a task does that is aborted.
+async fn abandon_seal(lab: &Lab) {
+    let mut seal = lab.store.metrics.seal(lab.run);
+    std::future::poll_fn(|cx| {
+        // The commit wakes this up once it is through, so the seal never gets to see that.
+        let parts = lab.store.runs.list_parts(lab.run).now_or_never().unwrap().unwrap();
+        if !parts.is_empty() {
+            return Poll::Ready(());
+        }
+        assert!(seal.poll_unpin(cx).is_pending(), "the seal ended before it could be interrupted");
+        Poll::Pending
+    })
+    .await;
+}
+
+every_mode!(an_interrupted_seal_publishes_its_rows_once, env, {
+    let mut lab = Lab::new(env.open().await, 1).await;
+    let first = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.log(lab.key(0, 2), line(5..10, 2.0)).await.unwrap();
+    abandon_seal(&lab).await;
+    lab.store.close().await.unwrap();
+    for stage in ["closed", "reopened"] {
+        let runs = &lab.store.runs;
+        assert_eq!(runs.list_parts(lab.run).await.unwrap().len(), 1, "{stage}");
+        assert_eq!(runs.receipts(lab.run).await.unwrap()[0].entries.len(), 2, "{stage}");
+        assert_eq!(lab.lineage(lab.run).await, [line(0..5, 1.0), line(5..10, 2.0)].concat(), "{stage}");
+        assert_eq!(lab.samples(lab.run, ViewName::Lineage, None, Some(first)).await, line(0..10, 1.0), "{stage}");
+        // With a second copy of the rows, this would merge the two and drop the older snapshot.
+        assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 0, "{stage}");
+        if stage == "closed" {
+            lab = lab.reopen(&env).await;
+        }
+    }
+    let garbage = lab.store.garbage(Duration::ZERO).await.unwrap();
+    assert_eq!((garbage.orphans.len(), garbage.retired.len()), (0, 0));
+});
+
+every_mode!(an_interrupted_seal_does_not_bring_back_a_deleted_attempt, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    abandon_seal(&lab).await;
+    lab.store.metrics.delete_attempt(lab.run, GlobalAttemptId(lab.attempt)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    assert!(lab.store.runs.list_parts(lab.run).await.unwrap().is_empty());
+    let lab = lab.reopen(&env).await;
+    assert!(lab.lineage(lab.run).await.is_empty());
 });
 
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {

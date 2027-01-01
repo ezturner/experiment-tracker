@@ -74,6 +74,16 @@ struct WriterReceipts {
     by_seq: BTreeMap<i64, (i64, [u8; 32])>,
 }
 
+/// A table that is being written out. It is frozen until its segments are published.
+#[derive(Clone)]
+struct Sealing {
+    table: Arc<RwLock<MemTable>>,
+    /// The revision it covers.
+    covered: i64,
+    /// Its segments, once they are written.
+    parts: Option<Vec<SegmentPart>>,
+}
+
 struct HotState {
     /// Newest visible revision.
     head: i64,
@@ -82,8 +92,7 @@ struct HotState {
     floor: i64,
     segments: Arc<Vec<Arc<Segment>>>,
     active: Arc<RwLock<MemTable>>,
-    /// Frozen while it is being written out, with the revision it covers.
-    sealing: Option<(Arc<RwLock<MemTable>>, i64)>,
+    sealing: Option<Sealing>,
     /// Newest revision that is in a segment or in `active`. Unlike `head` it never counts one that
     /// only the catalog has heard of, so a batch that arrives twice is recognized.
     applied: i64,
@@ -204,7 +213,7 @@ impl Hot {
 
     pub fn view(&self) -> View {
         let s = self.state.read();
-        let tables = s.sealing.iter().map(|(t, _)| t.clone()).chain([s.active.clone()]).collect();
+        let tables = s.sealing.iter().map(|s| s.table.clone()).chain([s.active.clone()]).collect();
         View { head: s.head, floor: s.floor, segments: s.segments.clone(), tables }
     }
 }
@@ -417,7 +426,7 @@ impl Engine {
 
     fn release_memory(&self, hot: &Hot) {
         let s = hot.state.read();
-        let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |(t, _)| t.read().bytes);
+        let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
         self.counters.live_bytes.fetch_sub(bytes, Relaxed);
     }
 
@@ -675,41 +684,25 @@ impl Engine {
         Ok(())
     }
 
-    /// Writes the frozen table out and publishes it. The caller holds the maintenance lock.
-    async fn flush(&self, hot: &Arc<Hot>, table: Arc<RwLock<MemTable>>, covered: i64) -> Result<usize> {
+    /// Publishes the frozen table. The caller holds the maintenance lock.
+    ///
+    /// A commit goes on when its caller is cancelled, and its reply can get lost. So whoever repeats
+    /// the seal names the same files, which changes nothing if they have been published already.
+    async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
         let graph = self.runs.graph(hot.run).await?;
         let mut live = hot.live_summary();
-        let (h, io) = (hot.clone(), self.io.clone());
-        let serial = self.serial.fetch_add(1, Relaxed);
-        let t = table.clone();
-        let parts = blocking(move || {
-            let t = t.read();
-            let mut parts = vec![];
-            for attempt in t.attempts() {
-                if graph.attempt(GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
-                    continue;
+        let mut parts = match parts {
+            Some(parts) => parts,
+            None => {
+                let parts = self.write_out(hot.run, graph.clone(), table.clone(), covered).await?;
+                if let Some(s) = &mut hot.state.write().sealing {
+                    s.parts = Some(parts.clone());
                 }
-                let name = |kind| segment_path(h.run, attempt, 0, covered, serial, kind);
-                let scalars = LiveScalars::new(&t, attempt);
-                if !scalars.is_empty() {
-                    let path = name("scalars");
-                    let staged = io.staging(&path)?;
-                    let single = write::SeriesSource::single(&scalars);
-                    let w = write::write_scalars(&staged, &scalars, false)?;
-                    parts.push(publish(&*io, &staged, path, h.run, attempt, PartKind::Scalars, 0, single, w)?);
-                }
-                let counts = LiveCounts::new(&t, attempt);
-                if !counts.is_empty() {
-                    let path = name("counts");
-                    let staged = io.staging(&path)?;
-                    let w = counts::write_counts(&staged, &counts, false)?;
-                    parts.push(publish(&*io, &staged, path, h.run, attempt, PartKind::FixedCounts, 0, false, w)?);
-                }
+                parts
             }
-            sync_parts(&*io, &parts)?;
-            Ok(parts)
-        })
-        .await?;
+        };
+        // An attempt may have been deleted since they were written.
+        parts.retain(|p| graph.attempt(p.attempt).is_some_and(|a| !a.deleted));
         let receipts = hot.take_receipts(covered);
         if live.last_visible_ms.is_none() {
             live.last_visible_ms = Some(crate::now_ms());
@@ -729,6 +722,46 @@ impl Engine {
         self.seals.fetch_add(1, Relaxed);
         self.retire_wal();
         Ok(parts.len())
+    }
+
+    /// Writes a table into one segment per attempt and kind.
+    async fn write_out(
+        &self,
+        run: RunId,
+        graph: Arc<RunGraph>,
+        table: Arc<RwLock<MemTable>>,
+        covered: i64,
+    ) -> Result<Vec<SegmentPart>> {
+        let io = self.io.clone();
+        let serial = self.serial.fetch_add(1, Relaxed);
+        blocking(move || {
+            let t = table.read();
+            let mut parts = vec![];
+            for attempt in t.attempts() {
+                if graph.attempt(GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
+                    continue;
+                }
+                let name = |kind| segment_path(run, attempt, 0, covered, serial, kind);
+                let scalars = LiveScalars::new(&t, attempt);
+                if !scalars.is_empty() {
+                    let path = name("scalars");
+                    let staged = io.staging(&path)?;
+                    let single = write::SeriesSource::single(&scalars);
+                    let w = write::write_scalars(&staged, &scalars, false)?;
+                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::Scalars, 0, single, w)?);
+                }
+                let counts = LiveCounts::new(&t, attempt);
+                if !counts.is_empty() {
+                    let path = name("counts");
+                    let staged = io.staging(&path)?;
+                    let w = counts::write_counts(&staged, &counts, false)?;
+                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::FixedCounts, 0, false, w)?);
+                }
+            }
+            sync_parts(&*io, &parts)?;
+            Ok(parts)
+        })
+        .await
     }
 
     fn retire_wal(&self) {
@@ -846,7 +879,7 @@ impl Hot {
     fn live_summary(&self) -> LiveSummary {
         let (tables, last_step) = {
             let s = self.state.read();
-            let tables: Vec<_> = s.sealing.iter().map(|(t, _)| t.clone()).chain([s.active.clone()]).collect();
+            let tables: Vec<_> = s.sealing.iter().map(|s| s.table.clone()).chain([s.active.clone()]).collect();
             (tables, s.steps.last_key_value().map(|(_, s)| s[1]))
         };
         let dict = self.dict.read().clone();
@@ -973,20 +1006,20 @@ impl MetricStoreV4 for Engine {
         let mut sealed = 0;
         // A table left over from a seal that failed goes first.
         let stuck = hot.state.read().sealing.clone();
-        if let Some((table, covered)) = stuck {
-            sealed += self.flush(&hot, table, covered).await?;
+        if let Some(stuck) = stuck {
+            sealed += self.flush(&hot, stuck).await?;
         }
         let taken = {
             let mut s = hot.state.write();
             let covered = s.head;
             (covered > s.covered).then(|| {
-                let table = std::mem::take(&mut s.active);
-                s.sealing = Some((table.clone(), covered));
-                (table, covered)
+                let taken = Sealing { table: std::mem::take(&mut s.active), covered, parts: None };
+                s.sealing = Some(taken.clone());
+                taken
             })
         };
-        if let Some((table, covered)) = taken {
-            sealed += self.flush(&hot, table, covered).await?;
+        if let Some(taken) = taken {
+            sealed += self.flush(&hot, taken).await?;
         }
         Ok(sealed)
     }
@@ -1076,8 +1109,8 @@ impl MetricStoreV4 for Engine {
         s.steps.remove(&attempt.0);
         // Accounting stays as it was; the next seal releases the table's bytes as a whole.
         s.active.write().remove_attempt(attempt.0);
-        if let Some((t, _)) = &s.sealing {
-            t.write().remove_attempt(attempt.0);
+        if let Some(s) = &s.sealing {
+            s.table.write().remove_attempt(attempt.0);
         }
         Ok(())
     }
