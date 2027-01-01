@@ -523,6 +523,17 @@ async fn bad_input_gets_a_clear_answer() {
     raw("application/json", b"{".to_vec()).await.error(400, "Invalid");
     raw(trk_core::ipc::STREAM_TYPE, b"ARROW1".to_vec()).await.error(400, "Invalid");
     raw("application/json", vec![b' '; trk_server::MAX_BODY + 1]).await.error(413, "TooLarge");
+    // Well within the limit as JSON, but not as the frame it is logged as.
+    let routing = api.post(&format!("{RUN}/schemas"), json!({ "type": "routing", "experts": 384 })).await.ok().json();
+    let counts = |step| {
+        json!({ "metric": "moe/layer_0/expert_counts", "step": step, "schema_id": routing["schema_id"],
+                "counts": vec![1; 384] })
+    };
+    let wide: Vec<Value> = (0..11_000).map(counts).collect();
+    let body = json!({ "attempt": key.attempt, "writer": key.writer, "seq": 2, "fixed_counts": wide });
+    let body = serde_json::to_vec(&body).unwrap();
+    assert!(body.len() < trk_server::MAX_BODY);
+    raw("application/json", body).await.error(413, "TooLarge");
     let mut big = ScalarColumns::default();
     big.push(ids.metrics[0], Some(1 << 60), None, None, 1.0);
     api.frame(RUN, Key { seq: 2, ..key }, &big, &FixedCountsBatch::default()).await.error(400, "Invalid");

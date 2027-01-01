@@ -278,7 +278,7 @@ impl Unsealed {
             let (files, last) = wal::replay(&dir, |r| {
                 match heads.get(&r.run) {
                     Some(h) if r.revision > h.covered_rev => {
-                        let f = r.frame.map(frame::decode).transpose();
+                        let f = r.frame.map(frame::decode_stored).transpose();
                         let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
                         records.push((r.run, r.revision, r.received_ms, f));
                     }

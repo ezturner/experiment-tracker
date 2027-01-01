@@ -20,7 +20,10 @@ use std::{
     },
 };
 use tokio::sync::oneshot;
-use trk_core::{Error, Receipt, Result, RunId, frame::Frame};
+use trk_core::{
+    Error, Receipt, Result, RunId,
+    frame::{self, Frame},
+};
 
 const MAGIC: [u8; 4] = *b"TRKW";
 pub const BATCH: u16 = 1;
@@ -249,7 +252,7 @@ pub(crate) fn assign(group: &[Job]) -> Vec<Outcome> {
             *head
         };
         outcomes.push(match &job.body {
-            Body::Batch { digest, decoded, .. } => {
+            Body::Batch { digest, frame, decoded } => {
                 let k = &decoded.key;
                 let known = fresh.get(&(run, k.attempt, k.writer, k.seq)).copied();
                 match known.map(Ok).or_else(|| job.hot.receipt(k.attempt, k.writer, k.seq).transpose()) {
@@ -259,11 +262,16 @@ pub(crate) fn assign(group: &[Job]) -> Vec<Outcome> {
                         k.seq
                     ))),
                     Some(Err(e)) => Outcome::Refused(e),
-                    None => {
-                        let rev = next();
-                        fresh.insert((run, k.attempt, k.writer, k.seq), (rev, *digest));
-                        Outcome::Write(rev)
-                    }
+                    // Only a batch that is new: older versions accepted larger ones, and a retry of
+                    // one of those still gets its receipt.
+                    None => match frame::check_size(frame) {
+                        Err(e) => Outcome::Refused(e),
+                        Ok(()) => {
+                            let rev = next();
+                            fresh.insert((run, k.attempt, k.writer, k.seq), (rev, *digest));
+                            Outcome::Write(rev)
+                        }
+                    },
                 }
             }
             Body::Bump => Outcome::Write(next()),

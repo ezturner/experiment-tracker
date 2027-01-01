@@ -18,7 +18,12 @@ use trk_core::{
     rollout::{Rollout, RolloutQuery, RolloutUpload, Status, StatusCounts},
     trace::{Basis, Category, Pick, RankTrace, Span, TraceUpload},
 };
-use trk_store::{Answer, Mode, Store, StoreConfig, engine::segment::Segment, testing::PgSchema};
+use trk_store::{
+    Answer, Mode, Store, StoreConfig,
+    engine::{segment::Segment, wal},
+    log,
+    testing::PgSchema,
+};
 
 struct Env {
     dir: tempfile::TempDir,
@@ -125,6 +130,12 @@ impl Lab {
         lab.attempt = lab.attempt(lab.run, None).await;
         lab.ranks = lab.writers(lab.run, ranks).await;
         lab
+    }
+    /// The same run, in the store as a start after a crash finds it.
+    async fn restart(self, env: &Env) -> Self {
+        let Self { store, project, run, attempt, ranks, loss } = self;
+        drop(store);
+        Self { store: env.reopen().await, project, run, attempt, ranks, loss }
     }
     async fn child(&self, name: &str, fork: Option<(&str, i64)>) -> RunId {
         let history_parent = fork.map(|(parent, step)| ForkSpec {
@@ -397,6 +408,68 @@ every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let bad = [Key { attempt: 999, ..lab.key(0, 9) }, Key { writer: 999, ..lab.key(0, 9) }];
     for key in bad {
         assert!(matches!(lab.log(key, line(0..1, 0.0)).await, Err(Error::NotFound(_) | Error::Invalid(_))));
+    }
+});
+
+every_mode!(a_batch_that_could_not_be_replayed_is_refused, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let run = lab.run;
+    let moe = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe")]).await.unwrap()[0].id.0;
+    let routing = SchemaOrPlacementSpec::Routing { experts: 384 };
+    let schema_id = lab.store.runs.register_schema(run, &routing).await.unwrap();
+    // Small as JSON, but 17 MB as the frame that the log keeps.
+    const ROWS: i64 = 11_000;
+    let counts = |each: u32| FixedCountsSeries {
+        metric: moe,
+        schema_id,
+        placement_id: 0,
+        width: 384,
+        steps: (0..ROWS).collect(),
+        times_ms: vec![NULL; ROWS as usize],
+        counts: Counts::U32(vec![each; ROWS as usize * 384]),
+    };
+    let batch = |each| FixedCountsBatch { series: vec![counts(each)] };
+    let send = async |lab: &Lab, seq, each| {
+        lab.store.append_columns(lab.project, run, lab.key(0, seq), ScalarColumns::default(), batch(each)).await
+    };
+    let head = lab.store.metrics.head(run).await.unwrap();
+    assert!(matches!(send(&lab, 1, 1).await, Err(Error::TooLarge(_))));
+    // It took neither a revision nor its sequence number.
+    assert_eq!(lab.store.metrics.head(run).await.unwrap(), head);
+    assert_eq!(lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap(), head + 1);
+
+    // An older version logged it all the same, and told the client so.
+    let revision = head + 2;
+    let (frame, _) = frame::encode(lab.key(0, 2), &ScalarColumns::default(), &batch(1));
+    if env.mode == Mode::Cluster {
+        let pg = env.pg.as_ref().unwrap();
+        let sql = format!("INSERT INTO {}.trk_wal VALUES ($1, $2, 1, $3, $4)", pg.schema);
+        let pool = sqlx::PgPool::connect(&pg.url).await.unwrap();
+        let insert = sqlx::query(&sql).bind(run.0).bind(revision).bind(trk_store::now_ms()).bind(&frame);
+        insert.execute(&pool).await.unwrap();
+    } else {
+        let head: Vec<u8> = [run.0, revision, trk_store::now_ms()].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bytes = vec![];
+        log::push_frame(&mut bytes, *b"TRKW", wal::BATCH, &[&head, &frame]);
+        let mut wal = std::fs::OpenOptions::new().append(true).open(env.wal()).unwrap();
+        std::io::Write::write_all(&mut wal, &bytes).unwrap();
+    }
+    let mut lab = lab.restart(&env).await;
+    for sealed in [false, true] {
+        if sealed {
+            lab.store.seal(run).await.unwrap();
+            lab = lab.restart(&env).await;
+        }
+        let q = QueryRequest { metrics: vec![MetricRef::Id(moe)], ..QueryRequest::new(QueryKind::RoutingSum) };
+        let b = lab.ask(run, q).await.batch;
+        assert_eq!(b.column_by_name("count").unwrap().as_primitive::<UInt64Type>().values()[..], [ROWS as u64; 384]);
+        assert_eq!(lab.lineage(run).await, line(0..10, 1.0));
+        // The client never heard back and sends it again.
+        let again = send(&lab, 2, 1).await.unwrap();
+        assert_eq!((again.duplicate, again.snapshot), (true, revision), "sealed {sealed}");
+        assert!(matches!(send(&lab, 2, 7).await, Err(Error::Conflict(_))));
+        assert!(matches!(send(&lab, 3, 1).await, Err(Error::TooLarge(_))));
+        assert_eq!(lab.store.metrics.head(run).await.unwrap(), revision);
     }
 });
 

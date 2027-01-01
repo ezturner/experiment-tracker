@@ -24,6 +24,8 @@ pub const VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 48;
 pub const MAX_BODY: usize = 16 << 20;
 pub const MAX_POINTS: usize = 1 << 20;
+/// Older versions acknowledged batches whose frames came out larger than they accept themselves.
+const MAX_STORED_BODY: usize = 256 << 20;
 pub const FLAG_ZSTD: u8 = 1;
 
 const SERIES: u8 = 0;
@@ -270,13 +272,40 @@ fn unzstd(_: &[u8]) -> Result<Vec<u8>> {
     Err(Error::Unsupported("this build cannot read zstd frames".into()))
 }
 
+/// How many items and points a frame has, if it is no larger than allowed.
+fn sizes(frame: &[u8], max_body: usize, max_points: usize) -> Result<(usize, usize)> {
+    if frame.len() > HEADER_LEN + max_body {
+        return Err(Error::TooLarge(format!("a batch takes at most {} MiB as a frame", max_body >> 20)));
+    }
+    let (n_items, n_points) = (u32_at(frame, 24) as usize, u32_at(frame, 28) as usize);
+    if n_points > max_points || n_items > max_points {
+        return Err(Error::TooLarge(format!("a batch holds at most {max_points} points")));
+    }
+    Ok((n_items, n_points))
+}
+
+/// Whether [`decode`] accepts an encoded frame of this size. JSON and Arrow can carry more in a
+/// request than fits, and what is logged must be readable after a restart.
+pub fn check_size(frame: &[u8]) -> Result<()> {
+    sizes(frame, MAX_BODY, MAX_POINTS).map(drop)
+}
+
+/// Reads a frame from a client.
 pub fn decode(frame: &[u8]) -> Result<Frame> {
+    decode_within(frame, MAX_BODY, MAX_POINTS)
+}
+
+/// Reads a frame back from a log. It was acknowledged, so it may be as large as an older version
+/// could make it. A point takes at least four bytes, which bounds what is allocated.
+pub fn decode_stored(frame: &[u8]) -> Result<Frame> {
+    decode_within(frame, MAX_STORED_BODY, MAX_POINTS.max(frame.len() / 4))
+}
+
+fn decode_within(frame: &[u8], max_body: usize, max_points: usize) -> Result<Frame> {
     if frame.len() < HEADER_LEN || frame[..4] != MAGIC {
         return Err(Error::invalid("not a TRKB frame"));
     }
-    if frame.len() > HEADER_LEN + MAX_BODY {
-        return Err(Error::TooLarge("frame is over 16 MiB".into()));
-    }
+    let (n_items, n_points) = sizes(frame, max_body, max_points)?;
     let version = u16::from_le_bytes(le(&frame[4..]));
     if version != VERSION {
         return Err(Error::Unsupported(format!("TRKB version {version}")));
@@ -286,10 +315,6 @@ pub fn decode(frame: &[u8]) -> Result<Frame> {
         return Err(Error::Unsupported(format!("TRKB flags {flags:#x}")));
     }
     let key = Key { attempt: u32_at(frame, 8) as i32, writer: u32_at(frame, 12) as i32, seq: i64_at(frame, 16) };
-    let (n_items, n_points) = (u32_at(frame, 24) as usize, u32_at(frame, 28) as usize);
-    if n_points > MAX_POINTS || n_items > MAX_POINTS {
-        return Err(Error::TooLarge(format!("a batch holds at most {MAX_POINTS} points")));
-    }
     let full = digest(frame);
     let sent = &frame[32..48];
     if sent != [0; 16] && *sent != full[..16] {
@@ -513,6 +538,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_is_too_large_to_send_can_be_read_back_from_a_log() {
+        let series = |rows: usize, width: u32| FixedCountsBatch {
+            series: vec![FixedCountsSeries {
+                metric: 9,
+                schema_id: 1,
+                placement_id: 0,
+                width,
+                steps: (0..rows as i64).collect(),
+                times_ms: vec![NULL; rows],
+                counts: Counts::U32(vec![1; rows * width as usize]),
+            }],
+        };
+        // The largest body that fits, then one row more, then one point more than a batch may have.
+        let fits = (MAX_BODY - 48) / (4 * 384);
+        for (counts, accepted) in [(series(fits, 384), true), (series(fits + 1, 384), false)] {
+            let (bytes, _) = encode(KEY, &ScalarColumns::default(), &counts);
+            assert_eq!(check_size(&bytes).is_ok(), accepted);
+            assert_eq!(decode(&bytes).is_ok(), accepted);
+            same(&decode_stored(&bytes).unwrap(), &ScalarColumns::default(), &counts);
+        }
+        let (bytes, _) = encode(KEY, &ScalarColumns::default(), &series(MAX_POINTS + 1, 1));
+        assert!(matches!((check_size(&bytes), decode(&bytes)), (Err(Error::TooLarge(_)), Err(Error::TooLarge(_)))));
+        assert_eq!(decode_stored(&bytes).unwrap().counts.series[0].steps.len(), MAX_POINTS + 1);
+        // A header that promises more points than its bytes can hold is refused before allocating.
+        let mut liar = encode(KEY, &ScalarColumns::default(), &series(2, 1)).0;
+        for at in [28, HEADER_LEN + 4] {
+            liar[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        assert!(matches!(decode_stored(&seal(liar).0), Err(Error::TooLarge(_))));
     }
 
     #[cfg(feature = "zstd")]

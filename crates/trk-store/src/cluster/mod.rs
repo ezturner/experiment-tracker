@@ -225,7 +225,7 @@ impl Node {
         for r in &rows {
             tail.covered = col(r, "covered")?;
             let Some(revision) = col::<Option<i64>>(r, "revision")? else { continue };
-            let frame = col::<Option<&[u8]>>(r, "frame")?.map(frame::decode).transpose();
+            let frame = col::<Option<&[u8]>>(r, "frame")?.map(frame::decode_stored).transpose();
             let frame = frame.map_err(|e| Error::Corrupt(format!("batch {revision} of run {run}: {e}")))?;
             tail.batches.push(TailBatch { revision, received_ms: col(r, "received_ms")?, frame });
         }

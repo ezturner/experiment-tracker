@@ -104,7 +104,7 @@ Layout 0 — SeriesBlocks (repeated n_items times, each block padded to 8-byte b
                      counts: (u32 * width * count) | (u64 * width * count)
 ```
 
-Max request body: `16 MiB` (`1,048,576` scalar samples per batch).
+Max request body: `16 MiB` (`1,048,576` scalar samples per batch). JSON and Arrow are logged as a frame too, and a batch whose frame would be larger than that gets `413`.
 
 ## 4. Arrow Response Schemas (`POST /query` & `/runs/columns`)
 
