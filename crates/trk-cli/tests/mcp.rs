@@ -586,10 +586,15 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     )
     .await;
 
-    // 3. Six 60-char losing runs differing only at the end stay <= 1,500 B AND stay distinct.
+    // 3. Six 60-char runs where baseline has a different prefix and candidates differ in the middle
+    //    (e.g. lr sweep): stay <= 1,500 B AND keep all 5 candidate names distinct.
     let mut long_names = vec![];
     for idx in 0..6 {
-        let long = format!("very-long-experiment-run-identifier-for-budget-check-num-{idx:03}");
+        let long = if idx == 0 {
+            "qwen-72b-baseline-reference-checkpoint-abcdefghijabcdefghij".to_owned()
+        } else {
+            format!("llama-70b-sft-lr{idx}e4-abcdefghijabcdefghijabcdefghij-final")
+        };
         let (n, att, w) = make_run(&long).await;
         let score = if idx == 0 { 80.0 } else { 20.0 };
         post(

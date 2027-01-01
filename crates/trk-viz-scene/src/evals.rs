@@ -1060,10 +1060,9 @@ fn snapshot_data_step(
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => {
-            // Fallback only if no bands or exact samples were loaded.
-            let from_any_band =
-                bands.and_then(|b| b.series.iter().filter_map(|s| s.max_step.iter().copied().max()).max());
-            from_any_band.or_else(|| snapshot_last_step(d)).or_else(|| {
+            // Never fall back to `max_step` of a multi-sample wide bucket (that is the peak's step,
+            // not the last step); fall back to run metadata only when no bands exist at all.
+            snapshot_last_step(d).or_else(|| {
                 let last = last_step(d);
                 (last > 0).then_some(last)
             })

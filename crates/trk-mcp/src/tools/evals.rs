@@ -53,19 +53,41 @@ fn lower_median_f64(vals: &mut [f64]) -> f64 {
     vals[(vals.len() - 1) / 2]
 }
 
-/// Tail-preserving clip (`…<suffix>`) so long run names that differ only at the end stay distinct.
-fn clip_tail(text: &str, most: usize) -> String {
+/// Middle-eliding clip (`head…tail`) so both leading hyperparams and trailing suffixes stay visible.
+fn clip_middle(text: &str, most: usize) -> String {
     let chars: Vec<char> = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if chars.len() <= most {
         return chars.into_iter().collect();
     }
-    let keep = most.saturating_sub(1);
+    let avail = most.saturating_sub(1);
+    let head = avail.div_ceil(2);
+    let tail = avail - head;
     let mut out = String::with_capacity(most + 2);
+    for ch in &chars[..head] {
+        out.push(*ch);
+    }
     out.push('…');
-    for ch in &chars[chars.len() - keep..] {
+    for ch in &chars[chars.len() - tail..] {
         out.push(*ch);
     }
     out
+}
+
+/// Shortens column display names to fit `max_chars` while guaranteeing every column stays distinct:
+/// keeps both head and tail of `col.name`, and prefixes colliding entries with `A:`..`F:`.
+fn compact_names(columns: &[evals::ColumnMeta], max_chars: usize) -> Vec<String> {
+    let mut names: Vec<String> = columns.iter().map(|c| clip_middle(&c.name, max_chars)).collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for n in &names {
+        *counts.entry(n.clone()).or_default() += 1;
+    }
+    for (i, name) in names.iter_mut().enumerate() {
+        if counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+            let letter = (b'A' + i as u8) as char;
+            *name = format!("{letter}:{}", clip_middle(&columns[i].name, max_chars.saturating_sub(2)));
+        }
+    }
+    names
 }
 
 async fn fetch_eval_bands_and_exact(
@@ -219,6 +241,11 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
                 resolved[..=pos].rotate_right(1);
             }
         } else {
+            if raw_snaps.is_some() && base_snap_arg.is_none() {
+                return Err(Error::invalid(
+                    "when `snapshots` is given and `baseline` is not in `runs`, also pass `baseline_snapshot`",
+                ));
+            }
             extra_baseline = true;
             resolved.insert(0, (base_id, base_ref, base_snap_arg, None));
         }
@@ -285,18 +312,13 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         "provenance": col0.provenance,
     });
 
-    let build_compared = |name_mode: Option<usize>| -> Vec<Value> {
+    let build_compared = |names: &[String]| -> Vec<Value> {
         (1..m.columns.len())
             .map(|i| {
                 let col = &m.columns[i];
                 let sc = &m.scorecards[i];
-                let run_name = match name_mode {
-                    None => col.name.clone(),
-                    Some(0) => col.tag.clone(),
-                    Some(max_c) => clip_tail(&col.tag, max_c),
-                };
                 json!({
-                    "run": run_name,
+                    "run": names[i],
                     "step": col.step,
                     "snapshot": details[i].snapshot,
                     "provenance": col.provenance,
@@ -381,26 +403,28 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
             out.finish(BRIEF)
         };
 
-    let compared_full = build_compared(None);
+    let full_names: Vec<String> = m.columns.iter().map(|c| c.name.clone()).collect();
+    let compared_full = build_compared(&full_names);
     let mut text = build_answer(&baseline_full, &compared_full, &all_regs, &all_gains, true);
     if text.len() > BRIEF {
         // Trim gains first (via `Answer::list`), then regressions with explicit `top_regressions_more`,
-        // then switch to prefix-stripped column tags / tail-clipped tags so differing suffixes stay distinct.
+        // then middle-elide long names (with column-letter disambiguation if any collide) so runs
+        // differing at the start, middle, or end all stay distinct within `BRIEF` (1,500 B).
         for r_keep in (0..=all_regs.len()).rev() {
             text = build_answer(&baseline_full, &compared_full, &all_regs[..r_keep], &[], true);
             if text.len() <= BRIEF {
                 return Ok(text);
             }
         }
-        for (mode, include_hint) in [(0usize, true), (0, false), (20, false), (14, false)] {
-            let base_name = if mode == 0 { col0.tag.clone() } else { clip_tail(&col0.tag, mode) };
+        for (max_c, include_hint) in [(28usize, true), (28, false), (20, false), (14, false)] {
+            let names = compact_names(&m.columns, max_c);
             let base_c = json!({
-                "run": base_name,
+                "run": names[0],
                 "step": col0.step,
                 "snapshot": details[0].snapshot,
                 "provenance": col0.provenance,
             });
-            let comp_c = build_compared(Some(mode));
+            let comp_c = build_compared(&names);
             for r_keep in (0..=all_regs.len()).rev() {
                 text = build_answer(&base_c, &comp_c, &all_regs[..r_keep], &[], include_hint);
                 if text.len() <= BRIEF {
