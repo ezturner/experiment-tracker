@@ -3,7 +3,7 @@
 use arrow_array::{cast::AsArray, types::*};
 use std::sync::Arc;
 use trk_core::{
-    RunId, RunRecordV4, RunState, ViewMode,
+    MetricSpec, RunId, RunRecordV4, RunState, ViewMode,
     api::*,
     filter::is_stale,
     ingest::MetricRef,
@@ -309,6 +309,33 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     assert_eq!(store.run(PROJECT, HERO).await.unwrap(), fresh);
     let report = trk_store::check::integrity(&store).await.unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+/// A name that is already there keeps its id, so the layers' ids need not be in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_counts_belong_to_their_layer_whatever_its_id() {
+    let mut answers = vec![];
+    for known in [vec![], vec!["moe/layer_40/expert_counts", "moe/layer_1/expert_counts"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.unwrap();
+        let project = store.runs.ensure_project("marin", PROJECT).await.unwrap().id;
+        let specs: Vec<MetricSpec> = known.into_iter().map(MetricSpec::fixed_counts).collect();
+        store.runs.intern_metrics(project, &specs).await.unwrap();
+        seed::marin(&store, SeedConfig { runs: 0, steps: 4096 }).await.unwrap();
+        let hero = store.run(PROJECT, HERO).await.unwrap().id;
+        let q = QueryRequest {
+            groups: vec!["moe/layer_N/expert_counts".into()],
+            ..QueryRequest::new(QueryKind::RoutingSum)
+        };
+        let b = store.query(hero, &q).await.unwrap().1.batch;
+        let layer = b.column_by_name("layer").unwrap().as_primitive::<Int32Type>().values().to_vec();
+        let count = b.column_by_name("count").unwrap().as_primitive::<UInt64Type>().values().to_vec();
+        assert_eq!((layer.len(), layer.iter().filter(|l| **l == 1).count()), (48 * 384, 384));
+        answers.push(layer.into_iter().zip(count).collect::<Vec<_>>());
+        let report = trk_store::check::integrity(&store).await.unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+    }
+    assert!(answers[0] == answers[1], "every layer has the counts it has in an empty store");
 }
 
 #[tokio::test(flavor = "multi_thread")]

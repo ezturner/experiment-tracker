@@ -167,8 +167,9 @@ struct Big {
     /// Metrics this run logs, by position. `None` is all of them.
     only: Option<Vec<usize>>,
     plants: Vec<Plant>,
-    /// First metric id of the routing counts.
-    routing: Option<i32>,
+    /// Metric and layer of the routing counts, ordered by metric. A name keeps the id it got first,
+    /// so the two need not be in the same order.
+    routing: Arc<Vec<(i32, usize)>>,
 }
 
 /// One series of one attempt.
@@ -318,14 +319,13 @@ const PLACEMENTS: [u32; 2] = [2, 3];
 
 impl<'a> Routing<'a> {
     fn new(big: &'a Big, at: Stretch) -> Option<Self> {
-        let first = big.routing?;
         let from = (at.lo + ROUTING_STRIDE as i64 - 1) / ROUTING_STRIDE as i64 * ROUTING_STRIDE as i64;
         let steps: Vec<i64> = (from..at.hi).step_by(ROUTING_STRIDE).collect();
-        if steps.is_empty() {
+        if steps.is_empty() || big.routing.is_empty() {
             return None;
         }
         let bytes = steps.len() * (EXPERTS * 4 + size_of::<CountRow>());
-        let specs = (0..LAYERS as i32).map(|l| (first + l, big.first_writer, bytes)).collect();
+        let specs = big.routing.iter().map(|(metric, _)| (*metric, big.first_writer, bytes)).collect();
         Some(Self { big, at, steps, specs, placement: moved_placement() })
     }
 }
@@ -336,7 +336,7 @@ impl CountSource for Routing<'_> {
     }
     fn load(&self, range: Range<usize>) -> Result<Vec<Vec<CountRow>>> {
         let c = &self.big.character;
-        let layer = |l: usize| {
+        let layer = |&(_, l): &(i32, usize)| {
             let logical = [expert_load(l, 0), expert_load(l, 1)];
             // The first placement is the identity, the second moves experts to other slots.
             let moved: Vec<f64> = self.placement.iter().map(|e| logical[1][*e as usize]).collect();
@@ -362,7 +362,7 @@ impl CountSource for Routing<'_> {
             };
             self.steps.iter().enumerate().map(row).collect()
         };
-        Ok(range.into_par_iter().map(layer).collect())
+        Ok(self.big.routing[range].par_iter().map(layer).collect())
     }
 }
 
@@ -550,7 +550,8 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
     specs.extend(policy::METRICS.into_iter().map(MetricSpec::scalar));
     let ids: Vec<i32> = store.runs.intern_metrics(project, &specs).await?.iter().map(|m| m.id.0).collect();
-    let routing = ids[names.len()];
+    let mut routing: Vec<(i32, usize)> = ids[names.len()..][..LAYERS].iter().copied().zip(0..).collect();
+    routing.sort_unstable();
     let of_policy = std::array::from_fn(|i| ids[names.len() + LAYERS + i]);
     let metrics: Vec<Metric> = names.iter().zip(&ids).map(|(n, id)| Metric::new(*id, n)).collect();
 
@@ -714,7 +715,7 @@ fn bigs(
     run: i64,
     attempt: i32,
     writer: i32,
-    routing: i32,
+    routing: Vec<(i32, usize)>,
     metrics: Vec<Metric>,
     names: Vec<String>,
 ) -> Vec<Big> {
@@ -734,7 +735,7 @@ fn bigs(
         incident: false,
         branch: None,
     };
-    let (metrics, names) = (Arc::new(metrics), Arc::new(names));
+    let (metrics, names, routing) = (Arc::new(metrics), Arc::new(names), Arc::new(routing));
     let coarse: Vec<usize> = names
         .iter()
         .enumerate()
@@ -757,7 +758,7 @@ fn bigs(
         names: names.clone(),
         only: None,
         plants,
-        routing: Some(routing),
+        routing: routing.clone(),
     };
     // Attempts in the order they ran, each starting where its predecessor's checkpoint was.
     let chain = |first: i32, ranges: &[(i64, i64, bool)]| {
@@ -802,7 +803,7 @@ fn bigs(
     stale.start_s = (now_ms() / 1000) as f64 - 2_520.0 - last as f64 * step_s;
     let mut rebalanced = big(3, STALE, stale, plants);
     rebalanced.stretches = chain(attempt + 7, &[(0, last + 1, false)]);
-    rebalanced.routing = None;
+    rebalanced.routing = Arc::default();
 
     let last = t.rewind;
     let mut plants = finish(last, 4.9102, 0.0, 3.1);
@@ -817,7 +818,7 @@ fn bigs(
     failing.start_s -= 40.0 * 86_400.0;
     let mut ablation = big(4, ABLATION, failing, plants);
     ablation.stretches = chain(attempt + 8, &[(0, last + 1, false)]);
-    ablation.routing = None;
+    ablation.routing = Arc::default();
 
     for b in [&mut rebalanced, &mut ablation] {
         b.ranks = 8;
@@ -977,7 +978,7 @@ impl Big {
                 step_finalized: Some(last),
             }));
         }
-        if self.routing.is_some() {
+        if !self.routing.is_empty() {
             let identity = (0..EXPERTS as u32).collect();
             let specs = [
                 SchemaOrPlacementSpec::Routing { experts: EXPERTS as u32 },
