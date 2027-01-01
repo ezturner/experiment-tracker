@@ -1,8 +1,9 @@
 //! Screen 7 (`7:Evals`): Anti-cherry-picking Checkpoint Eval Matrix and docked progression drawer.
 
 use crate::chart;
+use crate::chrome::chip_btn;
 use crate::state::AppState;
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align as TextAlign, El, ScrollSpec, canvas, col, el, row, text};
 use trk_core::Goal;
 use trk_viz_scene::{
@@ -133,9 +134,11 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
                 .key("btn-evals-copy-tsv")
                 .role("button")
                 .h(20.0)
-                .px(6.0)
+                .px(8.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     if let Some(m) = &s.derived.evals.matrix {
@@ -143,16 +146,18 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
                         s.set_toast(format!("Copied {} eval rows as TSV", m.rows.len()));
                     }
                 })
-                .child(text("[Copy TSV]").font(font::SMALL).color(c.ink_secondary)),
+                .child(text("Copy TSV").font(font::SMALL).color(c.ink_secondary)),
         )
         .child(
             row()
                 .key("btn-evals-copy-mcp")
                 .role("button")
                 .h(20.0)
-                .px(6.0)
+                .px(8.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     if let Some(m) = &s.derived.evals.matrix {
@@ -161,7 +166,7 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
                         s.set_toast("Copied eval_matrix MCP call");
                     }
                 })
-                .child(text("[Copy MCP]").font(font::SMALL).color(c.ink_secondary)),
+                .child(text("Copy MCP").font(font::SMALL).color(c.ink_secondary)),
         );
 
     row()
@@ -185,88 +190,68 @@ fn filter_bar(s: &AppState, c: &Colors) -> El {
     for (idx, g) in EvalGroup::ALL.into_iter().enumerate() {
         let active = s.scene.evals.group == g;
         let lbl = format!("{} ({})", g.label(), counts[idx]);
-        left = left.child(
-            row()
-                .key(format!("eval-group-{}", g.word()))
-                .role("button")
-                .h(18.0)
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if active { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.evals.group = g;
-                    s.mark_dirty();
-                })
-                .child(text(lbl).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary })),
-        );
+        left = left.child(chip_btn(format!("eval-group-{}", g.word()), lbl, active, c, move |s: &mut AppState| {
+            s.scene.evals.group = g;
+            s.mark_dirty();
+        }));
     }
 
     // Mode segmented toggle: Δ vs Base | z-σ | Raw
-    let mut mode_seg = row().h(18.0).border(1.0, c.hairline).items_center();
+    let mut mode_seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
     for mode in EvalMode::ALL {
         let active = s.scene.evals.mode == mode;
-        mode_seg = mode_seg.child(
-            row()
-                .key(format!("eval-mode-{}", mode.word()))
-                .role("button")
-                .h_full()
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.evals.mode = mode;
-                    s.mark_dirty();
-                })
-                .child(text(mode.label()).font(font::SMALL).color(if active {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
+        let mut cell = row()
+            .key(format!("eval-mode-{}", mode.word()))
+            .role("button")
+            .h_full()
+            .px(7.0)
+            .items_center()
+            .fill(if active { c.accent_tint } else { c.bg_canvas })
+            .hover(c.bg_hover)
+            .on_press(move |s: &mut AppState| {
+                s.scene.evals.mode = mode;
+                s.mark_dirty();
+            })
+            .child(text(mode.label()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
+        if active {
+            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+        }
+        mode_seg = mode_seg.child(cell);
     }
 
     // Sort segmented toggle: Worst ↓ | Best ↑ | Grouped
-    let mut sort_seg = row().h(18.0).border(1.0, c.hairline).items_center();
+    let mut sort_seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
     for sort in EvalSort::ALL {
         let active = s.scene.evals.sort == sort;
-        sort_seg = sort_seg.child(
-            row()
-                .key(format!("eval-sort-{}", sort.word()))
-                .role("button")
-                .h_full()
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.evals.sort = sort;
-                    s.mark_dirty();
-                })
-                .child(text(sort.label()).font(font::SMALL).color(if active {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
+        let mut cell = row()
+            .key(format!("eval-sort-{}", sort.word()))
+            .role("button")
+            .h_full()
+            .px(7.0)
+            .items_center()
+            .fill(if active { c.accent_tint } else { c.bg_canvas })
+            .hover(c.bg_hover)
+            .on_press(move |s: &mut AppState| {
+                s.scene.evals.sort = sort;
+                s.mark_dirty();
+            })
+            .child(text(sort.label()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
+        if active {
+            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+        }
+        sort_seg = sort_seg.child(cell);
     }
 
-    let drawer_btn = row()
-        .key("btn-evals-drawer")
-        .role("button")
-        .h(18.0)
-        .px(6.0)
-        .items_center()
-        .fill(if s.scene.evals.drawer { c.bg_selected } else { c.bg_canvas })
-        .border(1.0, if s.scene.evals.drawer { c.accent_active } else { c.hairline })
-        .hover(c.bg_hover)
-        .on_press(|s: &mut AppState| {
+    let drawer_btn = chip_btn(
+        "btn-evals-drawer",
+        if s.scene.evals.drawer { "Curve ▾" } else { "Curve ▸" },
+        s.scene.evals.drawer,
+        c,
+        |s: &mut AppState| {
             s.scene.evals.drawer = !s.scene.evals.drawer;
             s.mark_dirty();
-        })
-        .child(text(if s.scene.evals.drawer { "Curve ▾" } else { "Curve ▸" }).font(font::SMALL).color(c.ink_primary));
+        },
+    );
 
     let right = row().items_center().gap(8.0).child(mode_seg).child(sort_seg).child(drawer_btn);
 

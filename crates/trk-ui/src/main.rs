@@ -18,6 +18,7 @@ mod rollouts;
 mod routing;
 mod run;
 mod runs;
+mod settings;
 mod sql;
 mod theme;
 mod traces;

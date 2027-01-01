@@ -3,7 +3,7 @@
 use crate::{
     chrome, compare, evals,
     gpu::{self, Gpu},
-    rollouts, routing, run, runs, sql,
+    rollouts, routing, run, runs, settings, sql,
     theme::{self, WireframeTheme},
     traces,
 };
@@ -399,42 +399,47 @@ impl App {
             return keys;
         }
         keys.free = true;
-        keys.down |= pressed(Modifiers::NONE, Key::J);
-        keys.up |= pressed(Modifiers::NONE, Key::K);
         let on_run = self.scene.screen == Screen::Run;
-        // On plots, space is for panning.
-        keys.space = self.scene.screen == Screen::Runs && pressed(Modifiers::NONE, Key::Space);
         let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7];
-        // Over the episodes, the first digits filter by outcome.
-        let taken = if self.scene.screen == Screen::Rollouts { 3 } else { 0 };
+        // Over the episodes, the first digits filter by outcome (not when Settings is open).
+        let taken = if !self.scene.settings && self.scene.screen == Screen::Rollouts { 3 } else { 0 };
         for (key, screen) in digits.into_iter().zip(Screen::ALL).skip(taken) {
             if pressed(Modifiers::NONE, key) {
                 self.local.go(&mut self.scene, &self.session, screen, time);
             }
         }
         if pressed(Modifiers::SHIFT, Key::S) {
+            if self.scene.settings {
+                self.scene.close_settings();
+            }
             sql::toggle(&mut self.scene, &mut self.local);
         }
         if pressed(Modifiers::NONE, Key::Slash) {
             self.local.focus_filter = true;
-            if on_run {
+            if !self.scene.settings && on_run {
                 self.scene.tree = true;
             }
         }
         if pressed(Modifiers::COMMAND, Key::Comma) || pressed(Modifiers::NONE, Key::Comma) {
-            self.scene.settings = !self.scene.settings;
-            if self.scene.settings {
-                self.scene.display_menu = false;
-            }
-        }
-        if pressed(Modifiers::SHIFT, Key::P) {
-            self.scene.profiler = !self.scene.profiler;
+            self.scene.toggle_settings();
         }
         if pressed(Modifiers::SHIFT, Key::T) {
             self.scene.toggle_theme();
         }
         if pressed(Modifiers::SHIFT, Key::Questionmark) || pressed(Modifiers::NONE, Key::Questionmark) {
             self.scene.help = !self.scene.help;
+        }
+        // While full-page Settings is open, do not let screen-specific hotkeys mutate the hidden screen.
+        if self.scene.settings {
+            keys.free = false;
+            return keys;
+        }
+        keys.down |= pressed(Modifiers::NONE, Key::J);
+        keys.up |= pressed(Modifiers::NONE, Key::K);
+        // On plots, space is for panning.
+        keys.space = self.scene.screen == Screen::Runs && pressed(Modifiers::NONE, Key::Space);
+        if pressed(Modifiers::SHIFT, Key::P) {
+            self.scene.profiler = !self.scene.profiler;
         }
         if pressed(Modifiers::NONE, Key::G) {
             self.scene.cycle_compute();
@@ -494,7 +499,11 @@ impl App {
         if s.palette {
             s.palette = false;
         } else if s.settings {
-            s.settings = false;
+            if !s.settings_search.is_empty() {
+                s.settings_search.clear();
+            } else {
+                s.close_settings();
+            }
         } else if s.display_menu {
             s.display_menu = false;
         } else if l.menu.take().is_some() || l.add_run.take().is_some() || l.add_ckpt.take().is_some() {
@@ -566,9 +575,10 @@ impl eframe::App for App {
         // A sweep whose last GPU times are still on their way waits for them.
         let swept = self.scene.sweep_progress().is_some_and(|(done, all)| done == all);
         let mut repeat = None;
-        if !(swept && self.waiting) && self.scene.sweep_frame(self.frame).is_some() {
+        if !self.scene.settings && !(swept && self.waiting) && self.scene.sweep_frame(self.frame).is_some() {
             repeat = Some(self.repeats());
-        } else if self.gpu.meter.is_coarse()
+        } else if !self.scene.settings
+            && self.gpu.meter.is_coarse()
             && self.gpu.compute
             && self.scene.compute() == Compute::Gpu
             && self.unmeasured.is_some_and(|at| time - at > 0.2)
@@ -602,37 +612,40 @@ impl eframe::App for App {
             let saved = file.map_err(|f| f.message).and_then(|f| (cx.local.save)(&f));
             cx.toast(saved.unwrap_or_else(|e| format!("not saved: {e}")));
         }
-        match cx.scene.screen {
-            Screen::Traces if cx.keys.free => traces::keys(&mut cx, &ctx),
-            Screen::Rollouts if cx.keys.free => rollouts::keys(&mut cx, &ctx),
-            _ => {}
+        if !cx.scene.settings {
+            match cx.scene.screen {
+                Screen::Traces if cx.keys.free => traces::keys(&mut cx, &ctx),
+                Screen::Rollouts if cx.keys.free => rollouts::keys(&mut cx, &ctx),
+                _ => {}
+            }
         }
         chrome::top_bar(&mut cx, ui);
         chrome::problem(&mut cx, ui);
         if cx.scene.show_telemetry || cx.scene.help {
             chrome::footer(&mut cx, ui);
         }
-        if cx.scene.sql.open {
-            sql::show(&mut cx, ui);
-        }
-        match cx.scene.screen {
-            Screen::Runs => runs::show(&mut cx, ui),
-            Screen::Run => run::show(&mut cx, ui),
-            Screen::Routing => routing::show(&mut cx, ui),
-            Screen::Compare => compare::show(&mut cx, ui),
-            Screen::Traces => traces::show(&mut cx, ui),
-            Screen::Rollouts => rollouts::show(&mut cx, ui),
-            Screen::Evals => evals::show(&mut cx, ui),
+        if cx.scene.settings {
+            settings::show(&mut cx, ui);
+        } else {
+            if cx.scene.sql.open {
+                sql::show(&mut cx, ui);
+            }
+            match cx.scene.screen {
+                Screen::Runs => runs::show(&mut cx, ui),
+                Screen::Run => run::show(&mut cx, ui),
+                Screen::Routing => routing::show(&mut cx, ui),
+                Screen::Compare => compare::show(&mut cx, ui),
+                Screen::Traces => traces::show(&mut cx, ui),
+                Screen::Rollouts => rollouts::show(&mut cx, ui),
+                Screen::Evals => evals::show(&mut cx, ui),
+            }
         }
         cx.local.menu_fresh = false;
-        if cx.scene.profiler {
+        if !cx.scene.settings && cx.scene.profiler {
             chrome::profiler(&mut cx, &ctx);
         }
-        if cx.scene.display_menu {
+        if !cx.scene.settings && cx.scene.display_menu {
             chrome::display_popover(&mut cx, &ctx);
-        }
-        if cx.scene.settings {
-            chrome::settings_modal(&mut cx, &ctx);
         }
         if palette && cx.scene.palette {
             cx.keys = palette_keys;

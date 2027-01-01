@@ -295,6 +295,7 @@ pub struct AppState {
     pub anomaly_filter_edit: TextEdit,
     pub rollout_filter_edit: TextEdit,
     pub sql_edit: TextEdit,
+    pub settings_search_edit: TextEdit,
     pub project_menu_open: bool,
     pub state_menu_open: bool,
     pub runs_row: Option<usize>,
@@ -335,6 +336,7 @@ impl AppState {
         let anomaly_filter_edit = TextEdit::new(&scene.anomaly_filter);
         let rollout_filter_edit = TextEdit::new(&scene.rollouts.filter);
         let sql_edit = TextEdit::new(&scene.sql.text);
+        let settings_search_edit = TextEdit::new(&scene.settings_search);
         let mut state = Self {
             scene,
             session: Session::new(client),
@@ -349,6 +351,7 @@ impl AppState {
             anomaly_filter_edit,
             rollout_filter_edit,
             sql_edit,
+            settings_search_edit,
             project_menu_open: false,
             state_menu_open: false,
             runs_row: None,
@@ -1081,8 +1084,8 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 
 /// `AppSpec::on_key` hook: global keyboard shortcuts (`1-6`, `Shift+T`, `Shift+S`, `i`, `v`, `g`, `Esc`).
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // Ctrl/Cmd+Enter runs SQL even while typing inside the SQL drawer.
-    if s.scene.sql.open && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+    // Ctrl/Cmd+Enter runs SQL even while typing inside the SQL drawer (disabled while Settings is open).
+    if !s.scene.settings && s.scene.sql.open && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
         s.run_sql();
         return true;
     }
@@ -1092,8 +1095,17 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.blur();
             return true;
         }
-        if s.scene.settings || s.scene.display_menu {
-            s.scene.settings = false;
+        if s.scene.settings {
+            if !s.scene.settings_search.is_empty() {
+                s.scene.settings_search.clear();
+                s.settings_search_edit = TextEdit::new("");
+            } else {
+                s.scene.close_settings();
+            }
+            s.mark_dirty();
+            return true;
+        }
+        if s.scene.display_menu {
             s.scene.display_menu = false;
             s.mark_dirty();
             return true;
@@ -1140,19 +1152,13 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     match &ev.key {
         Key::Text(t) if t == "," && (ev.mods.cmd || ev.mods.ctrl) => {
-            s.scene.settings = !s.scene.settings;
-            if s.scene.settings {
-                s.scene.display_menu = false;
-            }
+            s.scene.toggle_settings();
             s.mark_dirty();
             true
         }
         Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
             "," => {
-                s.scene.settings = !s.scene.settings;
-                if s.scene.settings {
-                    s.scene.display_menu = false;
-                }
+                s.scene.toggle_settings();
                 s.mark_dirty();
                 true
             }
@@ -1200,13 +1206,32 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "S" => {
-                s.toggle_sql();
+                if s.scene.settings {
+                    s.scene.close_settings();
+                    if !s.scene.sql.open {
+                        s.toggle_sql();
+                    } else {
+                        s.mark_dirty();
+                    }
+                } else {
+                    s.toggle_sql();
+                }
                 true
             }
             "s" if ev.mods.shift => {
-                s.toggle_sql();
+                if s.scene.settings {
+                    s.scene.close_settings();
+                    if !s.scene.sql.open {
+                        s.toggle_sql();
+                    } else {
+                        s.mark_dirty();
+                    }
+                } else {
+                    s.toggle_sql();
+                }
                 true
             }
+            _ if s.scene.settings => false,
             "i" => {
                 if s.scene.screen != Screen::Run {
                     s.go(Screen::Run);
@@ -1281,7 +1306,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => false,
         },
-        Key::Left if s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
+        Key::Left if !s.scene.settings && s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
             if let Some(d) = s.derived.run.detail.clone() {
                 let v = s.scene.viewport(&d);
                 s.scene.pan(-0.25 * v.span(), &d);
@@ -1291,7 +1316,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 false
             }
         }
-        Key::Right if s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
+        Key::Right if !s.scene.settings && s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
             if let Some(d) = s.derived.run.detail.clone() {
                 let v = s.scene.viewport(&d);
                 s.scene.pan(0.25 * v.span(), &d);

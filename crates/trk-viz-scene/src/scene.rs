@@ -91,8 +91,12 @@ pub struct Scene {
     /// Where the last frame that had anything to compute did so, and why.
     pub routed: Decision,
     pub profiler: bool,
-    /// Settings modal (`Ctrl+,` or `,` when not typing).
+    /// Full-page Settings mode (`Ctrl+,` or `,` when not typing). Keeps `screen` intact for Back/Esc.
     pub settings: bool,
+    /// Active pane in the full-page Option A Settings workspace.
+    pub settings_pane: SettingsPane,
+    /// Live filter query in the Settings sidebar search bar.
+    pub settings_search: String,
     /// Contextual `Display` popover in the top bar.
     pub display_menu: bool,
     /// Developer render telemetry footer (hidden by default; toggled in Settings → Developer).
@@ -111,6 +115,27 @@ pub struct Scene {
     /// Viewport of the sweep frame being drawn.
     swaying: Option<Viewport>,
     webgl: bool,
+}
+
+/// Active pane in the Option A full-page Settings view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsPane {
+    #[default]
+    General,
+    Shortcuts,
+    Environment,
+}
+
+impl SettingsPane {
+    pub const ALL: [Self; 3] = [Self::General, Self::Shortcuts, Self::Environment];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Shortcuts => "Keyboard Shortcuts",
+            Self::Environment => "Environment",
+        }
+    }
 }
 
 /// A run and what was shown of it, to go back to.
@@ -191,6 +216,8 @@ impl Default for Scene {
             routed: Decision::default(),
             profiler: false,
             settings: false,
+            settings_pane: SettingsPane::General,
+            settings_search: String::new(),
             display_menu: false,
             show_telemetry: false,
             palette: false,
@@ -581,23 +608,61 @@ impl Scene {
         self.screen = screen;
         self.ledger &= screen == Screen::Run;
         self.display_menu = false;
+        self.settings = false;
+    }
+    /// Opens full-page Settings mode while preserving `self.screen` as the return destination.
+    pub fn open_settings(&mut self) {
+        self.settings = true;
+        self.display_menu = false;
+    }
+    /// Exits full-page Settings mode back to `self.screen`.
+    pub fn close_settings(&mut self) {
+        self.settings = false;
+        self.settings_search.clear();
+    }
+    /// Toggles full-page Settings mode (`Ctrl+,`, `,`, or top-bar Settings button).
+    pub fn toggle_settings(&mut self) {
+        if self.settings {
+            self.close_settings();
+        } else {
+            self.open_settings();
+        }
+    }
+    /// Whether any user-facing Settings preference differs from its default value.
+    pub fn has_modified_settings(&self) -> bool {
+        self.theme != Theme::Dark
+            || self.colormap != Colormap::Inferno
+            || self.compute != ComputePolicy::Auto
+            || self.show_telemetry
+            || self.help
+    }
+    /// Resets Settings preferences back to their factory defaults.
+    pub fn reset_settings_defaults(&mut self) {
+        self.theme = Theme::Dark;
+        self.colormap = Colormap::Inferno;
+        self.compute = ComputePolicy::Auto;
+        self.show_telemetry = false;
+        self.help = false;
     }
     /// From a marker on the step axis to the profile behind it.
     pub fn open_trace(&mut self, step: i64) {
         self.screen = Screen::Traces;
         self.ledger = false;
+        self.settings = false;
         self.traces.open(step);
     }
     /// From a step where the reward fell to the episodes that failed there.
     pub fn open_rollouts(&mut self, step: i64, status: Option<Status>) {
         self.screen = Screen::Rollouts;
         self.ledger = false;
+        self.settings = false;
         self.rollouts.open(step);
         self.rollouts.filter_by(status);
         self.rollouts.filter.clear();
     }
     pub fn open_run(&mut self, name: &str) {
         self.select_run(name);
+        self.settings = false;
         self.screen = Screen::Run;
     }
     pub fn open_anomalies(&mut self, name: &str, kinds: Kinds) {
@@ -605,6 +670,7 @@ impl Scene {
         self.kinds = kinds;
         self.anomaly_filter.clear();
         self.ledger = false;
+        self.settings = false;
         self.screen = Screen::Routing;
     }
 
@@ -1246,5 +1312,34 @@ mod tests {
         let s = Scene::open(Link::parse("sweep=1"));
         assert_eq!((s.screen, s.profiler), (Screen::Run, true));
         assert!(!s.link().sweep && s.link().profiler, "the address then shows the view, not another sweep");
+    }
+
+    #[test]
+    fn settings_mode_preserves_screen_and_resets_defaults() {
+        let mut s = Scene::open(Link::parse("screen=run&run=hero"));
+        s.display_menu = true;
+        s.open_settings();
+        assert!(s.settings && !s.display_menu && s.screen == Screen::Run);
+        assert!(!s.has_modified_settings());
+
+        s.theme = Theme::Light;
+        s.colormap = Colormap::Viridis;
+        s.show_telemetry = true;
+        s.settings_search = "snap".into();
+        assert!(s.has_modified_settings());
+
+        s.reset_settings_defaults();
+        assert!(!s.has_modified_settings());
+        assert_eq!(
+            (s.theme, s.colormap, s.compute, s.show_telemetry, s.help),
+            (Theme::Dark, Colormap::Inferno, ComputePolicy::Auto, false, false)
+        );
+
+        s.close_settings();
+        assert!(!s.settings && s.settings_search.is_empty() && s.screen == Screen::Run);
+
+        s.open_settings();
+        s.go(Screen::Routing);
+        assert!(!s.settings && s.screen == Screen::Routing);
     }
 }

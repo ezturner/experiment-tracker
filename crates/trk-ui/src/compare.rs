@@ -170,7 +170,9 @@ fn controls(cx: &mut Cx<'_>, ui: &mut Ui, versus: Option<&Versus>, r: Rect) {
         cx.local.add_run = None;
         return;
     }
-    let Some(button) = bar.button(Side::Left, "add run", Spans::new("[+Run]", font::ui(), t.ink_secondary)) else {
+    let Some(button) =
+        bar.chip(Side::Left, "add run", Spans::new("+Run", font::small(), t.ink_secondary), cx.local.add_run.is_some())
+    else {
         return;
     };
     if button.clicked() {
@@ -273,8 +275,10 @@ fn config(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, r: Rect) {
     let count = format!(" ({} / {} keys differ)", changed.len(), format::steps(rows.len() as i64));
     let title = Spans::new("CONFIG DIFF", font::small(), t.ink_primary).then(count, font::footer(), t.ink_secondary);
     bar.text(Side::Left, title);
-    let label = if open { "[c:Hide]" } else { "[c:Show]" };
-    if bar.button(Side::Right, "config", Spans::new(label, font::tick(), t.ink_secondary)).is_some_and(|r| r.clicked())
+    let label = if open { "Hide (c)" } else { "Show (c)" };
+    if bar
+        .chip(Side::Right, "config", Spans::new(label, font::tick(), t.ink_secondary), open)
+        .is_some_and(|r| r.clicked())
     {
         cx.scene.compare.config = !open;
     }

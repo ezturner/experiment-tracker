@@ -1,7 +1,7 @@
 //! Screen 3: MoE Routing Matrix heatmap, KPI strip, colormap toggle, and Spike/NaN anomaly jump table.
 
 use crate::state::AppState;
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ImageFilter, ScrollSpec, col, el, row, text, text_input};
 use trk_viz_scene::{
     anomaly, format,
@@ -165,7 +165,7 @@ fn anomaly_toolbar(s: &AppState, c: &Colors) -> El {
         (Kinds::Nans, format!("⚠ NaNs ({nn_n})")),
     ];
 
-    let mut seg = row().h(20.0).border(1.0, c.hairline).items_center();
+    let mut seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
     for (k, lbl) in kinds {
         let active = s.scene.kinds == k;
         let ink = match k {
@@ -174,21 +174,23 @@ fn anomaly_toolbar(s: &AppState, c: &Colors) -> El {
             _ if active => c.ink_primary,
             _ => c.ink_secondary,
         };
-        seg = seg.child(
-            row()
-                .key(format!("anom-kind-{k:?}"))
-                .role("button")
-                .h_full()
-                .px(7.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.kinds = k;
-                    s.mark_dirty();
-                })
-                .child(text(lbl).font(font::SMALL).color(ink)),
-        );
+        let mut cell = row()
+            .key(format!("anom-kind-{k:?}"))
+            .role("button")
+            .h_full()
+            .px(8.0)
+            .items_center()
+            .fill(if active { c.accent_tint } else { c.bg_canvas })
+            .hover(c.bg_hover)
+            .on_press(move |s: &mut AppState| {
+                s.scene.kinds = k;
+                s.mark_dirty();
+            })
+            .child(text(lbl).font(font::SMALL).color(ink));
+        if active {
+            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+        }
+        seg = seg.child(cell);
     }
 
     row()
@@ -203,19 +205,27 @@ fn anomaly_toolbar(s: &AppState, c: &Colors) -> El {
         .child(text("ANOMALY JUMP TABLE").font(font::SMALL).color(c.ink_primary))
         .child(seg)
         .child(
-            row().w(220.0).h(20.0).px(6.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.anomaly_filter_edit, font::TICK)
-                    .key("anomaly-filter-input")
-                    .label("Filter anomalies")
-                    .placeholder("metric or writer…", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.anomaly_filter_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.anomaly_filter = s.anomaly_filter_edit.text.clone();
-                        s.mark_dirty();
-                    }),
-            ),
+            row()
+                .w(220.0)
+                .h(20.0)
+                .px(6.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
+                .child(
+                    text_input(&s.anomaly_filter_edit, font::TICK)
+                        .key("anomaly-filter-input")
+                        .label("Filter anomalies")
+                        .placeholder("metric or writer…", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.anomaly_filter_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.anomaly_filter = s.anomaly_filter_edit.text.clone();
+                            s.mark_dirty();
+                        }),
+                ),
         )
         .child(
             text(format!("{shown_n} shown · click any row to jump to step & layer"))

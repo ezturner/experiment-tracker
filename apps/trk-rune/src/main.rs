@@ -10,6 +10,7 @@ mod rollouts;
 mod routing;
 mod run;
 mod runs;
+mod settings;
 mod state;
 mod theme;
 mod traces;
@@ -110,36 +111,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.keyboard_focus_only();
     let c = Colors::of(s.scene.theme);
 
-    let screen_el = match s.scene.screen {
-        Screen::Runs => runs::view(s, &c),
-        Screen::Run => run::view(s, &c),
-        Screen::Routing => routing::view(s, &c),
-        Screen::Compare => compare::view(s, &c),
-        Screen::Traces => traces::view(s, &c),
-        Screen::Rollouts => rollouts::view(s, &c),
-        Screen::Evals => evals::view(s, &c),
-    };
-
     let mut root = col().key("trk-root").w_full().h_full().fill(c.bg_canvas).child(chrome::top_bar(s, &c));
 
     if let Some(picker) = chrome::project_picker_bar(s, &c) {
         root = root.child(picker);
     }
-    if let Some(settings) = chrome::settings_panel(s, &c) {
-        root = root.child(settings);
-    }
-    if let Some(display) = chrome::display_panel(s, &c) {
-        root = root.child(display);
-    }
     if let Some(problem) = chrome::problem_bar(s, &c) {
         root = root.child(problem);
     }
 
-    root = root.child(screen_el);
-
-    if let Some(sql) = chrome::sql_drawer(s, &c) {
-        root = root.child(sql);
+    if s.scene.settings {
+        root = root.child(settings::view(s, &c));
+    } else {
+        if let Some(display) = chrome::display_panel(s, &c) {
+            root = root.child(display);
+        }
+        let screen_el = match s.scene.screen {
+            Screen::Runs => runs::view(s, &c),
+            Screen::Run => run::view(s, &c),
+            Screen::Routing => routing::view(s, &c),
+            Screen::Compare => compare::view(s, &c),
+            Screen::Traces => traces::view(s, &c),
+            Screen::Rollouts => rollouts::view(s, &c),
+            Screen::Evals => evals::view(s, &c),
+        };
+        root = root.child(screen_el);
+        if let Some(sql) = chrome::sql_drawer(s, &c) {
+            root = root.child(sql);
+        }
     }
+
     if let Some(footer) = chrome::footer(s, &c) {
         root = root.child(footer);
     }
@@ -193,14 +194,32 @@ const SCENES: &[SceneEntry] = &[
     }),
     ("settings", |s| {
         s.go(Screen::Run);
-        s.scene.settings = true;
-        s.scene.display_menu = false;
+        s.scene.open_settings();
+        s.mark_dirty();
+    }),
+    ("settings-shortcuts", |s| {
+        s.go(Screen::Run);
+        s.scene.open_settings();
+        s.scene.settings_pane = trk_viz_scene::scene::SettingsPane::Shortcuts;
+        s.mark_dirty();
+    }),
+    ("settings-env", |s| {
+        s.go(Screen::Run);
+        s.scene.open_settings();
+        s.scene.settings_pane = trk_viz_scene::scene::SettingsPane::Environment;
+        s.mark_dirty();
+    }),
+    ("settings-light", |s| {
+        s.go(Screen::Run);
+        s.scene.theme = Theme::Light;
+        s.scene.colormap = trk_viz_scene::link::Colormap::LogRatio;
+        s.scene.open_settings();
         s.mark_dirty();
     }),
     ("display", |s| {
         s.go(Screen::Run);
         s.scene.display_menu = true;
-        s.scene.settings = false;
+        s.scene.close_settings();
         s.mark_dirty();
     }),
 ];
@@ -329,14 +348,15 @@ mod tests {
         press_key(&mut rt, Key::Text("T".into()), shift);
         assert_eq!(rt.state.scene.theme, Theme::Light);
 
-        // Open Settings via top-bar Settings button, switch back to Dark, enable telemetry footer.
+        // Open full-page Option A Settings via top-bar Settings button, switch back to Dark, enable telemetry footer.
         click(&mut rt, "btn-settings");
         rt.frame(0.3);
-        assert!(rt.find("settings-panel").is_some(), "settings panel mounted");
+        assert!(rt.find("settings-page").is_some(), "full-page settings mounted");
+        assert!(rt.find("btn-display").is_none(), "Display ▾ must be hidden while in Settings mode");
         click(&mut rt, "set-theme-dark");
         rt.frame(0.3);
         assert_eq!(rt.state.scene.theme, Theme::Dark);
-        click(&mut rt, "set-telemetry-on");
+        click(&mut rt, "set-telemetry-toggle");
         rt.frame(0.3);
         assert!(rt.state.scene.show_telemetry);
         assert!(rt.find("footer").is_some(), "footer appears once render telemetry is enabled");
@@ -879,6 +899,75 @@ mod tests {
             assert!(tx < zx && zx < lx, "expected Tree ({tx}) < Zoom ({zx}) < Ledger ({lx})");
             click(&mut rt, "btn-ledger");
             assert!(rt.state.scene.ledger, "btn-ledger must be clickable with 12 rewinds at {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn option_a_settings_panes_search_reset_and_key_guard() {
+        for (w, h) in [(960.0f32, 600.0f32), (1440.0, 900.0)] {
+            let cfg = LaunchConfig {
+                source: DataSource::Dir(seeded_dir().to_path_buf()),
+                link: Link::parse("run=marin-535b-hero"),
+            };
+            let state = AppState::from_config(cfg).expect("open seeded store");
+            let mut rt = build_app(state).headless_runtime((w, h), Env { system_dark: true, scale: 1.0 });
+            drive_until_settled(&mut rt);
+            assert_eq!(rt.state.scene.screen, Screen::Run);
+            let before_heatmap = rt.state.scene.heatmap;
+            let before_band = rt.state.scene.band;
+            let before_tree = rt.state.scene.tree;
+
+            // Open full-page Option A Settings from Curves.
+            click(&mut rt, "btn-settings");
+            rt.frame(0.3);
+            assert!(rt.state.scene.settings);
+            assert_eq!(rt.state.scene.screen, Screen::Run, "origin screen preserved");
+            assert!(rt.find("settings-page").is_some());
+            assert!(rt.find("btn-display").is_none(), "Display hidden in Settings mode");
+
+            // Guard hidden-screen shortcuts while Settings is open.
+            for ch in ["h", "b", "i", "[", "+"] {
+                press_key(&mut rt, Key::Text(ch.into()), Mods::default());
+            }
+            assert_eq!(rt.state.scene.heatmap, before_heatmap, "h must not mutate hidden Curves");
+            assert_eq!(rt.state.scene.band, before_band, "b must not mutate hidden Curves");
+            assert!(!rt.state.scene.ledger, "i must not open hidden Ledger");
+            assert_eq!(rt.state.scene.tree, before_tree, "[ must not toggle hidden Tree");
+            assert!(!rt.state.scene.is_zoomed(), "+ must not zoom hidden Curves");
+
+            // Modify settings and verify Reset Modified restores defaults.
+            click(&mut rt, "set-cmap-LogRatio");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.colormap, trk_viz_scene::link::Colormap::LogRatio);
+            assert!(rt.find("btn-settings-reset").is_some());
+            click(&mut rt, "btn-settings-reset");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.colormap, trk_viz_scene::link::Colormap::Inferno);
+
+            // Switch panes via left rail.
+            click(&mut rt, "nav-settings-shortcuts");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.settings_pane, trk_viz_scene::scene::SettingsPane::Shortcuts);
+            click(&mut rt, "nav-settings-env");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.settings_pane, trk_viz_scene::scene::SettingsPane::Environment);
+            assert!(rt.find("btn-env-copy-cli").is_some());
+
+            // Live search + staged Escape (blur -> clear search -> exit Settings).
+            click(&mut rt, "settings-search-input");
+            for ch in "heatmap".chars() {
+                press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+            }
+            assert_eq!(rt.state.scene.settings_search, "heatmap");
+            assert!(rt.find("settings-search-results").is_some());
+            press_key(&mut rt, Key::Escape, Mods::default()); // blur
+            assert!(rt.state.scene.settings);
+            press_key(&mut rt, Key::Escape, Mods::default()); // clear search
+            assert!(rt.state.scene.settings);
+            assert!(rt.state.scene.settings_search.is_empty());
+            press_key(&mut rt, Key::Escape, Mods::default()); // exit Settings
+            assert!(!rt.state.scene.settings);
+            assert_eq!(rt.state.scene.screen, Screen::Run);
         }
     }
 }

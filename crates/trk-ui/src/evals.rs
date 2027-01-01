@@ -223,7 +223,12 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
         cx.local.add_ckpt = None;
         return;
     }
-    let Some(button) = bar.button(Side::Left, "add ckpt", Spans::new("[+Ckpt]", font::ui(), t.ink_secondary)) else {
+    let Some(button) = bar.chip(
+        Side::Left,
+        "add ckpt",
+        Spans::new("+Ckpt", font::small(), t.ink_secondary),
+        cx.local.add_ckpt.is_some(),
+    ) else {
         return;
     };
     if button.clicked() {
@@ -848,16 +853,16 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
         cx.scene.evals.zoom = None;
     }
 
-    // Right side actions: `[h:Hide]`, `[Open in Compare →]`, `[Inspect Failed Rollouts →]`.
+    // Right side actions: Hide, Open in Compare, Inspect Failed Rollouts.
     if bar
-        .button(Side::Right, "eval_hide", Spans::new("[h:Hide]", font::tick(), t.ink_secondary))
+        .chip(Side::Right, "eval_hide", Spans::new("Hide (h)", font::tick(), t.ink_secondary), false)
         .is_some_and(|b| b.clicked())
     {
         cx.scene.evals.drawer = false;
     }
     bar.gap(Side::Right, 6.0);
     if bar
-        .button(Side::Right, "eval_compare", Spans::new("[Open in Compare →]", font::tick(), t.ink_primary))
+        .chip(Side::Right, "eval_compare", Spans::new("Open in Compare →", font::tick(), t.ink_primary), false)
         .is_some_and(|b| b.clicked())
     {
         let mut names = vec![];
@@ -877,10 +882,11 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
     if let Some(rl) = rollout_target {
         bar.gap(Side::Right, 6.0);
         if bar
-            .button(
+            .chip(
                 Side::Right,
                 "eval_rollouts",
-                Spans::new("[Inspect Failed Rollouts →]", font::tick(), t.accent_active),
+                Spans::new("Inspect Failed Rollouts →", font::tick(), t.accent_active),
+                false,
             )
             .is_some_and(|b| b.clicked())
         {
@@ -1108,7 +1114,7 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
     }
     bar.separator(Side::Left);
     if bar
-        .button(Side::Left, "copy_eval_tsv", Spans::new("[Copy TSV]", font::footer(), t.ink_secondary))
+        .chip(Side::Left, "copy_eval_tsv", Spans::new("Copy TSV", font::footer(), t.ink_secondary), false)
         .is_some_and(|b| b.clicked())
     {
         bar.ui.ctx().copy_text(m.to_tsv());
@@ -1116,7 +1122,7 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
     }
     bar.gap(Side::Left, 4.0);
     if bar
-        .button(Side::Left, "copy_eval_mcp", Spans::new("[Copy MCP]", font::footer(), t.ink_secondary))
+        .chip(Side::Left, "copy_eval_mcp", Spans::new("Copy MCP", font::footer(), t.ink_secondary), false)
         .is_some_and(|b| b.clicked())
     {
         let snaps = cx.session.eval_snapshots(cx.scene);

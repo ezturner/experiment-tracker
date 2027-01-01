@@ -119,13 +119,7 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
     let Some(d) = cx.session.detail().cloned() else { return };
     let mut bar = Bar::new(ui, t, r);
     let word = |s: &str| Spans::new(s, font::ui(), t.ink_muted);
-    let choice = |s: String| {
-        Spans::new("[", font::mono(), t.ink_muted).then(s, font::mono(), t.ink_primary).then(
-            " ▾]",
-            font::mono(),
-            t.ink_muted,
-        )
-    };
+    let choice = |s: String| Spans::new(s, font::mono(), t.ink_primary).then(" ▾", font::mono(), t.ink_muted);
     let focus = std::mem::take(&mut cx.local.focus_filter);
     let id = egui::Id::unique("span filter");
     if bar.room() > 760.0 {
@@ -140,7 +134,7 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
     };
     bar.text(Side::Left, word("Trace: "));
     let mut open = None;
-    if let Some(b) = bar.button(Side::Left, "trace", choice(title)) {
+    if let Some(b) = bar.chip(Side::Left, "trace", choice(title), cx.local.menu.is_some_and(|m| m.0 == Menu::Step)) {
         open = open.or(b.clicked().then_some((Menu::Step, b.rect.left_bottom())));
     }
     let ms = |label: &str, ms: Option<f64>| ms.map_or(label.to_owned(), |v| format!("{label} {v:.0}ms"));
@@ -156,7 +150,9 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
     ] {
         bar.gap(Side::Left, 10.0);
         bar.text(Side::Left, word(name));
-        if let Some(b) = bar.button(Side::Left, id, choice(ms(&label(pick), value))) {
+        if let Some(b) =
+            bar.chip(Side::Left, id, choice(ms(&label(pick), value)), cx.local.menu.is_some_and(|m| m.0 == menu))
+        {
             open = open.or(b.clicked().then_some((menu, b.rect.left_bottom())));
         }
     }
@@ -212,17 +208,18 @@ fn diagnosis(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, f: &Flame, r: Rect)
     let mono = |s: &str, c| Spans::new(s, font::mono(), c);
     let mut bar = Bar::new(ui, t, r.expand2(vec2(0.0, 2.0)));
     // The hand-off first: it is there however little room there is.
-    let button = mono("[Open ", t.ink_secondary).then(&f.target, font::mono(), t.ink_primary).then(
-        " in Perfetto →]",
+    let button = mono("Open ", t.ink_secondary).then(&f.target, font::mono(), t.ink_primary).then(
+        " in Perfetto →",
         font::mono(),
         t.ink_secondary,
     );
-    if bar.button(Side::Right, "perfetto", button).is_some_and(|b| {
+    if bar.chip(Side::Right, "perfetto", button, false).is_some_and(|b| {
         b.on_hover_text("open this rank's calls in ui.perfetto.dev; they stay on this computer (p)").clicked()
     }) {
         perfetto(cx);
     }
-    if bar.button(Side::Right, "json", mono("[↓ JSON]", t.ink_secondary)).is_some_and(|b| {
+    bar.gap(Side::Right, 6.0);
+    if bar.chip(Side::Right, "json", mono("↓ JSON", t.ink_secondary), false).is_some_and(|b| {
         b.on_hover_text("save this rank's calls as Chrome Trace Event JSON, which Perfetto opens").clicked()
     }) {
         save(cx);
@@ -685,7 +682,7 @@ fn flame(cx: &mut Cx<'_>, ui: &mut Ui, f: &Flame, r: Rect) {
     let mut bar = Bar::new(ui, t, head);
     let small = |s: &str, c| Spans::new(s, font::tick(), c);
     if state.zoom.is_some()
-        && bar.button(Side::Right, "reset", small("[0:Reset]", t.ink_primary)).is_some_and(|b| b.clicked())
+        && bar.chip(Side::Right, "reset", small("Reset (0)", t.ink_primary), false).is_some_and(|b| b.clicked())
     {
         cx.scene.traces.zoom = None;
     }
