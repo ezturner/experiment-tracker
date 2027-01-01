@@ -26,9 +26,10 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 4] = [
+const MIGRATIONS: [(i32, &str); 5] = [
     (1, include_str!("schema.sql")),
     (2, include_str!("schema2.sql")),
+    (3, include_str!("schema3.sql")),
     (4, include_str!("schema4.sql")),
     (8, include_str!("schema8.sql")),
 ];
@@ -409,6 +410,13 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "created_at": "bigint" => |t| t.created_at,
         "retired_at": "bigint" => |t| t.retired_at,
     });
+    for op in ops {
+        if let Op::Sample { runs, ours } = op {
+            let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
+            let sql = "UPDATE trk_runs SET sample = $2 WHERE run_id = ANY($1)";
+            sqlx::query(sql).bind(runs).bind(ours).execute(&mut *tx).await.map_err(db)?;
+        }
+    }
     if let Some(next) = pick!(ops, Next).next_back() {
         sqlx::query("UPDATE trk_instance SET next_ids = $1::jsonb")
             .bind(json(next))
@@ -458,7 +466,12 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
+    let mut samples = vec![];
     each(conn, "SELECT * FROM trk_runs ORDER BY run_id", |r| {
+        // Missing if this only inspects a catalog that an older version wrote.
+        if r.try_get("sample").unwrap_or(false) {
+            samples.push(RunId(col(r, "run_id")?));
+        }
         let state: String = col(r, "state")?;
         let parent = (
             col::<Option<i64>>(r, "history_parent_id")?,
@@ -502,6 +515,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
+    s.apply(Op::Sample { runs: samples, ours: true });
     each(conn, "SELECT * FROM trk_heads", |r| {
         let head = RunHead {
             head: col(r, "head")?,
@@ -756,6 +770,29 @@ mod tests {
             d.acquire_or_renew_lease(id, "you", Duration::from_secs(60)).await,
             Err(Error::Conflict(_) | Error::Busy(_))
         ));
+        // A sample stays one until somebody adds to it. A catalog from before this was recorded can
+        // still be inspected, and knows of none.
+        let other = d.ensure_project("local", "sample").await.unwrap().id;
+        let samples = (50..52).map(|id| RunRecordV4 {
+            id: RunId(id),
+            project: other,
+            name: format!("s{id}"),
+            ..RunRecordV4::default()
+        });
+        d.replace_sample(other, samples.map(|r| Op::Run(Box::new(r))).collect()).await.unwrap();
+        let mut of = open().await.sample(other).await.unwrap();
+        of.sort_unstable();
+        assert_eq!(of, [RunId(50), RunId(51)]);
+        let d = open().await;
+        d.claim(RunId(51)).await.unwrap();
+        let d = open().await;
+        assert!(matches!(d.sample(other).await, Err(Error::Conflict(m)) if m.contains("'s51'")));
+        for sql in ["ALTER TABLE trk_runs DROP COLUMN sample", "DELETE FROM trk_schema_migrations WHERE version > 2"] {
+            sqlx::query(sql).execute(&connect(&pg.url, Some(&pg.schema), false).await.unwrap()).await.unwrap();
+        }
+        let old = load(&pg.url, Some(&pg.schema), false).await.unwrap().state;
+        assert!(matches!(old.sample(other), Err(Error::Conflict(m)) if m.contains("'s50'")));
+        let d = open().await;
         // The first instance lost its epoch when the second one opened.
         assert!(matches!(c.ensure_project("local", "other").await, Err(Error::Unavailable(_))));
         assert!(c.get_project("other").await.is_err(), "a refused commit leaves memory alone");

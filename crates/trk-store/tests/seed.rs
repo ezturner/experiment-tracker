@@ -3,9 +3,10 @@
 use arrow_array::{cast::AsArray, types::*};
 use std::sync::Arc;
 use trk_core::{
-    MetricSpec, RunId, RunRecordV4, RunState, ViewMode,
+    AttemptSpec, FixedCountsBatch, MetricSpec, RunId, RunRecordV4, RunState, ScalarColumns, ViewMode,
     api::*,
     filter::is_stale,
+    frame::Key,
     ingest::MetricRef,
     rollout::{RolloutQuery, StatusCounts},
     trace::Pick,
@@ -309,6 +310,90 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     assert_eq!(store.run(PROJECT, HERO).await.unwrap(), fresh);
     let report = trk_store::check::integrity(&store).await.unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+/// Whatever somebody adds to the project is theirs, while an untouched sample is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn seeding_again_never_deletes_what_somebody_added() {
+    let cfg = SeedConfig { runs: 1, steps: 4096 };
+    for what in ["a name like a sample's", "a note", "a batch", "a fork made while generating"] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) });
+        let store = open().await.unwrap();
+        seed::marin(&store, cfg).await.unwrap();
+        // A restart changes nothing about it.
+        store.close().await.unwrap();
+        drop(store);
+        let store = open().await.unwrap();
+        assert_eq!(seed::marin(&store, cfg).await.unwrap().replaced, 7);
+        let hero = store.run(PROJECT, HERO).await.unwrap();
+        let files = |store: &Store| store.engine().io().list("").unwrap().len();
+        let before = files(&store);
+
+        let create = async |new| RunId(store.create_run(hero.project, new).await.unwrap().run_id);
+        let (run, refused) = match what {
+            "a batch" => {
+                // The client says it continues a run of that name, and this one has it.
+                let run = create(CreateRun { name: HERO.into(), ..CreateRun::default() }).await;
+                let detail = store.run_detail(run).await.unwrap();
+                let (attempt, writer) = (detail.attempts.last().unwrap(), detail.writers.first().unwrap());
+                let key = Key { attempt: attempt.record.id.0, writer: writer.record.id.0, seq: 1 << 20 };
+                let loss = store.runs.metrics(hero.project).await.unwrap().by_name["train/loss"].0;
+                let mut c = ScalarColumns::default();
+                c.push(loss, Some(cfg.steps + 1), None, None, 0.375);
+                store.append_columns(hero.project, run, key, c, FixedCountsBatch::default()).await.unwrap();
+                (run, seed::marin(&store, cfg).await)
+            }
+            "a note" => {
+                let patch = PatchRun { notes: Some("keep this one".into()), ..PatchRun::default() };
+                store.patch_run(hero.id, patch, None).await.unwrap();
+                (hero.id, seed::marin(&store, cfg).await)
+            }
+            "a fork made while generating" => {
+                let mut seeding = Box::pin(seed::marin(&store, cfg));
+                // It is generating by now, and has seen nothing but its own runs.
+                assert!(futures::poll!(&mut seeding).is_pending());
+                let history_parent =
+                    Some(ForkSpec { parent_run: HERO.into(), fork_step_inclusive: cfg.steps, pinned_snapshot: None });
+                let run = create(CreateRun { name: "mine".into(), history_parent, ..CreateRun::default() }).await;
+                (run, seeding.await)
+            }
+            _ => {
+                let group = Some("lr-sweep".into());
+                let run = create(CreateRun { name: "lr-sweep-00042".into(), group, ..CreateRun::default() }).await;
+                (run, seed::marin(&store, cfg).await)
+            }
+        };
+        let (name, e) = (store.runs.get_run_by_id(run).await.unwrap().name, refused.unwrap_err().to_string());
+        assert!(e.contains(&format!("'{name}'")) && e.contains("--data"), "{what}: {e}");
+        // The sample and all of its files are as they were, and nothing new was left behind.
+        assert_eq!(store.run(PROJECT, HERO).await.unwrap().id, hero.id, "{what}");
+        assert_eq!(files(&store), before, "{what}");
+        drop(store);
+        let store = open().await.unwrap();
+        let detail = store.run_detail(run).await.unwrap();
+        match what {
+            "a batch" => assert_eq!(detail.attempts.last().unwrap().steps.unwrap()[1], cfg.steps + 1),
+            "a fork made while generating" => assert_eq!(detail.parent.unwrap().link.parent_run, hero.id),
+            _ => {}
+        }
+    }
+}
+
+/// A heartbeat that nobody sent needs more than what a client can write into its own metadata.
+#[tokio::test]
+async fn only_samples_look_alive_without_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+    let host_meta = serde_json::json!({ "sample": "live" });
+    let new = CreateRun { name: "mine".into(), host_meta, ..CreateRun::default() };
+    let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+    store.create_attempt(run, AttemptSpec::default()).await.unwrap();
+    let before = store.runs.get_run_by_id(run).await.unwrap();
+    store.runs.touch_samples().await;
+    assert_eq!(store.runs.get_run_by_id(run).await.unwrap(), before);
 }
 
 /// A name that is already there keeps its id, so the layers' ids need not be in order.

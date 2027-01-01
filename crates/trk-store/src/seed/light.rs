@@ -72,13 +72,6 @@ const LIVE: usize = 12;
 const SWEEPS: [&str; 8] =
     ["lr-sweep", "wd-sweep", "moe-router", "data-mix", "muon-vs-adamw", "init-scale", "seq-len", "fp8-ablation"];
 
-/// Whether a run is one of ours, judging by its name and group.
-pub fn owns(r: &RunRecordV4) -> bool {
-    let Some(sweep) = r.group.as_deref().filter(|g| SWEEPS.contains(g)) else { return false };
-    let number = r.name.strip_prefix(sweep).and_then(|n| n.strip_prefix('-'));
-    number.is_some_and(|n| n.len() >= 5 && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// Spikes under the default test, in a single writer's series: what `find` would report.
 fn spikes(rows: &Rows) -> i32 {
     let mut buckets: Vec<(i64, f64, f64, Vec<f64>)> = vec![];

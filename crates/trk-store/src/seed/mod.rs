@@ -35,7 +35,6 @@ use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use signal::*;
 use std::{
-    collections::HashSet,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -523,7 +522,7 @@ fn config(lr: f64) -> Json {
 }
 
 /// Fills the sample project. Runs of an earlier seeding are replaced in the same commit, but only if
-/// the project holds nothing else.
+/// the project holds nothing else and nobody has added to them.
 pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let start = Instant::now();
     if !(MIN_STEPS..=1 << 30).contains(&cfg.steps) {
@@ -533,17 +532,8 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         return Err(Error::invalid("--runs must be at most 1,000,000"));
     }
     let project = store.runs.ensure_project("marin", PROJECT).await?.id;
-    let old = store.runs.all_runs(project).await?;
-    let ours =
-        |r: &RunRecordV4| [PARENT, HERO, FORK, STALE, ABLATION, POLICY].contains(&r.name.as_str()) || light::owns(r);
-    if let Some(r) = old.iter().find(|r| !ours(r)) {
-        return Err(Error::Conflict(format!(
-            "project '{PROJECT}' also holds '{}', which is not part of the sample; nothing was changed. Seed another \
-             store with --data",
-            r.name
-        )));
-    }
-    let old: Vec<RunId> = old.iter().map(|r| r.id).collect();
+    // Checked again in the commit. This only saves the work if it is in vain.
+    store.runs.sample(project).await?;
     let mut names = names::all();
     names.extend(EVAL_BENCHMARKS.into_iter().map(String::from));
     let mut specs: Vec<MetricSpec> = names.iter().map(MetricSpec::scalar).collect();
@@ -616,22 +606,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     })
     .await?;
 
-    let known: HashSet<RunId> = old.iter().copied().collect();
-    for run in store.engine().unsealed().into_iter().filter(|r| known.contains(r)) {
-        // Whatever was logged to the old runs leaves the WAL before they go.
-        store.seal(run).await?;
-    }
-    let mut files: Vec<String> =
-        store.runs.all_parts().await?.into_iter().filter(|p| known.contains(&p.run)).fold(vec![], |mut all, p| {
-            all.push(p.path);
-            all.extend(p.sidecar);
-            all
-        });
-    files.extend(store.runs.all_tables().await?.into_iter().filter(|t| known.contains(&t.run)).map(|t| t.path));
     let mut ops = vec![];
-    if !old.is_empty() {
-        ops.push(Op::Purge { runs: old.clone() });
-    }
     let now = now_ms();
     for b in bigs.iter() {
         ops.extend(b.records(project, &bigs, now));
@@ -639,28 +614,37 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     ops.extend(small.into_iter().flat_map(|s| s.records(now)));
     let policy_run = policy.part.run;
     let tables: Vec<TableFile> = policy.tables.iter().chain(&traces).cloned().collect();
+    let mut staged: Vec<String> = tables.iter().map(|t| t.path.clone()).collect();
     ops.extend(policy.records());
     // A file belongs to a run that is there already.
     ops.extend(tables.into_iter().map(Op::Table));
-    let mut out = Seeded {
-        runs: big_runs as usize + cfg.runs + 1,
-        replaced: old.len(),
-        segments: parts.len(),
-        ..Seeded::default()
-    };
+    let mut out = Seeded { runs: big_runs as usize + cfg.runs + 1, segments: parts.len(), ..Seeded::default() };
     for p in &parts {
         out.rows += p.rows as u64;
         out.bytes += (p.bytes + p.sidecar_bytes) as u64;
+        staged.extend([Some(p.path.clone()), p.sidecar.clone()].into_iter().flatten());
     }
     ops.extend(parts.into_iter().map(Op::Part));
     // One commit, so that a crash leaves either the old sample or the new one.
     let from = Instant::now();
-    store.runs.import(ops).await?;
+    let old = match store.runs.replace_sample(project, ops).await {
+        Ok(old) => old,
+        Err(e) => {
+            // After any other error the commit may have gone through, and then they are in use.
+            if matches!(e, Error::Conflict(_))
+                && let Err(e) = store.engine().forget(&[], staged).await
+            {
+                tracing::warn!("files of the new sample are left for `trk store gc`: {e}");
+            }
+            return Err(e);
+        }
+    };
+    out.replaced = old.runs.len();
     tracing::debug!("the catalog took {:.2?}", from.elapsed());
     let from = Instant::now();
     let forget = async {
         // The new sample is in place whatever happens here.
-        match store.engine().forget(&old, files).await {
+        match store.engine().forget(&old.runs, old.files).await {
             Ok(()) => tracing::debug!("deleting the old files took {:.2?}", from.elapsed()),
             Err(e) => tracing::warn!("files of the old sample are left for `trk store gc`: {e}"),
         }

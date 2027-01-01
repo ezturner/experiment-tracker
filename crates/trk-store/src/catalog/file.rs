@@ -285,9 +285,15 @@ mod tests {
     use super::*;
     use crate::{
         catalog::{Catalog, RunHead},
-        traits::{LiveSummary, NewAttempt, ReceiptBlock, ReceiptEntry, RunStoreV4, SealCommit, SegmentPart},
+        traits::{
+            IdKind, LiveSummary, NewAttempt, ReceiptBlock, ReceiptEntry, RunStoreV4, SealCommit, SegmentPart,
+            TableFile, TableKind,
+        },
     };
-    use trk_core::{MetricSpec, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec};
+    use trk_core::{
+        AttemptRecord, Event, GlobalAttemptId, MetricSpec, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec,
+        SummaryValues, WriterSpec, api::PatchRun,
+    };
 
     fn open(dir: &Path, compact_at: u64) -> Catalog {
         let (journal, state) = FileJournal::open(dir, load(dir).unwrap()).unwrap();
@@ -494,6 +500,76 @@ mod tests {
         // With nothing to fall back to, the log is lost.
         std::fs::remove_file(wal(dir.path(), 2)).unwrap();
         assert!(matches!(load(dir.path()), Err(Error::Corrupt(m)) if m.contains("catalog-000002.log is missing")));
+    }
+
+    #[tokio::test]
+    async fn a_sample_that_somebody_changed_is_theirs() {
+        for compact_at in [u64::MAX, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = open(dir.path(), compact_at);
+            const EDITS: usize = 11;
+            let mut made = vec![];
+            for edit in 0..EDITS {
+                let p = c.ensure_project("local", &format!("p{edit}")).await.unwrap().id;
+                let run = RunId(c.reserve(IdKind::Run, 1).await.unwrap());
+                let record =
+                    RunRecordV4 { id: run, project: p, name: "sample".into(), version: 1, ..Default::default() };
+                let attempt = GlobalAttemptId(c.reserve(IdKind::Attempt, 1).await.unwrap() as i32);
+                let attempt = AttemptRecord { id: attempt, run, number: 1, ..Default::default() };
+                let ops = vec![Op::Run(Box::new(record.clone())), Op::Attempt(attempt.clone())];
+                if edit == 0 {
+                    // All that older versions recorded, which might as well be somebody's own run.
+                    c.import(ops).await.unwrap();
+                } else {
+                    c.replace_sample(p, ops).await.unwrap();
+                    assert_eq!(c.sample(p).await.unwrap(), [run]);
+                }
+                // What the store itself does to a run leaves it a sample.
+                c.commit_seal(&SealCommit { run, covered_rev: 4, ..SealCommit::default() }).await.unwrap();
+                let spec = WriterSpec { label: "r0".into(), ..WriterSpec::default() };
+                let table = TableFile {
+                    path: format!("t{edit}"),
+                    run,
+                    kind: TableKind::Trace,
+                    step: 0,
+                    rows: 0,
+                    bytes: 0,
+                    facts: serde_json::Value::Null,
+                    created_at: 0,
+                    retired_at: None,
+                };
+                match edit {
+                    1 => drop(c.put_run(&record, Some(1)).await.unwrap()),
+                    2 => drop(c.create_or_join_attempt(run, &NewAttempt::default()).await.unwrap()),
+                    3 => c.delete_attempt(run, attempt.id).await.unwrap(),
+                    4 => drop(c.register_writer(run, &spec).await.unwrap()),
+                    5 => drop(c.register_schema(run, &SchemaOrPlacementSpec::Routing { experts: 2 }).await.unwrap()),
+                    6 => drop(c.add_event(run, &Event { kind: "note".into(), ..Event::default() }).await.unwrap()),
+                    7 => c.put_table(&table).await.unwrap(),
+                    8 => c.claim(run).await.unwrap(),
+                    9 => drop(c.patch_run(run, &PatchRun::default(), None).await.unwrap()),
+                    10 => drop(c.claim_run(run, "mine").await.unwrap()),
+                    _ => {}
+                }
+                made.push((p, run));
+            }
+            let untouched = c.ensure_project("local", "untouched").await.unwrap().id;
+            let run = |id| RunRecordV4 { id: RunId(id), project: untouched, name: "s".into(), ..Default::default() };
+            c.replace_sample(untouched, vec![Op::Run(Box::new(run(100)))]).await.unwrap();
+            drop(c);
+
+            let c = open(dir.path(), compact_at);
+            for (edit, (p, run)) in made.into_iter().enumerate() {
+                let refused = [c.sample(p).await.err(), c.replace_sample(p, vec![]).await.err()];
+                assert!(
+                    refused.iter().all(|e| matches!(e, Some(Error::Conflict(m)) if m.contains("'sample'"))),
+                    "{edit}"
+                );
+                assert!(c.get_run_by_id(run).await.is_ok());
+            }
+            let old = c.replace_sample(untouched, vec![Op::Run(Box::new(run(101)))]).await.unwrap();
+            assert_eq!((old.runs, c.sample(untouched).await.unwrap()), (vec![RunId(100)], vec![RunId(101)]));
+        }
     }
 
     #[tokio::test]

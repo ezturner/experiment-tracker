@@ -38,9 +38,10 @@ forked from with its rewind, `marin-535b-fork-lr2e4`, which left the hero at ste
 rate and went on to 396,000, two more relatives, 10,000 small sweep runs, and `prime-rl-grpo-32b`, a reinforcement
 learning run whose reward collapses. The hero has traces of 64 GPUs at steps 352,318 and 393,216, the other one has
 rollouts at steps 11,200, 11,800 and 12,400. `--runs` and `--steps` make
-it smaller. Run it again to replace the sample; it refuses if `east` holds any run of your own. The sample
-has fourteen live runs, the hero among them. Nothing writes to them, so whatever has the store open keeps their
-heartbeats fresh, in memory only.
+it smaller. Run it again to replace the sample. It refuses, and changes nothing, if `east` holds anything else: a run
+of your own, or a sample run that somebody logged to, edited or added a file to. That also goes for samples made before
+trk recorded which runs are samples; seed an empty store instead. The sample has fourteen live runs, the hero among
+them. Nothing writes to them, so whatever has the store open keeps their heartbeats fresh, in memory only.
 
 ```sh
 curl -s localhost:8080/v1/projects/east/runs/marin-535b-hero | jq '.run.state, .attempts'

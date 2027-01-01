@@ -916,6 +916,7 @@ impl Store {
             return Err(Error::Invalid("the file name is not a plain relative path".into()));
         }
         self.runs.get_run_by_id(run).await?;
+        self.runs.claim(run).await?;
         if self.mode == Mode::Cluster {
             let (io, path) = (self.engine.io().clone(), format!("files/{run}/{name}"));
             return blocking(move || {

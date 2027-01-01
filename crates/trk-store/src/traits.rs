@@ -1,7 +1,7 @@
 //! The Draft 4.1 data access layer. The server, CLI and adapters see only these traits and the
 //! [`Store`](crate::Store) façade over them; no SQL, path or file format crosses this line.
 
-use crate::catalog::{Op, RunGraph, RunHead};
+use crate::catalog::{Op, Replaced, RunGraph, RunHead};
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -458,6 +458,13 @@ pub trait RunStoreV4: Send + Sync {
     async fn reserve(&self, kind: IdKind, n: i32) -> Result<i64>;
     /// Commits prepared records in one transaction.
     async fn import(&self, ops: Vec<Op>) -> Result<()>;
+    /// Runs of a generated project that the next one may replace. Fails if it holds any other.
+    async fn sample(&self, project: ProjectId) -> Result<Vec<RunId>>;
+    /// Commits a generated project in the place of the last one, unless it holds any other run by
+    /// now. The caller deletes the files of what was replaced.
+    async fn replace_sample(&self, project: ProjectId, new: Vec<Op>) -> Result<Replaced>;
+    /// Somebody is about to add to this run. If it was generated, it is theirs from now on.
+    async fn claim(&self, run: RunId) -> Result<()>;
     /// Every segment, retired or not, for GC and checks.
     async fn all_parts(&self) -> Result<Vec<SegmentPart>>;
     async fn all_heads(&self) -> Result<HashMap<RunId, RunHead>>;

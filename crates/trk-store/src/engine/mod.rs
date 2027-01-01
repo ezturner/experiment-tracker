@@ -658,6 +658,10 @@ impl Engine {
         if scalars.is_empty() && counts.series.is_empty() {
             return Err(Error::invalid("the batch is empty"));
         }
+        if graph.sample {
+            // Committed before the batch is, so that no seeding can come in between and delete it.
+            self.runs.claim(b.run).await?;
+        }
         *hot.dict.write() = dict;
         let key = Key { attempt: b.attempt.0, writer: b.writer.0, seq: b.seq };
         let (frame, digest) = match b.frame {

@@ -89,9 +89,21 @@ pub enum Op {
     Purge {
         runs: Vec<RunId>,
     },
+    /// Whether these runs are the seeder's alone, see [`RunGraph::sample`].
+    Sample {
+        runs: Vec<RunId>,
+        ours: bool,
+    },
 }
 
-/// `host_meta` of a run made up by the seeder to look live: nobody else sends its heartbeats.
+/// What a new sample took the place of.
+#[derive(Debug, Default)]
+pub struct Replaced {
+    pub runs: Vec<RunId>,
+    pub files: Vec<String>,
+}
+
+/// `host_meta` of a sample that is to look live: nobody else sends its heartbeats.
 pub const LIVE_SAMPLE: (&str, &str) = ("sample", "live");
 
 /// Receipts are 48 bytes each and come by the thousand, so they are packed rather than spelled out.
@@ -159,6 +171,9 @@ pub struct RunGraph {
     pub writers: Vec<WriterRecord>,
     pub schemas: BTreeMap<u32, Arc<SchemaOrPlacementSpec>>,
     pub deleted: bool,
+    /// Made by the seeder and changed by nobody since. Only such runs are replaced by the next
+    /// seeding. Names say nothing about it: anybody may call a run `lr-sweep-00001`.
+    pub sample: bool,
 }
 
 impl RunGraph {
@@ -374,6 +389,13 @@ impl State {
                 }
                 self.runs.values_mut().for_each(|r| r.children.retain(|c| !gone.contains(&c.child)));
             }
+            Op::Sample { runs, ours } => {
+                for run in runs {
+                    if let Some(entry) = self.runs.get_mut(&run) {
+                        Arc::make_mut(&mut entry.graph).sample = ours;
+                    }
+                }
+            }
         }
     }
 
@@ -401,6 +423,10 @@ impl State {
             ops.extend(r.children.iter().copied().map(Op::LineageRef));
             ops.extend(r.lease.clone().map(Op::Lease));
             ops.extend(r.tables.values().cloned().map(Op::Table));
+        }
+        let samples: Vec<RunId> = self.runs.iter().filter(|(_, r)| r.graph.sample).map(|(id, _)| *id).collect();
+        if !samples.is_empty() {
+            ops.push(Op::Sample { runs: samples, ours: true });
         }
         ops
     }
@@ -438,11 +464,12 @@ impl State {
     pub fn all_runs(&self, project: ProjectId) -> Vec<RunRecordV4> {
         self.runs.values().map(|r| &r.record).filter(|r| r.project == project).cloned().collect()
     }
-    /// Running runs the seeder marked with [`LIVE_SAMPLE`].
+    /// Running samples the seeder marked with [`LIVE_SAMPLE`].
     pub fn live_samples(&self) -> Vec<RunId> {
         let (key, value) = LIVE_SAMPLE;
         let sample = |r: &RunRecordV4| r.host_meta.get(key).and_then(|v| v.as_str()) == Some(value);
-        let running = self.runs.values().map(|r| &r.record).filter(|r| r.state == RunState::Running);
+        let ours = self.runs.values().filter(|r| r.graph.sample);
+        let running = ours.map(|r| &r.record).filter(|r| r.state == RunState::Running);
         running.filter(|r| r.deleted_at.is_none() && sample(r)).map(|r| r.id).collect()
     }
     pub fn graph(&self, run: RunId) -> Result<Arc<RunGraph>> {
@@ -504,7 +531,61 @@ impl State {
         false
     }
 
+    /// The runs of a sample project, which the next seeding may replace. Refused if the project
+    /// holds anything else.
+    pub fn sample(&self, project: ProjectId) -> Result<Vec<RunId>> {
+        let all = self.runs.values().filter(|r| r.record.project == project);
+        let (ours, others): (Vec<_>, Vec<_>) = all.partition(|r| r.graph.sample);
+        // The first one made, so that the answer is the same every time.
+        if let Some(other) = others.iter().map(|r| &r.record).min_by_key(|r| r.id) {
+            let slug = self.projects.get(&project).map_or("", |(p, _)| p.slug.as_str());
+            return Err(Error::Conflict(format!(
+                "project '{slug}' holds '{}', which somebody made or added to, or which an older trk generated without \
+                 recording that; nothing was changed. Seed an empty store instead: pass another --data, and another \
+                 --database-schema if the catalog is in Postgres",
+                other.name
+            )));
+        }
+        Ok(ours.into_iter().map(|r| r.record.id).collect())
+    }
+
     // ----------------------------------------------------------------------------------- plan
+
+    /// Puts generated runs in the place of those the project holds. Checked here, where no other
+    /// change can come in between: generating takes a while, and somebody may have forked a run.
+    pub fn plan_sample(&mut self, project: ProjectId, new: Vec<Op>) -> Result<(Replaced, Vec<Op>)> {
+        let old = self.sample(project)?;
+        let mut files = vec![];
+        for r in old.iter().filter_map(|run| self.runs.get(run)) {
+            files.extend(r.parts.values().flat_map(|p| [Some(p.path.clone()), p.sidecar.clone()]).flatten());
+            files.extend(r.tables.keys().cloned());
+        }
+        let made = new.iter().filter_map(|op| if let Op::Run(r) = op { Some(r.id) } else { None }).collect();
+        let mut ops = vec![];
+        if !old.is_empty() {
+            ops.push(Op::Purge { runs: old.clone() });
+        }
+        ops.extend(self.number_events(new));
+        ops.push(Op::Sample { runs: made, ours: true });
+        Ok((Replaced { runs: old, files }, ops))
+    }
+
+    /// Gives prepared events their ids.
+    pub fn number_events(&mut self, mut ops: Vec<Op>) -> Vec<Op> {
+        for op in &mut ops {
+            if let Op::Event { event, .. } = op {
+                event.id = self.next.event;
+                self.next.event += 1;
+            }
+        }
+        ops
+    }
+
+    /// Goes with every change that somebody makes to a run: if it was a sample, it is theirs now.
+    pub fn plan_claim(&self, run: RunId) -> Option<Op> {
+        let sample = self.runs.get(&run).is_some_and(|r| r.graph.sample);
+        sample.then(|| Op::Sample { runs: vec![run], ours: false })
+    }
 
     pub fn plan_project(&mut self, org: &str, slug: &str) -> Result<Result<ProjectRecord, Op>> {
         check_slug("project", slug)?;
