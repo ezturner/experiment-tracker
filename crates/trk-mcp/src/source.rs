@@ -46,11 +46,28 @@ impl Source {
     /// The store as of now. With `pinned`, one that was opened earlier does: a snapshot never changes.
     pub async fn get(&self, pinned: bool) -> Result<Arc<Opened>> {
         let mut open = self.open.lock().await;
-        if let Some(o) = &*open
-            && (pinned || self.is_current(o))
-        {
-            o.store.runs.touch_samples().await;
-            return Ok(o.clone());
+        if let Some(o) = &*open {
+            if pinned || self.is_current(o) {
+                o.store.runs.touch_samples().await;
+                return Ok(o.clone());
+            }
+            // In Mode::File, incrementally tail newly appended WAL & catalog frames in place instead
+            // of tearing down and reopening the entire store from scratch. Take the stamp BEFORE
+            // syncing so any write arriving concurrently counts as new on the next call.
+            if self.cfg.mode == Mode::File {
+                let next_stamp = stamp(&self.cfg.data);
+                if o.store.sync_tail().await.is_ok() {
+                    o.store.runs.touch_samples().await;
+                    let refreshed = Arc::new(Opened {
+                        sql: Sql::new(o.store.clone()),
+                        store: o.store.clone(),
+                        at: Instant::now(),
+                        stamp: next_stamp,
+                    });
+                    *open = Some(refreshed.clone());
+                    return Ok(refreshed);
+                }
+            }
         }
         // Taken first: what is written while the store opens counts as new next time.
         let (at, stamp) = (Instant::now(), stamp(&self.cfg.data));

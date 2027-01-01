@@ -18,11 +18,20 @@ serde.workspace = true
 serde_json.workspace = true
 web-time.workspace = true
 
-# Opening a data directory without a server.
+# Opening a data directory without a server, plus native SSE watch streaming.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 trk-sql.workspace = true
 trk-store.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls.workspace = true
 tokio.workspace = true
+
+# Browser fetch() SSE streaming on wasm32.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["AbortController", "AbortSignal", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "Request", "RequestInit", "Response", "Window"] }
 
 [dev-dependencies]
 tempfile.workspace = true

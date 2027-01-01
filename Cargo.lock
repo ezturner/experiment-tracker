@@ -5730,7 +5730,8 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "clap",
- "reqwest 0.12.28",
+ "reqwest 0.13.6",
+ "rustls",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5925,6 +5926,7 @@ dependencies = [
  "trk-shaders",
  "trk-viz-data",
  "trk-viz-scene",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
@@ -5938,7 +5940,10 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "ehttp",
+ "js-sys",
  "memchr",
+ "reqwest 0.13.6",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -5946,6 +5951,9 @@ dependencies = [
  "trk-core",
  "trk-sql",
  "trk-store",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "web-time",
 ]
 

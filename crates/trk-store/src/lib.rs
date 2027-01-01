@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod check;
 pub mod cluster;
 pub mod engine;
+pub mod events;
 mod health;
 pub mod lineage;
 pub mod log;
@@ -20,6 +21,7 @@ pub mod traits;
 pub mod wire;
 
 pub use engine::EngineOptions;
+pub use events::{EventBus, StoreEvent};
 pub use store::{Garbage, Mode, Resolved, Store, StoreConfig};
 pub use traits::*;
 

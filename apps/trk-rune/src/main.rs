@@ -262,6 +262,7 @@ mod tests {
     fn make_runtime(link: Link) -> Runtime<AppState> {
         let cfg = LaunchConfig { source: DataSource::Dir(seeded_dir().to_path_buf()), link };
         let state = AppState::from_config(cfg).expect("open seeded store");
+        state.session.disable_watch();
         let env = Env { system_dark: true, scale: 1.0 };
         build_app(state).headless_runtime((1440.0, 900.0), env)
     }

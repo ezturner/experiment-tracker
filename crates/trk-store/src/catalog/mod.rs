@@ -82,20 +82,114 @@ impl Journal for ReadOnly {
 struct Inner {
     state: RwLock<State>,
     journal: Box<dyn Journal>,
+    events: RwLock<Option<Arc<crate::events::EventBus>>>,
 }
 
 impl Inner {
     fn take(&self, missed: Missed) {
+        let bus = self.events.read().clone();
         match missed {
             Missed::Nothing => {}
             Missed::Ops(ops) => {
-                let mut state = self.state.write();
-                ops.into_iter().for_each(|op| state.apply(op));
+                let emitted = {
+                    let mut state = self.state.write();
+                    let mut touched_runs: Vec<(RunId, bool, bool)> = vec![];
+                    let mut heartbeats: Vec<RunId> = vec![];
+                    let mut run_events: Vec<RunId> = vec![];
+                    let mut tables: Vec<(RunId, TableKind, i64)> = vec![];
+                    let mut purged = false;
+                    for op in ops {
+                        if bus.is_some() {
+                            match &op {
+                                Op::Run(r) => touched_runs.push((r.id, false, r.deleted_at.is_some())),
+                                Op::Attempt(a) => touched_runs.push((a.run, true, false)),
+                                Op::Writer(w) => heartbeats.push(w.run),
+                                Op::Event { run, .. } => run_events.push(*run),
+                                Op::Table(t) => tables.push((t.run, t.kind, t.step)),
+                                Op::Head { run, .. } | Op::Part(SegmentPart { run, .. }) => {
+                                    touched_runs.push((*run, false, false));
+                                }
+                                Op::Purge { .. } => purged = true,
+                                _ => {}
+                            }
+                        }
+                        state.apply(op);
+                    }
+                    if bus.is_some() {
+                        let mut out = vec![];
+                        if purged {
+                            for (p, _) in state.projects() {
+                                out.push(crate::events::StoreEvent::FleetReset { project: p.id });
+                            }
+                        }
+                        let mut seen_runs: HashMap<RunId, (bool, bool)> = HashMap::new();
+                        for (run, lineage, deleted) in touched_runs {
+                            seen_runs
+                                .entry(run)
+                                .and_modify(|e| {
+                                    e.0 |= lineage;
+                                    e.1 |= deleted;
+                                })
+                                .or_insert((lineage, deleted));
+                        }
+                        for (run, (lineage_changed, deleted)) in seen_runs {
+                            if let Ok(r) = state.run(run) {
+                                out.push(crate::events::StoreEvent::RunDetail {
+                                    project: r.project,
+                                    run,
+                                    lineage_changed,
+                                    state: r.state,
+                                    deleted: deleted || r.deleted_at.is_some(),
+                                });
+                            }
+                        }
+                        let now = crate::now_ms();
+                        heartbeats.sort_unstable();
+                        heartbeats.dedup();
+                        for run in heartbeats {
+                            if let Ok(r) = state.run(run) {
+                                out.push(crate::events::StoreEvent::RunHeartbeat {
+                                    project: r.project,
+                                    run,
+                                    at_ms: now,
+                                });
+                            }
+                        }
+                        run_events.sort_unstable();
+                        run_events.dedup();
+                        for run in run_events {
+                            if let Ok(r) = state.run(run) {
+                                out.push(crate::events::StoreEvent::RunEvent { project: r.project, run });
+                            }
+                        }
+                        for (run, kind, step) in tables {
+                            if let Ok(r) = state.run(run) {
+                                out.push(crate::events::StoreEvent::RunTable { project: r.project, run, kind, step });
+                            }
+                        }
+                        out
+                    } else {
+                        vec![]
+                    }
+                };
+                if let Some(bus) = bus {
+                    for ev in emitted {
+                        bus.emit(ev);
+                    }
+                }
             }
             Missed::Everything(mut new) => {
-                let mut state = self.state.write();
-                new.succeed(&state);
-                *state = *new;
+                let projects: Vec<ProjectId> = {
+                    let mut state = self.state.write();
+                    new.succeed(&state);
+                    *state = *new;
+                    if bus.is_some() { state.projects().map(|(p, _)| p.id).collect() } else { vec![] }
+                };
+                if let Some(bus) = bus {
+                    for project in projects {
+                        bus.emit(crate::events::StoreEvent::FleetReset { project });
+                    }
+                }
             }
         }
     }
@@ -110,7 +204,10 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(state: State, journal: Box<dyn Journal>) -> Self {
-        Self { inner: Arc::new(Inner { state: RwLock::new(state), journal }), writer: Arc::default() }
+        Self {
+            inner: Arc::new(Inner { state: RwLock::new(state), journal, events: RwLock::new(None) }),
+            writer: Arc::default(),
+        }
     }
 
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes
@@ -337,10 +434,16 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn sync(&self) -> Result<()> {
+        let _ = self.sync_changed().await?;
+        Ok(())
+    }
+
+    async fn sync_changed(&self) -> Result<bool> {
         let _guard = self.writer.lock().await;
         let missed = self.inner.journal.missed().await?;
+        let changed = !matches!(missed, Missed::Nothing);
         self.inner.take(missed);
-        Ok(())
+        Ok(changed)
     }
 
     async fn manifest_version(&self, run: RunId) -> Result<u64> {
@@ -415,5 +518,35 @@ impl RunStoreV4 for Catalog {
 
     async fn ping(&self) -> Result<()> {
         self.inner.journal.ping().await
+    }
+
+    async fn run_row_patch(&self, run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
+        self.read(|s| {
+            let Ok(r) = s.run(run) else { return Ok(None) };
+            Ok(s.summary(r.project).ok().and_then(|c| c.row_patch(run)))
+        })
+    }
+
+    async fn apply_tail_ops(&self, ops: Vec<Op>) -> Result<()> {
+        if !ops.is_empty() {
+            let mut state = self.inner.state.write();
+            ops.into_iter().for_each(|op| state.apply(op));
+        }
+        Ok(())
+    }
+
+    async fn replace_catalog_state(&self, mut state: State) -> Result<()> {
+        let mut cur = self.inner.state.write();
+        state.succeed(&cur);
+        *cur = state;
+        Ok(())
+    }
+
+    async fn project_slug(&self, project: ProjectId) -> Result<Option<String>> {
+        self.read(|s| Ok(s.project_slug(project)))
+    }
+
+    fn attach_events(&self, events: Arc<crate::events::EventBus>) {
+        *self.inner.events.write() = Some(events);
     }
 }

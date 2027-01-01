@@ -754,3 +754,129 @@ every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
         store.rollout_index(run).await.unwrap().iter().map(|r| (r.0, r.1.episode_id)).collect();
     assert_eq!(index, [(10, 1), (10, 2), (20, 5), (30, 6), (30, 7), (30, 8), (30, 9)]);
 });
+
+#[tokio::test]
+async fn read_only_store_sync_tail_picks_up_new_wal_and_catalog_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let lab = Lab::new(writer.clone(), 1).await;
+    lab.log(lab.key(0, 1), [(0, 2.0), (1, 1.5)]).await.unwrap();
+
+    // Open a read-only observer on the same directory (just like `trk-ui --dir` / `trk mcp`).
+    let reader =
+        Store::open(StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) })
+            .await
+            .unwrap();
+    let head0 = reader.metrics.head(lab.run).await.unwrap();
+    assert_eq!(reader.sync_tail().await.unwrap().len(), 0);
+
+    // Append new WAL metrics and a state transition on the writer without reopening `reader`.
+    lab.log(lab.key(0, 2), [(2, 1.1), (3, 0.9)]).await.unwrap();
+    writer
+        .patch_run(
+            lab.run,
+            trk_core::api::PatchRun { state: Some(trk_core::RunState::Finished), ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let events = reader.sync_tail().await.unwrap();
+    assert!(!events.is_empty(), "sync_tail must report appended catalog & WAL events");
+    assert!(reader.metrics.head(lab.run).await.unwrap() > head0);
+    assert_eq!(reader.runs.get_run_by_id(lab.run).await.unwrap().state, trk_core::RunState::Finished);
+    assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(3));
+    writer.close().await.unwrap();
+}
+
+/// Regression test for H7 & M2: compacting/recounting sealed segments while newer unsealed WAL
+/// batches already exist must never drop those unsealed points on a read-only `--dir` reader,
+/// and `recount()` must emit a `StoreEvent::RunDetail` for spike/NaN count updates.
+#[tokio::test]
+async fn read_only_sync_tail_preserves_unsealed_points_across_compaction_and_recount_emits_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let lab = Lab::new(writer.clone(), 1).await;
+
+    // Create two sealed segments, then log unsealed steps 4 & 5 into the WAL.
+    lab.log(lab.key(0, 1), [(0, 1.0), (1, 1.0)]).await.unwrap();
+    writer.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 2), [(2, 1.0), (3, 1.0)]).await.unwrap();
+    writer.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 3), [(4, 1.0), (5, 1.0)]).await.unwrap();
+
+    // Open read-only observer and advance its WAL cursor past steps 4 & 5.
+    let reader =
+        Store::open(StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) })
+            .await
+            .unwrap();
+    let _ = reader.sync_tail().await.unwrap();
+    assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(5));
+
+    // Compact the 2 sealed segments (writing Op::Part to catalog) while steps 4 & 5 remain unsealed.
+    let compacted = writer.metrics.compact(lab.run, 2).await.unwrap();
+    assert!(compacted > 0);
+    let _ = reader.sync_tail().await.unwrap();
+
+    // Unsealed steps 4 & 5 must still be intact on the reader (H7).
+    assert_eq!(reader.metrics.head(lab.run).await.unwrap(), writer.metrics.head(lab.run).await.unwrap());
+    assert_eq!(reader.metrics.watermarks(lab.run).await.unwrap().visible_step, Some(5));
+
+    // `recount()` must emit a `StoreEvent::RunDetail` so fleet viewers pick up final spike/NaN counts (M2).
+    let mut rx = writer.subscribe_events();
+    writer.recount(lab.run).await.unwrap();
+    let mut saw_detail = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, trk_store::StoreEvent::RunDetail { run, .. } if run == lab.run) {
+            saw_detail = true;
+        }
+    }
+    assert!(saw_detail, "recount must emit StoreEvent::RunDetail");
+    writer.close().await.unwrap();
+}
+
+/// Regression test for B1: a read-only `--dir` / MCP reader syncing a run that resumed across
+/// multiple unsealed attempts (where `Op::Attempt` raises catalog `head` ahead of unsealed WAL
+/// batches) must load ALL attempt-1 and attempt-2 points without skipping revisions <= head.
+#[tokio::test]
+async fn read_only_sync_tail_preserves_all_points_across_unsealed_resumed_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let lab = Lab::new(writer.clone(), 1).await;
+
+    // Open read-only reader BEFORE the resumed run is created.
+    let reader =
+        Store::open(StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) })
+            .await
+            .unwrap();
+
+    // Writer creates a new run, logs attempt 1 (steps 0..4, including a NaN at step 2),
+    // then resumes as attempt 2 (bumping catalog head!) and logs steps 3..6 — all unsealed.
+    let run = lab.child("resumed-live", None).await;
+    let att1 = lab.attempt(run, None).await;
+    let w1 = lab.writers(run, 1).await[0];
+    lab.log_to(run, Key { attempt: att1, writer: w1, seq: 1 }, [(0, 1.0), (1, 1.1), (2, f64::NAN), (3, 1.3)])
+        .await
+        .unwrap();
+    let att2 = lab.attempt(run, Some(3)).await;
+    let w2 = lab.writers(run, 1).await[0];
+    lab.log_to(run, Key { attempt: att2, writer: w2, seq: 1 }, [(3, 1.2), (4, 1.1), (5, 1.0)]).await.unwrap();
+
+    let _ = reader.sync_tail().await.unwrap();
+
+    // Every attempt-1 point before the resume step (including the NaN at step 2) AND every
+    // attempt-2 point must be present on the reader!
+    let mut q = QueryRequest::new(QueryKind::Scan);
+    q.metrics = vec![MetricRef::Id(lab.loss)];
+    let (_, ans) = reader.query(run, &q).await.unwrap();
+    let steps = ans.batch.column_by_name("step").unwrap().as_primitive::<Int64Type>();
+    let got_steps: Vec<i64> = (0..steps.len()).map(|i| steps.value(i)).collect();
+    assert_eq!(got_steps, vec![0, 1, 2, 3, 4, 5], "attempt-1 points must not be skipped after resume");
+    let health = reader.health(run, None).await.unwrap();
+    assert_eq!(health.nans.count, 1, "NaN in unsealed attempt 1 must be detected by reader");
+
+    writer.close().await.unwrap();
+}

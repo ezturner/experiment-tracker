@@ -5,12 +5,14 @@
 
 use super::{Hot, Published};
 use crate::{
+    events::{EventBus, StoreEvent},
     io_err, log, now_ms,
     wire::{Get, Put},
 };
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::{
+    collections::BTreeMap,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
@@ -79,6 +81,19 @@ impl Files {
     }
     pub fn size(&self) -> (u64, usize) {
         (self.closed.iter().map(|f| f.2).sum::<u64>() + self.active_bytes, self.closed.len() + 1)
+    }
+
+    /// Valid byte offsets of every closed WAL file, keyed by file number.
+    pub fn offsets(&self) -> BTreeMap<u64, u64> {
+        let mut out = BTreeMap::new();
+        for (p, _, valid) in &self.closed {
+            if let Some(n) =
+                p.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".wal")).and_then(|s| s.parse().ok())
+            {
+                out.insert(n, *valid);
+            }
+        }
+        out
     }
 }
 
@@ -153,6 +168,22 @@ pub fn replay(dir: &Path, mut f: impl FnMut(Record<'_>) -> Result<()>) -> Result
     Ok((files, last))
 }
 
+/// Reads only records appended after `offsets` across all WAL files, updating `offsets` in place.
+pub fn tail(dir: &Path, offsets: &mut BTreeMap<u64, u64>, mut f: impl FnMut(Record<'_>) -> Result<()>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let nums = numbers(dir)?;
+    offsets.retain(|k, _| nums.binary_search(k).is_ok());
+    for n in nums {
+        let path = path(dir, n);
+        let offset = offsets.get(&n).copied().unwrap_or(0);
+        let extent = log::read_from(&path, offset, MAGIC, |kind, payload| f(parse(kind, payload)?))?;
+        offsets.insert(n, extent.valid);
+    }
+    Ok(())
+}
+
 /// Drops everything after `valid`. The bytes were never acknowledged, but are kept in a `.torn`
 /// file next to the log in case the damage has another cause than a crash.
 fn cut_tail(path: &Path, valid: u64) -> std::io::Result<()> {
@@ -173,7 +204,13 @@ fn cut_tail(path: &Path, valid: u64) -> std::io::Result<()> {
 impl Wal {
     /// Starts a fresh file after `last`. A torn tail is cut off first: only the last file may have
     /// one, and this file is about to stop being the last.
-    pub fn start(dir: PathBuf, files: Files, last: u64, counters: Arc<Counters>) -> Result<Self> {
+    pub fn start(
+        dir: PathBuf,
+        files: Files,
+        last: u64,
+        counters: Arc<Counters>,
+        events: Arc<EventBus>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&dir).map_err(io_err("create WAL directory"))?;
         for (path, _, valid) in &files.closed {
             cut_tail(path, *valid).map_err(io_err("repair a torn WAL file"))?;
@@ -183,7 +220,7 @@ impl Wal {
         log::sync_dir(&dir)?;
         let files = Arc::new(Mutex::new(files));
         let (queue, jobs) = mpsc::channel();
-        let mut committer = Committer { dir, number, writer, files: files.clone(), counters };
+        let mut committer = Committer { dir, number, writer, files: files.clone(), counters, events };
         let thread = std::thread::Builder::new()
             .name("trk-wal".into())
             .spawn(move || committer.run(&jobs))
@@ -213,6 +250,7 @@ struct Committer {
     writer: log::Writer,
     files: Arc<Mutex<Files>>,
     counters: Arc<Counters>,
+    events: Arc<EventBus>,
 }
 
 /// What one job turned into while its group was assembled.
@@ -277,9 +315,11 @@ pub(crate) fn settle(
     group: Vec<Job>,
     outcomes: Vec<Outcome>,
     counters: &Counters,
+    events: &EventBus,
     now: i64,
     written: impl Fn(RunId) -> Result<()>,
 ) {
+    let mut advanced: FxHashMap<RunId, (trk_core::ProjectId, i64, trk_core::Watermarks)> = FxHashMap::default();
     for (job, outcome) in group.into_iter().zip(outcomes) {
         let result = match (outcome, written(job.hot.run)) {
             (Outcome::Refused(e), _) | (_, Err(e)) => Err(e),
@@ -293,11 +333,24 @@ pub(crate) fn settle(
                 } else {
                     job.hot.publish_bump(rev);
                 }
-                Ok(job.hot.receipt_for(rev, false))
+                let receipt = job.hot.receipt_for(rev, false);
+                advanced
+                    .entry(job.hot.run)
+                    .and_modify(|e| {
+                        if rev > e.1 {
+                            e.1 = rev;
+                            e.2 = receipt.watermarks;
+                        }
+                    })
+                    .or_insert((job.hot.project, rev, receipt.watermarks));
+                Ok(receipt)
             }
         };
         // The caller may have gone away; the batch is durable regardless.
         let _ = job.reply.send(result);
+    }
+    for (run, (project, snapshot, watermarks)) in advanced {
+        events.emit(StoreEvent::RunMetrics { project, run, snapshot, watermarks, received_ms: now });
     }
 }
 
@@ -321,7 +374,7 @@ impl Committer {
             }
         }
         let written = if buf.is_empty() { Ok(()) } else { self.write(&buf, &heads) };
-        settle(group, outcomes, &self.counters, now, |_| {
+        settle(group, outcomes, &self.counters, &self.events, now, |_| {
             written.as_ref().map(drop).map_err(|e| Error::Unavailable(e.to_string()))
         });
     }

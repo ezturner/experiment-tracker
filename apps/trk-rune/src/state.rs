@@ -241,6 +241,8 @@ pub struct DerivedStatus {
     pub delta_bytes: Option<usize>,
     pub routed_text: String,
     pub frame_ms: f64,
+    pub live_status: trk_viz_data::LiveStatus,
+    pub has_unseen_tail: bool,
 }
 
 pub struct DerivedEvals {
@@ -643,6 +645,8 @@ impl AppState {
         self.session.health().is_err().hash(&mut h);
         self.session.health().ok().flatten().map(|hl| hl.snapshot).hash(&mut h);
         self.session.projects().map(|p| p.projects.len()).hash(&mut h);
+        self.session.live_status().hash(&mut h);
+        self.session.has_unseen_tail().hash(&mut h);
         if let Some(p) = self.session.problem(self.now_s) {
             true.hash(&mut h);
             p.failure.message.hash(&mut h);
@@ -1055,6 +1059,8 @@ impl AppState {
         self.derived.status.server_us = self.session.server_us;
         self.derived.status.delta_bytes = self.session.delta_bytes;
         self.derived.status.routed_text = self.scene.routed.text();
+        self.derived.status.live_status = self.session.live_status();
+        self.derived.status.has_unseen_tail = self.session.has_unseen_tail();
     }
 }
 

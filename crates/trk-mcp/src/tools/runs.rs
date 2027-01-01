@@ -29,6 +29,60 @@ pub fn word(v: Verdict) -> &'static str {
     }
 }
 
+/// Waits up to `timeout_s` for `run` to advance past `since_snapshot` (or end), using incremental
+/// store tailing + event subscriptions, then returns a compact status + health verdict.
+pub async fn watch(s: &Scope<'_>) -> Result<String> {
+    let store = &s.open.store;
+    let id = s.run("run").await?;
+    let initial = store.metrics.head(id).await?;
+    let since = s.args.int("since_snapshot").unwrap_or(initial);
+    // Default 8 s fits cleanly inside RPC's 10 s shutdown drain grace window.
+    let timeout_s = s.args.int("timeout_s").unwrap_or(8).clamp(1, 60) as u64;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
+    let mut rx = store.subscribe_events();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let head = store.metrics.head(id).await?;
+        let rec = store.runs.get_run_by_id(id).await?;
+        if head > since
+            || rec.state.is_terminal()
+            || rec.deleted_at.is_some()
+            || tokio::time::Instant::now() >= deadline
+        {
+            let h = store.health(id, Some(head)).await?;
+            let (verdict, findings) = h.verdict(&rec, now_ms());
+            let watermarks = store.metrics.watermarks(id).await?;
+            let mut out = Answer::default();
+            out.put("project", s.slug.clone())
+                .put("run", rec.name.clone())
+                .put("changed", head > since)
+                .put("state", rec.state.as_str())
+                .put("snapshot", head)
+                .put("step", watermarks.visible_step.or(rec.last_step))
+                .put("verdict", word(verdict))
+                .put("findings", findings)
+                .put("nans", h.nans.count)
+                .put("spikes", h.spikes.count);
+            let hint = if rec.state.is_terminal() {
+                s.call("run_health", &[("run", json!(rec.name)), ("snapshot", json!(head))])
+            } else {
+                s.call("watch_run", &[("run", json!(rec.name)), ("since_snapshot", json!(head))])
+            };
+            out.put("next_hint", hint);
+            return Ok(out.finish(crate::answer::BRIEF));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = tick.tick() => {
+                let _ = store.sync_tail().await;
+            }
+            _ = rx.recv() => {}
+        }
+    }
+}
+
 pub async fn list(s: &Scope<'_>) -> Result<String> {
     let store = &s.open.store;
     let (rows, most) = s.args.limit(10);

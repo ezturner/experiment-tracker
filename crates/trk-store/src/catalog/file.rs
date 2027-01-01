@@ -58,6 +58,34 @@ fn replay(path: &Path, state: &mut State) -> Result<log::Extent> {
     })
 }
 
+/// Reads the current catalog generation from `CURRENT` (0 if none exists yet).
+pub fn generation(dir: &Path) -> Result<u64> {
+    let current = dir.join("CURRENT");
+    if !current.exists() {
+        return Ok(0);
+    }
+    let text = std::fs::read(&current).map_err(io_err("read CURRENT"))?;
+    let Current { generation } =
+        serde_json::from_slice(&text).map_err(|_| Error::Corrupt("CURRENT is unreadable".into()))?;
+    Ok(generation)
+}
+
+/// Reads catalog operations appended to `generation`'s journal after byte `offset`.
+pub fn tail_ops(dir: &Path, generation: u64, offset: u64) -> Result<(Vec<Op>, u64)> {
+    let path = wal(dir, generation);
+    if !path.exists() {
+        return Ok((vec![], offset));
+    }
+    let mut ops = vec![];
+    let extent = log::read_from(&path, offset, MAGIC, |_, payload| {
+        let batch: Vec<Op> = serde_json::from_slice(payload)
+            .map_err(|e| Error::Corrupt(format!("catalog entry in {}: {e}", path.display())))?;
+        ops.extend(batch);
+        Ok(())
+    })?;
+    Ok((ops, extent.valid))
+}
+
 /// Loads the catalog without changing anything on disk. Returns the generation and log extent.
 pub fn load(dir: &Path) -> Result<(State, u64, log::Extent)> {
     let mut state = State::default();

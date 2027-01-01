@@ -61,7 +61,7 @@ const RUN: Arg = needed("run", Kind::Text, "Name of the run");
 const SNAPSHOT: Arg = arg("snapshot", Kind::Int(0), "Read the run as of this snapshot; default newest");
 const LIMIT: Arg = arg("limit", Kind::Int(1), "Rows; allows a longer answer");
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 9] = [
     Tool {
         name: "list_runs",
         about: "Runs of a project with step, loss, largest gradient norm, and counts of spikes and NaNs.",
@@ -137,6 +137,17 @@ const TOOLS: [Tool; 8] = [
                 "Per-run snapshot numbers parallel to `runs`; default newest for each run",
             ),
             arg("baseline_snapshot", Kind::Int(0), "Snapshot for `baseline` when `baseline` is not in `runs`"),
+        ],
+    },
+    Tool {
+        name: "watch_run",
+        about: "Wait up to timeout_s for a live run to advance past since_snapshot (or finish) using incremental \
+                store tailing, then return its new snapshot, step, state and health verdict.",
+        args: &[
+            PROJECT,
+            RUN,
+            arg("since_snapshot", Kind::Int(0), "Wait until snapshot exceeds this value; default current head"),
+            arg("timeout_s", Kind::Int(1), "Maximum seconds to wait (1..=60); default 15"),
         ],
     },
 ];
@@ -310,6 +321,7 @@ impl Tools {
             "straggler_summary" => files::stragglers(&s).await,
             "rollout_failures" => files::rollouts(&s).await,
             "eval_matrix" => evals::matrix(&s).await,
+            "watch_run" => runs::watch(&s).await,
             _ => sql::query(&s).await,
         }
     }
@@ -369,8 +381,7 @@ mod tests {
     fn the_list_of_tools_is_small_and_complete() {
         let all = list();
         let names: Vec<&str> = all.iter().filter_map(|t| t["name"].as_str()).collect();
-        let want =
-            "list_runs run_health find_anomalies compare_runs straggler_summary rollout_failures query_sql eval_matrix";
+        let want = "list_runs run_health find_anomalies compare_runs straggler_summary rollout_failures query_sql eval_matrix watch_run";
         assert_eq!(names.join(" "), want);
         assert!(all.iter().all(|t| t["annotations"]["readOnlyHint"] == true && t["inputSchema"]["type"] == "object"));
         assert_eq!(all[3]["inputSchema"]["required"], json!(["run_a", "run_b"]));

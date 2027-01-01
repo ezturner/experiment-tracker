@@ -7,7 +7,7 @@
 use crate::{io_err, wire::crc32c};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use trk_core::Result;
@@ -43,9 +43,25 @@ impl Extent {
 }
 
 /// Calls `f(kind, payload)` for every intact frame, in order.
-pub fn read(path: &Path, magic: [u8; 4], mut f: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<Extent> {
-    let mut data = Vec::new();
-    File::open(path).and_then(|mut file| file.read_to_end(&mut data)).map_err(io_err("read log"))?;
+pub fn read(path: &Path, magic: [u8; 4], f: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<Extent> {
+    read_from(path, 0, magic, f)
+}
+
+/// Calls `f(kind, payload)` for every intact frame starting at byte `offset`.
+pub fn read_from(
+    path: &Path,
+    offset: u64,
+    magic: [u8; 4],
+    mut f: impl FnMut(u16, &[u8]) -> Result<()>,
+) -> Result<Extent> {
+    let mut file = File::open(path).map_err(io_err("read log"))?;
+    let total = file.metadata().map_err(io_err("stat log"))?.len();
+    if total <= offset {
+        return Ok(Extent { valid: offset.min(total), total });
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(io_err("seek log"))?;
+    let mut data = Vec::with_capacity((total - offset) as usize);
+    file.read_to_end(&mut data).map_err(io_err("read log"))?;
     let mut at = 0;
     while let Some(head) = data.get(at..at + HEADER) {
         let word = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
@@ -61,7 +77,7 @@ pub fn read(path: &Path, magic: [u8; 4], mut f: impl FnMut(u16, &[u8]) -> Result
         f(u16::from_le_bytes([head[6], head[7]]), payload)?;
         at = body + payload.len();
     }
-    Ok(Extent { valid: at as u64, total: data.len() as u64 })
+    Ok(Extent { valid: offset + at as u64, total: offset + data.len() as u64 })
 }
 
 pub struct Writer {

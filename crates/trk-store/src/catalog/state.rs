@@ -414,6 +414,9 @@ impl State {
         let id = self.slugs.get(slug).ok_or_else(|| Error::NotFound(format!("project '{slug}' not found")))?;
         Ok(&self.projects[id].0)
     }
+    pub fn project_slug(&self, id: ProjectId) -> Option<String> {
+        self.projects.get(&id).map(|(p, _)| p.slug.clone())
+    }
     pub fn projects(&self) -> impl Iterator<Item = (&ProjectRecord, usize)> {
         self.projects.values().map(|(r, p)| (r, p.names.len()))
     }
