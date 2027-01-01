@@ -669,9 +669,9 @@ struct UploadEngine {
     /// Cached promotions from an unconfirmed older token to a newer token on the current store,
     /// avoiding repeated `GET /runs/{r}` lookups on every batch of a merged backlog.
     merged_tokens: BTreeMap<String, String>,
-    /// Parent's latest attempt token when draining a `fork-*` child spool, so an offline child
-    /// forked during an earlier attempt never registers that older token after a newer attempt.
-    fallback_attempt_token: Option<String>,
+    /// Parent's ordered attempt tokens when draining a `fork-*` child spool, so an offline child
+    /// follows the same promotion order as its parent even across multiple restarts.
+    parent_tokens: Vec<String>,
     shared: Option<Arc<SharedProgress>>,
     uploaded_records: u64,
     uploaded_points: u64,
@@ -739,7 +739,7 @@ impl UploadEngine {
             is_live_writer,
             confirmed_store_tokens: BTreeSet::new(),
             merged_tokens: BTreeMap::new(),
-            fallback_attempt_token: None,
+            parent_tokens: Vec::new(),
             shared,
             uploaded_records: 0,
             uploaded_points: 0,
@@ -763,6 +763,7 @@ impl UploadEngine {
     fn reload_batch_plan(&mut self) -> Result<()> {
         let key = self.plan_key();
         self.batch_plan = load_batch_plan(&self.spool_dir, None)?;
+        self.batch_plan.extend(load_batch_plan(&self.spool_dir, Some(&self.target_server))?);
         self.store_batch_plan = load_batch_plan(&self.spool_dir, Some(&key))?;
         self.batch_plan.extend(self.store_batch_plan.iter().map(|(&k, &v)| (k, v)));
         self.plan_loaded = true;
@@ -935,7 +936,7 @@ impl UploadEngine {
 
         let unverified_server_move = url_changed
             && (self.cursor.acked_offset > 0 || self.meta.run_id.is_some())
-            && (self.cursor.store_id.is_none() || remote_sid.is_none());
+            && (self.cursor.store_id.is_none() || self.meta.store_id.is_none() || remote_sid.is_none());
 
         if cursor_known_different || meta_known_different || unknown_after_switch || unverified_server_move {
             tracing::info!(
@@ -1004,14 +1005,25 @@ impl UploadEngine {
     /// knows neither), so late offline backlogs can never become the newest attempt and hide new data.
     async fn resolve_attempt_for_seq(&mut self, first_seq: u64) -> Result<(Option<u64>, Option<i64>)> {
         let mut history = self.meta.attempt_history();
-        if let Some(ref fallback) = self.fallback_attempt_token
-            && history.last().is_some_and(|last| last.token != *fallback)
-        {
-            history.push(crate::spool::TokenTransition {
-                from_seq: u64::MAX,
-                token: fallback.clone(),
-                started_at_ms: None,
-            });
+        // A fork child follows its parent's token order so its backlog lands in the same attempt
+        // the parent's backlog did, even if the child's own history skips intermediate tokens.
+        if !self.parent_tokens.is_empty() {
+            let own = history.iter().rposition(|t| t.from_seq <= first_seq).unwrap_or(0);
+            let pos = |tok: &str| self.parent_tokens.iter().rposition(|t| t == tok);
+            let at = pos(&history[own].token);
+            let mut merged: Vec<crate::spool::TokenTransition> = history[..=own].to_vec();
+            let rest = &history[own + 1..];
+            let from = at.map_or(self.parent_tokens.len() - 1, |i| i + 1);
+            for (i, tok) in self.parent_tokens.iter().enumerate().skip(from) {
+                // First own record that belongs to this token or a later one.
+                let first = rest.iter().find(|t| pos(&t.token).is_some_and(|p| p >= i));
+                merged.push(crate::spool::TokenTransition {
+                    from_seq: first.map_or(u64::MAX, |t| t.from_seq),
+                    token: tok.clone(),
+                    started_at_ms: first.and_then(|t| t.started_at_ms),
+                });
+            }
+            history = merged;
         }
         let idx = history.iter().rposition(|t| t.from_seq <= first_seq).unwrap_or(0);
 
@@ -1505,7 +1517,7 @@ impl UploadEngine {
         }
         let child_opts = SyncOptions { max_retries: 0, mark_finished: false, retry_rejected_metrics: false };
         let current_sid = self.meta.store_id.clone();
-        let parent_latest_tok = self.meta.attempt_history().last().map(|t| t.token.clone());
+        let parent_tokens: Vec<String> = self.meta.attempt_history().into_iter().map(|t| t.token).collect();
         let mut permanent_errors: Vec<String> = Vec::new();
         let mut first_retryable: Option<(PathBuf, ClientError)> = None;
 
@@ -1518,7 +1530,7 @@ impl UploadEngine {
                 Some(&self.target_server),
                 self.token.clone(),
                 child_opts,
-                parent_latest_tok.as_deref(),
+                &parent_tokens,
             )
             .await
             {
@@ -2084,7 +2096,7 @@ async fn sync_single_spool_async(
     server: Option<&str>,
     token: Option<String>,
     opts: SyncOptions,
-    fallback_attempt_token: Option<&str>,
+    parent_tokens: &[String],
 ) -> Result<(SyncStats, u64, u64)> {
     if !meta_path(spool_dir).exists() {
         return Err(std::io::Error::new(
@@ -2096,7 +2108,7 @@ async fn sync_single_spool_async(
     let _lock = crate::spool::SpoolLock::acquire(spool_dir)?;
     let mut engine =
         UploadEngine::open(spool_dir.to_path_buf(), server, token, true, opts.retry_rejected_metrics, false, None)?;
-    engine.fallback_attempt_token = fallback_attempt_token.map(ToOwned::to_owned);
+    engine.parent_tokens = parent_tokens.to_vec();
     let mut store_replays = 0usize;
     'sync_cycle: loop {
         let mut backoff = INITIAL_BACKOFF;
@@ -2208,19 +2220,14 @@ pub async fn sync_spool_async_inner(
         };
         let target_server = engine.target_server.clone();
         let current_sid = engine.meta.store_id.clone();
-        let parent_latest_tok = engine.meta.attempt_history().last().map(|t| t.token.clone());
+        let parent_tokens: Vec<String> = engine.meta.attempt_history().into_iter().map(|t| t.token).collect();
         for child_dir in list_fork_spools(spool_dir) {
             if !opts.retry_rejected_metrics && is_child_spool_already_drained(&child_dir, current_sid.as_deref()) {
                 continue;
             }
-            let (child_stats, new_q, new_d) = sync_single_spool_async(
-                &child_dir,
-                Some(&target_server),
-                token.clone(),
-                child_opts,
-                parent_latest_tok.as_deref(),
-            )
-            .await?;
+            let (child_stats, new_q, new_d) =
+                sync_single_spool_async(&child_dir, Some(&target_server), token.clone(), child_opts, &parent_tokens)
+                    .await?;
             engine.uploaded_records += child_stats.uploaded_records;
             engine.uploaded_points += child_stats.uploaded_points;
             engine.duplicates += child_stats.duplicates;

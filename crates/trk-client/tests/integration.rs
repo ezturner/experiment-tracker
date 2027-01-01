@@ -2363,3 +2363,144 @@ async fn zero_acked_nostore_move_per_store_batch_plan_double_offline_wall_clock_
     sa.stop().await.unwrap();
     sb.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fork_child_follows_parent_token_order_mid_move_crash_and_upgraded_store_plan() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+    let dead = unused_local_url();
+
+    // 1. Blocking #1: job-1 runs offline with a forked child (steps 5..10), job-2 uploads online
+    //    (steps 100..200) and is killed without draining the child, job-3 logs steps 200..300 and
+    //    calls `finish()`. The child must land in job-2 (not job-3) so all 300 parent points stay visible!
+    {
+        let sp = tempfile::tempdir().unwrap();
+        let open_t = |srv: &str, dir: &std::path::Path, label: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, "fork-order", "r", dir);
+            c.writer_label = label.into();
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let h1 = open_t(&dead, sp.path(), "rank-0", "job-1");
+        for s in 0..100i64 {
+            h1.log_point(s, "loss", 1.0).unwrap();
+        }
+        drop(h1);
+        let child_dir = sp.path().join("fork-3333");
+        let hc = open_t(&dead, &child_dir, "rank-0-pid-3333", "job-1");
+        for s in 5..10i64 {
+            hc.log_point(s, "loss", 1.5).unwrap();
+        }
+        drop(hc);
+
+        let h2 = open_t(&url_a, sp.path(), "rank-0", "job-2");
+        for s in 100..200i64 {
+            h2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(h2.flush(Duration::from_secs(10)).unwrap().is_drained());
+        drop(h2); // killed without finish() -> child still pending
+
+        let h3 = open_t(&url_a, sp.path(), "rank-0", "job-3");
+        for s in 200..300i64 {
+            h3.log_point(s, "loss", 3.0).unwrap();
+        }
+        let fin = h3.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+        assert_eq!(
+            visible_lineage_samples(&url_a, "fork-order", "r", "loss").await,
+            305,
+            "fork child must follow parent token order (job-2: 300 parent + 5 child), not jump to job-3 and hide 5..199"
+        );
+    }
+
+    // 2. Should-fix #2: Simulated crash (`kill -9`) between writing `cursor.json` (B's store_id)
+    //    and `meta.json` (still A's no-`store_id` IDs) during a move off a no-`store_id` server.
+    {
+        let (pa_ns, _, pta) = start_adv_proxy(&url_a, |_, _| ProxyAction::StripStoreId).await;
+        // Another rank logs `acc` on B first so metric_id 1 on B is `acc`.
+        let r1 = tempfile::tempdir().unwrap();
+        let mut c1 = ClientConfig::new(&url_b, "mid-move-kill", "r", r1.path());
+        c1.writer_label = "rank-1".into();
+        c1.client_attempt_token = "tok-mmk".into();
+        let h1 = RunHandle::open(c1).unwrap();
+        for s in 0..5i64 {
+            h1.log_point(s, "acc", 0.5).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+
+        let r0 = tempfile::tempdir().unwrap();
+        let mut c0 = ClientConfig::new(&pa_ns, "mid-move-kill", "r", r0.path());
+        c0.writer_label = "rank-0".into();
+        c0.client_attempt_token = "tok-mmk".into();
+        let h0 = RunHandle::open(c0).unwrap();
+        for s in 0..10i64 {
+            h0.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h0.close(Duration::from_secs(10)).unwrap().is_drained());
+
+        // Inject torn switch state: cursor.json has B's store_id & offset 0 while meta.json still
+        // has A's `store_id: null`, `run_id`, `attempt_id`, `writer_id`, and `metric_ids: {"loss": 1}`.
+        let b_stats = http_get_json(&format!("{url_b}/v1/stats"), None).await;
+        let b_sid = b_stats["store_id"].as_str().unwrap();
+        let cur_path = r0.path().join("cursor.json");
+        let mut cur: Value = serde_json::from_slice(&std::fs::read(&cur_path).unwrap()).unwrap();
+        cur["store_id"] = json!(b_sid);
+        cur["acked_seq"] = json!(0);
+        cur["acked_offset"] = json!(0);
+        std::fs::write(&cur_path, serde_json::to_vec(&cur).unwrap()).unwrap();
+
+        let sy = sync_spool(r0.path(), Some(&url_b), None).unwrap();
+        assert!(sy.is_drained() && sy.last_error.is_none(), "{sy:?}");
+        let db = http_get_json(&format!("{url_b}/v1/projects/mid-move-kill/runs/r"), None).await;
+        assert_eq!(metric_samples(&db, "acc"), 5, "mid-move crash must never file loss under acc");
+        assert_eq!(metric_samples(&db, "loss"), 10, "all 10 loss points must land under loss on B");
+        pta.abort();
+    }
+
+    // 3. Should-fix #3: Server A starts without `store_id`, then upgrades in place to return
+    //    `store_id` before the spool returns after B split a batch -> must load URL plan and get 35/35!
+    {
+        let strip_flag = Arc::new(AtomicUsize::new(1));
+        let sf = strip_flag.clone();
+        let (pa_upg, _, pta_u) = start_adv_proxy(&url_a, move |_, _| {
+            if sf.load(Ordering::SeqCst) == 1 { ProxyAction::StripStoreId } else { ProxyAction::Pass }
+        })
+        .await;
+        let sp = tempfile::tempdir().unwrap();
+        let open_t = |srv: &str, tok: &str| {
+            let mut c = ClientConfig::new(srv, "upg-plan", "r", sp.path());
+            c.client_attempt_token = tok.into();
+            RunHandle::open(c).unwrap()
+        };
+        let h1 = open_t(&url_b, "job-1");
+        for s in 0..10i64 {
+            h1.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        let h1_off = open_t(&dead, "job-1");
+        for s in 10..15i64 {
+            h1_off.log_point(s, "loss", 1.0).unwrap();
+        }
+        drop(h1_off);
+        let h2 = open_t(&pa_upg, "job-2");
+        for s in 15..25i64 {
+            h2.log_point(s, "loss", 2.0).unwrap();
+        }
+        assert!(h2.close(Duration::from_secs(10)).unwrap().is_drained());
+        assert!(sync_spool(sp.path(), Some(&url_b), None).unwrap().is_drained());
+
+        // Upgrade A in place so it now returns `store_id`!
+        strip_flag.store(0, Ordering::SeqCst);
+        let h3 = open_t(&pa_upg, "job-3");
+        for s in 25..35i64 {
+            h3.log_point(s, "loss", 3.0).unwrap();
+        }
+        let fin = h3.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+        assert_eq!(visible_lineage_samples(&url_a, "upg-plan", "r", "loss").await, 35);
+        pta_u.abort();
+    }
+
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
