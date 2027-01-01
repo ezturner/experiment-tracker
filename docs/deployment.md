@@ -35,6 +35,9 @@ TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
 docker stop tracker
 ```
 
+The example fails unless its samples reach a Parquet segment and read back unchanged.
+See [Verify a release](#verify-a-release) for the same check after a restart.
+
 Or build, seed the Marin sample, and run everything with Docker Compose:
 
 ```sh
@@ -175,7 +178,8 @@ kubectl -n "$ns" port-forward svc/tracker 8080:8080
 ```
 
 In another terminal using the same kubeconfig, verify readiness and write a
-small run. The example retries a batch and checks for exactly ten samples via SQL.
+small run. The example retries a batch, seals the run into segment storage, then
+checks for exactly ten samples via SQL and compares their values with the segment.
 
 ```sh
 ns=trk-cluster
@@ -185,10 +189,22 @@ TRK_TOKEN="$(kubectl -n "$ns" get secret trk-credentials -o jsonpath='{.data.TRK
   TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
 ```
 
+It prints the run, such as `demo/example-0123456789ab`. Restart the servers, start
+the port forward again and pass that name to check what outlived the processes.
+
+```sh
+kubectl -n "$ns" rollout restart statefulset/tracker
+kubectl -n "$ns" rollout status statefulset/tracker
+# with TRK_TOKEN and TRK_SERVER as above
+python3 examples/log_metrics.py demo/example-0123456789ab
+```
+
 The Service is cluster-internal. The bearer token grants access to all projects.
 Keep the endpoint private and terminate TLS at a trusted gateway for remote
 clients. `/livez`, `/readyz` and `/v1/stats` are open. Readiness checks the
-catalog. The write example also exercises the data path.
+catalog alone, so that an outage of shared storage does not take every server out
+of the router at once. A server whose segment storage is broken still reports
+ready. The example is what catches that, with a `503` from the seal.
 
 ## Scale and operate
 

@@ -45,8 +45,9 @@ python3 examples/log_metrics.py
 ```
 
 The [example](examples/log_metrics.py) creates a run, starts an attempt and registers
-a writer. It sends a batch with a sequence number, then reads the sample count back
-through the SQL endpoint. A retry of the same batch keeps the count at ten.
+a writer. It sends a batch with a sequence number, seals it into a Parquet segment, then
+reads the count back through the SQL endpoint and the samples from the segment. A retry
+of the same batch keeps the count at ten.
 
 Existing scripts can use an [optional compatibility layer](spec/compatibility.md).
 Build the CLI with `--features compat` to include it.
