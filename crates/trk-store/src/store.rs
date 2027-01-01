@@ -729,6 +729,7 @@ impl Store {
         if record.deleted_at.is_some() {
             return Err(Error::NotFound(format!("run {run} not found")));
         }
+        let pinned = snapshot.is_some();
         let snapshot = self.metrics.pin(run, snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
         let all = lineage.scope(ViewMode::AllAttempts)?;
@@ -794,11 +795,17 @@ impl Store {
                 })
             }
         };
+        let mut watermarks = self.metrics.watermarks(run).await?;
+        if pinned {
+            // The newest attempt of its own that had logged anything, as for the live ones.
+            let own = attempts.iter().filter(|a| !a.inherited && a.steps.is_some());
+            watermarks.visible_step = own.max_by_key(|a| a.record.id).and_then(|a| a.steps).map(|s| s[1]);
+        }
         Ok(RunDetail {
             run: record,
             snapshot,
             lineage_epoch: lineage.epoch(),
-            watermarks: self.metrics.watermarks(run).await?,
+            watermarks,
             parent,
             attempts,
             writers,

@@ -109,14 +109,14 @@ impl Bands {
         self.series.iter().filter(move |b| b.metric == metric)
     }
 
-    /// Applies a `since_snapshot` answer: its buckets replace the ones they cover. `false` means
-    /// the bucket width changed and everything has to be fetched again.
+    /// Applies a `since_snapshot` answer: its buckets replace the ones they cover. One that names a
+    /// step to truncate from is not an update but everything in view after the history changed, so
+    /// it replaces all of them. `false` means the bucket width changed and everything has to be
+    /// fetched again.
     pub fn merge(&mut self, delta: &Self, truncate_from: Option<i64>) -> bool {
-        if let Some(from) = truncate_from {
-            for s in &mut self.series {
-                let n = s.bucket.partition_point(|b| b + self.width <= from);
-                s.truncate(n);
-            }
+        if truncate_from.is_some() {
+            *self = delta.clone();
+            return true;
         }
         if delta.series.iter().all(Band::is_empty) {
             return true;
@@ -446,13 +446,15 @@ mod tests {
         assert!(have.merge(&Bands { width: 1, series: vec![] }, None));
         assert_eq!(have.series[0].len(), 5);
 
-        // A rewind hides everything from step 17 on, including the bucket it falls in.
-        assert!(have.merge(&decode(bands(1, &[16], 9.0), 8), Some(17)));
-        assert_eq!(have.series[0].bucket, [0, 8, 16]);
-        assert_eq!(have.series[0].median[2], 9.0);
-
         // The run outgrew its bucket width.
         assert!(!have.merge(&decode(bands(1, &[0, 16], 2.0), 16), None));
+
+        // After a restart the answer holds all there is to see. In the view of one execution that is
+        // less than what comes before the step it went back to.
+        assert!(have.merge(&decode(bands(1, &[16], 9.0), 16), Some(17)));
+        assert_eq!((have.width, &have.series[0].bucket[..], &have.series[0].median[..]), (16, &[16][..], &[9.0][..]));
+        assert!(have.merge(&Bands { width: 1, series: vec![] }, Some(17)));
+        assert!(have.series.is_empty(), "nothing logged since");
     }
 
     #[test]

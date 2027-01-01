@@ -290,6 +290,9 @@ pub struct Session {
     head: Option<i64>,
     followed: Option<i64>,
     followed_at: f64,
+    /// When the history last changed as a live view watched. What was loaded before it and what was
+    /// loaded since are two histories.
+    restarted: Option<i64>,
     polled_at: f64,
     runs_round: u64,
     run_round: u64,
@@ -328,6 +331,7 @@ impl Session {
             head: None,
             followed: None,
             followed_at: 0.0,
+            restarted: None,
             polled_at: 0.0,
             runs_round: 0,
             run_round: 0,
@@ -453,6 +457,7 @@ impl Session {
         self.delta = None;
         self.head = None;
         self.followed = None;
+        self.restarted = None;
         self.derived = Derived::default();
         self.panels = Arc::default();
         self.delta_bytes = None;
@@ -471,7 +476,7 @@ impl Session {
         for r in replies {
             let ((part, seq), meta) = (r.tag, r.meta);
             if part == Part::Delta {
-                self.receive_delta(seq, &meta, r.answer);
+                self.receive_delta(seq, &meta, r.answer, now);
                 continue;
             }
             self.server_us = meta.server_us.or(self.server_us);
@@ -521,7 +526,7 @@ impl Session {
         }
     }
 
-    fn receive_delta(&mut self, seq: u64, meta: &Meta, answer: Result<Answer, Failure>) {
+    fn receive_delta(&mut self, seq: u64, meta: &Meta, answer: Result<Answer, Failure>, now: f64) {
         let Some((_, key)) = self.delta.take_if(|d| d.0 == seq) else { return };
         // A failed poll is not worth a message: the next one follows shortly.
         let Ok(Answer::Bands(new)) = answer else { return };
@@ -533,9 +538,20 @@ impl Session {
             return;
         }
         self.head = self.head.max(meta.snapshot);
+        if meta.truncate_from.is_some() || meta.lineage_epoch != have.meta.lineage_epoch {
+            // An attempt began. The run knows from where on it counts, and the rest waits for the run.
+            self.restarted = meta.snapshot;
+            self.run_round += 1;
+            self.followed_at = now;
+            if meta.truncate_from.is_none() {
+                // Only changes, which say nothing about what the new attempt hides.
+                return;
+            }
+        }
         if Arc::make_mut(&mut have.value).merge(&new, meta.truncate_from) {
             have.key.snapshot = meta.snapshot;
             have.meta.snapshot = meta.snapshot;
+            have.meta.lineage_epoch = meta.lineage_epoch;
             have.version = version;
         }
         // The axis grows with the curves. What can be read is on disk already, so both marks move.
@@ -596,16 +612,18 @@ impl Session {
     fn ask_run(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         // Loaded from the table screen too, so opening the pinned run is instant.
-        let key = Key { project: project.clone(), run: run.clone(), refresh: self.run_round, ..Key::default() };
+        let (snapshot, refresh) = (scene.snap, self.run_round);
+        let key = Key { project: project.clone(), run: run.clone(), snapshot, refresh, ..Key::default() };
         let version = self.run.version();
         if self.run.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
             self.run.send(seq, key, now);
-            self.client.ask((Part::Run, seq), Ask::Run { project, run, snapshot: None });
+            self.client.ask((Part::Run, seq), Ask::Run { project, run, snapshot });
         }
         if let Some(h) = self.run.have.as_ref().filter(|h| h.version != version) {
             self.head = self.head.max(Some(h.value.snapshot));
-            self.followed = self.head;
+            // The others load what the run describes, even if its curves are further already.
+            self.followed = self.followed.max(Some(h.value.snapshot));
             self.followed_at = h.at;
         }
     }
@@ -627,7 +645,8 @@ impl Session {
             }
             *wake = wake.min(REFRESH);
         }
-        if self.delta.is_some() {
+        // Neither while the run or its curves are on their way: an update is about those at hand.
+        if self.delta.is_some() || self.run.sent.is_some() || self.bands.sent.is_some() {
             return;
         }
         if now < self.polled_at + LIVE {
@@ -930,11 +949,14 @@ impl Session {
             _ => Some(whole),
         }
     }
+    /// Whether two parts may be shown together: neither a change of view nor a restart lies between.
+    fn one_history(&self, a: &Key, b: &Key) -> bool {
+        a.view == b.view && (a.snapshot < self.restarted) == (b.snapshot < self.restarted)
+    }
     fn strip_of(&mut self, metric: i32, window: bool) -> Option<Arc<Strip>> {
         let slot = if window { &self.window } else { &self.bands };
         let bands = slot.have.as_ref()?;
-        // A window from before a view change would mix two histories.
-        if window && self.bands.have.as_ref().is_some_and(|b| b.key.view != bands.key.view) {
+        if window && self.bands.have.as_ref().is_some_and(|b| !self.one_history(&b.key, &bands.key)) {
             return None;
         }
         let d = self.run.value()?;
@@ -949,7 +971,7 @@ impl Session {
         let r = self.ranks.have.as_ref()?;
         let [a, b] = r.key.range?;
         // Until the new window arrives the old one still shows most of the view.
-        if v.end <= a as f64 || v.start >= b as f64 || self.bands.have.as_ref()?.key.view != r.key.view {
+        if v.end <= a as f64 || v.start >= b as f64 || !self.one_history(&self.bands.have.as_ref()?.key, &r.key) {
             return None;
         }
         let d = self.run.value()?;
@@ -972,8 +994,9 @@ impl Session {
         let whole = self.grid.have.as_ref()?;
         let fits = |g: &&Loaded<LayerGrid>| {
             let [a, b] = g.key.range.unwrap_or([0, 0]);
-            let same =
-                g.key.group == whole.key.group && g.key.view == whole.key.view && g.value.width < whole.value.width;
+            let same = g.key.group == whole.key.group
+                && self.one_history(&g.key, &whole.key)
+                && g.value.width < whole.value.width;
             let end = v.end.min((whole.value.first + whole.value.width * whole.value.columns as i64) as f64);
             same && a as f64 <= v.start && b as f64 >= end.floor()
         };

@@ -29,6 +29,7 @@ pub enum Ask {
         project: String,
         more: Vec<String>,
     },
+    /// The run and its attempts, as of `snapshot` or now.
     Run {
         project: String,
         run: String,

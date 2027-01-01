@@ -4,6 +4,7 @@
 use super::*;
 use crate::Link;
 use std::{
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -62,6 +63,12 @@ impl Lab {
     fn resume(&self, steps: std::ops::Range<i64>) -> i64 {
         self.log(&self.attempt(Some(steps.start)), steps)
     }
+    fn http(&self) -> Client<Tag> {
+        Client::http(&format!("http://{}", self.server.addr), None, || ())
+    }
+    fn open(&self, view: &str) -> Tab {
+        Tab::open(self.http(), view)
+    }
     /// Stops the server and leaves its directory.
     fn stop(self) -> tempfile::TempDir {
         self.rt.block_on(self.server.stop()).unwrap();
@@ -97,6 +104,9 @@ impl Tab {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    fn head(&self) -> Option<i64> {
+        self.s.snapshot(&self.scene)
+    }
     /// The loss in view: first and last step, how many, the highest attempt's, and abandoned attempts.
     fn curve(&mut self) -> (i64, i64, usize, f64, usize) {
         let v = self.scene.viewport(self.s.detail().unwrap());
@@ -108,6 +118,104 @@ impl Tab {
         let top = seen.iter().map(|r| r.max).fold(0.0, f64::max);
         (step(seen.first()), step(seen.last()), seen.len(), top, strip.ghosts.len())
     }
+}
+
+#[test]
+fn a_restart_shows_what_a_fresh_client_does() {
+    for view in ["view=lineage", "view=exec", "view=all"] {
+        let lab = Lab::new();
+        lab.resume(0..100);
+        let mut live = lab.open(view);
+        assert_eq!(live.curve(), (0, 99, 100, 1.0, 0));
+        let head = lab.resume(60..120);
+        live.drive(2.0, |t| t.head() == Some(head));
+        assert_eq!(live.curve(), lab.open(view).curve(), "{view}");
+        // And it stays that way when the slower parts have caught up.
+        live.drive(30.0, |_| true);
+        assert_eq!(live.curve(), lab.open(view).curve(), "{view}");
+        lab.stop();
+    }
+}
+
+#[test]
+fn an_execution_without_samples_is_empty_until_they_come() {
+    let lab = Lab::new();
+    lab.resume(0..100);
+    let mut live = lab.open("view=exec");
+    let next = lab.attempt(Some(60));
+    live.drive(2.0, |t| t.head() == Some(next.snapshot));
+    assert_eq!(live.curve(), (-1, -1, 0, 0.0, 0), "the old execution is over");
+    assert_eq!(live.curve(), lab.open("view=exec").curve());
+    let head = lab.log(&next, 60..70);
+    live.drive(4.0, |t| t.head() == Some(head));
+    assert_eq!(live.curve(), (60, 69, 10, 2.0, 0));
+    lab.stop();
+}
+
+#[test]
+fn a_window_from_before_a_restart_is_not_drawn_after_it() {
+    let lab = Lab::new();
+    lab.resume(0..5000);
+    let link = "view=lineage&step=3000..3200";
+    let mut live = lab.open(link);
+    live.drive(1.0, |t| t.s.window.have.is_some());
+    assert_eq!(live.curve(), (3000, 3199, 200, 1.0, 0));
+    let head = lab.resume(3100..3150);
+    live.drive(3.0, |t| t.head() == Some(head));
+    let (_, last, _, top, _) = live.curve();
+    assert!(last < 3152 && top == 2.0, "up to {last}, of attempt {top}");
+    live.drive(4.0, |t| t.s.window.have.as_ref().is_some_and(|w| w.key.snapshot == Some(head)));
+    let mut fresh = lab.open(link);
+    fresh.drive(1.0, |t| t.s.window.have.is_some());
+    assert_eq!(live.curve(), fresh.curve());
+    lab.stop();
+}
+
+/// An answer that names where the history starts over holds all of it, also what came before.
+#[test]
+fn an_update_that_starts_over_replaces_the_curves() {
+    let lab = Lab::new();
+    lab.resume(0..100);
+    let mut live = lab.open("view=lineage");
+    let have = live.s.bands.have.as_ref().unwrap();
+    let (key, meta) = (have.key.clone(), have.meta.clone());
+    let meta = Meta { snapshot: key.snapshot.map(|s| s + 1), truncate_from: Some(60), ..meta };
+    live.s.delta = Some((1000, key));
+    live.s.receive_delta(1000, &meta, Ok(Answer::Bands(Bands { width: 1, series: vec![] })), 1.0);
+    assert_eq!(live.curve(), (-1, -1, 0, 0.0, 0));
+    lab.stop();
+}
+
+#[test]
+fn a_pinned_run_keeps_the_attempts_it_had() {
+    let lab = Lab::new();
+    let snap = lab.resume(0..100);
+    let view = format!("view=all&snap={snap}");
+    let before = lab.open(&view).curve();
+    assert_eq!(before, (0, 99, 100, 1.0, 0));
+    lab.resume(60..120);
+    let shown = |mut t: Tab| {
+        let d = t.s.detail().unwrap().clone();
+        assert_eq!((t.head(), d.snapshot, d.attempts.len()), (Some(snap), snap, 1));
+        assert_eq!(crate::scene::last_step(&d), 99, "the axis ends with the curves");
+        t.curve()
+    };
+    assert_eq!(shown(lab.open(&view)), before);
+
+    // Pinned and let go again on a screen that stays open.
+    let mut t = lab.open("view=all");
+    assert_eq!(t.s.detail().unwrap().attempts.len(), 2);
+    t.scene.snap = Some(snap);
+    t.drive(1.0, |t| t.s.detail().unwrap().attempts.len() == 1);
+    assert_eq!(t.curve(), before);
+    t.scene.snap = None;
+    t.drive(2.0, |t| t.s.detail().unwrap().attempts.len() == 2);
+    assert_eq!(t.curve(), lab.open("view=all").curve());
+
+    // The same link reads the same from the directory alone.
+    let dir = lab.stop();
+    let local = |dir: &Path| Client::open(dir, || ()).unwrap();
+    assert_eq!(shown(Tab::open(local(dir.path()), &view)), before);
 }
 
 #[test]

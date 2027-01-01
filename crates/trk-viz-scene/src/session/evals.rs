@@ -126,14 +126,7 @@ impl Evals {
         self.sides.iter_mut().find(|s| &s.key == key)
     }
 
-    pub fn receive(&mut self, part: Part, seq: u64, meta: Meta, mut answer: Result<Answer, Failure>, now: f64) {
-        let pinned = |s: &EvalSide| s.key.snapshot.is_some() && s.run.sent.as_ref().is_some_and(|q| q.0 == seq);
-        if let Ok(Answer::Run(d)) = &mut answer
-            && self.sides.iter().any(pinned)
-        {
-            // The watermarks are always the newest, and the axis would run on to them.
-            d.watermarks.visible_step = evals::snapshot_last_step(d);
-        }
+    pub fn receive(&mut self, part: Part, seq: u64, meta: Meta, answer: Result<Answer, Failure>, now: f64) {
         macro_rules! file {
             ($slot:ident, $kind:ident $(, $open:tt)?) => {{
                 let of = |s: &&mut EvalSide| s.$slot.sent.as_ref().is_some_and(|q| q.0 == seq);
