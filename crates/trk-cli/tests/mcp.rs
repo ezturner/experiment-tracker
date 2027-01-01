@@ -269,6 +269,10 @@ fn sql_only_reads_and_long_answers_have_to_be_asked_for() {
     assert!(e["message"].as_str().unwrap().contains("name it"), "{e}");
     let e = a.mistake("run_health", json!({ "run": "marin-hero" }));
     assert_eq!((&e["error"], &e["next_hint"]), (&json!("NotFound"), &json!(r#"list_runs(filter="marin")"#)));
+    let e = a.mistake("run_health", json!({ "project": "east", "run": "marin-hero" }));
+    assert_eq!(e["next_hint"], r#"list_runs(project="east", filter="marin")"#, "the hint stays in the project");
+    let e = a.mistake("run_health", json!({ "project": "west", "run": "marin-hero" }));
+    assert_eq!(e["next_hint"], r#"list_runs(filter="marin")"#, "there is no such project to stay in");
     let e = a.mistake("run_health", json!({ "run": HERO, "snapshot": 999 }));
     assert!(e["message"].as_str().unwrap().contains("999"), "{e}");
     let e = a.mistake("straggler_summary", json!({ "run": HERO, "step": 5 }));
