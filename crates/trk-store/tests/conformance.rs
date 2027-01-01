@@ -197,9 +197,8 @@ async fn plain_history(cfg: &StoreConfig, seed: u64) {
         let end = h.runs[run].shown.keys().next_back().map_or(base, |s| s + 1);
         let what = match h.below(12) {
             0 if h.runs.len() < 4 && end > 0 => {
-                // At the earliest where the run itself began.
-                let first = (base - 1).max(0);
-                let step = first + h.below(end - first);
+                // Also from before the run itself began, which is its parent's history.
+                let step = h.below(end);
                 h.start(Some((run, step))).await;
                 "a fork"
             }

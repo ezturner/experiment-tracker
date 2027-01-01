@@ -25,7 +25,7 @@ const LOCK: &str = "eval/heldout/accuracy";
 /// `(name, metrics, harness digest, [(step, writer, value)])`. Every point is a batch of its own.
 type Run = (&'static str, &'static [&'static str], &'static str, &'static [(i64, i32, f64)]);
 
-const RUNS: [Run; 16] = [
+const RUNS: [Run; 17] = [
     ("base", &[ACC], "", &[(1000, 0, 70.)]),
     // Read at 3000, buckets are two steps wide and the last one holds a single sample.
     ("edge", &[ACC], "", &[(2000, 0, 80.), (3000, 0, 60.), (3001, 0, 90.)]),
@@ -36,6 +36,8 @@ const RUNS: [Run; 16] = [
     ("old", &[BRIER, ECE], "", &[(10, 0, 0.10)]),
     ("new", &[BRIER, ECE], "", &[(10, 0, 0.20)]),
     ("history", &[ACC], "", &[(1000, 0, 60.), (1200, 0, 80.)]),
+    // The same without a restart in between.
+    ("steady", &[ACC], "", &[(1000, 0, 60.), (1200, 0, 80.)]),
     ("summary", &[ACC], "", &[(900, 0, 80.), (1000, 0, 60.)]),
     ("absent", &["train/loss"], "h222", &[(1000, 0, 0.1)]),
     ("unknown", &[LOCK], "", &[(1000, 0, 70.)]),
@@ -220,7 +222,11 @@ fn a_pinned_link_shows_that_snapshot_everywhere() {
     let wins = |m: &EvalMatrix| (m.rows[0].cells[1].value, m.scorecards[1].wins, m.scorecards[1].losses);
     let (_, _, live) = screen(dir.path(), "runs=base,history");
     assert_eq!((wins(&live), live.columns[1].step), ((Some(80.), 1, 0), Some(1200)));
-    for (query, heads) in [("runs=base,history&snap=2", [2, 2]), ("runs=edge@2000,history&snaps=,2", [4, 2])] {
+    for (query, heads) in [
+        ("runs=base,history&snap=2", [2, 2]),
+        ("runs=base,steady&snap=2", [2, 2]),
+        ("runs=edge@2000,history&snaps=,2", [4, 2]),
+    ] {
         let (mut session, scene, m) = screen(dir.path(), query);
         let runs = session.eval_runs(&scene).unwrap();
         assert_eq!(runs.iter().map(|r| r.snapshot).collect::<Vec<_>>(), heads, "{query}");

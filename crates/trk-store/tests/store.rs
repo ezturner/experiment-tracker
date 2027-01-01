@@ -131,12 +131,6 @@ impl Lab {
         lab.ranks = lab.writers(lab.run, ranks).await;
         lab
     }
-    /// The same run, in the store as a start after a crash finds it.
-    async fn restart(self, env: &Env) -> Self {
-        let Self { store, project, run, attempt, ranks, loss } = self;
-        drop(store);
-        Self { store: env.reopen().await, project, run, attempt, ranks, loss }
-    }
     async fn child(&self, name: &str, fork: Option<(&str, i64)>) -> RunId {
         let history_parent = fork.map(|(parent, step)| ForkSpec {
             parent_run: parent.into(),
@@ -454,11 +448,11 @@ every_mode!(a_batch_that_could_not_be_replayed_is_refused, env, {
         let mut wal = std::fs::OpenOptions::new().append(true).open(env.wal()).unwrap();
         std::io::Write::write_all(&mut wal, &bytes).unwrap();
     }
-    let mut lab = lab.restart(&env).await;
+    let mut lab = lab.reopen(&env).await;
     for sealed in [false, true] {
         if sealed {
             lab.store.seal(run).await.unwrap();
-            lab = lab.restart(&env).await;
+            lab = lab.reopen(&env).await;
         }
         let q = QueryRequest { metrics: vec![MetricRef::Id(moe)], ..QueryRequest::new(QueryKind::RoutingSum) };
         let b = lab.ask(run, q).await.batch;
