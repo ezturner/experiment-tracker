@@ -1,3 +1,14 @@
+--- reviewers/client_state/rollout.rs
++++ reviewers/client_state/rollout.rs
+@@ -199,7 +199,7 @@
+     ui.wait(|s| s.contains("judge_LILAC"));
+     assert!(ui.link.borrow().contains("run=branch"));
+     let switched = visible(&mut ui);
+-    ui.click("[Copy JSON]");
++    ui.click("Copy JSON");
+     let json: serde_json::Value = serde_json::from_str(&ui.copied).unwrap();
+     assert_eq!(json["completion"], "LILAC");
+     let shown_again = visible(&mut ui);
 --- reviewers/evals/peer.rs
 +++ reviewers/evals/peer.rs
 @@ -25,19 +25,19 @@
@@ -113,3 +124,25 @@
      // Hold disk work, ask the real background worker to seal and check that it froze the table.
      let (ready, first) = hold();
      ready.await.unwrap();
+--- reviewers/ui/probe.rs
++++ reviewers/ui/probe.rs
+@@ -367,7 +367,9 @@
+     ui.wait(|s| s.starts_with("med "));
+     ui.key(K::S, Modifiers::SHIFT);
+     ui.wait(|s| s == "SQL>");
+-    let start = egui::pos2(600., 358.);
++    // The edge of the drawer, which moved when the footer went.
++    let edge = ui.labels.iter().find(|(s, _)| s == "SQL>").unwrap().1.y - 14.;
++    let start = egui::pos2(600., edge);
+     let end = egui::pos2(600., 200.);
+     ui.draw(vec![Event::PointerMoved(start)]);
+     ui.draw(vec![Event::PointerButton {
+@@ -430,7 +432,7 @@
+     for _ in 0..16 {
+         ui.key(K::Tab, Modifiers::NONE);
+         ui.draw(vec![]);
+-        let sql = ui.labels.iter().find(|(s, _)| s == "[SQL]").unwrap().1;
++        let sql = ui.labels.iter().find(|(s, _)| s == "SQL").unwrap().1;
+         let focused = ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id));
+         if let Some(button) = focused.filter(|r| r.rect.contains(sql)) {
+             assert!(button.has_focus());

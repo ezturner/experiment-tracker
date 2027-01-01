@@ -3,27 +3,27 @@
 [Report](README.md) · [Findings](findings.csv) · [The audit's own checks](package/CHECKS.md)
 
 Everything ran on one Linux machine under heavy load, with Rust 1.99.0 (1.99.1 for the Rune app), PostgreSQL and RustFS
-in containers, and no physical GPU. Nothing was run on Windows or macOS. The branch is based on `main` at `9851366`.
+in containers, and no physical GPU. Nothing was run on Windows or macOS. The branch holds `main` up to `0fa87bf` (#9).
 
 ## The branch
 
 | Check | Result |
 |---|---|
-| Workspace tests, release build, all features, PostgreSQL and cluster required | 25 suites, 491 passed, 0 failed, 0 ignored |
+| Workspace tests, release build, all features, PostgreSQL and cluster required | 25 suites, 498 passed, 0 failed, 0 ignored |
 | Formatting, and Clippy with warnings as errors: workspace, web target, desktop app without the storage engine | passes |
 | `tools/store-interface` | 5 passed |
-| Rune app in `apps/trk-rune`: formatting, Clippy, tests | 7 passed |
+| Rune app in `apps/trk-rune`: formatting, Clippy, tests | 10 passed |
 | Benchmark controller (`test_bench_loop.py`) | 6 passed |
 | Helm chart contract (`deploy/test_chart.py`) | 3 passed |
 | Docker image: build, start, log and verify samples, restart, verify them again | passes |
-| Web UI in headless Chromium, WebGPU on a software renderer: all seven screens, windows without samples, a pinned matrix | every screen draws, no error in the console or the server's log |
+| Web UI in headless Chromium, WebGPU on a software renderer: all seven screens, windows without samples, pinning a matrix | every screen draws, no error in the console or the server's log |
 
 The audit counted 321 tests in the workspace. The tests that came with each fix are listed in `findings.csv`.
 
 ## The audit's probes, before and after
 
 The probes say what the audit thought should hold, so most of them failed on purpose. *Before* is `main` at `2f9dc76`,
-*after* is this branch. Each cell is passed / failed. Four suites ran from a copy whose setup was adapted to this branch,
+*after* is this branch. Each cell is passed / failed. Six suites ran from a copy whose setup was adapted to this branch,
 as [adapted-probes.diff](adapted-probes.diff) shows. Every score, delta and count they expect is the audit's.
 
 | Suite | Before | After | Notes |
@@ -39,7 +39,7 @@ as [adapted-probes.diff](adapted-probes.diff) shows. Every score, delta and coun
 | operations | 2 / 3 | 5 / 0 | Adapted: the first summary of a run now waits for the one thread that two probes hold, so it is taken before. Without that they stop in their setup. |
 | sql | 1 / 8 | 8 / 1 | `pinned_join_replays_after_a_correction` asks for history in `runs`, which does not exist yet (R11). Answers name that table now. |
 | store_cluster | 0 / 10 | 10 / 0 |  |
-| ui | 0 / 11 | 11 / 0 |  |
+| ui | 0 / 11 | 11 / 0 | Adapted to #9, which renamed one button and moved the edge that another probe drags. |
 | boundary | 0 / 3 | 3 / 0 |  |
 | budget | 0 / 2 | 2 / 0 |  |
 | canary | 2 / 0 | 2 / 0 |  |
@@ -55,7 +55,7 @@ as [adapted-probes.diff](adapted-probes.diff) shows. Every score, delta and coun
 | publication | 2 / 3 | 5 / 0 |  |
 | recount | 0 / 1 | 1 / 0 |  |
 | slots | 0 / 1 | 1 / 0 |  |
-| transcripts | 0 / 4 | 4 / 0 |  |
+| transcripts | 0 / 4 | 4 / 0 | Adapted to #9, which moved and renamed the button that copies an episode. |
 | upgrade | 2 / 2 | 2 / 2 | `prior_sealed_ack_must_stay_idempotent` and `failed_open_must_preserve_both_logs` write a batch that is too large to replay. It is refused now (R02), so they stop in their setup. |
 | **Total** | 29 / 100 | 136 / 7 | |
 
@@ -70,8 +70,8 @@ For the adapted suites, apply `adapted-probes.diff` in that copy with `patch -p0
   tests that depended on timing, which no longer do.
 - Cluster tests start several nodes in one process against real PostgreSQL and S3. Crashes are simulated by dropping a
   node, aborting a task or cutting files, not by cutting power.
-- The tests of the UI run without a window. In the browser, screens were opened by their links and looked at. Keys and
-  clicks were not tried there, and neither was the desktop window.
+- The tests of the UI run without a window. In the browser, screens were opened by their links and looked at, and the
+  matrix was pinned and let go again. Other keys and clicks were not tried there, and neither was the desktop window.
 
 ## Not run
 
