@@ -360,12 +360,27 @@ pub struct SealResponse {
     pub sealed: usize,
 }
 
+/// What the slots of a count vector stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountKind {
+    /// Experts.
+    Routing,
+    /// Bins between edges.
+    Histogram,
+    /// Experts in some of its samples and bins in others.
+    Mixed,
+}
+
 /// One metric that has data in the queried run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricInfo {
     pub id: MetricId,
     pub name: String,
     pub kind: MetricKind,
+    /// Of a metric that holds counts. Servers before this field leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<CountKind>,
     pub clock: Clock,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,

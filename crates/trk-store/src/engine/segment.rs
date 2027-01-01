@@ -23,7 +23,10 @@ use parquet::{
     file::{metadata::PageIndexPolicy, page_index::column_index::ColumnIndexMetaData},
 };
 use rayon::prelude::*;
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 use trk_core::{Clock, Error, NULL, Result};
 
 /// Decoded pyramid chunks, shared by every segment and bounded by `TRK_CACHE_MIB`.
@@ -34,6 +37,7 @@ pub struct Segment {
     path: Arc<str>,
     io: Arc<dyn SegmentIo>,
     opened: Mutex<Option<Arc<Opened>>>,
+    schemas: OnceLock<Vec<(i32, u32)>>,
 }
 
 /// The parts of a segment that stay in memory once it has been read.
@@ -146,7 +150,7 @@ fn apart<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 
 impl Segment {
     pub fn new(part: SegmentPart, io: Arc<dyn SegmentIo>) -> Self {
-        Self { path: part.path.as_str().into(), part, io, opened: Mutex::new(None) }
+        Self { path: part.path.as_str().into(), part, io, opened: Mutex::new(None), schemas: OnceLock::new() }
     }
 
     /// Footer, page index and series index, loaded once.
@@ -344,6 +348,22 @@ impl Segment {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The schemas each metric of a count segment was logged with, as `(metric, schema)`. The index
+    /// does not say, so the rows are asked, once.
+    pub fn schemas(&self, o: &Opened) -> Result<&[(i32, u32)]> {
+        if let Some(s) = self.schemas.get() {
+            return Ok(s);
+        }
+        let mut found = vec![];
+        let (metric, schema) = (0, 6);
+        for b in self.batches(o, vec![0..self.part.rows as u64], |c| c == metric || c == schema)? {
+            found.extend(ints(&b, 0)?.iter().copied().zip(ints(&b, 1)?.iter().map(|s| *s as u32)));
+            found.sort_unstable();
+            found.dedup();
+        }
+        Ok(self.schemas.get_or_init(|| found))
     }
 
     /// Batches of whole rows, for the fixed-count reader.

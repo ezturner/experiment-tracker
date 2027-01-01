@@ -12,7 +12,7 @@ use std::{
 };
 use trk_core::{
     Clock, Error, MetricId, MetricKind, Result, RunId,
-    api::{DEAD_BELOW, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
+    api::{CountKind, DEAD_BELOW, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
     rollout::Rollout,
 };
 use trk_store::Store;
@@ -218,30 +218,36 @@ async fn anomalies(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
     ])
 }
 
-/// Tokens per layer and logical expert over all steps of the lineage.
+/// Tokens per layer and logical expert over all steps of the lineage. Groups of metrics that count
+/// experts stay apart: two of them may number their layers alike.
 async fn routing(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
-    let counts: BTreeSet<MetricId> =
-        d.metrics.iter().filter(|m| m.kind == MetricKind::FixedCounts).map(|m| m.id).collect();
-    let groups: Vec<String> =
-        d.groups.iter().filter(|g| g.metrics.iter().any(|m| counts.contains(m))).map(|g| g.key.clone()).collect();
-    let (mut layer, mut expert, mut tokens) = (vec![], vec![], vec![]);
-    if !groups.is_empty() {
+    let counts: BTreeSet<MetricId> = d
+        .metrics
+        .iter()
+        .filter(|m| m.kind == MetricKind::FixedCounts && m.counts != Some(CountKind::Histogram))
+        .map(|m| m.id)
+        .collect();
+    let (mut group, mut layer, mut expert, mut tokens) = (vec![], vec![], vec![], vec![]);
+    for g in d.groups.iter().filter(|g| g.metrics.iter().any(|m| counts.contains(m))) {
+        let groups = vec![g.key.clone()];
         let q = QueryRequest { snapshot: Some(d.snapshot), groups, ..QueryRequest::new(QueryKind::RoutingSum) };
         let b = store.query(d.run.id, &q).await?.1.batch;
         let bad = || Error::Corrupt("unexpected columns in a routing result".into());
         let get = |n: &str| b.column_by_name(n).ok_or_else(bad);
-        layer = get("layer")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values().to_vec();
-        expert = get("expert")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values().to_vec();
-        tokens = get("count")?.as_primitive_opt::<UInt64Type>().ok_or_else(bad)?.values().to_vec();
+        layer.extend_from_slice(get("layer")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values());
+        expert.extend_from_slice(get("expert")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values());
+        tokens.extend_from_slice(get("count")?.as_primitive_opt::<UInt64Type>().ok_or_else(bad)?.values());
+        group.resize(layer.len(), g.key.as_str());
     }
-    let mut totals: HashMap<i32, (f64, f64)> = HashMap::new();
-    for (l, t) in layer.iter().zip(&tokens) {
-        let e = totals.entry(*l).or_default();
+    let mut totals: HashMap<(&str, i32), (f64, f64)> = HashMap::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let e = totals.entry((group[i], layer[i])).or_default();
         *e = (e.0 + *t as f64, e.1 + 1.0);
     }
     // A layer that saw no tokens at all was not routed to; its experts are not dead.
-    let ratio = |i: usize| totals.get(&layer[i]).filter(|t| t.0 > 0.0).map(|t| tokens[i] as f64 / (t.0 / t.1));
-    let share = |i: usize| totals.get(&layer[i]).filter(|t| t.0 > 0.0).map(|t| 100.0 * tokens[i] as f64 / t.0);
+    let total = |i: usize| totals.get(&(group[i], layer[i])).filter(|t| t.0 > 0.0);
+    let ratio = |i: usize| total(i).map(|t| tokens[i] as f64 / (t.0 / t.1));
+    let share = |i: usize| total(i).map(|t| 100.0 * tokens[i] as f64 / t.0);
     let rows = 0..layer.len();
     table(vec![
         ("layer", ints(layer.iter().copied())),
@@ -251,6 +257,7 @@ async fn routing(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
         ("ratio_to_layer_mean", floats(rows.clone().map(ratio))),
         ("share_pct", floats(rows.clone().map(share))),
         ("is_dead", Arc::new(BooleanArray::from_iter(rows.map(|i| Some(ratio(i).is_some_and(|r| r < DEAD_BELOW)))))),
+        ("metric_group", Arc::new(StringArray::from_iter_values(&group))),
     ])
 }
 

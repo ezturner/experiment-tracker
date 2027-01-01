@@ -629,6 +629,9 @@ impl Store {
                 let g = &contents.groups[g];
                 for (i, m) in g.members.iter().enumerate() {
                     let metric = contents.metrics[m.input].id;
+                    if q.kind == QueryKind::RoutingSum && !holds_routing(&contents.metrics[m.input])? {
+                        continue;
+                    }
                     // Groups with several indexes have no single layer axis; number their rows.
                     let axis = if g.kind == GroupKind::LayerAxis { m.axes.first().copied() } else { None };
                     layers.push(Layer { layer: axis.map_or(i as i32, |a| a as i32), metric });
@@ -975,6 +978,16 @@ pub struct Garbage {
     /// Unneeded, but too recent to touch.
     pub in_grace: usize,
     pub live_bytes: u64,
+}
+
+/// Whether a routing query by group counts this metric. Bins of a histogram are no experts.
+fn holds_routing(m: &MetricInfo) -> Result<bool> {
+    match m.counts {
+        Some(CountKind::Mixed) => {
+            Err(Error::Invalid(format!("metric '{}' holds routing counts as well as histograms", m.name)))
+        }
+        kind => Ok(kind != Some(CountKind::Histogram)),
+    }
 }
 
 fn pinned(wanted: Option<i64>, head: i64) -> Result<i64> {

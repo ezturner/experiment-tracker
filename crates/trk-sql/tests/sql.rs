@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 use trk_core::{
-    AttemptSpec, Error, FixedCountsBatch, FixedCountsSeries, MetricSpec, ProjectId, RunId, ScalarColumns, WriterSpec,
+    AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, MetricSpec, ProjectId, RunId, ScalarColumns,
+    SchemaOrPlacementSpec, WriterSpec,
     api::{CreateRun, Health, SqlRequest},
     frame::Key,
     table::{Cell, cell, is_plain, json},
@@ -325,4 +326,35 @@ async fn no_run_is_left_out_of_a_large_project() {
     assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "n": n })]);
     let q = "SELECT name FROM runs WHERE state = 'running' AND name <> 'alpha'";
     assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "name": format!("r{}", n - 1) })]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_counts_experts_and_keeps_groups_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(dir.path()).await;
+    let names = ["a/layer_0/expert_bins", "b/layer_0/experts", "b/layer_1/experts", "c/layer_0/experts"];
+    let ids = lab.metrics(&names.map(MetricSpec::fixed_counts)).await;
+    let mut schemas = vec![];
+    for spec in
+        [SchemaOrPlacementSpec::Histogram { edges: vec![0.0, 1.0, 2.0] }, SchemaOrPlacementSpec::Routing { experts: 2 }]
+    {
+        schemas.push(lab.store.runs.register_schema(lab.run, &spec).await.unwrap());
+    }
+    let rows = [(0, 0, [15, 75]), (1, 1, [9, 1]), (2, 1, [5, 5]), (3, 1, [300, 100])];
+    let series = rows.map(|(metric, schema, counts): (usize, usize, [u32; 2])| FixedCountsSeries {
+        metric: ids[metric],
+        schema_id: schemas[schema],
+        placement_id: 0,
+        width: 2,
+        times_ms: vec![1],
+        counts: Counts::U32(counts.to_vec()),
+        steps: vec![1],
+    });
+    lab.log(ScalarColumns::default(), series.into()).await;
+    let q = "SELECT layer, expert, tokens, share_pct FROM routing WHERE tokens < 100 ORDER BY layer, expert";
+    let row = |layer: i32, expert: i32, tokens: i64, share: f64| serde_json::json!({ "layer": layer, "expert": expert, "tokens": tokens, "share_pct": share });
+    let want = [row(0, 0, 9, 90.0), row(0, 1, 1, 10.0), row(1, 0, 5, 50.0), row(1, 1, 5, 50.0)];
+    assert_eq!(lab.ask(q).await.unwrap(), want);
+    let q = "SELECT count(DISTINCT metric_group) AS g, sum(share_pct) AS s FROM routing WHERE layer = 0";
+    assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "g": 2, "s": 200.0 })]);
 }

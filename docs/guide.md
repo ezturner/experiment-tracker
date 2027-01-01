@@ -72,9 +72,12 @@ answer is an Arrow file, or JSON for `accept: application/json`. In JSON the sec
 | --- | --- | --- |
 | `runs` | run of the project | see `SELECT * FROM runs LIMIT 1` |
 | `anomalies` | spike or NaN of the run | `kind`, `step`, `attempt`, `metric`, `writer`, `value`, `is_nan` |
-| `routing` | layer and expert of the run | `layer`, `expert`, `tokens`, `ratio_to_layer_mean`, `share_pct`, `is_dead` |
+| `routing` | layer and expert of the run | `layer`, `expert`, `tokens`, `ratio_to_layer_mean`, `share_pct`, `is_dead`, `metric_group` |
 | `metrics` | metric of the run | `name`, `kind`, `samples`, `nan_count`, `first_step`, `last_step` |
 | `rollouts` | episode of the run | `step`, `episode_id`, `prompt_hash`, `env_id`, `reward`, `kl_mean`, `tokens`, `status`, `verifier` |
+
+`routing` leaves out histograms. A run that logs several groups of routing counts has rows for each of them, told apart
+by `metric_group`, and shares add up within a layer of one group.
 
 A table always holds all of its rows. A run with more than 500,000 spikes and NaNs has no table `anomalies`, and asking
 for it is an error; `runs` and `metrics` still count them.

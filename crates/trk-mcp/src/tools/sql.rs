@@ -11,8 +11,8 @@ use trk_core::{
 
 pub const HINT: &str = "tables: runs(name, state, step, loss, bpb, grad_max, lr, spikes, nans, forked_from, mfu), \
     anomalies(kind, step, attempt, metric, writer, value), routing(layer, expert, tokens, ratio_to_layer_mean, \
-    share_pct, is_dead), metrics(name, kind, samples, nan_count, first_step, last_step, writers), rollouts(step, \
-    episode_id, env_id, reward, kl_mean, tokens, status, verifier)";
+    share_pct, is_dead, metric_group), metrics(name, kind, samples, nan_count, first_step, last_step, writers), \
+    rollouts(step, episode_id, env_id, reward, kl_mean, tokens, status, verifier)";
 
 pub async fn query(s: &Scope<'_>) -> Result<String> {
     let request = SqlRequest {

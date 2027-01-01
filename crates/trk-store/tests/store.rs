@@ -545,6 +545,61 @@ every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     }
 });
 
+every_mode!(bins_of_a_histogram_are_not_taken_for_experts, env, {
+    let mut store = env.open().await;
+    let lab = Lab::new(store.clone(), 1).await;
+    let names = ["moe/0/counts", "moe/1/counts", "act/0/expert_hist", "act/1/expert_hist", "both/0/n", "both/1/n"];
+    let specs = names.map(MetricSpec::fixed_counts);
+    let ids = store.runs.intern_metrics(lab.project, &specs).await.unwrap();
+    let edges = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+    let mut schemas = vec![];
+    for spec in [SchemaOrPlacementSpec::Routing { experts: 4 }, SchemaOrPlacementSpec::Histogram { edges }] {
+        schemas.push(store.runs.register_schema(lab.run, &spec).await.unwrap());
+    }
+    // The last metric holds bins at first and experts later on.
+    let of = [(0, 0, 0), (1, 0, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0), (5, 1, 0), (5, 0, 1)];
+    let series = of.map(|(metric, schema, step): (usize, usize, i64)| FixedCountsSeries {
+        metric: ids[metric].id.0,
+        schema_id: schemas[schema],
+        placement_id: 0,
+        width: 4,
+        times_ms: vec![NULL],
+        counts: Counts::U32(vec![1, 2, 3, 4]),
+        steps: vec![step],
+    });
+    let counts = FixedCountsBatch { series: series.into() };
+    store.append_columns(lab.project, lab.run, lab.key(0, 1), ScalarColumns::default(), counts).await.unwrap();
+    let run = lab.run;
+    drop(lab);
+    for stage in ["live", "sealed", "opened again"] {
+        match stage {
+            "sealed" => assert!(store.seal(run).await.unwrap() > 0),
+            "opened again" => {
+                // The index of a segment says nothing about schemas, so this is what an old one looks like.
+                store.close().await.unwrap();
+                drop(store);
+                store = env.reopen().await;
+            }
+            _ => {}
+        }
+        let d = store.run_detail(run).await.unwrap();
+        let kind = |n: &str| d.metrics.iter().find(|m| m.name == n).unwrap().counts.unwrap();
+        use CountKind::*;
+        assert_eq!(names.map(kind), [Routing, Routing, Histogram, Histogram, Histogram, Mixed], "{stage}");
+        let group = |metric: usize| {
+            let g = d.groups.iter().find(|g| g.metrics.contains(&ids[metric].id)).unwrap();
+            QueryRequest { groups: vec![g.key.clone()], ..QueryRequest::new(QueryKind::RoutingSum) }
+        };
+        let rows = async |q| store.query(run, &q).await.map(|a| a.1.batch.num_rows());
+        assert_eq!((rows(group(0)).await.unwrap(), rows(group(2)).await.unwrap()), (8, 0), "{stage}");
+        assert!(matches!(rows(group(5)).await, Err(Error::Invalid(m)) if m.contains("both/1/n")), "{stage}");
+        // Whoever names a metric means it.
+        let named =
+            QueryRequest { metrics: vec![MetricRef::Id(ids[2].id.0)], ..QueryRequest::new(QueryKind::RoutingSum) };
+        assert_eq!(rows(named).await.unwrap(), 4, "{stage}");
+    }
+});
+
 every_mode!(opening_a_segment_never_waits_for_itself, env, {
     let lab = Lab::new(env.open().await, 1).await;
     // Several row groups, which are decoded in parallel.

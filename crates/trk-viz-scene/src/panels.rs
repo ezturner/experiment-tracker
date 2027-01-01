@@ -333,6 +333,7 @@ pub(crate) mod tests {
             id: MetricId(i as i32 + 1),
             name: n.into(),
             kind: if n.contains("counts") { MetricKind::FixedCounts } else { MetricKind::Scalar },
+            counts: None,
             clock: Clock::Step,
             unit: None,
             writers: 64,

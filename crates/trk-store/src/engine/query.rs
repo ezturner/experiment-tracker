@@ -25,8 +25,8 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::{ops::Range, sync::Arc};
 use trk_core::{
-    Clock, Error, MetricId, MetricKind, PieceV4, Result, RunId, ViewMode,
-    api::MetricInfo,
+    Clock, Error, MetricId, MetricKind, PieceV4, Result, RunId, SchemaOrPlacementSpec, ViewMode,
+    api::{CountKind, MetricInfo},
     bucket::{floor_to, width_for},
     schema::{Bands, Chart, Heatmap, SummaryRows},
 };
@@ -989,7 +989,49 @@ impl Plan {
         Ok(Answer { batch: out.into_batch()?, path: mix.path(), width: 1, metadata: vec![] })
     }
 
+    /// What the counts of each metric stand for, by the schemas they were logged with.
+    fn count_kinds(&self) -> Result<FxHashMap<i32, CountKind>> {
+        let mut out: FxHashMap<i32, CountKind> = FxHashMap::default();
+        let mut add = |metric: i32, kind: CountKind| {
+            let known = out.entry(metric).or_insert(kind);
+            if *known != kind {
+                *known = CountKind::Mixed;
+            }
+        };
+        let kind = |s: &SchemaOrPlacementSpec| match s {
+            SchemaOrPlacementSpec::Routing { .. } => Some(CountKind::Routing),
+            SchemaOrPlacementSpec::Histogram { .. } => Some(CountKind::Histogram),
+            SchemaOrPlacementSpec::Placement { .. } => None,
+        };
+        let named = |graph: &RunGraph, id: u32| graph.schemas.get(&id).and_then(|s| kind(s));
+        for s in &self.counts {
+            let graph = &self.pieces[s.piece].graph;
+            let mut kinds = graph.schemas.values().filter_map(|s| kind(s));
+            // Most runs log nothing but routing, and then there is nothing to look up.
+            match kinds.next().filter(|first| kinds.all(|k| k == *first)) {
+                Some(only) => s.open.index.metrics.iter().for_each(|m| add(m.id, only)),
+                None => {
+                    for (metric, schema) in s.seg.schemas(&s.open)? {
+                        named(graph, *schema).into_iter().for_each(|k| add(*metric, k));
+                    }
+                }
+            }
+        }
+        for p in &self.pieces {
+            for t in &p.view.tables {
+                let t = t.read();
+                for ((_, metric), writers) in t.counts.iter().filter(|(k, _)| k.0 == p.piece.attempt.0) {
+                    let mut ids: Vec<u32> = writers.values().flatten().map(|r| r.schema_id).collect();
+                    ids.dedup();
+                    ids.iter().filter_map(|id| named(&p.graph, *id)).for_each(|k| add(*metric, k));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn contents(&self) -> Result<Vec<MetricInfo>> {
+        let counts = self.count_kinds()?;
         #[derive(Default)]
         struct Acc {
             writers: Vec<i32>,
@@ -1042,6 +1084,7 @@ impl Plan {
                     id: def.id,
                     name: def.spec.name.clone(),
                     kind: def.spec.kind,
+                    counts: counts.get(&id).copied(),
                     clock: def.spec.clock,
                     unit: def.spec.unit.clone(),
                     writers: a.writers.len() as u32,

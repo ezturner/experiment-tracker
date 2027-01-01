@@ -23,7 +23,10 @@ use crate::{
 use std::sync::Arc;
 use trk_core::{
     MetricKind, RunState,
-    api::{Health, ProjectList, QueryKind, QueryRequest, RunDetail, Spike, SqlRequest, Test, ViewName},
+    api::{
+        CountKind, Health, MetricInfo, ProjectList, QueryKind, QueryRequest, RunDetail, Spike, SqlRequest, Test,
+        ViewName,
+    },
     ingest::MetricRef,
 };
 use trk_viz_data::{
@@ -985,9 +988,12 @@ pub fn drop_metric(d: &RunDetail) -> Option<i32> {
 
 /// The group of per-layer expert counts, and its first metric.
 pub fn counts_group(d: &RunDetail) -> Option<(String, i32)> {
-    let is_counts = |id: trk_core::MetricId| {
-        d.metrics.iter().any(|m| m.id == id && m.kind == MetricKind::FixedCounts && m.name.contains("expert"))
+    let routes = |m: &MetricInfo| match m.counts {
+        Some(kind) => kind == CountKind::Routing,
+        // An older server does not say, but the name may.
+        None => m.kind == MetricKind::FixedCounts && m.name.contains("expert"),
     };
+    let is_counts = |id: trk_core::MetricId| d.metrics.iter().any(|m| m.id == id && routes(m));
     d.groups.iter().find(|g| g.metrics.first().is_some_and(|m| is_counts(*m))).map(|g| (g.key.clone(), g.metrics[0].0))
 }
 
@@ -1015,6 +1021,19 @@ mod tests {
     use trk_store::{Mode, Store, StoreConfig, seed};
 
     const HERO: &str = "screen=run&run=marin-535b-hero";
+
+    #[test]
+    fn routing_opens_on_what_counts_experts() {
+        let mut d = crate::panels::tests::detail(&["act/layer_0/expert_counts", "moe/layer_0/slot_counts"]);
+        let picked = |d: &RunDetail| counts_group(d).map(|(_, first)| first);
+        assert_eq!(picked(&d), Some(1), "all a name can tell");
+        for (m, kind) in d.metrics.iter_mut().zip([CountKind::Histogram, CountKind::Routing]) {
+            m.counts = Some(kind);
+        }
+        assert_eq!(picked(&d), Some(2));
+        d.metrics.pop();
+        assert_eq!(picked(&d), None);
+    }
 
     #[test]
     fn a_slot_waits_for_the_view_to_settle_and_ignores_old_answers() {
