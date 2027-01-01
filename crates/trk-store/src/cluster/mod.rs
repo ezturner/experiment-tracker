@@ -27,7 +27,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use pg::{col, db};
+use pg::{begin, col, db};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, postgres::PgListener};
@@ -411,7 +411,7 @@ type Entry = (i64, Option<Vec<u8>>);
 impl Shared {
     /// Reads the whole catalog as of one commit.
     pub async fn load(node: Arc<Node>, read_only: bool) -> Result<(Self, State)> {
-        let mut tx = node.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&node.pool).await?;
         snapshot(&mut tx).await?;
         let seen = AtomicI64::new(newest(&mut tx, "").await?);
         let state = pg::read_state(&mut tx).await?;
@@ -473,7 +473,7 @@ impl Journal for Shared {
         if self.read_only {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
-        let mut tx = self.node.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&self.node.pool).await?;
         let newest = newest(&mut tx, "FOR UPDATE").await?;
         let missed = self.fetch(&mut tx, newest).await?;
         Ok(Some(Turn { tx, missed }))
@@ -525,7 +525,7 @@ impl Journal for Shared {
             return Ok(Missed::Nothing);
         }
         drop(conn);
-        let mut tx = self.node.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&self.node.pool).await?;
         snapshot(&mut tx).await?;
         let newest = newest(&mut tx, "").await?;
         self.fetch(&mut tx, newest).await
@@ -622,7 +622,7 @@ pub(crate) async fn bind<F>(pool: &PgPool, mark: impl FnOnce(bool) -> F) -> Resu
 where
     F: Future<Output = Result<bool>>,
 {
-    let mut tx = pool.begin().await.map_err(db)?;
+    let mut tx = begin(pool).await?;
     let sql = "SELECT bound FROM trk_instance FOR UPDATE";
     let bound: bool = sqlx::query_scalar(sql).fetch_one(&mut *tx).await.map_err(db)?;
     let marked = mark(!bound).await?;

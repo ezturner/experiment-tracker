@@ -9,7 +9,7 @@ use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
-    PgConnection, PgPool, Row,
+    PgConnection, PgPool, Postgres, Row, Transaction,
     postgres::{PgConnectOptions, PgPoolOptions, PgRow},
     types::Json as Jsonb,
 };
@@ -41,6 +41,15 @@ pub(crate) fn db(e: sqlx::Error) -> Error {
         sqlx::Error::Database(d) if d.is_unique_violation() => Error::Conflict("the record already exists".into()),
         _ => Error::Unavailable("the catalog database is unavailable".into()),
     }
+}
+
+/// Starts a transaction, in a task that goes on when the caller is cancelled, as a request is when its
+/// client hangs up. Without that, sqlx 0.8 does not roll back a transaction that was cancelled during
+/// its `BEGIN`. The next user of the connection would write into it, and nobody would commit that.
+pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>> {
+    let pool = pool.clone();
+    let started = tokio::spawn(async move { pool.begin().await }).await;
+    started.map_err(|_| Error::Unavailable("the catalog database is unavailable".into()))?.map_err(db)
 }
 
 pub struct PgJournal {
@@ -80,7 +89,7 @@ pub(crate) async fn connect(url: &str, schema: Option<&str>, migrate: bool) -> R
             Error::Unavailable("cannot reach Postgres; start it with `docker compose up -d postgres`".into())
         })?;
     if migrate {
-        let mut tx = pool.begin().await.map_err(db)?;
+        let mut tx = begin(&pool).await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(MIGRATION_LOCK).execute(&mut *tx).await.map_err(db)?;
         if let Some(schema) = schema {
             let create = format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"");
@@ -132,7 +141,7 @@ impl PgJournal {
 #[async_trait]
 impl Journal for PgJournal {
     async fn commit(&self, _: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&self.pool).await?;
         let current: i64 =
             sqlx::query_scalar("SELECT epoch FROM trk_instance FOR SHARE").fetch_one(&mut *tx).await.map_err(db)?;
         if current != self.epoch {

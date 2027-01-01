@@ -4,8 +4,10 @@
 //! unless `TRK_REQUIRE_CLUSTER=1`.
 
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
+use futures::FutureExt;
 use std::{
     sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 use trk_core::{
@@ -383,6 +385,39 @@ async fn an_overtaken_seal_leaves_only_orphans() {
     assert!(!garbage.orphans.is_empty() && garbage.live_bytes == 0, "{garbage:?}");
     assert_eq!(values(&a, t).await, tens(&[1.0]), "the batch is still in the log");
     drop((a, b));
+    c.close().await;
+}
+
+/// A request ends wherever it is when its client hangs up. The connection to Postgres that it used
+/// serves others afterwards, and what they are told is stored has to be stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_request_takes_no_later_batch_with_it() {
+    let Some(c) = Cluster::new("cancelled").await else { return };
+    let a = c.node().await;
+    let t = target(&a, "kept").await;
+    let db = sqlx::PgPool::connect(&c.pg.url).await.unwrap();
+    let stored = format!("SELECT max(revision) FROM {}.trk_wal WHERE run_id = $1", c.pg.schema);
+    let patch = PatchRun { notes: Some("half-way".into()), ..PatchRun::default() };
+    let mut seq = 0;
+    // Where a request waits depends on the timing, so each place gets several chances.
+    for polls in (1..=6).cycle().take(48) {
+        let mut left = polls;
+        let mut request = a.runs.patch_run(t.run, &patch, None);
+        std::future::poll_fn(|cx| {
+            left -= 1;
+            if request.poll_unpin(cx).is_ready() || left == 0 { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+        drop(request);
+        // Enough for the connections of the node to take turns.
+        for _ in 0..4 {
+            seq += 1;
+            let told = log(&a, t, seq, 1.0).await.unwrap().snapshot;
+            let seen: Option<i64> = sqlx::query_scalar(&stored).bind(t.run.0).fetch_one(&db).await.unwrap();
+            assert_eq!(seen, Some(told), "by everybody else, after a request cancelled at poll {polls}");
+        }
+    }
+    drop((a, db));
     c.close().await;
 }
 
