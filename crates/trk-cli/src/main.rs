@@ -82,6 +82,9 @@ enum Command {
         /// Mark the run as finished once all records are uploaded.
         #[arg(long)]
         finish: bool,
+        /// Clear any previously rejected metric names in meta.json and retry them.
+        #[arg(long)]
+        retry_rejected: bool,
     },
 }
 
@@ -239,8 +242,12 @@ async fn run(cli: Cli) -> Result<bool> {
                 mib(g.live_bytes)
             );
         }
-        Command::Sync { spool_dir, server, token, finish } => {
-            let opts = trk_client::SyncOptions { mark_finished: finish, ..trk_client::SyncOptions::default() };
+        Command::Sync { spool_dir, server, token, finish, retry_rejected } => {
+            let opts = trk_client::SyncOptions {
+                mark_finished: finish,
+                retry_rejected_metrics: retry_rejected,
+                ..trk_client::SyncOptions::default()
+            };
             let stats =
                 trk_client::sync_spool_async_with_options(&spool_dir, server.as_deref(), token.as_deref(), opts)
                     .await

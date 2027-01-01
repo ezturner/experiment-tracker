@@ -1408,3 +1408,270 @@ async fn sustained_steady_logging_respects_flush_interval_and_local_backoff_flus
 
     server.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_explicit_token_multi_rank_and_repeated_restarts_preserve_all_samples() {
+    let (_d, server, url) = start_server(None).await;
+
+    // 1. Guide's multi-rank setup restarted with the SAME explicit token after rank 0 called finish().
+    let sp0 = tempfile::tempdir().unwrap();
+    let sp1 = tempfile::tempdir().unwrap();
+    let open_rank = |dir: &std::path::Path, label: &str| {
+        let mut c = ClientConfig::new(&url, "same-tok-mr", "r", dir);
+        c.writer_label = label.into();
+        c.client_attempt_token = "job-42-attempt-1".into();
+        RunHandle::open(c).unwrap()
+    };
+    for range in [0..10i64, 10..20] {
+        let h0 = open_rank(sp0.path(), "rank-0");
+        let h1 = open_rank(sp1.path(), "rank-1");
+        for s in range.clone() {
+            h0.log_point(s, "r0", 1.0).unwrap();
+            h1.log_point(s, "r1", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        assert!(h0.finish(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    assert_eq!(visible_lineage_samples(&url, "same-tok-mr", "r", "r0").await, 20);
+    assert_eq!(visible_lineage_samples(&url, "same-tok-mr", "r", "r1").await, 20);
+
+    // 2. Single rank with the SAME explicit token: finish, restart, restart again -> 30 of 30 visible.
+    let sp_single = tempfile::tempdir().unwrap();
+    for range in [0..10i64, 10..20, 20..30] {
+        let mut c = ClientConfig::new(&url, "same-tok-single", "r", sp_single.path());
+        c.client_attempt_token = "explicit-single-tok".into();
+        let h = RunHandle::open(c).unwrap();
+        for s in range {
+            h.log_point(s, "loss", 1.0).unwrap();
+        }
+        let fin = h.finish(Duration::from_secs(10)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished, "{fin:?}");
+    }
+    assert_eq!(visible_lineage_samples(&url, "same-tok-single", "r", "loss").await, 30);
+
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsent_backlog_and_server_detour_keep_attempt_boundaries_exact() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+    let dead = unused_local_url();
+
+    // 1. Rank 0 has unsent backlog (steps 50..90) when job-1 dies; both ranks resume with job-2
+    //    at step 90..120. Rank 0's backlog must upload under job-1 so rank 1's steps 50..89 stay visible.
+    let sp0 = tempfile::tempdir().unwrap();
+    let sp1 = tempfile::tempdir().unwrap();
+    let open_rank = |srv: &str, proj: &str, dir: &std::path::Path, label: &str, tok: &str| {
+        let mut c = ClientConfig::new(srv, proj, "r", dir);
+        c.writer_label = label.into();
+        c.client_attempt_token = tok.into();
+        RunHandle::open(c).unwrap()
+    };
+    {
+        let h0 = open_rank(&url_a, "backlog-tok", sp0.path(), "rank-0", "job-1");
+        let h1 = open_rank(&url_a, "backlog-tok", sp1.path(), "rank-1", "job-1");
+        for s in 0..50i64 {
+            h0.log_point(s, "r0", 1.0).unwrap();
+        }
+        assert!(h0.close(Duration::from_secs(10)).unwrap().is_drained());
+        // Simulate network drop for rank-0 while logging 50..90 (unsent backlog on disk).
+        let h0_off = open_rank(&dead, "backlog-tok", sp0.path(), "rank-0", "job-1");
+        for s in 50..90i64 {
+            h0_off.log_point(s, "r0", 1.0).unwrap();
+        }
+        drop(h0_off);
+        for s in 0..90i64 {
+            h1.log_point(s, "r1", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    {
+        let h0 = open_rank(&url_a, "backlog-tok", sp0.path(), "rank-0", "job-2");
+        let h1 = open_rank(&url_a, "backlog-tok", sp1.path(), "rank-1", "job-2");
+        for s in 90..120i64 {
+            h0.log_point(s, "r0", 2.0).unwrap();
+            h1.log_point(s, "r1", 2.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        assert!(h0.finish(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    assert_eq!(visible_lineage_samples(&url_a, "backlog-tok", "r", "r0").await, 120);
+    assert_eq!(visible_lineage_samples(&url_a, "backlog-tok", "r", "r1").await, 120);
+
+    // 2. Detour via `sync_spool` to server B, then both ranks resume on A with a new token `job-2`.
+    let d0 = tempfile::tempdir().unwrap();
+    let d1 = tempfile::tempdir().unwrap();
+    for (job, range) in [("job-1", 0..100i64), ("job-2", 90..120i64)] {
+        let h0 = open_rank(&url_a, "detour-tok", d0.path(), "rank-0", job);
+        let h1 = open_rank(&url_a, "detour-tok", d1.path(), "rank-1", job);
+        for s in range.clone() {
+            h0.log_point(s, "r0", 1.0).unwrap();
+            h1.log_point(s, "r1", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        assert!(h0.close(Duration::from_secs(10)).unwrap().is_drained());
+        if job == "job-1" {
+            assert!(sync_spool(d0.path(), Some(&url_b), None).unwrap().is_drained());
+        }
+    }
+    assert_eq!(visible_lineage_samples(&url_a, "detour-tok", "r", "r0").await, 120);
+    assert_eq!(visible_lineage_samples(&url_a, "detour-tok", "r", "r1").await, 120);
+
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_no_store_id_moved_to_other_server_uploads_full_spool() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+
+    let sp = tempfile::tempdir().unwrap();
+    log_live_multi_batch(&url_a, "legacy-move", sp.path()).close(Duration::from_secs(10)).unwrap();
+
+    // Strip store_id from meta.json and cursor.json to simulate a spool created against a server
+    // built before `store_id` existed.
+    let mut cur: Value = serde_json::from_slice(&std::fs::read(sp.path().join("cursor.json")).unwrap()).unwrap();
+    cur["store_id"] = Value::Null;
+    cur["per_store"] = json!({});
+    std::fs::write(sp.path().join("cursor.json"), serde_json::to_vec(&cur).unwrap()).unwrap();
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(sp.path().join("meta.json")).unwrap()).unwrap();
+    meta["store_id"] = Value::Null;
+    std::fs::write(sp.path().join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    // Syncing to a DIFFERENT server B must probe B, discover the run does not exist there, reset
+    // cursor to 0, and upload all 10 records to B!
+    let synced = sync_spool(sp.path(), Some(&url_b), None).unwrap();
+    assert!(synced.is_drained() && synced.uploaded_records == 10, "{synced:?}");
+    let db = http_get_json(&format!("{url_b}/v1/projects/legacy-move/runs/r"), None).await;
+    assert_eq!(metric_samples(&db, "loss"), 10);
+
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_proxy_400_and_404_never_reject_metrics_and_offline_clocks_survive_reopen() {
+    let (_d, server, url) = start_server(None).await;
+
+    // 1. One stray HTML 400 from a proxy on `metrics:intern` must NOT permanently reject `loss`.
+    let hit400 = Arc::new(AtomicUsize::new(0));
+    let hit400_c = hit400.clone();
+    let (purl, _px, ptask) = start_adv_proxy(&url, move |_, path| {
+        if path.ends_with("metrics:intern") && hit400_c.fetch_add(1, Ordering::SeqCst) == 0 {
+            ProxyAction::Status(400, 0)
+        } else {
+            ProxyAction::Pass
+        }
+    })
+    .await;
+    let sp = tempfile::tempdir().unwrap();
+    let h = RunHandle::open(ClientConfig::new(&purl, "p400", "r", sp.path())).unwrap();
+    for s in 0..20i64 {
+        h.log_point(s, "loss", 1.0).unwrap();
+    }
+    let st = h.finish(Duration::from_secs(5)).unwrap();
+    assert!(!st.is_drained(), "{st:?}");
+    // Subsequent sync directly to the server uploads all 20 `loss` records (not rejected!).
+    let synced = sync_spool(sp.path(), Some(&url), None).unwrap();
+    assert!(synced.is_drained() && synced.uploaded_records == 20 && synced.dropped_points == 0, "{synced:?}");
+    let d = http_get_json(&format!("{url}/v1/projects/p400/runs/r"), None).await;
+    assert_eq!(metric_samples(&d, "loss"), 20);
+    ptask.abort();
+
+    // 2. One stray HTML 404 from a proxy on `/v1/stats`, `/runs`, `/attempts`, or `metrics:intern`
+    //    retries cleanly instead of failing `finish()` immediately.
+    for ep in ["/v1/stats", "/runs", "/attempts", "metrics:intern"] {
+        let hit = Arc::new(AtomicUsize::new(0));
+        let ep_s = ep.to_owned();
+        let (pu, _px2, pt2) = start_adv_proxy(&url, move |_, path| {
+            if path.ends_with(&ep_s) && hit.fetch_add(1, Ordering::SeqCst) == 0 {
+                ProxyAction::Status(404, 0)
+            } else {
+                ProxyAction::Pass
+            }
+        })
+        .await;
+        let sp_ep = tempfile::tempdir().unwrap();
+        let proj = format!("p404-{}", ep.replace(['/', ':'], ""));
+        let h_ep = RunHandle::open(ClientConfig::new(&pu, &proj, "r", sp_ep.path())).unwrap();
+        h_ep.log_point(0, "loss", 1.0).unwrap();
+        let fin = h_ep.finish(Duration::from_secs(5)).unwrap();
+        assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{ep}: {fin:?}");
+        pt2.abort();
+    }
+
+    // 3. Partial `metric_clocks` after reopen: `loss` was interned on server, then `gpu` logged
+    //    offline by step, then handle reopened -> logging `gpu` by wall_time must be refused locally!
+    let sp_clk = tempfile::tempdir().unwrap();
+    let h_a = RunHandle::open(ClientConfig::new(&url, "clk-reopen", "r", sp_clk.path())).unwrap();
+    h_a.log_point(0, "loss", 1.0).unwrap();
+    assert!(h_a.close(Duration::from_secs(5)).unwrap().is_drained());
+    let dead = unused_local_url();
+    let h_off = RunHandle::open(ClientConfig::new(&dead, "clk-reopen", "r", sp_clk.path())).unwrap();
+    h_off.log_point(1, "gpu", 1.0).unwrap();
+    drop(h_off);
+    let h_re = RunHandle::open(ClientConfig::new(&url, "clk-reopen", "r", sp_clk.path())).unwrap();
+    assert!(
+        h_re.log_wall_time(1_700_000_000_000, &[("temp", 1.0), ("gpu", 2.0)]).is_err(),
+        "clock clash on previously-uninterned offline metric must be rejected locally on reopen"
+    );
+    h_re.log_wall_time(1_700_000_000_000, &[("temp", 1.0)]).unwrap();
+    let fin_clk = h_re.finish(Duration::from_secs(10)).unwrap();
+    assert!(fin_clk.is_drained() && fin_clk.run_finished && fin_clk.quarantined_records == 0, "{fin_clk:?}");
+
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_child_failures_refuse_finish_and_drained_fork_dirs_cost_zero_requests() {
+    let (_d, server, url) = start_server(None).await;
+    let (purl, px, ptask) = start_adv_proxy(&url, |_, _| ProxyAction::Pass).await;
+
+    // 1. Damaged `fork-*` child WAL: parent `finish()` must report `last_error` and NOT mark finished.
+    let sp = tempfile::tempdir().unwrap();
+    let h = RunHandle::open(ClientConfig::new(&purl, "fork-err", "r", sp.path())).unwrap();
+    h.log_point(0, "loss", 1.0).unwrap();
+    assert!(h.flush(Duration::from_secs(5)).unwrap().is_drained());
+    // Create a child spool under `fork-9999` and corrupt a byte in the middle of its WAL.
+    let child_dir = sp.path().join("fork-9999");
+    let ch = RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "fork-err", "r", &child_dir)).unwrap();
+    for s in 0..20i64 {
+        ch.log_point(s, "c", 1.0).unwrap();
+    }
+    drop(ch);
+    let cwal = child_dir.join("spool.wal");
+    let mut cbytes = std::fs::read(&cwal).unwrap();
+    let mid = cbytes.len() / 2;
+    cbytes[mid] ^= 0x55;
+    std::fs::write(&cwal, &cbytes).unwrap();
+
+    let fin = h.finish(Duration::from_secs(5)).unwrap();
+    assert!(!fin.run_finished, "damaged child spool must prevent marking run finished: {fin:?}");
+    assert!(fin.last_error.as_deref().is_some_and(|e| e.contains("corrupt")), "{fin:?}");
+
+    // 2. Many already-drained `fork-*` directories must be skipped in 0 HTTP requests during `finish()`.
+    let sp2 = tempfile::tempdir().unwrap();
+    let h2 = RunHandle::open(ClientConfig::new(&purl, "fork-many", "r", sp2.path())).unwrap();
+    h2.log_point(0, "loss", 1.0).unwrap();
+    assert!(h2.flush(Duration::from_secs(5)).unwrap().is_drained());
+    let cur_bytes = std::fs::read(sp2.path().join("cursor.json")).unwrap();
+    let meta_bytes = std::fs::read(sp2.path().join("meta.json")).unwrap();
+    let wal_bytes = std::fs::read(sp2.path().join("spool.wal")).unwrap();
+    for i in 0..50 {
+        let fd = sp2.path().join(format!("fork-old-{i}"));
+        std::fs::create_dir_all(&fd).unwrap();
+        std::fs::write(fd.join("meta.json"), &meta_bytes).unwrap();
+        std::fs::write(fd.join("cursor.json"), &cur_bytes).unwrap();
+        std::fs::write(fd.join("spool.wal"), &wal_bytes).unwrap();
+    }
+    let calls_before = px.calls.load(Ordering::SeqCst);
+    let fin2 = h2.finish(Duration::from_secs(5)).unwrap();
+    let calls_after = px.calls.load(Ordering::SeqCst) - calls_before;
+    assert!(fin2.is_drained() && fin2.run_finished && fin2.last_error.is_none(), "{fin2:?}");
+    assert!(calls_after <= 3, "50 already-drained fork-* dirs must cost 0 HTTP requests; saw {calls_after}");
+
+    ptask.abort();
+    server.stop().await.unwrap();
+}

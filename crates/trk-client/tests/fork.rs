@@ -136,6 +136,63 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
         drop(RunHandle::open(ClientConfig::new(&base, "fork-proj", "r3", sp3.path())).unwrap());
         wait_child(pid3);
 
+        // Part 3b: Container-restart reused PID directory after `finish()` must adopt the parent's
+        // new auto attempt token so child samples from both runs stay visible in default view.
+        let sp_pid = tempfile::tempdir().unwrap();
+        let h_p1 = RunHandle::open(ClientConfig::new(&base, "fork-proj", "rpid", sp_pid.path())).unwrap();
+        for s in 0..10i64 {
+            h_p1.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h_p1.flush(Duration::from_secs(5)).unwrap().is_drained());
+        let p_c1 = unsafe { libc::fork() };
+        assert!(p_c1 >= 0);
+        if p_c1 == 0 {
+            unsafe { libc::alarm(10) };
+            for s in 0..10i64 {
+                let _ = h_p1.log_point(s, "child", 1.0);
+            }
+            let ok = h_p1.flush(Duration::from_secs(5)).is_ok_and(|s| s.is_drained());
+            unsafe { libc::_exit(if ok { 0 } else { 9 }) };
+        }
+        assert!(libc::WIFEXITED(wait_child(p_c1)) && libc::WEXITSTATUS(0) == 0);
+        assert!(h_p1.finish(Duration::from_secs(5)).unwrap().is_drained());
+
+        // Pre-populate the exact `fork-<child_pid>` directory that a new child will hit by copying
+        // `fork-{p_c1}` into a second run where we reopen `sp_pid` after finish().
+        let h_p2 = RunHandle::open(ClientConfig::new(&base, "fork-proj", "rpid", sp_pid.path())).unwrap();
+        for s in 10..20i64 {
+            h_p2.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h_p2.flush(Duration::from_secs(5)).unwrap().is_drained());
+        let p_c2 = unsafe { libc::fork() };
+        assert!(p_c2 >= 0);
+        if p_c2 == 0 {
+            unsafe { libc::alarm(10) };
+            // Pre-seed our own `fork-<my_pid>` directory with the old attempt's metadata to
+            // simulate a container restart reusing the exact same child PID!
+            let my_pid = unsafe { libc::getpid() };
+            let src = sp_pid.path().join(format!("fork-{p_c1}"));
+            let dst = sp_pid.path().join(format!("fork-{my_pid}"));
+            if src != dst {
+                let _ = std::fs::create_dir_all(&dst);
+                for f in ["meta.json", "cursor.json", "spool.wal", "batches.log"] {
+                    if src.join(f).exists() {
+                        let _ = std::fs::copy(src.join(f), dst.join(f));
+                    }
+                }
+            }
+            for s in 10..20i64 {
+                let _ = h_p2.log_point(s, "child", 1.0);
+            }
+            let ok = h_p2.flush(Duration::from_secs(5)).is_ok_and(|s| s.is_drained());
+            unsafe { libc::_exit(if ok { 0 } else { 9 }) };
+        }
+        let st_c2 = wait_child(p_c2);
+        assert!(libc::WIFEXITED(st_c2) && libc::WEXITSTATUS(st_c2) == 0, "reused-pid child status {st_c2}");
+        assert!(h_p2.finish(Duration::from_secs(5)).unwrap().is_drained());
+        assert_eq!(rt.block_on(lineage_count(&base, "fork-proj", "rpid", "loss")), 20);
+        assert_eq!(rt.block_on(lineage_count(&base, "fork-proj", "rpid", "child")), 20);
+
         rt.block_on(srv.stop()).unwrap();
         drop(rt);
     }
