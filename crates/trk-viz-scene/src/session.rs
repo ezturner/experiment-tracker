@@ -268,6 +268,8 @@ pub struct Session {
     pub delta_bytes: Option<usize>,
     /// Time the server spent on the last answer.
     pub server_us: Option<u64>,
+    /// Monotonic counter bumped on every reply, retry, or project reset so UIs redraw immediately.
+    activity: u64,
 }
 
 impl Session {
@@ -302,6 +304,7 @@ impl Session {
             panels: Arc::default(),
             delta_bytes: None,
             server_us: None,
+            activity: 0,
         }
     }
 
@@ -311,6 +314,10 @@ impl Session {
     /// how long the UI may sleep before calling again.
     pub fn update(&mut self, scene: &mut Scene, now: f64) -> f64 {
         self.receive(now);
+        // Another project's table or runs must never leak across a project switch.
+        if self.runs.have.as_ref().is_some_and(|h| Some(&h.key.project) != scene.project.as_ref()) {
+            self.forget_project();
+        }
         let mut wake = f64::INFINITY;
         self.ask_tables(scene, now, &mut wake);
         if scene.screen == Screen::Compare {
@@ -395,6 +402,19 @@ impl Session {
         self.client.ask((Part::Sql, seq), Ask::Sql(request));
     }
 
+    /// Clears all project-scoped caches while keeping the project list and client alive.
+    pub fn forget_project(&mut self) {
+        self.runs = Slot::default();
+        self.sides = sides::Sides::default();
+        self.evals = evals::Evals::default();
+        self.sql = Slot::default();
+        self.runs_round = 0;
+        self.run_round = 0;
+        self.forget_run();
+        self.files = files::Files::default();
+        self.activity = self.activity.wrapping_add(1);
+    }
+
     fn forget_run(&mut self) {
         self.run = Slot::default();
         self.bands = Slot::default();
@@ -422,6 +442,9 @@ impl Session {
 
     fn receive(&mut self, now: f64) {
         let replies: Vec<_> = self.client.replies().collect();
+        if !replies.is_empty() {
+            self.activity = self.activity.wrapping_add(1);
+        }
         for r in replies {
             let ((part, seq), meta) = (r.tag, r.meta);
             if part == Part::Delta {
@@ -715,6 +738,12 @@ impl Session {
         self.sides.retry();
         self.evals.retry();
         self.files.retry();
+        self.activity = self.activity.wrapping_add(1);
+    }
+
+    /// Monotonic counter incremented whenever any reply arrives, a retry starts, or the project resets.
+    pub fn activity_version(&self) -> u64 {
+        self.activity
     }
 
     /// Fetches the run again, as after resuming from a pinned snapshot.
@@ -759,7 +788,8 @@ impl Session {
         fn sent<T>(s: &Slot<T>) -> bool {
             s.sent.is_some()
         }
-        sent(&self.runs)
+        sent(&self.projects)
+            || sent(&self.runs)
             || sent(&self.run)
             || sent(&self.bands)
             || sent(&self.window)
