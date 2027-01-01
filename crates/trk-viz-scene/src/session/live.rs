@@ -2,15 +2,15 @@
 //! opens now does. The clock is the test's own.
 
 use super::*;
-use crate::Link;
+use crate::{Link, link::Align};
 use std::{
     path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
 use trk_core::{
-    AttemptSpec, ProjectId, RunId, WriterSpec,
-    api::{AttemptCreated, CreateRun},
+    AttemptSpec, ProjectId, RunId, SchemaOrPlacementSpec, WriterSpec,
+    api::{AttemptCreated, CreateRun, PatchRun},
 };
 use trk_store::{Mode, Store, StoreConfig};
 
@@ -40,6 +40,10 @@ impl Lab {
     fn create(&self, name: &str) -> RunId {
         let req = CreateRun { name: name.into(), ..CreateRun::default() };
         RunId(self.rt.block_on(self.store().create_run(self.project, req)).unwrap().run_id)
+    }
+    fn state(&self, state: RunState) {
+        let patch = PatchRun { state: Some(state), ..PatchRun::default() };
+        self.rt.block_on(self.store().patch_run(self.run, patch, None)).unwrap();
     }
     fn attempt(&self, resume_step: Option<i64>) -> AttemptCreated {
         let spec = AttemptSpec { resume_step, ..AttemptSpec::default() };
@@ -249,5 +253,105 @@ fn switching_back_keeps_what_was_there() {
         assert_eq!(t.curve(), before, "later, queued: {queued}");
         assert!(arrived.try_recv().is_err(), "nothing had to be fetched again, queued: {queued}");
     }
+    lab.stop();
+}
+
+#[test]
+fn a_run_that_is_not_running_is_looked_at_again() {
+    let lab = Lab::new();
+    let mut live = lab.open("view=lineage");
+    assert_eq!(live.s.detail().unwrap().run.state, RunState::Created);
+    let minute = |t: &mut Tab, from: i32| {
+        for now in from..from + 60 {
+            t.drive(f64::from(now), |_| true);
+        }
+    };
+    lab.resume(0..100);
+    minute(&mut live, 1);
+    assert_eq!(live.s.detail().unwrap().run.state, RunState::Running);
+    assert_eq!(live.curve(), (0, 99, 100, 1.0, 0));
+
+    // Finished and then taken up again.
+    lab.state(RunState::Finished);
+    minute(&mut live, 61);
+    assert_eq!(live.s.detail().unwrap().run.state, RunState::Finished);
+    lab.resume(100..150);
+    minute(&mut live, 121);
+    assert_eq!(live.curve(), (0, 149, 150, 2.0, 0));
+
+    // Pinned, there is nothing to look for.
+    live.scene.snap = live.head();
+    live.drive(181.0, |_| true);
+    let version = live.s.detail_version();
+    minute(&mut live, 182);
+    assert_eq!(live.s.detail_version(), version);
+    lab.stop();
+}
+
+#[test]
+fn compared_runs_are_looked_at_again_too() {
+    let lab = Lab::new();
+    let snap = lab.resume(0..100);
+    lab.create("other");
+    lab.state(RunState::Finished);
+    let open = |query: &str| {
+        let scene = Scene::open(Link::parse(&format!("project=live&{query}")));
+        let mut t = Tab { s: Session::new(lab.http()), scene };
+        t.drive(0.0, |_| true);
+        t
+    };
+    let mut pair = open("screen=compare&runs=tail,other&align=step");
+    assert_eq!(pair.scene.compare.align, Align::Step);
+    let (mut matrix, mut pinned) =
+        (open("screen=evals&runs=tail,other"), open(&format!("screen=evals&runs=tail,other&snaps={snap},")));
+    let last = |t: &mut Tab| match t.scene.screen {
+        Screen::Compare => t.s.versus().map(|v| crate::scene::last_step(&v.runs[0])),
+        _ => t.s.eval_runs(&t.scene).map(|r| crate::scene::last_step(&r[0])),
+    };
+    assert_eq!([&mut pair, &mut matrix, &mut pinned].map(last), [Some(99); 3]);
+    lab.resume(100..150);
+    for now in 1..=60 {
+        for t in [&mut pair, &mut matrix, &mut pinned] {
+            t.drive(f64::from(now), |_| true);
+        }
+    }
+    assert_eq!([&mut pair, &mut matrix, &mut pinned].map(last), [Some(149), Some(149), Some(99)]);
+    lab.stop();
+}
+
+#[test]
+fn a_brush_asks_once_per_interval_however_fast_the_answers() {
+    let lab = Lab::new();
+    lab.rt.block_on(async {
+        let a = lab.store().create_attempt(lab.run, AttemptSpec::default()).await.unwrap().attempt_id;
+        let spec = WriterSpec { label: "trainer".into(), ..WriterSpec::default() };
+        let runs = &lab.store().runs;
+        let writer = runs.register_writer(lab.run, &spec).await.unwrap().id.0;
+        let schema = runs.register_schema(lab.run, &SchemaOrPlacementSpec::Routing { experts: 3 }).await.unwrap();
+        let row = |layer: i32, step: i64| {
+            let metric = format!("moe/layer_{layer}/expert_counts");
+            serde_json::json!({"metric": metric, "step": step, "schema_id": schema, "counts": [1, 2, 3]})
+        };
+        let rows: Vec<_> = (0..6).flat_map(|layer| (0..10).map(move |step| (layer, step))).collect();
+        let rows: Vec<_> = rows.into_iter().map(|(layer, step)| row(layer, step)).collect();
+        let body = serde_json::json!({"attempt": a, "writer": writer, "seq": 1, "fixed_counts": rows});
+        lab.store().append_json(lab.project, lab.run, serde_json::from_value(body).unwrap()).await.unwrap();
+    });
+    let mut t = lab.open("view=lineage");
+    t.scene.go(Screen::Routing);
+    let d = t.s.detail().unwrap().clone();
+    let mut seen = vec![];
+    // Every 16 ms another window, each answered before the next.
+    for frame in 0..4 {
+        t.scene.set_window(f64::from(frame), 10.0, &d);
+        t.drive(0.1 + 0.016 * f64::from(frame), |t| t.s.matrix_version() > 0);
+        seen.push(t.s.matrix().unwrap().kpi.observed_steps);
+    }
+    assert_eq!(seen, [10, 10, 10, 10]);
+    // The brush holds still, and the last window is asked for when the interval is over.
+    let wake = t.update(0.15);
+    assert!(wake > 0.0 && wake <= 0.0101, "{wake}");
+    t.drive(0.161, |_| true);
+    assert_eq!(t.s.matrix().unwrap().kpi.observed_steps, 7);
     lab.stop();
 }

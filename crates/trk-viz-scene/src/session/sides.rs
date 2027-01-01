@@ -1,6 +1,6 @@
 //! Loads the runs that Screen 4 compares, each with slots of its own.
 
-use super::{HEARTBEAT, Key, Memo, Pace, Session, Slot, WINDOW_BUCKETS, window};
+use super::{Key, Memo, Pace, Session, Slot, WINDOW_BUCKETS, patience, window};
 use crate::{
     anomaly,
     axis::Viewport,
@@ -9,10 +9,7 @@ use crate::{
     scene::Scene,
 };
 use std::sync::Arc;
-use trk_core::{
-    RunState,
-    api::{QueryKind, RunDetail, Spike, Test},
-};
+use trk_core::api::{QueryKind, RunDetail, Spike, Test};
 use trk_viz_data::{
     Answer, Ask, Failure, Meta,
     series::{Bands, Hit},
@@ -262,13 +259,14 @@ impl Session {
 
     fn ask_side(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
         let side = &mut self.sides.all[i];
-        let running = side.run.value().is_some_and(|d| d.run.state == RunState::Running);
-        if running && side.run.sent.is_none() {
-            if now >= side.polled + HEARTBEAT {
+        if let Some(patience) = side.run.value().map(|d| patience(d))
+            && side.run.sent.is_none()
+        {
+            if now >= side.polled + patience {
                 side.round += 1;
                 side.polled = now;
             }
-            *wake = wake.min((side.polled + HEARTBEAT - now).max(0.0));
+            *wake = wake.min((side.polled + patience - now).max(0.0));
         }
         let key = Key { project: project.into(), run: side.name.clone(), refresh: side.round, ..Key::default() };
         if side.run.due(&key, Pace::Now, now, wake) {

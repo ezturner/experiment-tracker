@@ -219,7 +219,8 @@ run, or a comparison. Without WebGPU everything runs on the CPU and the page say
 
 The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
-at the latest after five minutes.
+at the latest after five minutes. An open run that is not running is looked at again every 30 seconds, in
+case it starts or is taken up again.
 
 <details><summary>Screenshots without a display</summary>
 

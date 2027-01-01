@@ -49,6 +49,8 @@ const LIVE: f64 = 1.5;
 const REFRESH: f64 = 5.0;
 /// Heartbeats move even while a run logs nothing.
 const HEARTBEAT: f64 = 15.0;
+/// A run that is not running may start, or be taken up again.
+const IDLE: f64 = 30.0;
 const RUNS_REFRESH: f64 = 10.0;
 pub const RETRY: f64 = 3.0;
 
@@ -128,11 +130,13 @@ struct Slot<T> {
     arrived: Option<Arrived<T>>,
     want: Option<(Key, f64)>,
     failed: Option<(Key, Failure, f64)>,
+    /// When it last asked, whether or not that has been answered.
+    asked: f64,
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self { have: None, sent: None, arrived: None, want: None, failed: None }
+        Self { have: None, sent: None, arrived: None, want: None, failed: None, asked: f64::NEG_INFINITY }
     }
 }
 
@@ -173,7 +177,7 @@ impl<T> Slot<T> {
                     now + SETTLE
                 }
             },
-            Pace::Throttle => self.sent.as_ref().map_or(now, |s| s.2 + THROTTLE),
+            Pace::Throttle => self.asked + THROTTLE,
         };
         if now + 1e-6 < ready {
             *wake = wake.min(ready - now);
@@ -190,6 +194,7 @@ impl<T> Slot<T> {
     fn send(&mut self, seq: u64, key: Key, now: f64) {
         self.failed = None;
         self.arrived = None;
+        self.asked = now;
         self.sent = Some((seq, key, now));
     }
     /// Takes an answer unless a later question has replaced this one. [`Self::due`] files it: between
@@ -628,14 +633,21 @@ impl Session {
         }
     }
 
-    /// Polls a running run for what changed since the bands were loaded.
+    /// Looks at the run again every now and then, and polls a running one for what changed since the
+    /// bands were loaded.
     fn follow(&mut self, scene: &Scene, d: &RunDetail, now: f64, wake: &mut f64) {
-        if d.run.state != RunState::Running || scene.snap.is_some() || scene.screen == Screen::Runs {
+        if scene.snap.is_some() || scene.screen == Screen::Runs {
             return;
         }
-        if now >= self.followed_at + HEARTBEAT && self.run.sent.is_none() {
+        let due = self.followed_at + patience(d);
+        if now >= due && self.run.sent.is_none() {
             self.run_round += 1;
             self.followed_at = now;
+        } else if now < due {
+            *wake = wake.min(due - now);
+        }
+        if d.run.state != RunState::Running {
+            return;
         }
         // The other parts catch up less often; they are far larger than the update itself.
         if self.head > self.followed {
@@ -1036,6 +1048,11 @@ impl Session {
     }
 }
 
+/// How old the record of a run on screen may get.
+fn patience(d: &RunDetail) -> f64 {
+    if d.run.state == RunState::Running { HEARTBEAT } else { IDLE }
+}
+
 /// `moe/drop_fraction`, shown above the routing matrix.
 pub fn drop_metric(d: &RunDetail) -> Option<i32> {
     d.metrics.iter().find(|m| m.name == "moe/drop_fraction").map(|m| m.id.0)
@@ -1175,6 +1192,19 @@ mod tests {
             s.due(&key(1), pace, 1.05, &mut wake);
             assert_eq!(s.value().map(|v| **v), Some(1));
         }
+    }
+
+    #[test]
+    fn a_throttle_counts_from_the_last_question_and_not_its_answer() {
+        let key = |r: i64| Key { range: Some([r, r + 1]), ..Key::default() };
+        let mut s: Slot<i32> = Slot::default();
+        let mut wake = f64::INFINITY;
+        assert!(s.due(&key(1), Pace::Throttle, 1.0, &mut wake));
+        s.send(1, key(1), 1.0);
+        s.receive(1, Meta::default(), Ok(1), 1.001);
+        assert!(!s.due(&key(2), Pace::Throttle, 1.016, &mut wake));
+        assert!((wake - 0.044).abs() < 1e-9, "{wake}");
+        assert!(s.due(&key(3), Pace::Throttle, 1.061, &mut wake));
     }
 
     #[test]

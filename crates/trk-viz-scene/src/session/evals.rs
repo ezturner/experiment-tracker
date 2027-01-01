@@ -1,6 +1,6 @@
 //! Loads runs, eval bands, and selected-benchmark progression curves for Screen 7 (`7:Evals`).
 
-use super::{BUCKETS, HEARTBEAT, Key, Memo, Pace, Session, Slot};
+use super::{BUCKETS, Key, Memo, Pace, Session, Slot, patience};
 use crate::{
     anomaly,
     evals::{self, EvalMatrix, RunRef},
@@ -12,10 +12,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::Arc,
 };
-use trk_core::{
-    RunState,
-    api::{QueryKind, RunDetail},
-};
+use trk_core::api::{QueryKind, RunDetail};
 use trk_viz_data::{
     Answer, Ask, Failure, Meta,
     series::{Bands, Ranks},
@@ -238,13 +235,15 @@ impl Session {
 
     fn ask_eval_run(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
         let side = &mut self.evals.sides[i];
-        let running = side.run.value().is_some_and(|d| d.run.state == RunState::Running && side.key.snapshot.is_none());
-        if running && side.run.sent.is_none() {
-            if now >= side.polled + HEARTBEAT {
+        let live = side.run.value().filter(|_| side.key.snapshot.is_none());
+        if let Some(patience) = live.map(|d| patience(d))
+            && side.run.sent.is_none()
+        {
+            if now >= side.polled + patience {
                 side.round += 1;
                 side.polled = now;
             }
-            *wake = wake.min((side.polled + HEARTBEAT - now).max(0.0));
+            *wake = wake.min((side.polled + patience - now).max(0.0));
         }
         let key = Key {
             project: project.into(),
