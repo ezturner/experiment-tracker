@@ -191,3 +191,74 @@ fn queries_from_the_shell() {
     assert!(stdout(&ask("SELECT 1 AS one", &[])).contains("one"));
     drop(server);
 }
+
+#[tokio::test]
+async fn sync_subcommand_uploads_offline_spool() {
+    let data = tempfile::tempdir().unwrap();
+    let spool = tempfile::tempdir().unwrap();
+
+    // Log offline while pointing at an unreachable port.
+    let cfg = trk_client::ClientConfig::new("http://127.0.0.1:1", "cli-proj", "offline-run", spool.path());
+    let handle = trk_client::RunHandle::open(cfg).unwrap();
+    for step in 0..10 {
+        handle.log(step, &[("loss", 5.0 - step as f64 * 0.25)]).unwrap();
+    }
+    let stats = handle.finish(std::time::Duration::from_millis(100)).unwrap();
+    assert!(!stats.is_drained());
+
+    // Start the server and replay via `trk sync`.
+    let server = Served::new(data.path());
+    let out =
+        stdout(&run(data.path(), &["sync", spool.path().to_str().unwrap(), "--server", &server.base, "--finish"]));
+    assert!(out.contains("10 records (10 points)") && out.contains("acked seq 10/10"), "{out}");
+
+    let detail = server.call("/v1/projects/cli-proj/runs/offline-run", None).await;
+    assert_eq!(detail["run"]["state"], "finished");
+    let loss = detail["metrics"].as_array().unwrap().iter().find(|m| m["name"] == "loss").unwrap();
+    assert_eq!(loss["samples"], 10);
+
+    // Syncing again via a URL alias (`localhost` via TRK_SERVER) must succeed as a no-op (no 409).
+    let alias = server.base.replace("127.0.0.1", "localhost");
+    let o_alias =
+        trk(data.path()).env("TRK_SERVER", &alias).args(["sync", spool.path().to_str().unwrap()]).output().unwrap();
+    let out_alias = stdout(&o_alias);
+    assert!(out_alias.contains("0 records (0 points)"), "{out_alias}");
+
+    // Syncing with no CA bundle over plain HTTP still succeeds cleanly.
+    let o_noca = trk(data.path())
+        .env("SSL_CERT_FILE", "/nonexistent/ca.pem")
+        .env("SSL_CERT_DIR", "/nonexistent/certs")
+        .args(["sync", spool.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(o_noca.status.success(), "{o_noca:?}");
+
+    // Missing spool directory exits non-zero with a clear not-found error.
+    let err_missing = failure(&run(data.path(), &["sync", "/nonexistent/trk-spool-dir"]));
+    assert!(err_missing.contains("not found") || err_missing.contains("no spool"), "{err_missing}");
+
+    // Mid-file WAL corruption must fail `trk sync --finish` with exit code 1 and refuse to finish.
+    let bad_spool = tempfile::tempdir().unwrap();
+    let h = trk_client::RunHandle::open(trk_client::ClientConfig::new(
+        "http://127.0.0.1:1",
+        "cli-proj",
+        "corrupt-run",
+        bad_spool.path(),
+    ))
+    .unwrap();
+    for step in 0..40 {
+        h.log(step, &[("loss", 1.0)]).unwrap();
+    }
+    drop(h);
+    let wal = bad_spool.path().join("spool.wal");
+    let mut raw = std::fs::read(&wal).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0x42;
+    std::fs::write(&wal, &raw).unwrap();
+
+    let err_corrupt =
+        failure(&run(data.path(), &["sync", bad_spool.path().to_str().unwrap(), "--server", &server.base, "--finish"]));
+    assert!(err_corrupt.contains("corrupt"), "{err_corrupt}");
+    let bad_detail = server.call("/v1/projects/cli-proj/runs/corrupt-run", None).await;
+    assert_ne!(bad_detail["run"]["state"], "finished");
+}

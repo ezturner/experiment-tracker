@@ -3,12 +3,15 @@
 
 use crate::{Shared, error::ApiError};
 use axum::{
+    Json,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use serde_json::json;
+use trk_core::api::headers as api_headers;
 
 fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -69,10 +72,35 @@ pub async fn check(State(app): State<Shared>, request: Request, next: Next) -> R
             }
         }
     };
-    match refused {
-        Some(e) => e.into_response(),
-        None => next.run(request).await,
+    if let Some(e) = refused {
+        return e.into_response();
     }
+    let store_header = HeaderName::from_static(api_headers::STORE_ID);
+    let store_val = HeaderValue::from_str(&app.store.store_id).ok();
+    if api
+        && path != "/v1/stats"
+        && let Some(expected) = headers.get(&store_header).and_then(|v| v.to_str().ok())
+        && expected != app.store.store_id
+    {
+        let mut resp = (
+            StatusCode::PRECONDITION_FAILED,
+            Json(json!({
+                "error": "StoreMismatch",
+                "message": "server store identity changed; re-register run and metrics",
+                "store_id": app.store.store_id,
+            })),
+        )
+            .into_response();
+        if let Some(val) = store_val {
+            resp.headers_mut().insert(store_header, val);
+        }
+        return resp;
+    }
+    let mut resp = next.run(request).await;
+    if api && let Some(val) = store_val {
+        resp.headers_mut().insert(store_header, val);
+    }
+    resp
 }
 
 #[cfg(test)]

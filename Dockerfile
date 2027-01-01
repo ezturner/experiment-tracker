@@ -8,8 +8,8 @@ FROM build-base AS build-server
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
-RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=experiment-tracker-target-server,target=/src/target,sharing=locked \
     cargo build --locked --release -p trk-cli --bin trk && \
     install -s target/release/trk /usr/local/bin/trk
@@ -21,8 +21,8 @@ RUN --mount=type=cache,id=experiment-tracker-apt-cache,target=/var/cache/apt,sha
     apt-get update && \
     apt-get install -y --no-install-recommends pkg-config libssl-dev
 RUN rustup target add wasm32-unknown-unknown
-RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     cargo install --locked trunk
 
 # Build the WebAssembly browser UI bundle with trunk.
@@ -30,8 +30,8 @@ FROM web-toolchain AS build-web
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
-RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=experiment-tracker-target-web,target=/src/target,sharing=locked \
     --mount=type=cache,id=experiment-tracker-trunk,target=/root/.cache/trunk \
     cd crates/trk-ui && trunk build --release --dist /usr/share/trk/web
