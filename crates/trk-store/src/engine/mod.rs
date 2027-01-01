@@ -228,12 +228,13 @@ impl Hot {
 }
 
 pub struct Engine {
+    /// `None` when the store is open for inspection only. Comes first, and so is dropped first: the
+    /// catalog holds the lock on the directory that the last batches are still written to.
+    log: Option<Log>,
     runs: Arc<dyn RunStoreV4>,
     io: Arc<dyn SegmentIo>,
     hot: RwLock<FxHashMap<RunId, Arc<Hot>>>,
     loading: tokio::sync::Mutex<()>,
-    /// `None` when the store is open for inspection only.
-    log: Option<Log>,
     node: Option<Arc<Node>>,
     counters: Arc<Counters>,
     cache: TileCache,
@@ -243,7 +244,7 @@ pub struct Engine {
     /// Distinguishes files written in the same millisecond.
     serial: AtomicU64,
     /// Signalled when the live ring passes its soft limit.
-    pub pressure: Notify,
+    pub pressure: Arc<Notify>,
 }
 
 /// Where batches become durable before they are acknowledged.
@@ -295,11 +296,11 @@ impl Unsealed {
 impl Engine {
     fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
         Self {
+            log: None,
             runs,
             io,
             hot: RwLock::default(),
             loading: tokio::sync::Mutex::default(),
-            log: None,
             node: None,
             counters: Arc::default(),
             cache: moka::sync::Cache::builder()
@@ -310,7 +311,7 @@ impl Engine {
             seals: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
             serial: AtomicU64::new(0),
-            pressure: Notify::new(),
+            pressure: Arc::default(),
         }
     }
 

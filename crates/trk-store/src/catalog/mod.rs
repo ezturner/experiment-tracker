@@ -12,7 +12,7 @@ use crate::traits::*;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 pub use state::{LIVE_SAMPLE, Lease, LineageRef, Next, Op, RunGraph, RunHead, State};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, fs::File, sync::Arc, time::Duration};
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, MetricDef, MetricSpec, ProjectId, ProjectRecord, Result, RunId,
     RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec,
@@ -83,6 +83,9 @@ impl Journal for ReadOnly {
 struct Inner {
     state: RwLock<State>,
     journal: Box<dyn Journal>,
+    /// Keeps other writers out of the data directory for as long as anything here can still commit:
+    /// a handle somebody kept after the store was dropped, or a commit whose caller went away.
+    _lock: Option<File>,
 }
 
 impl Inner {
@@ -111,7 +114,12 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(state: State, journal: Box<dyn Journal>) -> Self {
-        Self { inner: Arc::new(Inner { state: RwLock::new(state), journal }), writer: Arc::default() }
+        Self::locked(state, journal, None)
+    }
+
+    /// The writer of a data directory. `lock` is let go with the last handle to the catalog.
+    pub fn locked(state: State, journal: Box<dyn Journal>, lock: Option<File>) -> Self {
+        Self { inner: Arc::new(Inner { state: RwLock::new(state), journal, _lock: lock }), writer: Arc::default() }
     }
 
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes

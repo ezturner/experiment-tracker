@@ -32,6 +32,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 use trk_core::{
     AttemptSpec, BatchV4, Error, FixedCountsBatch, GlobalAttemptId, HistoryParent, MetricId, MetricKind, MetricSpec,
     ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, ScalarColumns, ViewMode, WriterId,
@@ -125,7 +126,6 @@ pub struct Store {
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     node: Option<Arc<Node>>,
     read_only: bool,
-    _lock: Option<File>,
 }
 
 /// What a run logged, as one view of one snapshot shows it.
@@ -152,7 +152,10 @@ fn lock(data: &Path) -> Result<File> {
     let file = File::options().create(true).append(true).open(path).map_err(io_err("open writer.lock"))?;
     // SAFETY: the descriptor belongs to `file`, which is open.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Conflict(format!("another trk process is using {}", data.display())));
+        return Err(Error::Conflict(format!(
+            "another trk process is using {}, or this one still holds on to a store it opened there",
+            data.display()
+        )));
     }
     Ok(file)
 }
@@ -220,7 +223,7 @@ impl Store {
                     Catalog::new(found.state, Box::new(ReadOnly))
                 } else {
                     let (journal, state) = file::FileJournal::open(&dir, found)?;
-                    Catalog::new(state, Box::new(journal))
+                    Catalog::locked(state, Box::new(journal), guard)
                 };
                 (Arc::new(runs), unsealed)
             }
@@ -254,7 +257,7 @@ impl Store {
                     Catalog::new(o.state, Box::new(ReadOnly))
                 } else {
                     let journal = pg::PgJournal::take_over(o.pool, &id).await?;
-                    Catalog::new(o.state, Box::new(journal))
+                    Catalog::locked(o.state, Box::new(journal), guard)
                 };
                 (Arc::new(runs), unsealed)
             }
@@ -265,7 +268,7 @@ impl Store {
         }
         let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
         let engine = Engine::open(runs.clone(), io, wal, unsealed, cfg.engine.clone(), cfg.read_only).await?;
-        Ok(Self::start(cfg, id, runs, engine, None, guard))
+        Ok(Self::start(cfg, id, runs, engine, None))
     }
 
     /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
@@ -314,7 +317,7 @@ impl Store {
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
         let engine = Engine::join(runs.clone(), Arc::new(io), node.clone(), cfg.engine.clone(), cfg.read_only);
         let listen = cfg.background || cfg.read_only;
-        let store = Self::start(cfg, id, runs, engine, Some(node), None);
+        let store = Self::start(cfg, id, runs, engine, Some(node));
         if listen {
             let runs = Arc::downgrade(&store.runs);
             store.background.lock().push(tokio::spawn(cluster::listen(runs, pool)));
@@ -328,7 +331,6 @@ impl Store {
         runs: Arc<dyn RunStoreV4>,
         engine: Arc<Engine>,
         node: Option<Arc<Node>>,
-        guard: Option<File>,
     ) -> Arc<Self> {
         let store = Arc::new(Self {
             mode: cfg.mode,
@@ -349,11 +351,10 @@ impl Store {
             background: Mutex::default(),
             node,
             read_only: cfg.read_only,
-            _lock: guard,
         });
         if cfg.background && !cfg.read_only {
             let ttl = cfg.lease_ttl;
-            let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.clone(), ttl));
+            let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.pressure.clone(), ttl));
             let counts = tokio::spawn(recount(Arc::downgrade(&store)));
             store.background.lock().extend([task, counts]);
         }
@@ -1037,8 +1038,9 @@ pub fn concat(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     }
 }
 
-/// Seals due runs, merges small segments and keeps the runs table current.
-async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
+/// Seals due runs, merges small segments and keeps the runs table current. Between rounds it holds
+/// nothing of the store, which would keep the data directory locked after everybody else let go.
+async fn maintain(store: Weak<Store>, pressure: Arc<Notify>, ttl: Duration) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     // Well inside the 30 s after which a run counts as silent.
     let mut samples = tokio::time::interval(Duration::from_secs(5));
@@ -1051,18 +1053,21 @@ async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
         tokio::select! {
             _ = tick.tick() => {}
             _ = samples.tick() => {
-                engine.runs().touch_samples().await;
+                let Some(store) = store.upgrade() else { return };
+                store.runs.touch_samples().await;
                 continue;
             }
             _ = leases.tick() => {
-                if let Err(e) = engine.renew().await {
+                let Some(store) = store.upgrade() else { return };
+                if let Err(e) = store.engine.renew().await {
                     tracing::warn!("could not renew leases: {e}");
                 }
                 continue;
             }
-            () = engine.pressure.notified() => {}
+            () = pressure.notified() => {}
         }
         let Some(store) = store.upgrade() else { return };
+        let engine = &store.engine;
         if let Err(e) = engine.refresh_live().await {
             tracing::warn!("could not refresh live summaries: {e}");
         }

@@ -356,6 +356,30 @@ async fn a_first_start_that_was_interrupted_can_be_repeated() {
     }
 }
 
+#[tokio::test]
+async fn a_handle_that_is_kept_keeps_the_directory_locked() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let config = StoreConfig { background: true, ..env.config() };
+    let store = Store::open(config.clone()).await.unwrap();
+    store.runs.ensure_project("local", "one").await.unwrap();
+    let (runs, metrics) = (store.runs.clone(), store.metrics.clone());
+    drop(store);
+    let busy = async || matches!(Store::open(config.clone()).await, Err(Error::Conflict(m)) if m.contains("holds on"));
+    // Either handle can still write, so a second writer would hand out the same ids.
+    assert!(busy().await);
+    runs.ensure_project("local", "two").await.unwrap();
+    drop(runs);
+    assert!(busy().await);
+    drop(metrics);
+    let store = Store::open(config.clone()).await.unwrap();
+    let projects = store.runs.list_projects().await.unwrap();
+    assert_eq!(projects.iter().map(|(p, _)| (p.id.0, p.slug.as_str())).collect::<Vec<_>>(), [(1, "one"), (2, "two")]);
+    // Background work alone does not keep it: it had a second to start here.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(store);
+    assert!(Store::open(config).await.is_ok());
+}
+
 every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let first = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
