@@ -17,7 +17,7 @@ This page defines the full data lifecycle after data is written — snapshot-saf
 Because HTTP readers are stateless (they never explicitly "release" a snapshot) and child forks permanently pin `pinned_snapshot` on a parent run:
 1. Compute `pinned_revs = { all fork_pinned_snapshots(run) } ∪ { recent_revs within snapshot_retention_window (default 1h) }`.
 2. Compaction may physically drop an overwritten `(metric, writer, step, seq_old, rev_old)` row **only if** no `p ∈ pinned_revs` satisfies `rev_old <= p < rev_new`. The transaction that swaps the segments checks the fork pins again: one that arrived during the merge, through any node, makes the compactor choose its inputs anew.
-3. Requests specifying an explicit `snapshot` older than `snapshot_retention_window` that is not in `fork_pinned_snapshots` return **`410 SnapshotExpired`** (prompting the UI to re-pin to `head`).
+3. Requests specifying an explicit `snapshot` older than `snapshot_retention_window` that is not in `fork_pinned_snapshots` return **`410 SnapshotExpired`** (prompting the UI to re-pin to `head`). Retention is checked before any cache, so an expired snapshot is refused even where its answer is still cached.
 4. **Non-blocking retirement (`retired_at`):** Compaction writes *new* immutable objects, inserts the new `trk_parts` rows, and sets **`retired_at = now()`** on replaced `trk_parts` rows in one `epoch`-fenced manifest transaction (never immediately deleting the `trk_parts` row).
 
 ## 2. Deletion, Reference Counting & Garbage Collection

@@ -330,6 +330,37 @@ both_modes!(groups_are_answered_from_the_cache, env, {
     api.server.stop().await.unwrap();
 });
 
+both_modes!(a_rank_registered_later_renames_what_was_cached, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    api.frame(RUN, key, &series(ids.metrics[0], 0..10, |_| 1.0), &FixedCountsBatch::default()).await.ok();
+    let fork = json!({ "name": "child", "history_parent": { "parent_run": "r1", "fork_step_inclusive": 9 } });
+    assert_eq!(api.post("/v1/projects/demo/runs", fork).await.status, StatusCode::CREATED);
+    let child = "/v1/projects/demo/runs/child";
+    let attempt = api.post(&format!("{child}/attempts"), json!({})).await.ok().json();
+    let ask = json!({ "kind": "scan", "metric": "loss", "snapshot": attempt["snapshot"] });
+    let asked = async || {
+        let r = api.query(child, ask.clone()).await;
+        (ints::<Int32Type>(&r.table(), "writer")[0], r.header(headers::PATH) == "cache")
+    };
+    let join = async |rank: i32| {
+        let path = format!("{child}/attempts/{}/writers", attempt["attempt_id"]);
+        let w = api.post(&path, json!({ "label": format!("rank {rank}"), "rank": rank })).await.ok().json();
+        w["writer_id"].as_i64().unwrap() as i32
+    };
+    assert_eq!(asked().await, (ids.writers[0], false));
+    assert_eq!(asked().await, (ids.writers[0], true));
+    // A rank the parent never had changes nothing about what it logged.
+    join(1).await;
+    assert_eq!(asked().await, (ids.writers[0], true));
+    let renamed = join(0).await;
+    assert_ne!(renamed, ids.writers[0]);
+    assert_eq!(asked().await, (renamed, false));
+    assert_eq!(asked().await, (renamed, true));
+    api.server.stop().await.unwrap();
+});
+
 both_modes!(sql_reads_and_never_writes, env, {
     let api = env.serve(Options::default()).await;
     let ids =

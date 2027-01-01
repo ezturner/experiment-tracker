@@ -1,7 +1,8 @@
 //! Metric queries: one computation per distinct question, however many viewers ask it.
 //!
-//! A result is a pure function of the run, its snapshot, its lineage and the request, so finished
-//! ones are cached. Identical requests in flight share a leader task that no viewer can cancel.
+//! A result is a pure function of the run, its snapshot, its lineage, the names of its writers and
+//! the request, so finished ones are cached. Identical requests in flight share a leader task that no
+//! viewer can cancel.
 
 use crate::{
     Shared,
@@ -151,7 +152,8 @@ fn key(run: RunId, r: &Resolved, q: &QueryRequest, compression: Compression) -> 
     // The request with everything implicit filled in: the snapshot, and the ids behind its names.
     let pinned = QueryRequest { snapshot: Some(r.scope.snapshot), ..q.clone() };
     let mut h = blake3::Hasher::new();
-    let text = (run.0, r.lineage_epoch, format!("{:?}", r.scope.view), compression == Compression::Lz4, pinned);
+    let view = format!("{:?}", r.scope.view);
+    let text = (run.0, r.lineage_epoch, &*r.scope.renamed, view, compression == Compression::Lz4, pinned);
     h.update(&serde_json::to_vec(&text).unwrap_or_default());
     h.finalize().into()
 }

@@ -898,6 +898,14 @@ impl Engine {
         Ok(found)
     }
 
+    /// Fails for a snapshot that merging has overtaken, unless a fork pins it.
+    async fn retained(&self, run: RunId, snapshot: i64, floor: i64) -> Result<()> {
+        if snapshot < floor && !self.runs.fork_pins(run).await?.contains(&snapshot) {
+            return Err(Error::SnapshotExpired { requested: snapshot, floor });
+        }
+        Ok(())
+    }
+
     fn retire_wal(&self) {
         // A shared log forgets sealed batches in the same transaction that commits the segments.
         if let Some(Log::Local(wal)) = &self.log {
@@ -1225,6 +1233,15 @@ impl MetricStoreV4 for Engine {
     }
     async fn head(&self, run: RunId) -> Result<i64> {
         Ok(self.hot(run).await?.head())
+    }
+    async fn pin(&self, run: RunId, wanted: Option<i64>) -> Result<i64> {
+        let view = self.hot(run).await?.view();
+        let Some(snapshot) = wanted else { return Ok(view.head) };
+        if !(0..=view.head).contains(&snapshot) {
+            return Err(Error::Invalid(format!("the run is at snapshot {}, not {snapshot}", view.head)));
+        }
+        self.retained(run, snapshot, view.floor).await?;
+        Ok(snapshot)
     }
     async fn watermarks(&self, run: RunId) -> Result<Watermarks> {
         Ok(self.hot(run).await?.watermarks())

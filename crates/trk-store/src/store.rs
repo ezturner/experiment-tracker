@@ -596,6 +596,7 @@ impl Store {
             view,
             pieces: l.pieces(view)?,
             lineage: l.pieces(ViewMode::Lineage)?,
+            renamed: Arc::new(l.renamed()),
             metrics: None,
             writers: None,
             step_range: None,
@@ -608,8 +609,7 @@ impl Store {
     pub async fn resolve(&self, run: RunId, q: &QueryRequest) -> Result<Resolved> {
         q.check()?;
         let graph = self.runs.graph(run).await?;
-        let head = self.metrics.head(run).await?;
-        let snapshot = pinned(q.snapshot, head)?;
+        let snapshot = self.metrics.pin(run, q.snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
         let view = q.view_mode(lineage.latest_attempt())?;
         let mut scope = self.scope(graph.project, run, snapshot, view, &lineage)?;
@@ -742,8 +742,7 @@ impl Store {
         if record.deleted_at.is_some() {
             return Err(Error::NotFound(format!("run {run} not found")));
         }
-        let head = self.metrics.head(run).await?;
-        let snapshot = pinned(snapshot, head)?;
+        let snapshot = self.metrics.pin(run, snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
         let all = self.scope(record.project, run, snapshot, ViewMode::AllAttempts, &lineage)?;
         let pieces = lineage.pieces(ViewMode::Lineage)?;
@@ -1000,13 +999,6 @@ fn holds_routing(m: &MetricInfo) -> Result<bool> {
             Err(Error::Invalid(format!("metric '{}' holds routing counts as well as histograms", m.name)))
         }
         kind => Ok(kind != Some(CountKind::Histogram)),
-    }
-}
-
-fn pinned(wanted: Option<i64>, head: i64) -> Result<i64> {
-    match wanted {
-        Some(s) if !(0..=head).contains(&s) => Err(Error::Invalid(format!("the run is at snapshot {head}, not {s}"))),
-        s => Ok(s.unwrap_or(head)),
     }
 }
 

@@ -809,6 +809,39 @@ every_mode!(a_fork_below_its_parents_fork_point_reads_the_grandparent, env, {
     }
 });
 
+every_mode!(a_snapshot_expires_for_every_reader_at_once, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let pinned = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let forks = [lab.child("one", Some(("base", 9))).await, lab.child("two", Some(("base", 9))).await];
+    let doomed = lab.log(lab.key(0, 2), line(0..10, 2.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 3), line(0..10, 3.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    // `resolve` comes before any cached answer, and a run's description is cached itself.
+    let readable = async |snapshot| {
+        let q = QueryRequest { snapshot: Some(snapshot), ..lab.request(QueryKind::Scan) };
+        let expired = |e: Option<Error>| match e {
+            None => false,
+            Some(Error::SnapshotExpired { requested, floor }) => requested == snapshot && floor > snapshot,
+            Some(e) => panic!("{e}"),
+        };
+        let asked = expired(lab.store.resolve(lab.run, &q).await.err());
+        let detail = expired(lab.store.run_detail_at(lab.run, Some(snapshot)).await.err());
+        let health = expired(lab.store.health(lab.run, Some(snapshot)).await.err());
+        assert!(asked == detail && detail == health, "snapshot {snapshot}: {asked} {detail} {health}");
+        !asked
+    };
+    assert!(readable(pinned).await && readable(doomed).await);
+    lab.store.metrics.compact(lab.run, 2).await.unwrap();
+    assert!(readable(pinned).await && !readable(doomed).await);
+    // The pin lasts as long as the last fork that needs it.
+    lab.store.runs.soft_delete_run(forks[0], false).await.unwrap();
+    assert!(readable(pinned).await);
+    lab.store.runs.soft_delete_run(forks[1], false).await.unwrap();
+    assert!(!readable(pinned).await);
+});
+
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     let lab = Lab::new(env.open().await, 2).await;
     let runs = &lab.store.runs;

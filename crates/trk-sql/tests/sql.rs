@@ -94,6 +94,35 @@ async fn the_tables_say_what_the_ui_says() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_writer_goes_by_its_newest_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let store = Store::open(cfg).await.unwrap();
+    let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+    let new = CreateRun { name: "r".into(), ..CreateRun::default() };
+    let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+    let attempt = store.create_attempt(run, AttemptSpec::default()).await.unwrap().attempt_id;
+    let register = async |label: &str| {
+        let spec = WriterSpec { label: label.into(), rank: Some(0), ..WriterSpec::default() };
+        store.runs.register_writer(run, &spec).await.unwrap().id.0
+    };
+    let writer = register("old machine").await;
+    let batch = serde_json::json!({ "attempt": attempt, "writer": writer, "seq": 1,
+        "points": [{ "metric": "loss", "step": 0, "value": null }] });
+    let receipt = store.append_json(project, run, serde_json::from_value(batch).unwrap()).await.unwrap();
+    let sql = Sql::new(store.clone());
+    let label = async || {
+        let q = "SELECT writer FROM anomalies";
+        let q = SqlRequest { run: Some("r".into()), snapshot: Some(receipt.snapshot), ..ask(q) };
+        json(&sql.query(&q).await.unwrap().batch)[0]["writer"].clone()
+    };
+    assert_eq!(label().await, "old machine");
+    // Registering a rank again keeps its id and makes no new snapshot.
+    assert_eq!(register("new machine").await, writer);
+    assert_eq!(label().await, "new machine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn presets_run_as_they_are() {
     let dir = tempfile::tempdir().unwrap();
     let sql = Sql::new(seeded(dir.path()).await);

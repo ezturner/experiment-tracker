@@ -6,7 +6,12 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
 use trk_core::{
     AttemptRecord, BatchV4, Event, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4, ProjectId, ProjectRecord,
     Receipt, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId,
@@ -29,6 +34,8 @@ pub struct QueryScope {
     pub pieces: Vec<PieceV4>,
     /// What the `lineage` view of the same run and snapshot shows, whichever `view` is asked for.
     pub lineage: Vec<PieceV4>,
+    /// Writers that an ancestor knows by another id than the queried run, and that id.
+    pub renamed: Arc<BTreeMap<i32, i32>>,
     /// `None` means every metric.
     pub metrics: Option<Vec<MetricId>>,
     /// Any writer id of the lineage; ranks match across forks by logical slot.
@@ -206,6 +213,9 @@ pub trait MetricStoreV4: Send + Sync {
     async fn first_step(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<i64>>;
     /// Newest visible revision.
     async fn head(&self, run: RunId) -> Result<i64>;
+    /// The revision a read of `run` sees: `wanted`, if it can still be read, or else the newest.
+    /// Every read asks this first, so what is cached expires together with what is stored.
+    async fn pin(&self, run: RunId, wanted: Option<i64>) -> Result<i64>;
     async fn watermarks(&self, run: RunId) -> Result<Watermarks>;
     /// Per attempt that `writer` logged to: the oldest `seq` whose retry is still recognized, and
     /// the newest one accepted.

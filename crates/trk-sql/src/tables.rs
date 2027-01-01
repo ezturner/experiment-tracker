@@ -9,6 +9,7 @@ use arrow_array::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 use trk_core::{
@@ -29,8 +30,8 @@ pub struct Loaded {
     pub snapshot: Option<i64>,
 }
 
-/// Run, snapshot, lineage epoch and table.
-type Key = (RunId, i64, i64, &'static str);
+/// Run, snapshot, lineage epoch, names of the writers and table.
+type Key = (RunId, i64, i64, u64, &'static str);
 
 /// Tables of runs, kept per snapshot, and of files of rollouts, which do not follow snapshots. `runs`
 /// itself changes all the time and is built each time.
@@ -102,8 +103,9 @@ impl Tables {
         }
         let Some(d) = detail else { return Ok(out) };
         out.snapshot = Some(d.snapshot);
+        let named = names(&d);
         for name in NAMES[1..4].iter().copied().filter(|n| wanted.contains(*n)) {
-            let key = (d.run.id, d.snapshot, d.lineage_epoch, name);
+            let key = (d.run.id, d.snapshot, d.lineage_epoch, named, name);
             let batch = match self.of_runs.get(&key) {
                 Some(b) => b,
                 None => {
@@ -172,6 +174,13 @@ async fn runs(store: &Store, project: &trk_core::ProjectRecord) -> Result<Record
 /// Label by any id a writer goes by.
 fn writers(d: &RunDetail) -> HashMap<i32, String> {
     d.writers.iter().map(|w| (w.record.id.0, w.record.spec.label.clone())).collect()
+}
+
+/// Changes with what the writers are called, which registering one again does without a new snapshot.
+fn names(d: &RunDetail) -> u64 {
+    let mut h = DefaultHasher::new();
+    d.writers.iter().for_each(|w| (w.record.id.0, w.canonical, &w.record.spec.label).hash(&mut h));
+    h.finish()
 }
 
 /// Most spikes and NaNs of a run that fit in a table, at some 150 bytes each.

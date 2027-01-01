@@ -4,7 +4,11 @@ use crate::{
     catalog::RunGraph,
     traits::{MetricStoreV4, RunStoreV4},
 };
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 use trk_core::{AttemptRecord, Error, GlobalAttemptId, PieceV4, Result, RunId, ViewMode};
 
 /// A run on the path from the oldest ancestor to the queried run.
@@ -101,6 +105,15 @@ impl Lineage {
         let known: Vec<_> = before.visible().map(|(a, start)| (a.id, start)).collect();
         let moved = self.own().visible().filter(|(a, start)| !known.contains(&(a.id, *start)));
         moved.filter_map(|(_, start)| start).min()
+    }
+
+    /// Writers the queried run knows by another id than the one they logged under. The closest run
+    /// that registered a rank names it, so registering one in a fork renames what the fork inherited.
+    pub fn renamed(&self) -> BTreeMap<i32, i32> {
+        let mut names: HashMap<u64, i32> = HashMap::new();
+        let writers = self.links.iter().rev().flat_map(|l| &l.graph.writers);
+        let known = writers.map(|w| (w.id.0, *names.entry(w.logical_slot).or_insert(w.id.0)));
+        known.filter(|(raw, id)| raw != id).collect()
     }
 
     pub fn latest_attempt(&self) -> Option<GlobalAttemptId> {

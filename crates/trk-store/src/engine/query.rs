@@ -74,21 +74,17 @@ pub struct Plan {
 
 impl Engine {
     pub(super) async fn plan(&self, scope: &QueryScope) -> Result<Plan> {
-        // The queried run, then its ancestors: the closest run that knows a rank names it.
         let mut graphs: FxHashMap<RunId, Arc<RunGraph>> = FxHashMap::default();
-        let mut names: FxHashMap<u64, i32> = FxHashMap::default();
         let mut next = Some(scope.run);
         while let Some(run) = next {
             let graph = self.runs.graph(run).await?;
-            for w in &graph.writers {
-                names.entry(w.logical_slot).or_insert(w.id.0);
-            }
             next = graph.parent.map(|p| p.parent_run).filter(|p| !graphs.contains_key(p));
             graphs.insert(run, graph);
         }
         let mut maps: FxHashMap<RunId, Arc<WriterMap>> = FxHashMap::default();
         for (run, graph) in &graphs {
-            let ids: Vec<(i32, i32)> = graph.writers.iter().map(|w| (w.id.0, names[&w.logical_slot])).collect();
+            let id = |raw: i32| scope.renamed.get(&raw).copied().unwrap_or(raw);
+            let ids: Vec<(i32, i32)> = graph.writers.iter().map(|w| (w.id.0, id(w.id.0))).collect();
             let ordered = ids.windows(2).all(|w| w[0].1 < w[1].1);
             maps.insert(*run, Arc::new(WriterMap { ids: ids.into_iter().collect(), ordered }));
         }
@@ -112,11 +108,8 @@ impl Engine {
             let writers = maps.get(&piece.run).ok_or_else(missing)?.clone();
             let view = self.hot(piece.run).await?.view();
             // An inherited piece reads at its fork's pin, which compaction preserves.
-            if piece.run == scope.run
-                && piece.snapshot < view.floor
-                && !self.runs.fork_pins(piece.run).await?.contains(&piece.snapshot)
-            {
-                return Err(Error::SnapshotExpired { requested: piece.snapshot, floor: view.floor });
+            if piece.run == scope.run {
+                self.retained(piece.run, piece.snapshot, view.floor).await?;
             }
             pieces.push(PieceView { piece: piece.clone(), graph, writers, view });
         }
