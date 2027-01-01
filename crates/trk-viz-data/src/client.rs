@@ -188,7 +188,7 @@ impl Failure {
     pub fn is_temporary(&self) -> bool {
         matches!(self.status, 0 | 429 | 502..=504)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
     fn of(e: &Error) -> Self {
         let status = match e {
             Error::NotFound(_) => 404,
@@ -231,7 +231,7 @@ enum Source {
         base: String,
         token: Option<String>,
     },
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
     Local(crate::local::Local),
 }
 
@@ -248,10 +248,19 @@ impl<T: Send + 'static> Client<T> {
         Self::new(Source::Http { base: base.trim_end_matches('/').to_owned(), token }, wake)
     }
 
-    /// Opens a data directory without a server, read-only and without locking it.
+    /// Opens a data directory without a server, read-only and without locking it. Needs the
+    /// `directory` feature, and says so without it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(dir: &std::path::Path, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
-        Ok(Self::new(Source::Local(crate::local::Local::open(dir)?), wake))
+        #[cfg(feature = "directory")]
+        {
+            Ok(Self::new(Source::Local(crate::local::Local::open(dir)?), wake))
+        }
+        #[cfg(not(feature = "directory"))]
+        {
+            let (_, _) = (dir, wake);
+            Err(Error::Unsupported("this program was built to read from a server only; run `trk serve` there".into()))
+        }
     }
 
     fn new(source: Source, wake: impl Fn() + Send + Sync + 'static) -> Self {
@@ -282,7 +291,7 @@ impl<T: Send + 'static> Client<T> {
                     deliver(meta, answer);
                 });
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
             Source::Local(local) => local.ask(ask, move |r| match r {
                 Ok((meta, answer)) => deliver(meta, Ok(answer)),
                 Err(e) => deliver(Meta::default(), Err(Failure::of(&e))),

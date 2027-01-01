@@ -45,6 +45,15 @@ jobs:
       - name: Clippy web UI (wasm32)
         run: cargo clippy --locked -p trk-ui --target wasm32-unknown-unknown -- -D warnings
 
+      - name: Clippy desktop UI without the storage engine
+        run: |
+          cargo clippy --locked -p trk-ui --no-default-features -- -D warnings
+          tree="$(cargo tree --locked -p trk-ui --no-default-features -e no-dev --prefix none)"
+          grep -q '^trk-viz-data ' <<<"$tree"
+          if grep -E '^(trk-(store|sql|server)|datafusion|sqlx|object_store|parquet)' <<<"$tree"; then
+            echo "::error::the HTTP-only desktop client depends on the storage engine again" && exit 1
+          fi
+
   test:
     name: Test workspace and services
     runs-on: ubuntu-24.04

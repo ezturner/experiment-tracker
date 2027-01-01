@@ -125,6 +125,8 @@ and held-out suites.
 cargo build --release -p trk-ui
 target/release/trk-ui --server http://127.0.0.1:8080
 target/release/trk-ui --dir data/file --screen run --run marin-535b-hero
+# Without --dir, and so without the storage engine, SQL or Postgres: a smaller build that only asks servers.
+cargo build --release -p trk-ui --no-default-features
 
 # Web: build once with trunk and the wasm32-unknown-unknown target, then let trk serve it.
 (cd crates/trk-ui && trunk build --release)
