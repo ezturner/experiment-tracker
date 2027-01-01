@@ -401,3 +401,29 @@ fn enter_and_space_press_the_focused_button() {
         assert!(ui.link.borrow().contains("screen=run&"), "filter {filter}: {}", ui.link.borrow());
     }
 }
+
+/// What only the last of many rows has must not be rounded away.
+#[test]
+fn a_late_fraction_shows_in_the_grid() {
+    let dir = data();
+    let mut ui = Headless::open(dir.path(), "screen=run&run=base&project=lab");
+    ui.wait(|s| s.starts_with("med "));
+    ui.key(K::S, Modifiers::SHIFT);
+    ui.wait(|s| s == "SQL>");
+    ui.key(K::A, Modifiers::COMMAND);
+    ui.draw(vec![Event::Paste("SELECT episode_id, reward FROM rollouts ORDER BY episode_id".into())]);
+    ui.key(K::Enter, Modifiers::NONE);
+    ui.wait(|s| s.starts_with("201 rows"));
+    ui.draw(vec![Event::PointerMoved(ui.at("episode_id") + vec2(0.0, 60.0))]);
+    ui.draw(vec![Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -6500.0),
+        modifiers: Modifiers::NONE,
+    }]);
+    ui.wait(|s| s == "200");
+    let y = ui.labels.iter().filter(|(s, _)| s == "200").map(|(_, p)| p.y).fold(0.0, f32::max);
+    let row: Vec<&str> = ui.labels.iter().filter(|(_, p)| (p.y - y).abs() < 1.0).map(|(s, _)| s.as_str()).collect();
+    assert!(row.contains(&"0.7500"), "{row:?}");
+}
