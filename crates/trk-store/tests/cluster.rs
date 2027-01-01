@@ -457,6 +457,35 @@ async fn a_run_loaded_again_during_its_seal_is_published_once() {
     c.close().await;
 }
 
+/// A node looks at the log of another node's run ten times a second. A fork may name a snapshot that
+/// has come since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_made_elsewhere_has_all_it_inherits() {
+    let Some(c) = Cluster::new("inherit").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let t = target(&a, "base").await;
+    log(&a, t, 0, 0.0).await.unwrap();
+    for seq in 1..8 {
+        assert_eq!(values(&b, t).await.len() as i64, seq * 10);
+        let at = log(&a, t, seq, seq as f64).await.unwrap().snapshot;
+        if seq % 2 == 0 {
+            // A reader may also name what the writer was told.
+            assert_eq!(b.metrics.pin(t.run, Some(at)).await.unwrap(), at);
+            continue;
+        }
+        let history_parent =
+            Some(ForkSpec { parent_run: "base".into(), fork_step_inclusive: seq * 10 + 9, pinned_snapshot: Some(at) });
+        let new = CreateRun { name: format!("child-{seq}"), history_parent, ..CreateRun::default() };
+        let child = Target { run: RunId(a.create_run(t.project, new).await.unwrap().run_id), ..t };
+        let all: Vec<f64> = (0..=seq).map(|v| v as f64).collect();
+        assert_eq!(values(&b, child).await, tens(&all));
+    }
+    let head = a.metrics.head(t.run).await.unwrap();
+    assert!(matches!(b.metrics.pin(t.run, Some(head + 1)).await, Err(Error::Invalid(_))));
+    drop((a, b));
+    c.close().await;
+}
+
 /// A cluster belongs to the bucket of its first start. Any other is refused by readers and writers
 /// alike, whatever the catalog holds, and nothing is left behind there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

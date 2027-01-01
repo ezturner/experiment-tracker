@@ -441,6 +441,18 @@ impl Engine {
         Err(Error::Unavailable(format!("run {run} keeps changing hands; retry shortly")))
     }
 
+    /// The same with everything up to `snapshot`, which the caller has from the catalog or from another
+    /// node. What that node has just committed may have come too late for the last look at the log.
+    async fn hot_at(&self, run: RunId, snapshot: i64) -> Result<Arc<Hot>> {
+        let hot = self.hot(run).await?;
+        // The largest number stands for whatever is newest.
+        if self.mine(run) || snapshot == i64::MAX || snapshot <= hot.head() {
+            return Ok(hot);
+        }
+        *hot.followed.lock().await = 0;
+        self.hot(run).await
+    }
+
     /// What is in memory, if it is up to date.
     async fn current(&self, run: RunId) -> Result<Option<Arc<Hot>>> {
         let Some(hot) = self.hot.read().get(&run).cloned() else { return Ok(None) };
@@ -950,7 +962,7 @@ impl Engine {
     /// Where an attempt began or had got to by `snapshot`. Rows know the revision they came with, so
     /// this needs nothing recorded; only a snapshot older than the end it asks for has to look at them.
     async fn edge(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64, end: End) -> Result<Option<i64>> {
-        let hot = self.hot(run).await?;
+        let hot = self.hot_at(run, snapshot).await?;
         let Some(x) = hot.state.read().steps.get(&attempt.0).copied() else { return Ok(None) };
         let i = end as usize;
         if snapshot >= x.since[i] {
@@ -1242,7 +1254,7 @@ impl MetricStoreV4 for Engine {
         Ok(self.hot(run).await?.head())
     }
     async fn pin(&self, run: RunId, wanted: Option<i64>) -> Result<i64> {
-        let view = self.hot(run).await?.view();
+        let view = self.hot_at(run, wanted.unwrap_or(i64::MAX)).await?.view();
         let Some(snapshot) = wanted else { return Ok(view.head) };
         if !(0..=view.head).contains(&snapshot) {
             return Err(Error::Invalid(format!("the run is at snapshot {}, not {snapshot}", view.head)));
