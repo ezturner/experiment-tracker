@@ -12,9 +12,7 @@ use eframe::egui::{
 };
 use trk_core::{CheckpointRole, RunState, api::RunDetail, rollout::Status, trace::gpu};
 use trk_viz_scene::{
-    anomaly, format, ledger,
-    link::{BandMode, Kinds, Screen},
-    traces,
+    anomaly, format, ledger, traces,
     tree::{self, Flags, Row},
 };
 
@@ -37,14 +35,13 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     }
     eframe::egui::CentralPanel::default().frame(Frame::new().fill(t.bg_canvas)).show(ui, |ui| {
         let all = ui.max_rect();
-        let strip = Rect::from_min_size(all.min, vec2(all.width(), size::SCRUBBER + size::TRUST));
+        // Unified `28 px` context bar (replaces stacked Scrubber + Trust strips; Bands/Heatmap live in Display ▾).
+        let strip = Rect::from_min_size(all.min, vec2(all.width(), size::SCRUBBER));
         ui.painter().rect_filled(strip, 0.0, t.bg_panel);
         let marks = plot::marks(&d);
-        scrubber(cx, ui, &d, &marks, Rect::from_min_size(strip.min, vec2(strip.width(), size::SCRUBBER)));
-        let row = Rect::from_min_size(strip.min + vec2(0.0, size::SCRUBBER), vec2(strip.width(), size::TRUST));
-        let anchor = trust(cx, ui, &d, &marks, row);
+        let anchor = scrubber(cx, ui, &d, &marks, strip);
         if cx.scene.ledger {
-            crate::ledger::show(cx, ui, &d, pos2(anchor, row.bottom() + 4.0));
+            crate::ledger::show(cx, ui, &d, pos2(anchor, strip.bottom() + 4.0));
         }
         paint::hline(ui.painter(), all.left()..=all.right(), strip.bottom() - 1.0, t.hairline);
 
@@ -110,48 +107,110 @@ pub fn cell(grid: Rect, i: usize) -> Rect {
 
 // ------------------------------------------------------------------------------------- trust strip
 
-fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) {
+/// Unified `28 px` run context bar: sidebar toggle, interactive scrubber, and clickable trust/ledger pill.
+/// Returns the x-anchor for the integrity ledger drawer.
+fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) -> f32 {
     let t = cx.t;
     let full = cx.scene.full(d);
     let v = cx.scene.viewport(d);
     let mut bar = Bar::new(ui, t, r);
     let mono = |s: String, c| Spans::new(s, font::tick(), c);
+
+    // Right: clickable Trust / Anomaly pill (opens Integrity Ledger `i`), plus Reset/Live when zoomed.
+    let (_, spikes, nans) = anomaly::counts(cx.session.hits());
+    let limit = spikes + nans >= anomaly::LIMIT;
+    let more = if limit { "+" } else { "" };
+    let trust_spans = if !cx.session.hits_loaded() {
+        Spans::new("● Checking…", font::mono(), t.ink_muted)
+    } else if spikes == 0 && nans == 0 {
+        Spans::new("● Healthy · Ledger", font::mono(), t.healthy_green)
+    } else {
+        let mut s = Spans::new("", font::mono(), t.ink_primary);
+        if spikes > 0 {
+            s = s.then(
+                format!("▲ {}{more} spike{}", format::steps(spikes as i64), if spikes == 1 { "" } else { "s" }),
+                font::mono(),
+                t.spike_amber,
+            );
+        }
+        if spikes > 0 && nans > 0 {
+            s = s.then(" · ", font::mono(), t.ink_muted);
+        }
+        if nans > 0 {
+            s = s.then(
+                format!("⚠ {}{more} NaN{}", format::steps(nans as i64), if nans == 1 { "" } else { "s" }),
+                font::mono(),
+                t.nan_vermilion,
+            );
+        }
+        s.then(" · Ledger", font::mono(), t.ink_secondary)
+    };
+    let mut tip = String::from("Click for Integrity Ledger (i)");
+    if let Some(sha) = &d.run.git_sha {
+        let short: String = sha.chars().take(7).collect();
+        let dirty = if d.run.git_dirty { "*" } else { "" };
+        tip.push_str(&format!("\ngit: {short}{dirty}"));
+    }
+    if let (Some(live), all) = ledger::alive(d, cx.now_ms) {
+        tip.push_str(&format!(" · writers: {live}/{all} alive"));
+    }
+    let mut anchor = (r.right() - 360.0).max(r.left() + size::PAD);
+    if let Some(btn) = bar.button(Side::Right, "trust_ledger", trust_spans) {
+        anchor = (btn.rect.right() - 360.0).max(r.left() + size::PAD);
+        if btn.on_hover_text(tip).clicked() {
+            cx.scene.ledger = !cx.scene.ledger;
+        }
+    }
+    if let Some(fork) = marks.iter().find(|m| matches!(m.kind, MarkKind::Fork)) {
+        bar.separator(Side::Right);
+        if let Some(btn) =
+            bar.button(Side::Right, "fork_mark", Spans::new(&fork.label, font::mono(), t.annotation_cyan))
+        {
+            if btn.hovered() || cx.local.provenance {
+                provenance(cx, bar.ui, d, btn.rect.left_bottom() + vec2(0.0, 2.0));
+            }
+            if btn.clicked() {
+                cx.scene.zoom_to(trk_viz_scene::Viewport::around(fork.step, 200), d);
+            }
+        }
+    }
     if cx.scene.is_zoomed() {
-        if bar.button(Side::Right, "reset zoom", mono("[0:Reset]".into(), t.ink_primary)).is_some_and(|r| r.clicked()) {
+        bar.separator(Side::Right);
+        if bar.button(Side::Right, "reset zoom", mono("Reset".into(), t.ink_primary)).is_some_and(|r| r.clicked()) {
             cx.scene.reset_zoom();
         }
         let live = d.run.state == RunState::Running && cx.scene.snap.is_none() && v.end < full.end;
-        if live && bar.button(Side::Right, "live", mono("[Live →]".into(), t.ink_primary)).is_some_and(|r| r.clicked())
+        if live && bar.button(Side::Right, "live", mono("Live →".into(), t.ink_primary)).is_some_and(|r| r.clicked())
         {
             let span = v.span();
             cx.scene.zoom_to(trk_viz_scene::Viewport::new(full.end - span, full.end), d);
         }
     }
-    bar.text(Side::Right, mono("step".into(), t.ink_muted));
-    if let Some(n) = cx.session.delta_bytes {
-        bar.separator(Side::Right);
-        bar.text(Side::Right, mono(format!("Δ {}", format::bytes(n)), t.ink_secondary));
-    }
     bar.gap(Side::Right, 8.0);
     bar.text(Side::Right, mono(format::steps(full.end as i64 - 1), t.ink_muted));
     bar.gap(Side::Right, 6.0);
+
+    // Left: compact sidebar toggle + step start
+    let tree_lbl = if cx.scene.tree { "◧ Tree" } else { "▢ Tree" };
+    if bar
+        .button(Side::Left, "toggle_tree", Spans::new(tree_lbl, font::tick(), t.ink_secondary))
+        .is_some_and(|b| b.on_hover_text("Toggle metric tree sidebar ([)").clicked())
+    {
+        cx.scene.tree = !cx.scene.tree;
+    }
+    bar.separator(Side::Left);
     // As wide as the longest step, so the track holds still.
     let digits = format::steps(full.end as i64).len() as f32 * 6.3;
     let window = format!("{} .. {}", format::steps(v.start.round() as i64), format::steps(v.end.round() as i64));
     if cx.scene.is_zoomed() {
         bar.fixed(Side::Left, digits * 2.0 + 26.0, Align2::LEFT_CENTER, mono(window, t.ink_primary));
     } else {
-        bar.fixed(
-            Side::Left,
-            size::GUTTER_LEFT - size::PAD - 5.0,
-            Align2::RIGHT_CENTER,
-            mono(format::steps(full.start as i64), t.ink_muted),
-        );
-        bar.gap(Side::Left, 5.0);
+        bar.text(Side::Left, mono(format::steps(full.start as i64), t.ink_muted));
+        bar.gap(Side::Left, 6.0);
     }
     let room = bar.room();
-    let Some(track) = bar.take(Side::Left, room) else { return };
-    let track = Rect::from_min_max(pos2(track.left(), r.top() + 6.0), pos2(track.right(), r.bottom() - 6.0));
+    let Some(track) = bar.take(Side::Left, room) else { return anchor };
+    let track = Rect::from_min_max(pos2(track.left(), r.top() + 8.0), pos2(track.right(), r.bottom() - 8.0));
     ui.painter().rect_filled(track, 0.0, t.bg_input);
     ui.painter().rect_stroke(track, 0.0, (1.0, t.hairline), eframe::egui::StrokeKind::Outside);
     let hits = cx.session.hits();
@@ -190,13 +249,13 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
     if reset {
         cx.scene.reset_zoom();
     }
+    anchor
 }
 
 /// A step with a profile or with episodes: a way from the curves to what is behind them.
 struct Logged {
     step: i64,
     rollouts: bool,
-    label: String,
     /// Something stands out there.
     odd: bool,
     tip: String,
@@ -220,7 +279,6 @@ fn logged(d: &RunDetail) -> Vec<Logged> {
         Logged {
             step: i.step,
             rollouts: false,
-            label: format!("trace@{step}"),
             odd,
             tip: format!("profile of step {step}: {rank} {:+.1}% against the median · open (5)", traces::spread(i)),
         }
@@ -234,143 +292,11 @@ fn logged(d: &RunDetail) -> Vec<Logged> {
         Logged {
             step: r.step,
             rollouts: true,
-            label: format!("rollouts@{step}"),
             odd: pass < 0.8 * best,
             tip: format!("{} episodes at step {step}: {pass:.1}% pass, {} truncated · open (6)", c.all, c.trunc),
         }
     });
     traces.chain(rollouts).collect()
-}
-
-/// Returns where its own ledger hangs from: the left edge of `git:`.
-fn trust(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r: Rect) -> f32 {
-    let t = cx.t;
-    let mono = |s: &str, c| Spans::new(s, font::mono(), c);
-    let mut bar = Bar::new(ui, t, r);
-
-    // The right side first: the toggles must stay reachable when space runs out.
-    let h = if cx.scene.heatmap && cx.scene.group.is_some() { t.ink_primary } else { t.ink_muted };
-    let label = mono("[h] ", t.ink_muted).then("Heatmap", font::ui(), h);
-    if bar.button(Side::Right, "toggle heatmap", label).is_some_and(|r| r.clicked()) {
-        cx.scene.heatmap = !cx.scene.heatmap;
-    }
-    bar.separator(Side::Right);
-    let ranks = cx.scene.band == BandMode::Ranks;
-    let ink = |on: bool| if on { t.ink_primary } else { t.ink_muted };
-    let label = mono("[b] ", t.ink_muted)
-        .then("Bands", font::ui(), ink(!ranks))
-        .then(" / ", font::ui(), t.ink_muted)
-        .then("Top-5 Ranks", font::ui(), ink(ranks));
-    if bar.button(Side::Right, "toggle ranks", label).is_some_and(|r| r.clicked()) {
-        cx.scene.toggle_band();
-    }
-
-    let mut first = true;
-    for m in marks {
-        if !std::mem::take(&mut first) {
-            bar.separator(Side::Left);
-        }
-        let Some(r) = bar.button(
-            Side::Left,
-            ("mark", m.step),
-            mono("┆ ", t.annotation_cyan).then(&m.label, font::mono(), t.annotation_cyan),
-        ) else {
-            continue;
-        };
-        match m.kind {
-            MarkKind::Fork => {
-                // `ProvenancePopover`: a link or test can hold it open.
-                if r.hovered() || cx.local.provenance {
-                    provenance(cx, bar.ui, d, r.rect.left_bottom() + vec2(0.0, 2.0));
-                }
-                if r.clicked() {
-                    cx.scene.zoom_to(trk_viz_scene::Viewport::around(m.step, 200), d);
-                }
-            }
-            _ => {
-                if r.on_hover_text("show the abandoned attempt around this rewind").clicked() {
-                    cx.scene.open_rewind(m.step, d);
-                }
-            }
-        }
-    }
-    // Of each kind the newest, and before it the newest that stands out.
-    let logged = logged(d);
-    for rollouts in [false, true] {
-        let mut of = logged.iter().filter(|l| l.rollouts == rollouts).rev();
-        let newest = of.next();
-        let odd = of.find(|l| l.odd).filter(|_| newest.is_some_and(|l| !l.odd));
-        for l in [odd, newest].into_iter().flatten() {
-            if !std::mem::take(&mut first) {
-                bar.separator(Side::Left);
-            }
-            let mut label = mono("┆ ", t.annotation_cyan).then(&l.label, font::mono(), t.annotation_cyan);
-            if l.odd {
-                label = label.then(" ▲", font::mono(), t.spike_amber);
-            }
-            let button = bar.button(Side::Left, ("logged", rollouts, l.step), label);
-            if button.is_some_and(|r| r.on_hover_text(l.tip.as_str()).clicked()) {
-                l.open(cx);
-            }
-        }
-    }
-    let (_, spikes, nans) = anomaly::counts(cx.session.hits());
-    let limit = spikes + nans >= anomaly::LIMIT;
-    for (glyph, n, unit, kinds, color) in
-        [("▲", spikes, "spike", Kinds::Spikes, t.spike_amber), ("⚠", nans, "NaN", Kinds::Nans, t.nan_vermilion)]
-    {
-        if !std::mem::take(&mut first) {
-            bar.separator(Side::Left);
-        }
-        let plural = if n == 1 { "" } else { "s" };
-        let more = if limit { "+" } else { "" };
-        let text = if cx.session.hits_loaded() {
-            format!("{glyph} {}{more} {unit}{plural}", format::steps(n as i64))
-        } else {
-            format!("{glyph} …")
-        };
-        let label = mono(&text, if n > 0 { color } else { t.ink_muted });
-        if bar.button(Side::Left, unit, label).is_some_and(|r| r.on_hover_text("open the anomaly table").clicked()) {
-            cx.scene.kinds = kinds;
-            cx.scene.anomaly_filter.clear();
-            cx.scene.go(Screen::Routing);
-        }
-    }
-    let mut anchor = r.left() + size::PAD;
-    let mut ledger = false;
-    const OPEN: &str = "click for the integrity ledger (i)";
-    if let Some(sha) = &d.run.git_sha {
-        bar.separator(Side::Left);
-        let short: String = sha.chars().take(7).collect();
-        let mut label = mono("git:", t.ink_muted).then(short, font::mono(), t.ink_secondary);
-        if d.run.git_dirty {
-            label = label.then("*", font::mono(), t.spike_amber);
-        }
-        let state = if d.run.git_dirty { "uncommitted changes at launch" } else { "clean tree" };
-        if let Some(r) = bar.button(Side::Left, "git", label) {
-            anchor = r.rect.left();
-            ledger |= r.on_hover_text(format!("{sha}\n{state}\n{OPEN}")).clicked();
-        }
-    }
-    bar.separator(Side::Left);
-    let text = mono("writers:", t.ink_muted);
-    let (text, tip) = match ledger::alive(d, cx.now_ms) {
-        (Some(live), all) => {
-            let color = if live == all { t.healthy_green } else { t.spike_amber };
-            let seconds = ledger::SILENT_AFTER_MS / 1000;
-            let tip = format!("{live} of {all} ranks sent a heartbeat in the last {seconds} s\n{OPEN}");
-            (text.then(format!("{live}/{all}"), font::mono(), color), tip)
-        }
-        // A client may log without ever sending heartbeats. That says nothing about its ranks.
-        (None, all) => (text.then(all.to_string(), font::mono(), t.ink_secondary), OPEN.to_owned()),
-    };
-    if let Some(r) = bar.button(Side::Left, "writers", text) {
-        ledger |= r.on_hover_text(tip).clicked();
-    }
-    if ledger {
-        cx.scene.ledger = !cx.scene.ledger;
-    }
-    anchor
 }
 
 /// Where the weights came from: parent run, fork point, and every blended checkpoint.

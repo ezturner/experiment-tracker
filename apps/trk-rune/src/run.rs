@@ -9,7 +9,6 @@ use trk_core::api::{RunDetail, Verdict, ViewName};
 use trk_viz_scene::{
     Viewport, axis, format,
     ledger::{Ledger, Line, Tone},
-    link::{BandMode, Colormap},
     tree,
 };
 
@@ -37,7 +36,6 @@ pub fn view(s: &AppState, c: &Colors) -> El {
 
     let mut workspace = col().grow(1.0).min_w(0.0).min_h(0.0).h_full().fill(c.bg_canvas);
     workspace = workspace.child(scrubber_bar(s, detail, c));
-    workspace = workspace.child(trust_strip(s, detail, c));
 
     // Plots + optional Ledger side panel.
     let mut main_area = row().w_full().grow(1.0).min_h(0.0);
@@ -113,179 +111,71 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
         )
         .child(text(end_lbl).font(font::TICK).color(c.ink_muted));
 
-    // Zoom controls (Zoom In / Out / Reset).
-    let d_in = detail.clone();
-    let d_out = detail.clone();
-    bar = bar
-        .child(
-            row()
-                .key("btn-zoom-in")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    let v = s.scene.viewport(&d_in);
-                    let mid = (v.start + v.end) * 0.5;
-                    s.scene.zoom_at(mid, 0.5, &d_in);
-                    s.mark_dirty();
-                })
-                .child(text("[+]").font(font::TICK).color(c.ink_secondary)),
-        )
-        .child(
-            row()
-                .key("btn-zoom-out")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    let v = s.scene.viewport(&d_out);
-                    let mid = (v.start + v.end) * 0.5;
-                    s.scene.zoom_at(mid, 2.0, &d_out);
-                    s.mark_dirty();
-                })
-                .child(text("[-]").font(font::TICK).color(c.ink_secondary)),
-        );
-
+    // Unified `28 px` context bar: Tree toggle + step scrubber + Reset (only when zoomed) + Trust/Ledger pill.
     if s.scene.is_zoomed() {
         bar = bar.child(
             row()
                 .key("btn-reset-zoom")
                 .role("button")
-                .px(5.0)
-                .h(16.0)
+                .px(6.0)
+                .h(20.0)
                 .items_center()
+                .border(1.0, c.hairline)
+                .fill(c.bg_canvas)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
                     s.scene.reset_zoom();
                     s.mark_dirty();
                 })
-                .child(text("[0:Reset]").font(font::TICK).color(c.ink_primary)),
+                .child(text("Reset").font(font::TICK).color(c.ink_primary)),
         );
     }
 
-    bar = bar
-        .child(
-            row()
-                .key("btn-band-mode")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.toggle_band();
-                    s.mark_dirty();
-                })
-                .child(
-                    text(if s.scene.band == BandMode::Bands { "[Bands]" } else { "[Ranks]" })
-                        .font(font::TICK)
-                        .color(c.ink_secondary),
-                ),
-        )
-        .child(
-            row()
-                .key("btn-toggle-heatmap")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.heatmap = !s.scene.heatmap;
-                    s.mark_dirty();
-                })
-                .child(
-                    text(if s.scene.heatmap { "[Heatmap ✓]" } else { "[Heatmap]" })
-                        .font(font::TICK)
-                        .color(if s.scene.heatmap { c.ink_primary } else { c.ink_muted }),
-                ),
-        );
-    bar
-}
-
-fn trust_strip(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
-    let (_, spikes, nans) = s.derived.run.hits_counts;
-    let verdict = s.derived.run.health.as_ref().map(|h| h.verdict(&detail.run, s.now_ms));
-    let (v_glyph, v_word, v_col) = match verdict {
-        Some((Verdict::Verified, _)) => ("●", "VERIFIED", c.healthy_green),
-        Some((Verdict::Warn, _)) => ("▲", "WARN", c.spike_amber),
-        Some((Verdict::Anomaly, _)) => ("×", "ANOMALY", c.nan_vermilion),
-        None if s.scene.ledger => ("·", "checking…", c.ink_muted),
-        None => ("●", "Can I Trust This Run?", c.ink_primary),
-    };
-    let attempts = detail.attempts.len();
-    let writers = detail.writers.len();
-    let view_tag = match s.scene.view {
-        ViewName::Lineage => "Lineage",
-        ViewName::Execution => "Execution",
-        ViewName::AllAttempts => "AllAttempts",
-    };
-
-    let mut left = row()
-        .items_center()
-        .gap(8.0)
-        .min_w(0.0)
-        .shrink()
-        .child(
-            row()
-                .key("btn-ledger")
-                .role("button")
-                .h(16.0)
-                .px(6.0)
-                .items_center()
-                .fill(if s.scene.ledger { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if s.scene.ledger { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.ledger = !s.scene.ledger;
-                    s.mark_dirty();
-                })
-                .child(text(format!("{v_glyph} {v_word} [Ledger (i)]")).font(font::TICK).color(v_col)),
-        )
-        .child(
-            text(format!("view={view_tag} · {attempts} attempts · {writers} writers"))
-                .font(font::TICK)
-                .color(c.ink_secondary),
-        );
-
     if let Some(parent) = &detail.parent {
-        left = left.child(
-            text(format!("↳ fork {} @ {}", parent.name, format::steps(parent.link.fork_step)))
+        bar = bar.child(
+            text(format!("↳ {} @ {}", parent.name, format::steps(parent.link.fork_step)))
                 .font(font::TICK)
                 .color(c.annotation_cyan)
                 .truncate(),
         );
     }
 
-    let right = row()
-        .items_center()
-        .gap(8.0)
-        .child(text(format!("▲ {spikes} spikes")).font(font::TICK).color(if spikes > 0 {
-            c.spike_amber
-        } else {
-            c.ink_muted
-        }))
-        .child(text(format!("⚠ {nans} NaNs")).font(font::TICK).color(if nans > 0 {
-            c.nan_vermilion
-        } else {
-            c.ink_muted
-        }));
+    let (_, spikes, nans) = s.derived.run.hits_counts;
+    let verdict = s.derived.run.health.as_ref().map(|h| h.verdict(&detail.run, s.now_ms));
+    let (trust_label, trust_col) = if spikes > 0 || nans > 0 {
+        let mut parts = Vec::new();
+        if spikes > 0 {
+            parts.push(format!("▲ {spikes} spike{}", if spikes == 1 { "" } else { "s" }));
+        }
+        if nans > 0 {
+            parts.push(format!("⚠ {nans} NaN{}", if nans == 1 { "" } else { "s" }));
+        }
+        let col = if nans > 0 { c.nan_vermilion } else { c.spike_amber };
+        (format!("{} · Ledger", parts.join(" · ")), col)
+    } else {
+        match verdict {
+            Some((Verdict::Warn, _)) => ("▲ Warn · Ledger".to_owned(), c.spike_amber),
+            Some((Verdict::Anomaly, _)) => ("× Anomaly · Ledger".to_owned(), c.nan_vermilion),
+            _ => ("● Healthy · Ledger".to_owned(), c.healthy_green),
+        }
+    };
 
-    row()
-        .key("run-trust-strip")
-        .w_full()
-        .h(size::TRUST)
-        .px(8.0)
-        .justify_between()
-        .items_center()
-        .fill(c.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
-        .child(left)
-        .child(right)
+    bar.child(
+        row()
+            .key("btn-ledger")
+            .role("button")
+            .h(20.0)
+            .px(8.0)
+            .items_center()
+            .fill(if s.scene.ledger { c.bg_selected } else { c.bg_canvas })
+            .border(1.0, if s.scene.ledger { c.accent_active } else { c.hairline })
+            .hover(c.bg_hover)
+            .on_press(|s: &mut AppState| {
+                s.scene.ledger = !s.scene.ledger;
+                s.mark_dirty();
+            })
+            .child(text(trust_label).font(font::TICK).color(trust_col)),
+    )
 }
 
 fn metric_tree_sidebar(s: &AppState, c: &Colors) -> El {
@@ -573,7 +463,7 @@ fn docked_heatmap(s: &AppState, c: &Colors) -> El {
                 .child(text(peak_note.unwrap_or_default()).font(font::TICK).color(c.spike_amber)),
         );
 
-    // Colormap switch + legend ramp.
+    // Legend ramp (colormap selection lives in Settings → Appearance & Display ▾).
     let (lo_s, hi_s) = s
         .derived
         .run
@@ -591,26 +481,7 @@ fn docked_heatmap(s: &AppState, c: &Colors) -> El {
                     .pixels(&s.derived.run.ramp_pixels)
                     .image_filter(ImageFilter::Nearest),
             )
-            .child(text(hi_s).font(font::READOUT).color(c.ink_muted))
-            .child(
-                row()
-                    .key("btn-dock-cmap")
-                    .role("button")
-                    .px(5.0)
-                    .h(15.0)
-                    .items_center()
-                    .border(1.0, c.hairline)
-                    .hover(c.bg_hover)
-                    .on_press(|s: &mut AppState| {
-                        s.scene.colormap = match s.scene.colormap {
-                            Colormap::Inferno => Colormap::Viridis,
-                            Colormap::Viridis => Colormap::LogRatio,
-                            Colormap::LogRatio => Colormap::Inferno,
-                        };
-                        s.mark_dirty();
-                    })
-                    .child(text(s.scene.colormap.name()).font(font::READOUT).color(c.ink_secondary)),
-            ),
+            .child(text(hi_s).font(font::READOUT).color(c.ink_muted)),
     );
 
     let layers = &s.derived.run.heatmap_layers;

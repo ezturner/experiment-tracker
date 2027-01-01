@@ -17,7 +17,7 @@ use trk_viz_scene::{
     evals::EvalMatrix,
     fleet::{self, FleetSummary},
     format, heat, ledger,
-    link::{Colormap, Compute, Screen, Theme},
+    link::{Colormap, Compute, Screen},
     moe,
     panels::{Panel, Strip, YRange},
     rollouts,
@@ -1087,9 +1087,20 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.blur();
             return true;
         }
+        if s.scene.settings || s.scene.display_menu {
+            s.scene.settings = false;
+            s.scene.display_menu = false;
+            s.mark_dirty();
+            return true;
+        }
         if s.project_menu_open || s.state_menu_open {
             s.project_menu_open = false;
             s.state_menu_open = false;
+            s.mark_dirty();
+            return true;
+        }
+        if s.scene.help {
+            s.scene.help = false;
             s.mark_dirty();
             return true;
         }
@@ -1123,7 +1134,28 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     match &ev.key {
+        Key::Text(t) if t == "," && (ev.mods.cmd || ev.mods.ctrl) => {
+            s.scene.settings = !s.scene.settings;
+            if s.scene.settings {
+                s.scene.display_menu = false;
+            }
+            s.mark_dirty();
+            true
+        }
         Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
+            "," => {
+                s.scene.settings = !s.scene.settings;
+                if s.scene.settings {
+                    s.scene.display_menu = false;
+                }
+                s.mark_dirty();
+                true
+            }
+            "?" => {
+                s.scene.help = !s.scene.help;
+                s.mark_dirty();
+                true
+            }
             "1" => {
                 s.go(Screen::Runs);
                 true
@@ -1200,6 +1232,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "b" if s.scene.screen == Screen::Run => {
+                s.scene.toggle_band();
+                s.mark_dirty();
+                true
+            }
+            "[" if s.scene.screen == Screen::Run => {
                 s.scene.tree = !s.scene.tree;
                 s.mark_dirty();
                 true
@@ -1230,13 +1267,5 @@ pub fn compute_badge(s: &AppState) -> (&'static str, &'static str) {
         (trk_viz_scene::link::ComputePolicy::Auto, Compute::Cpu) => ("○", "Auto→CPU"),
         (_, Compute::Gpu) => ("●", "GPU"),
         (_, Compute::Cpu) => ("○", "CPU"),
-    }
-}
-
-/// Short label for the active `Theme`.
-pub fn theme_icon(theme: Theme) -> &'static str {
-    match theme {
-        Theme::Dark => "☾ Dark",
-        Theme::Light => "☀ Light",
     }
 }

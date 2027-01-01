@@ -125,6 +125,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(picker) = chrome::project_picker_bar(s, &c) {
         root = root.child(picker);
     }
+    if let Some(settings) = chrome::settings_panel(s, &c) {
+        root = root.child(settings);
+    }
+    if let Some(display) = chrome::display_panel(s, &c) {
+        root = root.child(display);
+    }
     if let Some(problem) = chrome::problem_bar(s, &c) {
         root = root.child(problem);
     }
@@ -134,8 +140,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(sql) = chrome::sql_drawer(s, &c) {
         root = root.child(sql);
     }
-
-    root.child(chrome::footer(s, &c))
+    if let Some(footer) = chrome::footer(s, &c) {
+        root = root.child(footer);
+    }
+    if let Some(help) = chrome::help_bar(s, &c) {
+        root = root.child(help);
+    }
+    root
 }
 
 type SceneEntry = (&'static str, fn(&mut AppState));
@@ -179,6 +190,18 @@ const SCENES: &[SceneEntry] = &[
         if !s.scene.sql.open {
             s.toggle_sql();
         }
+    }),
+    ("settings", |s| {
+        s.go(Screen::Run);
+        s.scene.settings = true;
+        s.scene.display_menu = false;
+        s.mark_dirty();
+    }),
+    ("display", |s| {
+        s.go(Screen::Run);
+        s.scene.display_menu = true;
+        s.scene.settings = false;
+        s.mark_dirty();
     }),
 ];
 
@@ -294,19 +317,48 @@ mod tests {
     }
 
     #[test]
-    fn theme_toggle_dark_and_light() {
+    fn theme_toggle_settings_display_and_opt_in_telemetry_footer() {
         let mut rt = make_runtime(Link::default());
         drive_until_settled(&mut rt);
         assert_eq!(rt.state.scene.theme, Theme::Dark);
+        // Footer is hidden by default until enabled in Settings → Developer.
+        assert!(rt.find("footer").is_none(), "render telemetry footer must be hidden by default");
 
-        // Toggle via Shift+T shortcut.
+        // Toggle theme via Shift+T shortcut.
         let shift = Mods { shift: true, ..Mods::default() };
         press_key(&mut rt, Key::Text("T".into()), shift);
         assert_eq!(rt.state.scene.theme, Theme::Light);
 
-        // Toggle back via Top Bar theme button click.
-        click(&mut rt, "btn-theme");
+        // Open Settings via top-bar Settings button, switch back to Dark, enable telemetry footer.
+        click(&mut rt, "btn-settings");
+        rt.frame(0.3);
+        assert!(rt.find("settings-panel").is_some(), "settings panel mounted");
+        click(&mut rt, "set-theme-dark");
+        rt.frame(0.3);
         assert_eq!(rt.state.scene.theme, Theme::Dark);
+        click(&mut rt, "set-telemetry-on");
+        rt.frame(0.3);
+        assert!(rt.state.scene.show_telemetry);
+        assert!(rt.find("footer").is_some(), "footer appears once render telemetry is enabled");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.settings);
+
+        // Switch to Curves (`2`), open Display ▾ popover, toggle Bands -> Ranks & Heatmap Off.
+        press_key(&mut rt, Key::Text("2".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        rt.frame(0.3);
+        click(&mut rt, "btn-display");
+        rt.frame(0.3);
+        assert!(rt.state.scene.display_menu, "clicking btn-display must set display_menu=true");
+        assert!(rt.find("display-panel").is_some(), "display panel mounted on Curves");
+        click(&mut rt, "disp-band-ranks");
+        rt.frame(0.3);
+        assert_eq!(rt.state.scene.band, trk_viz_scene::link::BandMode::Ranks);
+        click(&mut rt, "disp-heat-off");
+        rt.frame(0.3);
+        assert!(!rt.state.scene.heatmap);
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.display_menu);
     }
 
     #[test]

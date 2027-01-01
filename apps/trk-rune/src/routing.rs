@@ -5,7 +5,7 @@ use crate::theme::{Colors, font, size};
 use rune::{Align, El, ImageFilter, ScrollSpec, col, el, row, text, text_input};
 use trk_viz_scene::{
     anomaly, format,
-    link::{Colormap, Kinds},
+    link::Kinds,
     moe::{self, HIGH_IMBALANCE},
 };
 
@@ -78,31 +78,6 @@ fn kpi_strip(s: &AppState, c: &Colors) -> El {
         left = left.child(text(format!("drop {:.2}%", drop_f * 100.0)).font(font::MONO).color(c.ink_secondary));
     }
 
-    // Colormap selector: Inferno | Viridis | LogRatio.
-    let mut cmaps = row().h(20.0).border(1.0, c.hairline).items_center();
-    for map in Colormap::ALL {
-        let active = s.scene.colormap == map;
-        cmaps = cmaps.child(
-            row()
-                .key(format!("routing-cmap-{}", map.name()))
-                .role("button")
-                .h_full()
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.colormap = map;
-                    s.mark_dirty();
-                })
-                .child(text(map.name()).font(font::READOUT).color(if active {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
-    }
-
     row()
         .key("routing-kpi-strip")
         .w_full()
@@ -114,17 +89,11 @@ fn kpi_strip(s: &AppState, c: &Colors) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(left)
         .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    el().w(72.0)
-                        .h(8.0)
-                        .border(1.0, c.hairline)
-                        .pixels(&s.derived.routing.ramp_pixels)
-                        .image_filter(ImageFilter::Nearest),
-                )
-                .child(cmaps),
+            el().w(72.0)
+                .h(8.0)
+                .border(1.0, c.hairline)
+                .pixels(&s.derived.routing.ramp_pixels)
+                .image_filter(ImageFilter::Nearest),
         )
 }
 

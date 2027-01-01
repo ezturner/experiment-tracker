@@ -56,10 +56,10 @@ pub struct Palette {
 
 /// Bar heights and gutters, in points.
 pub mod size {
-    pub const TOP_BAR: f32 = 28.0;
+    pub const TOP_BAR: f32 = 32.0;
     pub const FOOTER: f32 = 22.0;
     pub const TOOLBAR: f32 = 26.0;
-    pub const SCRUBBER: f32 = 22.0;
+    pub const SCRUBBER: f32 = 28.0;
     pub const TRUST: f32 = 20.0;
     pub const FLEET_STRIP: f32 = 20.0;
     pub const TABLE_HEADER: f32 = 24.0;

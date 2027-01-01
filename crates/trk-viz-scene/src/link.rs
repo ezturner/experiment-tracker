@@ -26,11 +26,15 @@ impl Screen {
         ["runs", "run", "routing", "compare", "traces", "rollouts", "evals"][self as usize]
     }
     pub fn name(self) -> &'static str {
-        ["Runs", "Run", "Routing", "Compare", "Traces", "Rollouts", "Evals"][self as usize]
+        ["Runs", "Curves", "Routing", "Compare", "Traces", "Rollouts", "Evals"][self as usize]
     }
-    /// Compact label for `<1200 px` viewports so the `28 px` top bar never wraps.
+    /// Compact label for narrow viewports so the top bar never wraps.
     pub fn short_name(self) -> &'static str {
-        ["Runs", "Run", "MoE", "Cmp", "Trc", "RL", "Eval"][self as usize]
+        ["Runs", "Crv", "MoE", "Cmp", "Trc", "RL", "Eval"][self as usize]
+    }
+    /// Whether this screen exposes contextual toggles in the top-bar `Display` popover.
+    pub fn has_display_options(self) -> bool {
+        matches!(self, Self::Run | Self::Routing | Self::Compare | Self::Evals)
     }
     /// The key that opens it.
     pub fn digit(self) -> usize {
@@ -157,6 +161,8 @@ pub struct Link {
     pub compute: Option<ComputePolicy>,
     pub theme: Option<Theme>,
     pub profiler: bool,
+    /// Shows the developer render telemetry footer (hidden by default; opt-in via Settings).
+    pub telemetry: bool,
     /// Starts the A/B sweep once the run is on screen. Not part of the links trk writes for a view.
     pub sweep: bool,
     /// Step the crosshair starts at, until the pointer takes it.
@@ -308,6 +314,7 @@ impl Link {
                     }
                 }
                 "profiler" => l.profiler = flag(&v) == Some(true),
+                "telemetry" => l.telemetry = flag(&v) == Some(true),
                 "sweep" => l.sweep = flag(&v) == Some(true),
                 "hover_step" => l.hover_step = v.parse().ok().filter(|s: &i64| *s >= 0),
                 "snap" => l.snap = v.parse().ok(),
@@ -408,6 +415,9 @@ impl Link {
         }
         if self.profiler {
             put("profiler", "1");
+        }
+        if self.telemetry {
+            put("telemetry", "1");
         }
         if self.sweep {
             put("sweep", "1");
@@ -529,6 +539,7 @@ mod tests {
             compute: Some(ComputePolicy::Gpu),
             theme: Some(Theme::Dark),
             profiler: true,
+            telemetry: true,
             sweep: true,
             hover_step: Some(352_318),
             snap: Some(1428),

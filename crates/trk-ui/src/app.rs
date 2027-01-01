@@ -382,6 +382,12 @@ impl App {
                 self.scene.tree = true;
             }
         }
+        if pressed(Modifiers::COMMAND, Key::Comma) || pressed(Modifiers::NONE, Key::Comma) {
+            self.scene.settings = !self.scene.settings;
+            if self.scene.settings {
+                self.scene.display_menu = false;
+            }
+        }
         if pressed(Modifiers::SHIFT, Key::P) {
             self.scene.profiler = !self.scene.profiler;
         }
@@ -448,6 +454,10 @@ impl App {
         let (s, l) = (&mut self.scene, &mut self.local);
         if s.palette {
             s.palette = false;
+        } else if s.settings {
+            s.settings = false;
+        } else if s.display_menu {
+            s.display_menu = false;
         } else if l.menu.take().is_some() || l.add_run.take().is_some() || l.add_ckpt.take().is_some() {
         } else if l.state_menu {
             l.state_menu = false;
@@ -560,7 +570,9 @@ impl eframe::App for App {
         }
         chrome::top_bar(&mut cx, ui);
         chrome::problem(&mut cx, ui);
-        chrome::footer(&mut cx, ui);
+        if cx.scene.show_telemetry || cx.scene.help {
+            chrome::footer(&mut cx, ui);
+        }
         if cx.scene.sql.open {
             sql::show(&mut cx, ui);
         }
@@ -576,6 +588,12 @@ impl eframe::App for App {
         cx.local.menu_fresh = false;
         if cx.scene.profiler {
             chrome::profiler(&mut cx, &ctx);
+        }
+        if cx.scene.display_menu {
+            chrome::display_popover(&mut cx, &ctx);
+        }
+        if cx.scene.settings {
+            chrome::settings_modal(&mut cx, &ctx);
         }
         if palette && cx.scene.palette {
             cx.keys = palette_keys;

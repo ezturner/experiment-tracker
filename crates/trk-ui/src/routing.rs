@@ -18,7 +18,7 @@ use trk_viz_scene::{
     Viewport,
     anomaly::{self, Row},
     format,
-    link::{Colormap, Kinds},
+    link::Kinds,
     moe::{self, Epoch, HIGH_IMBALANCE, Matrix, SCALE_TOP},
     session::{counts_group, drop_metric},
 };
@@ -244,7 +244,7 @@ fn kpis(cx: &Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], window: [i64;
 }
 
 fn hover_row(
-    cx: &mut Cx<'_>,
+    _cx: &mut Cx<'_>,
     ui: &mut Ui,
     epochs: &[Epoch],
     window: [i64; 2],
@@ -252,15 +252,7 @@ fn hover_row(
     under: Option<(usize, usize)>,
     r: Rect,
 ) {
-    let t = cx.t;
-    let now = cx.scene.colormap;
-    let label = |c: Colormap| Spans::new(c.name(), font::small(), if c == now { t.ink_primary } else { t.ink_muted });
-    let maps = Colormap::ALL.map(|c| (c, label(c)));
-    // The bar is lower than the others, so the frame gets all of it.
-    let mut maps_bar = Bar::new(ui, t, r.expand2(vec2(0.0, 3.0)));
-    if let Some(c) = maps_bar.segments(Side::Right, "colormap", &maps, |c| c == now) {
-        cx.scene.colormap = c;
-    }
+    let t = _cx.t;
     let mono = |s: &str, c| Spans::new(s, font::mono(), c);
     // Nothing under the pointer: the hottest cell is the one worth reading.
     let hot = m.and_then(|m| m.kpi.hot).map(|(row, e, _)| (row, e));
