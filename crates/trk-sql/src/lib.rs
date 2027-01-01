@@ -21,7 +21,10 @@ use datafusion::{
         compute::cast,
         util::display::{ArrayFormatter, FormatOptions},
     },
-    catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider},
+    catalog::{
+        CatalogProvider, MemTable, MemoryCatalogProvider, MemoryCatalogProviderList, MemorySchemaProvider,
+        SchemaProvider,
+    },
     error::DataFusionError,
     execution::{
         SessionState, SessionStateBuilder, SessionStateDefaults,
@@ -198,13 +201,8 @@ async fn apart<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static
     receive.await.unwrap_or_else(|_| Err(Error::invalid("the SQL engine cannot run this query")))
 }
 
-async fn execute(
-    base: SessionState,
-    statement: datafusion::sql::parser::Statement,
-    tables: Vec<(&'static str, RecordBatch)>,
-    limits: Limits,
-    ends: Instant,
-) -> Result<(RecordBatch, bool)> {
+/// A session that knows `tables` and nothing else.
+fn with_tables(base: SessionState, tables: Vec<(&'static str, RecordBatch)>) -> Result<SessionContext> {
     let schema = Arc::new(MemorySchemaProvider::new());
     for (name, batch) in tables {
         let parts = (0..batch.num_rows()).step_by(BATCH).map(|at| batch.slice(at, BATCH.min(batch.num_rows() - at)));
@@ -214,7 +212,21 @@ async fn execute(
     let catalog = MemoryCatalogProvider::new();
     catalog.register_schema(SCHEMA, schema).map_err(|e| explain(&e))?;
     let context = SessionContext::new_with_state(base);
+    // Clones of a session share its list of catalogs, and queries running at once would overwrite
+    // each other's tables in it.
+    context.register_catalog_list(Arc::new(MemoryCatalogProviderList::new()));
     context.register_catalog(CATALOG, Arc::new(catalog));
+    Ok(context)
+}
+
+async fn execute(
+    base: SessionState,
+    statement: datafusion::sql::parser::Statement,
+    tables: Vec<(&'static str, RecordBatch)>,
+    limits: Limits,
+    ends: Instant,
+) -> Result<(RecordBatch, bool)> {
+    let context = with_tables(base, tables)?;
     let plan = context.state().statement_to_plan(statement).await.map_err(|e| explain(&e))?;
     // The guard has read the syntax; this reads the plan. Either would do.
     let read_only = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
@@ -306,5 +318,34 @@ fn explain(e: &DataFusionError) -> Error {
             Error::invalid("the SQL engine cannot run this query")
         }
         _ => Error::Invalid(plain(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+    use datafusion::{execution::memory_pool::MemoryConsumer, physical_plan::collect};
+
+    fn holding(value: i64) -> Vec<(&'static str, RecordBatch)> {
+        let column: ArrayRef = Arc::new(Int64Array::from(vec![value]));
+        vec![("metrics", RecordBatch::try_from_iter([("n", column)]).unwrap())]
+    }
+
+    /// Both queries have registered their tables before either is planned.
+    #[tokio::test]
+    async fn queries_at_once_see_their_own_tables_and_share_the_memory() {
+        let base = session(&Limits { memory: 8 << 20, ..Limits::default() }).unwrap();
+        let sessions = [1, 2].map(|n| (n, with_tables(base.clone(), holding(n)).unwrap()));
+        for (n, context) in &sessions {
+            let checked = guard::check("SELECT n FROM metrics").unwrap();
+            let plan = context.state().statement_to_plan(checked.statement).await.unwrap();
+            let plan = context.state().create_physical_plan(&plan).await.unwrap();
+            let found = collect(plan, context.task_ctx()).await.unwrap();
+            assert_eq!(found[0].column(0).as_ref(), &Int64Array::from(vec![*n]) as &dyn arrow_array::Array);
+        }
+        let [a, b] = sessions.map(|(_, c)| MemoryConsumer::new("sort").register(&c.runtime_env().memory_pool));
+        a.try_grow(6 << 20).unwrap();
+        assert!(b.try_grow(6 << 20).is_err());
     }
 }

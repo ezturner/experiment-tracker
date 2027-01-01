@@ -201,3 +201,35 @@ async fn a_runaway_query_ends() {
         assert_eq!(one.await.unwrap().unwrap(), 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_at_once_answer_for_their_own_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = Arc::new(Sql::new(seeded(dir.path()).await));
+    let of = |run: &str| SqlRequest {
+        run: Some(run.into()),
+        ..ask("SELECT count(*) n, min(name) a, max(name) z, sum(samples) s FROM metrics")
+    };
+    let runs = [of(seed::HERO), of("lr-sweep-00000")];
+    let mut alone = vec![];
+    for q in &runs {
+        let a = sql.query(q).await.unwrap();
+        alone.push((a.snapshot, json(&a.batch)));
+    }
+    assert_ne!(alone[0].1, alone[1].1);
+    for _ in 0..64 {
+        let start = Arc::new(tokio::sync::Barrier::new(4));
+        let all = [0, 1, 0, 1].map(|i| {
+            let (sql, q, start) = (sql.clone(), runs[i].clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                let a = sql.query(&q).await.unwrap();
+                (i, (a.snapshot, json(&a.batch)))
+            })
+        });
+        for one in all {
+            let (i, got) = one.await.unwrap();
+            assert_eq!(got, alone[i]);
+        }
+    }
+}
