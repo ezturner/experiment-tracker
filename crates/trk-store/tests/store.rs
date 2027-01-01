@@ -653,6 +653,25 @@ every_mode!(an_interrupted_seal_publishes_its_rows_once, env, {
     assert_eq!((garbage.orphans.len(), garbage.retired.len()), (0, 0));
 });
 
+every_mode!(a_deleted_attempt_gives_its_memory_back, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let live = || lab.store.metrics.stats().live_bytes;
+    lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
+    let kept = live();
+    assert!(kept > 0);
+    let attempt = lab.attempt(lab.run, None).await;
+    let log = async |seq| lab.log(Key { attempt, ..lab.key(0, seq) }, line(100..300, 2.0)).await.unwrap();
+    log(1).await;
+    // One part of its rows is frozen by a seal that never ended, and another is still to come.
+    abandon_seal(&lab).await;
+    log(2).await;
+    assert_eq!(live(), 5 * kept);
+    lab.store.metrics.delete_attempt(lab.run, GlobalAttemptId(attempt)).await.unwrap();
+    assert_eq!(live(), kept);
+    lab.store.seal(lab.run).await.unwrap();
+    assert_eq!(live(), 0, "or the store would think ever more of its memory taken");
+});
+
 every_mode!(an_interrupted_seal_still_clears_what_a_rewind_hides, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let other = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("other")]).await.unwrap()[0].id.0;

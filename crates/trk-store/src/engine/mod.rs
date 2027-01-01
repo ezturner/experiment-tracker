@@ -1230,11 +1230,12 @@ impl MetricStoreV4 for Engine {
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
         s.steps.remove(&attempt.0);
         hot.dirty.store(true, Relaxed);
-        // Accounting stays as it was; the next seal releases the table's bytes as a whole.
-        s.active.write().remove_attempt(attempt.0);
+        // The next seal takes only what is left in the table off the count.
+        let mut freed = s.active.write().remove_attempt(attempt.0);
         if let Some(s) = &s.sealing {
-            s.table.write().remove_attempt(attempt.0);
+            freed += s.table.write().remove_attempt(attempt.0);
         }
+        self.counters.live_bytes.fetch_sub(freed, Relaxed);
         Ok(())
     }
 

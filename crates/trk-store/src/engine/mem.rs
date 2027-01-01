@@ -211,13 +211,16 @@ impl MemTable {
         ids
     }
 
-    pub fn remove_attempt(&mut self, attempt: i32) {
+    /// Returns how many bytes that frees.
+    pub fn remove_attempt(&mut self, attempt: i32) -> usize {
+        let before = self.bytes;
         self.scalars.retain(|k, _| k.0 != attempt);
         self.counts.retain(|k, _| k.0 != attempt);
         let scalars = self.scalars.values().flat_map(|(_, w)| w.values()).map(|s| s.rows.len()).sum::<usize>();
         let counts = || self.counts.values().flat_map(|w| w.values()).flatten();
         self.bytes = scalars * ROW_BYTES + counts().map(CountRow::weight).sum::<usize>();
         self.rows = (scalars + counts().count()) as u64;
+        before - self.bytes
     }
 }
 
