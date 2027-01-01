@@ -21,7 +21,7 @@ use trk_viz_scene::{
     moe,
     panels::{Panel, Strip, YRange},
     rollouts,
-    router::{Limits, Load, Router},
+    router::{Load, Router},
     scene::FAVORITE_RUN,
     session::{Problem, Tag, Versus, counts_group},
     traces, tree,
@@ -105,6 +105,7 @@ pub struct DerivedRuns {
     pub filter_error: Option<String>,
     pub projects: Vec<String>,
     pub mode: String,
+    table_ver: u64,
     order_key: Option<(u64, String)>,
     order: Vec<u32>,
 }
@@ -325,9 +326,8 @@ impl AppState {
         waker: Arc<OnceLock<Waker>>,
     ) -> Self {
         let mut scene = Scene::open(link);
-        // Rune renders curves via vector shapes and quantized RGBA pixels backed by trk-shaders CPU kernels,
-        // while keeping the Adaptive Router visible for Auto / GPU / CPU policy toggling.
-        scene.gpu_available = true;
+        // Rune executes decimation, delta, and heatmap kernels on the CPU via `trk-shaders`.
+        scene.gpu_available = false;
         let filter_edit = TextEdit::new(&scene.filter);
         let tree_search_edit = TextEdit::new(&scene.tree_search);
         let anomaly_filter_edit = TextEdit::new(&scene.anomaly_filter);
@@ -336,7 +336,7 @@ impl AppState {
         let mut state = Self {
             scene,
             session: Session::new(client),
-            router: Router::new(Some(Limits::NATIVE)),
+            router: Router::new(None),
             waker,
             direct,
             source_label,
@@ -382,6 +382,47 @@ impl AppState {
             self.sql_edit = TextEdit::new(&self.scene.sql.text);
         }
         self.dirty = true;
+    }
+
+    /// Keeps every `TextEdit` box aligned when `Scene` fields change programmatically (e.g. run/project switch).
+    fn sync_all_edits(&mut self) {
+        if self.filter_edit.text != self.scene.filter {
+            self.filter_edit = TextEdit::new(&self.scene.filter);
+        }
+        if self.tree_search_edit.text != self.scene.tree_search {
+            self.tree_search_edit = TextEdit::new(&self.scene.tree_search);
+        }
+        if self.anomaly_filter_edit.text != self.scene.anomaly_filter {
+            self.anomaly_filter_edit = TextEdit::new(&self.scene.anomaly_filter);
+        }
+        if self.rollout_filter_edit.text != self.scene.rollouts.filter {
+            self.rollout_filter_edit = TextEdit::new(&self.scene.rollouts.filter);
+        }
+        if self.sql_edit.text != self.scene.sql.text {
+            self.sql_edit = TextEdit::new(&self.scene.sql.text);
+        }
+    }
+
+    /// Switches to `project` and clears all project-scoped scene, session, derived, and input state.
+    pub fn select_project(&mut self, project: String) {
+        self.project_menu_open = false;
+        self.state_menu_open = false;
+        if self.scene.project.as_deref() == Some(project.as_str()) {
+            self.mark_dirty();
+            return;
+        }
+        self.scene.select_project(&project);
+        self.runs_row = None;
+        self.session.forget_project();
+
+        let projects = std::mem::take(&mut self.derived.runs.projects);
+        let mode = std::mem::take(&mut self.derived.runs.mode);
+        self.derived = Derived::default();
+        self.derived.runs.projects = projects;
+        self.derived.runs.mode = mode;
+
+        self.sync_all_edits();
+        self.mark_dirty();
     }
 
     /// Switches screens, transferring checked runs into Compare when >= 2 are checked.
@@ -587,6 +628,7 @@ impl AppState {
         self.scene.evals.collapsed.hash(&mut h);
         self.scene.evals.errors.hash(&mut h);
         // Session versions:
+        self.session.activity_version().hash(&mut h);
         self.session.runs_version().hash(&mut h);
         self.session.detail_version().hash(&mut h);
         self.session.hits_version().hash(&mut h);
@@ -597,6 +639,13 @@ impl AppState {
         self.session.is_loading().hash(&mut h);
         self.session.health().ok().flatten().is_some().hash(&mut h);
         self.session.projects().map(|p| p.projects.len()).hash(&mut h);
+        if let Some(p) = self.session.problem(self.now_s) {
+            true.hash(&mut h);
+            p.failure.message.hash(&mut h);
+            p.retry_in.map(|r| r.ceil() as i64).hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
         self.project_menu_open.hash(&mut h);
         self.state_menu_open.hash(&mut h);
         self.runs_row.hash(&mut h);
@@ -605,6 +654,7 @@ impl AppState {
 
     fn refresh_derived(&mut self, now: f64) {
         let mut load = Load::default();
+        self.sync_all_edits();
 
         // Projects & server mode.
         if let Some(p) = self.session.projects() {
@@ -615,6 +665,12 @@ impl AppState {
         // Screen 1: Runs table filtering and sorting.
         let runs_table = self.session.runs().cloned();
         let runs_ver = self.session.runs_version();
+        if self.derived.runs.table_ver != runs_ver {
+            // Never retain row indices from a previous table across a project switch or reload.
+            self.derived.runs.shown.clear();
+            self.derived.runs.fleet_summary = FleetSummary::default();
+            self.derived.runs.table_ver = runs_ver;
+        }
         if let Some(table) = &runs_table {
             let start = Instant::now();
             let order_key = (runs_ver, self.scene.sort.text());
@@ -644,9 +700,17 @@ impl AppState {
                     self.derived.runs.filter_error = None;
                 }
                 Err(e) => {
+                    // Retain only indices still valid for `table` if parsing failed mid-keystroke.
+                    let len = table.len();
+                    self.derived.runs.shown.retain(|&r| (r as usize) < len);
                     self.derived.runs.filter_error = Some(e.to_string());
                 }
             }
+        } else {
+            self.derived.runs.shown.clear();
+            self.derived.runs.fleet_summary = FleetSummary::default();
+            self.derived.runs.order.clear();
+            self.derived.runs.order_key = None;
         }
         self.derived.runs.table = runs_table;
 

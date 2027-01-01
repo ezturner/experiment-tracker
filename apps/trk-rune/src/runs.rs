@@ -75,6 +75,7 @@ fn toolbar(s: &AppState, c: &Colors) -> El {
                     .on_edit(|s: &mut AppState| &mut s.filter_edit)
                     .on_input_change(|s: &mut AppState, _| {
                         s.scene.filter = s.filter_edit.text.clone();
+                        s.scene.sync_fleet_from_filter();
                         s.runs_row = None;
                         s.mark_dirty();
                     }),
@@ -206,7 +207,7 @@ fn state_picker_strip(_s: &AppState, c: &Colors) -> El {
                         words.push(&tok);
                     }
                     s.scene.filter = words.join(" ");
-                    s.scene.fleet = false;
+                    s.scene.sync_fleet_from_filter();
                     s.state_menu_open = false;
                     s.sync_filter_edit();
                 })
@@ -358,7 +359,7 @@ fn table_body(s: &AppState, c: &Colors) -> El {
                     .runs
                     .shown
                     .get(idx)
-                    .and_then(|&r| s.derived.runs.table.as_ref().map(|t| t.id[r as usize]))
+                    .and_then(|&r| s.derived.runs.table.as_ref().and_then(|t| t.id.get(r as usize).copied()))
                     .unwrap_or(idx as i64);
                 Cow::Owned(format!("run-row-{row_id}"))
             },
@@ -376,7 +377,9 @@ fn build_run_row(s: &AppState, idx: usize) -> El {
         return el().h(size::TABLE_ROW);
     };
     let r = r_u32 as usize;
-    let run_id = table.id[r];
+    let Some(&run_id) = table.id.get(r) else {
+        return el().h(size::TABLE_ROW);
+    };
     let run_name = table.name(r).to_owned();
     let checked = s.scene.checked.contains(&run_id);
     let is_fav_pin = !s.scene.fleet && idx == 0 && run_name == FAVORITE_RUN;

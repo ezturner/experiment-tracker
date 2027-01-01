@@ -207,10 +207,7 @@ pub fn project_picker_bar(s: &AppState, c: &Colors) -> Option<El> {
                     .border(1.0, if active { c.accent_active } else { c.hairline })
                     .hover(c.bg_hover)
                     .on_press(move |s: &mut AppState| {
-                        s.scene.project = Some(name.clone());
-                        s.scene.run = None;
-                        s.project_menu_open = false;
-                        s.mark_dirty();
+                        s.select_project(name.clone());
                     })
                     .child(text(proj.as_str()).font(font::MONO).color(if active {
                         c.ink_primary

@@ -266,6 +266,7 @@ mod tests {
 
     fn click(rt: &mut Runtime<AppState>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("element `{key}` not found"));
+        rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.016);
@@ -391,11 +392,12 @@ mod tests {
         assert!(rt.state.derived.run.ledger.is_some());
         assert!(rt.find("ledger-drawer").is_some());
 
-        // Cycle view mode via `v` key and compute policy via `g` key.
+        // Cycle view mode via `v` key; Rune runs CPU kernels so compute stays CPU even after `g`.
         press_key(&mut rt, Key::Text("v".into()), Mods::default());
         assert_eq!(rt.state.scene.view, trk_core::api::ViewName::Execution);
+        assert_eq!(rt.state.scene.compute(), trk_viz_scene::link::Compute::Cpu);
         press_key(&mut rt, Key::Text("g".into()), Mods::default());
-        assert_eq!(rt.state.scene.chosen_compute(), trk_viz_scene::link::ComputePolicy::Gpu);
+        assert_eq!(rt.state.scene.compute(), trk_viz_scene::link::Compute::Cpu);
 
         // Switch to Screen 3 (Routing) and verify MoE matrix + anomalies.
         press_key(&mut rt, Key::Text("3".into()), Mods::default());
@@ -436,5 +438,167 @@ mod tests {
         assert_eq!(rt.state.scene.evals.mode, trk_viz_scene::evals::EvalMode::ZScore);
         click(&mut rt, "eval-sort-delta_asc");
         assert_eq!(rt.state.scene.evals.sort, trk_viz_scene::evals::EvalSort::WorstFirst);
+    }
+
+    #[test]
+    fn switching_projects_clears_state_without_crashing_and_syncs_fleet_filter() {
+        use trk_core::{AttemptSpec, WriterSpec, api::CreateRun};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        tokio::runtime::Runtime::new().expect("tokio").block_on(async {
+            let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.expect("open store");
+            seed::marin(&store, seed::SeedConfig { runs: 6, steps: 4096 }).await.expect("seed east");
+            // Second smaller project with 1 run (must not crash or leak `east` runs).
+            let small = store.runs.ensure_project("small", "small").await.expect("small proj").id;
+            let run = trk_core::RunId(
+                store
+                    .create_run(small, CreateRun { name: "solo-run".into(), ..CreateRun::default() })
+                    .await
+                    .expect("solo run")
+                    .run_id,
+            );
+            let att = store.create_attempt(run, AttemptSpec::default()).await.expect("att").attempt_id;
+            let w = store
+                .runs
+                .register_writer(run, &WriterSpec { label: "r0".into(), rank: Some(0), ..WriterSpec::default() })
+                .await
+                .expect("writer")
+                .id
+                .0;
+            let body = serde_json::from_value(serde_json::json!({
+                "attempt": att,
+                "writer": w,
+                "seq": 1,
+                "series": [{ "metric": "train/loss", "steps": [0, 100], "values": [2.0, 1.5] }]
+            }))
+            .unwrap();
+            store.append_json(small, run, body).await.expect("append");
+            store.close().await.expect("close");
+        });
+
+        let cfg = LaunchConfig { source: DataSource::Dir(dir.path().to_path_buf()), link: Link::default() };
+        let state = AppState::from_config(cfg).expect("open two-project store");
+        let mut rt = build_app(state).headless_runtime((1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.project.as_deref(), Some("east"));
+
+        // Blocking 4: turning on Active Fleet and editing filter to `state:fin` must turn Fleet off.
+        click(&mut rt, "btn-active-fleet");
+        assert!(rt.state.scene.fleet);
+        rt.state.filter_edit = rune::TextEdit::new("state:fin");
+        rt.state.scene.filter = "state:fin".into();
+        rt.state.scene.sync_fleet_from_filter();
+        rt.state.mark_dirty();
+        rt.frame(0.016);
+        assert!(!rt.state.scene.fleet, "editing filter to state:fin must turn Active Fleet off");
+        assert!(rt.find("fleet-triage-strip").is_none());
+
+        // Blocking 1 & 2: type a half-typed invalid filter `lr <`, then switch to the smaller project `small`.
+        rt.state.filter_edit = rune::TextEdit::new("lr <");
+        rt.state.scene.filter = "lr <".into();
+        rt.state.mark_dirty();
+        rt.frame(0.016);
+
+        click(&mut rt, "project-selector");
+        assert!(rt.state.project_menu_open, "project picker should be open");
+        rt.frame(0.3);
+        click(&mut rt, "pick-proj-small");
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.project.as_deref(), Some("small"));
+        assert_eq!(rt.state.derived.runs.shown.len(), 1, "must show only small's 1 run without OOB crash");
+
+        // Opening 2:Run must open `solo-run`, not 404 on `east`'s `marin-535b-hero`.
+        press_key(&mut rt, Key::Text("2".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.run.as_deref(), Some("solo-run"));
+        assert!(rt.state.derived.status.problem.is_none(), "must not 404 on old project's run");
+
+        // Opening 7:Evals on 1-run project `small` must not display `east`'s eval matrix.
+        press_key(&mut rt, Key::Text("7".into()), Mods::default());
+        rt.frame(0.05);
+        assert!(
+            rt.state.derived.evals.matrix.as_ref().is_none_or(|m| m.columns.iter().all(|c| c.name == "solo-run")),
+            "must never leak east's eval matrix under small"
+        );
+
+        // Switch back to `east` and verify opening another run syncs `anomaly_filter_edit`.
+        click(&mut rt, "project-selector");
+        rt.frame(0.3);
+        click(&mut rt, "pick-proj-east");
+        drive_until_settled(&mut rt);
+        press_key(&mut rt, Key::Text("3".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        rt.state.anomaly_filter_edit = rune::TextEdit::new("loss");
+        rt.state.scene.anomaly_filter = "loss".into();
+        rt.state.mark_dirty();
+        rt.frame(0.016);
+        rt.state.scene.open_run("marin-535b-v2-parent");
+        rt.state.mark_dirty();
+        rt.frame(0.016);
+        assert_eq!(rt.state.anomaly_filter_edit.text, rt.state.scene.anomaly_filter);
+    }
+
+    #[test]
+    fn delayed_http_error_and_retry_show_problem_bar() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(Duration::from_millis(350));
+                    let _ =
+                        write!(stream, "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                });
+            }
+        });
+
+        let cfg = LaunchConfig { source: DataSource::Http { server: url, token: None }, link: Link::default() };
+        let state = AppState::from_config(cfg).expect("build http client");
+        let mut rt = build_app(state).headless_runtime((1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
+
+        let wait_problem = |rt: &mut Runtime<AppState>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while rt.find("problem-bar").is_none() {
+                assert!(Instant::now() < deadline, "problem-bar never appeared on delayed 401");
+                std::thread::sleep(Duration::from_millis(10));
+                rt.frame(0.02);
+            }
+        };
+
+        wait_problem(&mut rt);
+        assert!(rt.find("btn-retry").is_some());
+        rt.frame(0.3);
+        click(&mut rt, "btn-retry");
+        wait_problem(&mut rt);
+    }
+
+    #[test]
+    fn connection_error_shows_problem_bar_and_reappears_after_retry() {
+        let cfg = LaunchConfig {
+            source: DataSource::Http { server: "http://127.0.0.1:1".into(), token: None },
+            link: Link::default(),
+        };
+        let state = AppState::from_config(cfg).expect("build http client");
+        let mut rt = build_app(state).headless_runtime((1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
+
+        let wait_problem = |rt: &mut Runtime<AppState>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while rt.find("problem-bar").is_none() {
+                assert!(Instant::now() < deadline, "problem-bar never appeared on connection failure");
+                std::thread::sleep(Duration::from_millis(10));
+                rt.frame(0.05);
+            }
+        };
+
+        wait_problem(&mut rt);
+        assert!(rt.find("btn-retry").is_some());
+        click(&mut rt, "btn-retry");
+        // After Retry Now on a still-dead server, problem-bar must reappear.
+        wait_problem(&mut rt);
     }
 }

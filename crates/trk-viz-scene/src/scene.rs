@@ -470,6 +470,38 @@ impl Scene {
         }
     }
 
+    /// Forgets everything that only made sense for the previous project and its runs.
+    pub fn select_project(&mut self, slug: &str) {
+        if self.project.as_deref() == Some(slug) {
+            return;
+        }
+        self.project = Some(slug.to_owned());
+        self.run = None;
+        self.checked.clear();
+        self.filter.clear();
+        self.fleet = false;
+        self.sort = Sort::default();
+        self.zoom = None;
+        self.cursor = None;
+        self.held = None;
+        self.group = None;
+        self.layer = None;
+        self.writer = None;
+        self.pinned_metric = None;
+        self.window = None;
+        self.snap = None;
+        self.ledger = false;
+        self.tree_search.clear();
+        self.anomaly_filter.clear();
+        self.kept = None;
+        self.compare = Compare::default();
+        self.traces = Traces { absolute: self.traces.absolute, table: self.traces.table, ..Traces::default() };
+        self.rollouts = Rollouts { status: self.rollouts.status, sort: self.rollouts.sort, ..Rollouts::default() };
+        self.evals = EvalsState::default();
+        self.sql.ask = false;
+        self.end_sweep();
+    }
+
     /// Forgets everything that only made sense for the previous run.
     pub fn select_run(&mut self, name: &str) {
         if self.run.as_deref() == Some(name) {
