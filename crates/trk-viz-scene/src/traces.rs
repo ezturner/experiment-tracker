@@ -3,7 +3,7 @@
 
 use trk_core::{
     api::RunDetail,
-    trace::{Category, Flame, FlameNode, Pick, RankTime, Straggler, TraceInfo, TraceSummary},
+    trace::{Basis, Category, Flame, FlameNode, Pick, RankTime, Straggler, TraceInfo, TraceSummary},
 };
 
 /// Up to this many ranks get a bar each; more of them become columns.
@@ -103,7 +103,7 @@ pub fn outlier(total: f64, p50: f64) -> Outlier {
 pub fn order(s: &TraceSummary, slowest_first: bool) -> Vec<usize> {
     let mut out: Vec<usize> = (0..s.ranks.len()).collect();
     if slowest_first {
-        out.sort_by(|a, b| s.ranks[*b].total_ms.total_cmp(&s.ranks[*a].total_ms));
+        out.sort_by(|a, b| s.ranks[*b].took_ms().total_cmp(&s.ranks[*a].took_ms()));
     }
     out
 }
@@ -136,8 +136,8 @@ pub fn bars(order: &[usize], s: &TraceSummary, important: &[usize], height: f32)
     let mut wide: Vec<usize> = vec![];
     if extra > 0.0 {
         let mut slow: Vec<usize> =
-            (0..n).map(|i| order[i]).filter(|r| outlier(s.ranks[*r].total_ms, s.p50_ms) != Outlier::No).collect();
-        slow.sort_by(|a, b| s.ranks[*b].total_ms.total_cmp(&s.ranks[*a].total_ms));
+            (0..n).map(|i| order[i]).filter(|r| outlier(s.ranks[*r].took_ms(), s.p50_ms) != Outlier::No).collect();
+        slow.sort_by(|a, b| s.ranks[*b].took_ms().total_cmp(&s.ranks[*a].took_ms()));
         for r in important.iter().chain(&slow) {
             if !wide.contains(r) && spare >= extra {
                 wide.push(*r);
@@ -207,18 +207,25 @@ pub fn lane_at(lanes: &[Lane], at: f32) -> Option<usize> {
     (away(best) <= 1.5).then_some(best.rank)
 }
 
-/// `gpu_07 (node-01) │ total 842ms (+36.2% vs p50) │ comm 412ms │ comp 360ms │ io 70ms`
+/// What the numbers that compare ranks are.
+pub fn measure(by: Basis) -> &'static str {
+    match by {
+        Basis::Elapsed => "elapsed",
+        Basis::Work => "work",
+    }
+}
+
+/// `gpu_07 (node-01) │ elapsed 842ms (+36.2% vs p50) │ comm 412ms │ comp 360ms │ io 70ms`, and the
+/// work before its parts if it is not the same.
 pub fn describe(r: &RankTime, p50: f64) -> String {
     let node = if r.facts.node.is_empty() { String::new() } else { format!(" ({})", r.facts.node) };
-    let mut out = format!(
-        "{}{node} │ total {:.0}ms ({:+.1}% vs p50) │ comm {:.0}ms │ comp {:.0}ms │ io {:.0}ms",
-        r.label,
-        r.total_ms,
-        100.0 * (r.total_ms / p50 - 1.0),
-        r.nccl_comm_ms,
-        r.compute_ms,
-        r.h2d_ms
-    );
+    let what = measure(if r.elapsed_ms.is_some() { Basis::Elapsed } else { Basis::Work });
+    let over = 100.0 * (r.took_ms() / p50 - 1.0);
+    let mut out = format!("{}{node} │ {what} {:.0}ms ({over:+.1}% vs p50)", r.label, r.took_ms());
+    if (r.total_ms - r.took_ms()).abs() >= 0.5 {
+        out += &format!(" │ work {:.0}ms", r.total_ms);
+    }
+    out += &format!(" │ comm {:.0}ms │ comp {:.0}ms │ io {:.0}ms", r.nccl_comm_ms, r.compute_ms, r.h2d_ms);
     if r.ckpt_idle_ms >= 0.5 {
         out += &format!(" │ idle {:.0}ms", r.ckpt_idle_ms);
     }
@@ -320,7 +327,7 @@ pub fn signed(v: f64) -> String {
 /// What the two lines above the strip say about the pair of ranks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Diagnosis {
-    /// `+224ms (+36.2%)`
+    /// How much more the target worked: `+224ms (+36.2%)`.
     pub delta: String,
     /// `ncclKernel_AllToAll +168ms`, at most two of them, the largest first.
     pub causes: Vec<String>,
@@ -506,8 +513,13 @@ mod tests {
         let slow = describe(&s.ranks[7], s.p50_ms);
         assert_eq!(
             slow,
-            "gpu_07 (node-01) │ total 800ms (+33.3% vs p50) │ comm 300ms │ comp 300ms │ io 0ms │ idle 200ms │ therm 83°C @ 1,410 MHz"
+            "gpu_07 (node-01) │ elapsed 800ms (+33.3% vs p50) │ comm 300ms │ comp 300ms │ io 0ms │ idle 200ms │ therm 83°C @ 1,410 MHz"
         );
+        // Two things at once are more work in the same time. An old profile knows the work alone.
+        let busy = RankTime { compute_ms: 500.0, total_ms: 1000.0, ..s.ranks[7].clone() };
+        assert!(describe(&busy, s.p50_ms).contains("elapsed 800ms (+33.3% vs p50) │ work 1000ms │ comm 300ms"));
+        let old = RankTime { elapsed_ms: None, ..busy };
+        assert!(describe(&old, 800.0).contains("│ work 1000ms (+25.0% vs p50) │ comm 300ms"));
         assert_eq!(
             (heat(&s.ranks[6]), outlier(800.0, 600.0), outlier(700.0, 600.0)),
             (None, Outlier::Bad, Outlier::Slow)

@@ -100,7 +100,7 @@ Other clients take the same as JSON:
 | `run_health(run)` | `VERIFIED`, `WARN` or `ANOMALY`, and the five checks for silent failures |
 | `find_anomalies(run, kind, limit)` | where each spike and NaN is |
 | `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
-| `straggler_summary(run, step)` | the slowest GPU against p50 and p99, and the five spans that cost it most |
+| `straggler_summary(run, step)` | the GPU that took longest against p50 and p99, and the five spans it did most extra work in |
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
 | `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
@@ -216,13 +216,20 @@ env -u WAYLAND_DISPLAY -u DISPLAY timeout -k 1 14 gamescope --backend headless -
 
 ## Traces and rollouts over HTTP
 
+Two times describe a rank. `elapsed_ms` runs from the start of its first call to the end of its last, so calls side by
+side count once, waiting between calls counts, and so does a kernel that outlasts the step that started it. Each rank
+has one call without a parent, the step itself. `total_ms` is work: the own times of all calls added up, which is more
+than the elapsed time when calls overlap. Ranks are compared by elapsed time; the flame graph compares work. Profiles
+stored before elapsed time was kept say `"ranked_by": "work"` and have no `elapsed_ms`. Sending such a profile again
+adds it.
+
 A training script sends them as JSON, up to 128 MiB at a time. All of this is below `/v1/projects/{project}/runs/{run}`:
 
 | Request | Answer |
 | --- | --- |
 | `POST /traces` | stores `{"step", "ranks": [{"rank", "node", "spans": [{"name", "category", "start_ns", "dur_ns", "parent"}]}]}` |
-| `GET /traces/summary?step=` | compute, NCCL, H2D and idle time of every rank, p50, p99, the slowest |
-| `GET /traces/flame?step=&target=7&ref=median` | the call tree with both times, and the spans that lost most |
+| `GET /traces/summary?step=` | elapsed time and work of every rank, work in compute, NCCL, H2D and idle, and p50, p99 and the slowest by elapsed time |
+| `GET /traces/flame?step=&target=7&ref=median` | the call tree with the work of both, and the spans with most extra work |
 | `GET /traces/perfetto?step=&rank=7` | Chrome Trace Event JSON |
 | `POST /rollouts` | stores `{"step", "max_tokens", "episodes": [{"episode_id", "prompt", "completion", "reward", …}]}` |
 | `GET /rollouts?step=&status=fail` | episodes with their texts, KL per token and repetitions; `fields=meta` leaves those out |

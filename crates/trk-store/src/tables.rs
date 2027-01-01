@@ -102,6 +102,9 @@ fn text<'a>(b: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
 struct TraceHead {
     step: i64,
     ranks: Vec<RankFacts>,
+    /// By rank. Files from before it was kept have none.
+    #[serde(default)]
+    elapsed_ns: Vec<i64>,
     frames: Vec<(String, Category, Option<u32>)>,
 }
 const HEAD: &str = "trk.trace";
@@ -133,6 +136,7 @@ pub(crate) fn encode_trace(up: &TraceUpload) -> Result<(Vec<u8>, i64, TraceInfo)
     let head = TraceHead {
         step: up.step,
         ranks: profile.ranks.clone(),
+        elapsed_ns: profile.elapsed_ns.clone(),
         frames: profile.frames.iter().map(|f| (f.name.clone(), f.category, f.parent)).collect(),
     };
     let head = serde_json::to_string(&head).map_err(io_err("describe a profile"))?;
@@ -193,8 +197,9 @@ pub(crate) fn encode_trace(up: &TraceUpload) -> Result<(Vec<u8>, i64, TraceInfo)
         ranks: s.ranks.len() as i64,
         spans: s.spans,
         bytes: data.len() as i64,
+        ranked_by: s.ranked_by,
         p50_ms: s.p50_ms,
-        max_ms: s.ranks.iter().map(|r| r.total_ms).fold(0.0, f64::max),
+        max_ms: s.ranks.iter().map(|r| r.took_ms()).fold(0.0, f64::max),
         straggler_rank: s.straggler_rank,
         ..TraceInfo::default()
     };
@@ -214,7 +219,10 @@ fn read_profile(io: &dyn SegmentIo, file: &TableFile) -> Result<Profile> {
     let cells = head.ranks.len() * head.frames.len();
     let columns = [8, 9];
     let rows = read_rows(io, &file.path, &meta, size, &[0..cells as u64], |c| columns.contains(&c))?;
-    let mut out = Profile { step: head.step, ranks: head.ranks, ..Profile::default() };
+    if !head.elapsed_ns.is_empty() && head.elapsed_ns.len() != head.ranks.len() {
+        return Err(corrupt(HEAD));
+    }
+    let mut out = Profile { step: head.step, ranks: head.ranks, elapsed_ns: head.elapsed_ns, ..Profile::default() };
     out.frames = head.frames.into_iter().map(|(name, category, parent)| Frame { name, category, parent }).collect();
     for b in &rows {
         out.self_ns.extend_from_slice(values::<Int64Type>(b, "dur_ns")?);

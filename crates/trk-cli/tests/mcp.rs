@@ -170,6 +170,7 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     let v = a.tool("straggler_summary", json!({ "run": HERO, "step": step }));
     assert_eq!((&v["verdict"], &v["slowest"]["writer"]), (&json!("ANOMALY"), &json!("r07/gpu3")));
     assert!(v["slowest"]["over_p50_pct"].as_f64().unwrap() > 20.0 && v["rows"].as_array().unwrap().len() == 5);
+    assert_eq!((&v["ranked_by"], &v["slowest"]["work_ms"]), (&json!("elapsed"), &v["slowest"]["ms"]));
     assert_eq!((&v["rows"][0][0], &v["rows"][1][0]), (&json!("ncclKernel_AllToAll"), &json!("H2D_prefetch")));
 
     let grpo = "prime-rl-grpo-32b";

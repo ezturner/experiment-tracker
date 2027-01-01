@@ -697,11 +697,17 @@ both_modes!(profiles_and_rollouts_go_in_and_come_out, env, {
     let s = r.json();
     assert_eq!((&s["p50_ms"], &s["p99_ms"], &s["straggler_rank"]), (&31.0.into(), &51.0.into(), &1.into()));
     let slow = &s["ranks"][1];
-    for (name, want) in
-        [("compute_ms", 20.0), ("nccl_comm_ms", 30.0), ("h2d_ms", 0.0), ("ckpt_idle_ms", 1.0), ("total_ms", 51.0)]
-    {
+    for (name, want) in [
+        ("compute_ms", 20.0),
+        ("nccl_comm_ms", 30.0),
+        ("h2d_ms", 0.0),
+        ("ckpt_idle_ms", 1.0),
+        ("total_ms", 51.0),
+        ("elapsed_ms", 51.0),
+    ] {
         assert_eq!(slow[name], want, "{name} in {slow}");
     }
+    assert_eq!((&s["ranked_by"], &list.json()[0]["ranked_by"]), (&"elapsed".into(), &"elapsed".into()));
     assert_eq!((&slow["label"], &slow["temp_c"], &slow["node"]), (&"gpu_01".into(), &83.0.into(), &"node-00".into()));
 
     let f = get("/traces/flame?step=40&target=1&ref=median").await.ok().json();

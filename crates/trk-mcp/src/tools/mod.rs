@@ -96,7 +96,8 @@ const TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "straggler_summary",
-        about: "The slowest GPU of a profiled step against the median and p99, and the 5 spans that cost it the most.",
+        about: "The GPU that took longest over a profiled step, against the median and p99, and the 5 spans it spent \
+                the most extra work on.",
         args: &[PROJECT, RUN, arg("step", Kind::Int(0), "A profiled step; default the newest")],
     },
     Tool {

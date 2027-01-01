@@ -14,7 +14,7 @@ use trk_core::{
     frame::{self, Key},
     ingest::MetricRef,
     rollout::{Rollout, RolloutQuery, RolloutUpload, Status, StatusCounts},
-    trace::{Category, Pick, RankTrace, Span, TraceUpload},
+    trace::{Basis, Category, Pick, RankTrace, Span, TraceUpload},
 };
 use trk_store::{Answer, Mode, Store, StoreConfig, engine::segment::Segment, testing::PgSchema};
 
@@ -826,6 +826,42 @@ every_mode!(profiles_belong_to_a_step_and_are_inherited, env, {
     assert_eq!(store.trace_summary(child, Some(100)).await.unwrap().ranks.len(), 7);
     assert_eq!(store.traces(child).await.unwrap().len(), 3);
 });
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_slowest_rank_took_longest_even_if_another_did_more() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    let rank = |rank: i32, spans: [(i64, i64); 3]| {
+        let span = |(i, (start, dur)): (usize, (i64, i64))| {
+            let (start_ns, dur_ns) = (start * 1_000_000, dur * 1_000_000);
+            Span { start_ns, dur_ns, parent: (i > 0).then_some(0), ..Span::default() }
+        };
+        RankTrace { rank, spans: spans.into_iter().enumerate().map(span).collect(), ..RankTrace::default() }
+    };
+    // 140 ms of work in 100 ms, against two calls with a wait between them.
+    let ranks = vec![rank(0, [(0, 100), (0, 80), (20, 60)]), rank(1, [(0, 120), (0, 40), (80, 40)])];
+    let info = lab.store.put_trace(lab.run, TraceUpload { step: 7, ranks }).await.unwrap();
+    assert_eq!((info.ranked_by, info.straggler_rank, info.p50_ms, info.max_ms), (Basis::Elapsed, 1, 100.0, 120.0));
+    let times = async |store: &Store| {
+        let s = store.trace_summary(lab.run, None).await.unwrap();
+        assert_eq!(store.rank_trace(lab.run, None, Pick::Slowest).await.unwrap().2.rank, s.straggler_rank);
+        let ranks: Vec<_> = s.ranks.iter().map(|r| (r.elapsed_ms, r.total_ms)).collect();
+        (s.ranked_by, s.straggler_rank, ranks)
+    };
+    assert_eq!(times(&lab.store).await, (Basis::Elapsed, 1, vec![(Some(100.0), 140.0), (Some(120.0), 120.0)]));
+    lab.store.close().await.unwrap();
+
+    // The file as earlier versions wrote it, without that part of its header.
+    let dir = env.dir.path().join(format!("tables/{}", lab.run));
+    let file = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let new = br#","elapsed_ns":[100000000,120000000]"#;
+    let at = bytes.windows(new.len()).position(|w| w == new).unwrap();
+    bytes[at..at + new.len()].fill(b' ');
+    std::fs::write(&file, bytes).unwrap();
+    let store = Store::open(StoreConfig { read_only: true, ..env.config() }).await.unwrap();
+    assert_eq!(times(&store).await, (Basis::Work, 0, vec![(None, 140.0), (None, 120.0)]));
+}
 
 every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
     let lab = Lab::new(env.open().await, 1).await;
