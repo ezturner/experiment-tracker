@@ -580,6 +580,7 @@ enum ProxyAction {
     Delay(u64),
     Status(u16, u64),
     CommitThen503,
+    StripStoreId,
 }
 
 type ProxyRule = Arc<dyn Fn(usize, &str) -> ProxyAction + Send + Sync>;
@@ -624,12 +625,19 @@ async fn adv_forward(State(p): State<AdvProxy>, req: Request<Body>) -> Response 
     let upstream = out.send().await.unwrap();
     let status = upstream.status();
     let up_sid = upstream.headers().get(trk_core::api::headers::STORE_ID).cloned();
-    let bytes = upstream.bytes().await.unwrap();
+    let mut bytes = upstream.bytes().await.unwrap();
     if act == ProxyAction::CommitThen503 {
         return (StatusCode::SERVICE_UNAVAILABLE, "ack lost").into_response();
     }
+    if act == ProxyAction::StripStoreId && path == "/v1/stats" {
+        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+        v.as_object_mut().unwrap().remove("store_id");
+        bytes = serde_json::to_vec(&v).unwrap().into();
+    }
     let mut resp = (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
-    if let Some(sid) = up_sid {
+    if act != ProxyAction::StripStoreId
+        && let Some(sid) = up_sid
+    {
         resp.headers_mut().insert(header::HeaderName::from_static(trk_core::api::headers::STORE_ID), sid);
     }
     resp
@@ -1674,4 +1682,245 @@ async fn fork_child_failures_refuse_finish_and_drained_fork_dirs_cost_zero_reque
 
     ptask.abort();
     server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_job1_never_registers_after_job2_and_per_store_history_survives_detours() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+    let dead = unused_local_url();
+
+    let open_rank = |srv: &str, proj: &str, dir: &std::path::Path, label: &str, tok: &str| {
+        let mut c = ClientConfig::new(srv, proj, "r", dir);
+        c.writer_label = label.into();
+        c.client_attempt_token = tok.into();
+        RunHandle::open(c).unwrap()
+    };
+
+    // 1. Rank 0 was offline for ALL of job-1 (steps 0..100). Both ranks start job-2 (90..120),
+    //    and rank 1 reaches the server FIRST. Rank 0 must NOT register job-1 after job-2!
+    let sp0 = tempfile::tempdir().unwrap();
+    let sp1 = tempfile::tempdir().unwrap();
+    {
+        let h0 = open_rank(&dead, "late-j1", sp0.path(), "rank-0", "job-1");
+        for s in 0..100i64 {
+            h0.log_point(s, "r0", 1.0).unwrap();
+        }
+        drop(h0);
+        // Also create an offline `fork-*` child spool during `job-1` — draining it during `job-2`'s
+        // `finish()` must promote to `job-2` instead of registering `job-1` after `job-2`!
+        let child_dir = sp0.path().join("fork-7777");
+        let hc = open_rank(&dead, "late-j1", &child_dir, "rank-0-pid-7777", "job-1");
+        for s in 0..10i64 {
+            hc.log_point(s, "r0_child", 1.0).unwrap();
+        }
+        drop(hc);
+    }
+    {
+        let h1 = open_rank(&url_a, "late-j1", sp1.path(), "rank-1", "job-2");
+        for s in 90..120i64 {
+            h1.log_point(s, "r1", 2.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+        let h0 = open_rank(&url_a, "late-j1", sp0.path(), "rank-0", "job-2");
+        for s in 90..120i64 {
+            h0.log_point(s, "r0", 2.0).unwrap();
+        }
+        assert!(h0.finish(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    assert_eq!(visible_lineage_samples(&url_a, "late-j1", "r", "r0").await, 120);
+    assert_eq!(visible_lineage_samples(&url_a, "late-j1", "r", "r0_child").await, 10);
+    assert_eq!(visible_lineage_samples(&url_a, "late-j1", "r", "r1").await, 30);
+    let detail_a = http_get_json(&format!("{url_a}/v1/projects/late-j1/runs/r"), None).await;
+    let tokens_a: Vec<&str> =
+        detail_a["attempts"].as_array().unwrap().iter().filter_map(|a| a["client_token"].as_str()).collect();
+    assert_eq!(tokens_a, vec!["job-2"], "late job-1 must never be registered after job-2");
+    let r0_batch = scan_metric(&url_a, None, "late-j1", "r", "r0").await;
+    let r0_steps = r0_batch.column_by_name("step").unwrap().as_primitive::<Int64Type>();
+    let r0_vals = r0_batch.column_by_name("value").unwrap().as_primitive::<Float64Type>();
+    let step_val =
+        |target: i64| (0..r0_steps.len()).find(|&i| r0_steps.value(i) == target).map(|i| r0_vals.value(i)).unwrap();
+    assert_eq!(step_val(50), 1.0, "early offline job-1 step 50 must survive");
+    assert_eq!(step_val(95), 2.0, "job-2 step 95 must win over earlier job-1 step 95");
+
+    // 2. Both ranks synced to a brand-new server B, rank 1 first, rank 0 had offline job-1 + job-2.
+    assert!(sync_spool(sp1.path(), Some(&url_b), None).unwrap().is_drained());
+    assert!(sync_spool(sp0.path(), Some(&url_b), None).unwrap().is_drained());
+    assert_eq!(visible_lineage_samples(&url_b, "late-j1", "r", "r0").await, 120);
+    assert_eq!(visible_lineage_samples(&url_b, "late-j1", "r", "r0_child").await, 10);
+    assert_eq!(visible_lineage_samples(&url_b, "late-j1", "r", "r1").await, 30);
+    let detail_b = http_get_json(&format!("{url_b}/v1/projects/late-j1/runs/r"), None).await;
+    let tokens_b: Vec<&str> =
+        detail_b["attempts"].as_array().unwrap().iter().filter_map(|a| a["client_token"].as_str()).collect();
+    assert_eq!(tokens_b, vec!["job-2"], "syncing rank 0 after rank 1 must not register job-1 after job-2");
+
+    // 3. Combined rows 3+4: Rank 0 has unsent backlog (50..90) for A, syncs to B, runs job-2 on B,
+    //    then returns to A while rank 1 ran job-1 (0..90) and job-2 (90..120) on A.
+    let c0 = tempfile::tempdir().unwrap();
+    let c1 = tempfile::tempdir().unwrap();
+    {
+        let h0 = open_rank(&url_a, "comb-detour", c0.path(), "rank-0", "job-1");
+        let h1 = open_rank(&url_a, "comb-detour", c1.path(), "rank-1", "job-1");
+        for s in 0..50i64 {
+            h0.log_point(s, "r0", 1.0).unwrap();
+        }
+        assert!(h0.close(Duration::from_secs(10)).unwrap().is_drained());
+        let h0_off = open_rank(&dead, "comb-detour", c0.path(), "rank-0", "job-1");
+        for s in 50..90i64 {
+            h0_off.log_point(s, "r0", 1.0).unwrap();
+        }
+        drop(h0_off);
+        for s in 0..90i64 {
+            h1.log_point(s, "r1", 1.0).unwrap();
+        }
+        assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    // Detour rank 0 to B, and even log job-2 (90..120) on B first!
+    assert!(sync_spool(c0.path(), Some(&url_b), None).unwrap().is_drained());
+    {
+        let h0_b = open_rank(&url_b, "comb-detour", c0.path(), "rank-0", "job-2");
+        for s in 90..120i64 {
+            h0_b.log_point(s, "r0", 2.0).unwrap();
+        }
+        assert!(h0_b.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    // Rank 1 runs job-2 on A; rank 0 returns to A via sync_spool -> A must still upload 50..90
+    // under job-1 and 90..120 under job-2 so rank 1's steps 50..89 stay visible!
+    {
+        let h1_a = open_rank(&url_a, "comb-detour", c1.path(), "rank-1", "job-2");
+        for s in 90..120i64 {
+            h1_a.log_point(s, "r1", 2.0).unwrap();
+        }
+        assert!(h1_a.close(Duration::from_secs(10)).unwrap().is_drained());
+    }
+    assert!(sync_spool(c0.path(), Some(&url_a), None).unwrap().is_drained());
+    assert_eq!(visible_lineage_samples(&url_a, "comb-detour", "r", "r0").await, 120);
+    assert_eq!(visible_lineage_samples(&url_a, "comb-detour", "r", "r1").await, 120);
+
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_retries_fork_child_during_transient_outage() {
+    let (_d, server, url) = start_server(None).await;
+    let down = Arc::new(AtomicUsize::new(0));
+    let down_c = down.clone();
+    let (purl, _px, ptask) = start_adv_proxy(&url, move |_, _| {
+        if down_c.load(Ordering::SeqCst) == 1 { ProxyAction::Status(503, 0) } else { ProxyAction::Pass }
+    })
+    .await;
+
+    let sp = tempfile::tempdir().unwrap();
+    let h = RunHandle::open(ClientConfig::new(&purl, "child-outage", "r", sp.path())).unwrap();
+    h.log_point(0, "loss", 1.0).unwrap();
+    assert!(h.flush(Duration::from_secs(5)).unwrap().is_drained());
+
+    // Create a child spool with 20 unsent records.
+    let child_dir = sp.path().join("fork-4242");
+    let ch = RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "child-outage", "r", &child_dir)).unwrap();
+    for s in 0..20i64 {
+        ch.log_point(s, "child_m", 1.0).unwrap();
+    }
+    drop(ch);
+
+    // Inject a 1.2s outage right as parent calls `finish(10s)`.
+    down.store(1, Ordering::SeqCst);
+    let down_rel = down.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        down_rel.store(0, Ordering::SeqCst);
+    });
+
+    let fin = h.finish(Duration::from_secs(10)).unwrap();
+    assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+    let d = http_get_json(&format!("{url}/v1/projects/child-outage/runs/r"), None).await;
+    assert_eq!(metric_samples(&d, "child_m"), 20);
+
+    ptask.abort();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_ranks_no_store_id_moves_and_return_to_finished_store_and_flush_on_move() {
+    let (_da, sa, url_a) = start_server(None).await;
+    let (_db, sb, url_b) = start_server(None).await;
+
+    // 1. Two ranks created against a no-store_id server A move to B (where both get run_id == 1).
+    let (pa_nostore, _pxa, pta) = start_adv_proxy(&url_a, |_, _| ProxyAction::StripStoreId).await;
+    let (pb_nostore, _pxb, ptb) = start_adv_proxy(&url_b, |_, _| ProxyAction::StripStoreId).await;
+    let r0_dir = tempfile::tempdir().unwrap();
+    let r1_dir = tempfile::tempdir().unwrap();
+    let open_r = |srv: &str, dir: &std::path::Path, label: &str| {
+        let mut c = ClientConfig::new(srv, "nostore-mr", "r", dir);
+        c.writer_label = label.into();
+        c.client_attempt_token = "shared-nostore-job".into();
+        RunHandle::open(c).unwrap()
+    };
+    let h0 = open_r(&pa_nostore, r0_dir.path(), "rank-0");
+    let h1 = open_r(&pa_nostore, r1_dir.path(), "rank-1");
+    for s in 0..10i64 {
+        h0.log_point(s, "r0", 1.0).unwrap();
+        h1.log_point(s, "r1", 1.0).unwrap();
+    }
+    assert!(h0.close(Duration::from_secs(10)).unwrap().is_drained());
+    assert!(h1.close(Duration::from_secs(10)).unwrap().is_drained());
+    // Rank 0 moves to B first (creating run_id = 1 on B), then rank 1 moves to B -> rank 1 must
+    // see that B does not have rank-1 writer and upload all 10 of its records!
+    let s0 = sync_spool(r0_dir.path(), Some(&url_b), None).unwrap();
+    let s1 = sync_spool(r1_dir.path(), Some(&url_b), None).unwrap();
+    assert_eq!((s0.uploaded_records, s1.uploaded_records), (10, 10));
+    let db = http_get_json(&format!("{url_b}/v1/projects/nostore-mr/runs/r"), None).await;
+    assert_eq!((metric_samples(&db, "r0"), metric_samples(&db, "r1")), (10, 10));
+
+    // 2. Moving FROM a server WITH store_id (A) TO a server WITHOUT store_id (pb_nostore).
+    let sp_with = tempfile::tempdir().unwrap();
+    log_live_multi_batch(&url_a, "with-to-without", sp_with.path()).close(Duration::from_secs(10)).unwrap();
+    let synced_nostore = sync_spool(sp_with.path(), Some(&pb_nostore), None).unwrap();
+    assert!(synced_nostore.is_drained() && synced_nostore.uploaded_records == 10, "{synced_nostore:?}");
+    let db2 = http_get_json(&format!("{url_b}/v1/projects/with-to-without/runs/r"), None).await;
+    assert_eq!(metric_samples(&db2, "loss"), 10);
+
+    // 3. `finish()` on A -> `sync_spool` to B -> reopen & log on A must return A to `running`
+    //    for BOTH explicit and default tokens!
+    for (proj, explicit_tok) in [("ret-exp", Some("exp-tok-1")), ("ret-auto", None)] {
+        let sp = tempfile::tempdir().unwrap();
+        let open_sp = |srv: &str| {
+            let mut c = ClientConfig::new(srv, proj, "r", sp.path());
+            if let Some(t) = explicit_tok {
+                c.client_attempt_token = t.into();
+            }
+            RunHandle::open(c).unwrap()
+        };
+        let h = open_sp(&url_a);
+        for s in 0..10i64 {
+            h.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h.finish(Duration::from_secs(10)).unwrap().run_finished);
+        assert!(sync_spool(sp.path(), Some(&url_b), None).unwrap().is_drained());
+        let h2 = open_sp(&url_a);
+        for s in 10..20i64 {
+            h2.log_point(s, "loss", 1.0).unwrap();
+        }
+        assert!(h2.flush(Duration::from_secs(10)).unwrap().is_drained());
+        let da = http_get_json(&format!("{url_a}/v1/projects/{proj}/runs/r"), None).await;
+        assert_eq!(da["run"]["state"], "running", "{proj} stayed finished after B detour");
+        assert_eq!(metric_samples(&da, "loss"), 20);
+        assert!(h2.finish(Duration::from_secs(10)).unwrap().run_finished);
+    }
+
+    // 4. `flush()` immediately after switching to a new server uploads all records (without waiting for close).
+    let sp_fl = tempfile::tempdir().unwrap();
+    log_live_multi_batch(&url_a, "flush-move", sp_fl.path()).close(Duration::from_secs(10)).unwrap();
+    let h_fl = RunHandle::open(ClientConfig::new(&url_b, "flush-move", "r", sp_fl.path())).unwrap();
+    let fl = h_fl.flush(Duration::from_secs(10)).unwrap();
+    assert!(fl.is_drained() && fl.uploaded_records == 10, "{fl:?}");
+    let db_fl = http_get_json(&format!("{url_b}/v1/projects/flush-move/runs/r"), None).await;
+    assert_eq!(metric_samples(&db_fl, "loss"), 10);
+    assert!(h_fl.close(Duration::from_secs(5)).unwrap().is_drained());
+
+    pta.abort();
+    ptb.abort();
+    sa.stop().await.unwrap();
+    sb.stop().await.unwrap();
 }

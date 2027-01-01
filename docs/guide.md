@@ -239,7 +239,7 @@ Build with `cargo build --release -p trk-cli --features compat` to accept scalar
 
 `trk-client` provides a disk-backed, non-blocking, crash-safe Rust logging client (`spec/clients.md`). Every `log()` call appends a sequenced, BLAKE3-checksummed frame to an append-only local WAL (`spool.wal`, not compacted automatically) without touching the network, while a dedicated background thread uploads binary `TRKB` batches on the configured `flush_interval` cadence with exponential backoff, `Retry-After` handling, and Unix fork isolation.
 
-Each active writer holds an exclusive `spool.lock` on its directory. For multi-rank jobs writing to the same run, give every rank the **same** `client_attempt_token` (e.g. a job/attempt ID shared across ranks), a **unique** `writer_label` (e.g. `rank-0`, `rank-1`), and its own `spool_dir`, and call `close()` on non-leader ranks so only rank 0 marks the run `finished`:
+Each active writer holds an exclusive `spool.lock` on its directory. For multi-rank jobs writing to the same run, give every rank the **same explicit** `client_attempt_token` (e.g. a job/attempt ID shared across ranks — do not reuse `ClientConfig::new`'s auto-generated token), a **unique** `writer_label` (e.g. `rank-0`, `rank-1`), and its own `spool_dir`, and call `close()` on non-leader ranks so only rank 0 marks the run `finished`:
 
 ```rust
 use std::time::Duration;

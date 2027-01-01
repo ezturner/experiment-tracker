@@ -202,20 +202,16 @@ impl HandleInner {
             };
 
             if let Some(new_tok) = desired_new_token {
-                if has_unsent_backlog {
-                    // Schedule the token switch at `writer.next_seq()` so unsent records logged
-                    // under the earlier attempt still upload under the earlier attempt first.
-                    let from_seq = writer.next_seq();
-                    existing.token_transitions.retain(|t| t.from_seq < from_seq);
-                    existing.token_transitions.push(TokenTransition { from_seq, token: new_tok });
-                    existing.run_finished = false;
-                } else {
-                    existing.token_transitions.clear();
+                // Always record `(from_seq, token)` in the non-destructive attempt history so
+                // every store (including after detours between servers) knows the exact token
+                // boundary for every sequence number in `spool.wal`.
+                existing.record_attempt_token(writer.next_seq(), new_tok.clone());
+                if !has_unsent_backlog {
                     existing.client_attempt_token = new_tok;
                     existing.attempt_id = None;
-                    existing.run_finished = false;
                     existing.reopen_running = false;
                 }
+                existing.run_finished = false;
                 meta_dirty = true;
             }
 
@@ -236,7 +232,7 @@ impl HandleInner {
                 tags: cfg.tags.clone(),
                 writer_label: cfg.writer_label.clone(),
                 client_attempt_token: cfg.client_attempt_token.clone(),
-                token_transitions: Vec::new(),
+                token_transitions: vec![TokenTransition { from_seq: 1, token: cfg.client_attempt_token.clone() }],
                 max_batch_points: cfg.max_batch_points.clamp(1, trk_core::frame::MAX_POINTS),
                 run_id: None,
                 attempt_id: None,

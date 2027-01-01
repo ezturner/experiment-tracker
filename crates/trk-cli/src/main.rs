@@ -82,7 +82,7 @@ enum Command {
         /// Mark the run as finished once all records are uploaded.
         #[arg(long)]
         finish: bool,
-        /// Clear any previously rejected metric names in meta.json and retry them.
+        /// Clear rejected metric names in meta.json so future and unacked records retry them.
         #[arg(long)]
         retry_rejected: bool,
     },

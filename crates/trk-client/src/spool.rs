@@ -105,6 +105,33 @@ impl SpoolMeta {
     pub fn active_attempt_token(&self) -> &str {
         self.token_transitions.last().map(|t| t.token.as_str()).unwrap_or(self.client_attempt_token.as_str())
     }
+
+    /// Returns the full non-destructive `(from_seq, token)` history for this spool, synthesizing
+    /// a `from_seq: 1` base entry if loaded from a legacy `meta.json` with empty `token_transitions`.
+    pub fn attempt_history(&self) -> Vec<TokenTransition> {
+        if self.token_transitions.is_empty() {
+            return vec![TokenTransition { from_seq: 1, token: self.client_attempt_token.clone() }];
+        }
+        let mut out = Vec::with_capacity(self.token_transitions.len() + 1);
+        if self.token_transitions[0].from_seq > 1 {
+            out.push(TokenTransition { from_seq: 1, token: self.client_attempt_token.clone() });
+        }
+        out.extend(self.token_transitions.iter().cloned());
+        out
+    }
+
+    /// Appends a new `(from_seq, token)` entry to the immutable attempt history (preserving all
+    /// earlier sequence ranges so every store knows which attempt owned every record).
+    pub fn record_attempt_token(&mut self, from_seq: u64, token: String) {
+        if self.token_transitions.is_empty() {
+            self.token_transitions.push(TokenTransition { from_seq: 1, token: self.client_attempt_token.clone() });
+        }
+        // Replace any trailing entry at `>= from_seq` (no records were logged under it).
+        self.token_transitions.retain(|t| t.from_seq < from_seq);
+        if self.token_transitions.last().is_none_or(|last| last.token != token) {
+            self.token_transitions.push(TokenTransition { from_seq, token });
+        }
+    }
 }
 
 /// Per-store saved progress stored inside `cursor.json` so switching `A -> B -> A` restores

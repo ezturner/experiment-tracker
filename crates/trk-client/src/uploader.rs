@@ -13,7 +13,7 @@ use crate::{
 };
 use reqwest::{Method, StatusCode, header};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     path::{Path, PathBuf},
     sync::{
@@ -191,6 +191,18 @@ struct ParsedServerError {
     is_trk_json: bool,
 }
 
+struct RemoteRunDetail {
+    run_id: i64,
+    attempt_tokens: Vec<(i32, String)>,
+    writers: Vec<(i32, String)>,
+}
+
+enum ChildDrainOutcome {
+    AllOk,
+    Retryable(ClientError),
+    Permanent,
+}
+
 impl ParsedServerError {
     /// Converts a non-`trk-server` proxy 404 (e.g. HTML 404 during a rolling deploy) into a
     /// retryable 503 so stray proxy 404s on `/v1/stats`, `/runs`, `/attempts`, or `metrics:intern`
@@ -341,14 +353,45 @@ impl TrkHttp {
         Ok(header_sid.or(body_sid))
     }
 
-    /// Probes `GET /v1/projects/{p}/runs/{r}` and returns `Ok(Some(run_id))` when the run exists,
-    /// `Ok(None)` when `trk-server` returns 404, or `Err` on transport/proxy failure.
-    async fn fetch_remote_run_id(&self, meta: &SpoolMeta, expected_store_id: Option<&str>) -> Result<Option<i64>> {
+    /// Probes `GET /v1/projects/{p}/runs/{r}` and returns `Ok(Some(RemoteRunDetail))` when the
+    /// run exists, `Ok(None)` when `trk-server` returns 404, or `Err` on transport/proxy failure.
+    async fn fetch_remote_run_detail(
+        &self,
+        meta: &SpoolMeta,
+        expected_store_id: Option<&str>,
+    ) -> Result<Option<RemoteRunDetail>> {
         let path = format!("/v1/projects/{}/runs/{}", meta.project, meta.run_name);
         let resp = self.request(Method::GET, &path, expected_store_id).send().await?;
         if resp.status().is_success() {
             let body: serde_json::Value = resp.json().await?;
-            return Ok(body["run"]["id"].as_i64());
+            let Some(run_id) = body["run"]["id"].as_i64() else {
+                return Ok(None);
+            };
+            let attempt_tokens = body["attempts"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| {
+                            let id = a["id"].as_i64()? as i32;
+                            let tok = a["client_token"].as_str()?.to_owned();
+                            Some((id, tok))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let writers = body["writers"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|w| {
+                            let id = w["id"].as_i64()? as i32;
+                            let label = w["label"].as_str()?.to_owned();
+                            Some((id, label))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(Some(RemoteRunDetail { run_id, attempt_tokens, writers }));
         }
         let pe = Self::parse_error(resp).await;
         if pe.is_trk_json && matches!(&pe.err, ClientError::Server { status: 404, .. }) {
@@ -624,6 +667,13 @@ struct UploadEngine {
     in_flight: Option<PreparedBatch>,
     batch_record_cap: Option<usize>,
     store_checked: bool,
+    /// True when driven by a live `RunHandle` background thread (as opposed to one-shot `sync_spool`).
+    is_live_writer: bool,
+    /// Attempt tokens already confirmed to exist on the current server store.
+    confirmed_store_tokens: BTreeSet<String>,
+    /// Parent's latest attempt token when draining a `fork-*` child spool, so an offline child
+    /// forked during an earlier attempt never registers that older token after a newer attempt.
+    fallback_attempt_token: Option<String>,
     shared: Option<Arc<SharedProgress>>,
     uploaded_records: u64,
     uploaded_points: u64,
@@ -648,6 +698,7 @@ impl UploadEngine {
         token: Option<String>,
         needs_store_check: bool,
         retry_rejected_metrics: bool,
+        is_live_writer: bool,
         shared: Option<Arc<SharedProgress>>,
     ) -> Result<Self> {
         let mut meta = load_meta(&spool_dir)?;
@@ -687,6 +738,9 @@ impl UploadEngine {
             in_flight: None,
             batch_record_cap: None,
             store_checked,
+            is_live_writer,
+            confirmed_store_tokens: BTreeSet::new(),
+            fallback_attempt_token: None,
             shared,
             uploaded_records: 0,
             uploaded_points: 0,
@@ -773,6 +827,7 @@ impl UploadEngine {
     fn switch_to_store(&mut self, new_store_id: Option<String>) -> Result<()> {
         self.in_flight = None;
         self.batch_record_cap = None;
+        self.confirmed_store_tokens.clear();
         self.snapshot_current_store_progress();
 
         let restored = new_store_id.as_deref().and_then(|sid| self.cursor.per_store.get(sid).cloned());
@@ -788,16 +843,24 @@ impl UploadEngine {
             self.meta.server = self.target_server.clone();
             self.meta.store_id = new_store_id;
             self.meta.run_id = prev.run_id;
-            // Only reuse the saved `attempt_id` if it belongs to the CURRENT attempt token!
-            // If the run resumed with a new token (or rotated after `finish()`) while on another
-            // store, clear `attempt_id` so the new attempt is registered on this store too.
             let same_token = prev.attempt_token.as_deref() == Some(self.meta.client_attempt_token.as_str());
             if same_token {
                 self.meta.attempt_id = prev.attempt_id;
-                self.meta.run_finished = prev.run_finished && !self.meta.reopen_running;
+                if self.is_live_writer && prev.run_finished {
+                    // Returning to a store where this run was previously `finished` (e.g. after a
+                    // detour `trk sync` to B): mark `reopen_running = true` so the run returns to
+                    // `running` while logging on this store!
+                    self.meta.run_finished = false;
+                    self.meta.reopen_running = true;
+                } else {
+                    self.meta.run_finished = prev.run_finished && !self.meta.reopen_running;
+                }
             } else {
                 self.meta.attempt_id = None;
                 self.meta.run_finished = false;
+                if self.is_live_writer && prev.run_finished {
+                    self.meta.reopen_running = true;
+                }
             }
             self.meta.writer_id = prev.writer_id;
             self.meta.metric_ids = prev.metric_ids;
@@ -830,11 +893,8 @@ impl UploadEngine {
     }
 
     /// Confirms whether `target_server` serves the same store identity as our cached metadata and
-    /// cursor. Handles:
-    /// - Known `store_id` mismatch -> per-store cursor switch/restore.
-    /// - Pre-upgrade spool (`store_id: null`) on the SAME URL -> adopt new `store_id` seamlessly.
-    /// - Pre-upgrade spool (`store_id: null`) moved to a DIFFERENT URL -> verify `GET /runs/{run}`
-    ///   returns the same `run_id` before keeping cursor; otherwise reset to 0!
+    /// cursor. Whenever the URL changed and either local or remote `store_id` is absent, verifies
+    /// `run_id`, attempt token, AND `(writer_id, writer_label)` before keeping the cursor.
     async fn ensure_store_identity(&mut self) -> Result<()> {
         if self.store_checked {
             return Ok(());
@@ -855,22 +915,29 @@ impl UploadEngine {
             && self.cursor.acked_offset > 0
             && self.meta.run_id.is_none();
 
-        // When a spool was created against an older server without `store_id` and the user now
-        // points it at a different URL, confirm the target actually holds the same `run_id`
-        // before assuming the cursor is valid for it.
-        let legacy_moved_to_other_server = if self.cursor.store_id.is_none()
-            && self.meta.store_id.is_none()
+        let unverified_server_move = if url_changed
             && self.cursor.acked_offset > 0
-            && self.meta.run_id.is_some()
-            && url_changed
+            && (self.cursor.store_id.is_none() || remote_sid.is_none())
         {
-            let remote_run_id = self.http.fetch_remote_run_id(&self.meta, None).await?;
-            remote_run_id != self.meta.run_id
+            match self.http.fetch_remote_run_detail(&self.meta, None).await? {
+                Some(remote) => {
+                    let run_matches = self.meta.run_id == Some(remote.run_id);
+                    let history = self.meta.attempt_history();
+                    let attempt_matches = remote.attempt_tokens.iter().any(|(_, tok)| {
+                        history.iter().any(|h| h.token == *tok) || *tok == self.meta.client_attempt_token
+                    });
+                    let writer_matches = self.meta.writer_id.is_some_and(|wid| {
+                        remote.writers.iter().any(|(id, label)| *id == wid && label == &self.meta.writer_label)
+                    });
+                    !(run_matches && attempt_matches && writer_matches)
+                }
+                None => true,
+            }
         } else {
             false
         };
 
-        if cursor_known_different || meta_known_different || unknown_after_switch || legacy_moved_to_other_server {
+        if cursor_known_different || meta_known_different || unknown_after_switch || unverified_server_move {
             tracing::info!(
                 old_meta_store = ?self.meta.store_id,
                 old_cursor_store = ?self.cursor.store_id,
@@ -929,52 +996,69 @@ impl UploadEngine {
         }
     }
 
-    /// Advances `meta.client_attempt_token` through any `token_transitions` whose `from_seq` is
-    /// `<= seq`, clearing `attempt_id` so the new attempt is registered before uploading `seq`.
-    fn apply_due_token_transitions(&mut self, first_seq: u64) -> Result<()> {
-        let mut applied_token: Option<String> = None;
-        while let Some(front) = self.meta.token_transitions.first() {
-            if front.from_seq <= first_seq {
-                let tr = self.meta.token_transitions.remove(0);
-                applied_token = Some(tr.token);
-            } else {
-                break;
-            }
+    /// Resolves `(effective_token, max_seq_for_batch)` for `first_seq` on THIS server store from
+    /// the immutable `(from_seq, token)` history, enforcing the registration-order guard:
+    /// never register an old token after a newer one already exists (or when the server knows
+    /// neither), so late offline backlogs can never become the newest attempt and hide new data.
+    async fn resolve_attempt_for_seq(&mut self, first_seq: u64) -> Result<Option<u64>> {
+        let mut history = self.meta.attempt_history();
+        if let Some(ref fallback) = self.fallback_attempt_token
+            && history.last().is_some_and(|last| last.token != *fallback)
+        {
+            history.push(crate::spool::TokenTransition { from_seq: u64::MAX, token: fallback.clone() });
         }
-        if let Some(tok) = applied_token {
-            if self.meta.client_attempt_token != tok {
-                self.meta.client_attempt_token = tok;
-                self.meta.attempt_id = None;
-                self.meta.run_finished = false;
-                self.meta.reopen_running = false;
+        let idx = history.iter().rposition(|t| t.from_seq <= first_seq).unwrap_or(0);
+
+        let (effective_token, max_seq) = if idx + 1 >= history.len() {
+            (history[idx].token.clone(), None)
+        } else {
+            let cand_tok = &history[idx].token;
+            let already_confirmed = self.confirmed_store_tokens.contains(cand_tok)
+                || (self.meta.attempt_id.is_some() && self.meta.client_attempt_token == *cand_tok);
+            if already_confirmed {
+                (cand_tok.clone(), Some(history[idx + 1].from_seq - 1))
+            } else {
+                let known: BTreeSet<String> =
+                    match self.http.fetch_remote_run_detail(&self.meta, self.meta.store_id.as_deref()).await? {
+                        Some(remote) => remote.attempt_tokens.into_iter().map(|(_, t)| t).collect(),
+                        None => BTreeSet::new(),
+                    };
+                for t in &known {
+                    self.confirmed_store_tokens.insert(t.clone());
+                }
+                if known.contains(cand_tok) {
+                    (cand_tok.clone(), Some(history[idx + 1].from_seq - 1))
+                } else {
+                    let chosen = ((idx + 1)..history.len())
+                        .find(|&j| known.contains(&history[j].token))
+                        .unwrap_or(history.len() - 1);
+                    let cap = (chosen + 1 < history.len()).then(|| history[chosen + 1].from_seq - 1);
+                    (history[chosen].token.clone(), cap)
+                }
             }
+        };
+
+        if self.meta.client_attempt_token != effective_token {
+            self.meta.client_attempt_token = effective_token;
+            self.meta.attempt_id = None;
             save_meta(&self.spool_dir, &self.meta)?;
         }
-        Ok(())
+        Ok(max_seq)
     }
 
-    fn read_next_wal_batch(&self) -> Result<WalBatch> {
+    fn read_next_wal_batch(&self, max_seq: Option<u64>) -> Result<WalBatch> {
         let wal = wal_path(&self.spool_dir);
         let offset = self.cursor.acked_offset;
-        // Never pack records across a scheduled attempt-token transition boundary (`from_seq`),
-        // so unsent backlog from an earlier attempt uploads under that attempt before switching.
-        let next_transition_seq = self
-            .meta
-            .token_transitions
-            .iter()
-            .find(|t| t.from_seq > self.cursor.acked_seq.saturating_add(1))
-            .map(|t| t.from_seq - 1);
-
         if self.batch_record_cap.is_none()
             && let Some(&planned) = self.batch_plan.get(&offset)
-            && next_transition_seq.is_none_or(|cap| planned.last_seq <= cap)
+            && max_seq.is_none_or(|cap| planned.last_seq <= cap)
             && let Some(batch) = read_wal_exact_range(&wal, planned.start_offset, planned.end_offset)?
             && batch.records.last().is_some_and(|r| r.seq == planned.last_seq)
         {
             return Ok(batch);
         }
         let max_points = self.meta.max_batch_points.clamp(1, frame::MAX_POINTS);
-        read_wal_batch(&wal, offset, max_points, MAX_BATCH_APPROX_BYTES, self.batch_record_cap, next_transition_seq)
+        read_wal_batch(&wal, offset, max_points, MAX_BATCH_APPROX_BYTES, self.batch_record_cap, max_seq)
     }
 
     /// Quarantines WAL slice `[start_offset..end_offset)` to `quarantine.wal` and advances cursor
@@ -1025,7 +1109,25 @@ impl UploadEngine {
             self.ensure_store_identity().await?;
 
             if self.in_flight.is_none() {
-                let batch = self.read_next_wal_batch()?;
+                let wal = wal_path(&self.spool_dir);
+                let peek = read_wal_batch(&wal, self.cursor.acked_offset, 1, MAX_BATCH_APPROX_BYTES, Some(1), None)?;
+                if peek.truncated_tail_bytes > 0 {
+                    self.truncated_tail_bytes = peek.truncated_tail_bytes;
+                    self.sync_shared();
+                }
+                if peek.records.is_empty() {
+                    if let Some(c) = peek.corruption {
+                        return Err(ClientError::Corrupt(format!(
+                            "corrupt WAL frame at byte offset {} (next intact frame at byte {}); refusing to finish",
+                            c.offset, c.next_valid_offset
+                        )));
+                    }
+                    return Ok(false);
+                }
+                let first_seq = peek.records[0].seq;
+                let max_seq = self.resolve_attempt_for_seq(first_seq).await?;
+
+                let batch = self.read_next_wal_batch(max_seq)?;
                 if batch.truncated_tail_bytes > 0 {
                     self.truncated_tail_bytes = batch.truncated_tail_bytes;
                     self.sync_shared();
@@ -1037,31 +1139,7 @@ impl UploadEngine {
                             c.offset, c.next_valid_offset
                         )));
                     }
-                    // If a token transition cap prevented reading a sparse next record whose seq
-                    // is already >= `from_seq`, advance due transitions and retry once.
-                    if !self.meta.token_transitions.is_empty() {
-                        let wal = wal_path(&self.spool_dir);
-                        let peek =
-                            read_wal_batch(&wal, self.cursor.acked_offset, 1, MAX_BATCH_APPROX_BYTES, Some(1), None)?;
-                        if let Some(first) = peek.records.first()
-                            && self.meta.token_transitions.first().is_some_and(|t| t.from_seq <= first.seq)
-                        {
-                            self.apply_due_token_transitions(first.seq)?;
-                            continue;
-                        }
-                    }
                     return Ok(false);
-                }
-
-                let first_seq = batch.records.first().expect("non-empty batch").seq;
-                self.apply_due_token_transitions(first_seq)?;
-
-                // If `batch` happened to cross a transition because `cursor.acked_seq + 1 == from_seq`
-                // and there is a SECOND transition later in `batch`, trim on the next pass.
-                if let Some(next_tr) = self.meta.token_transitions.first()
-                    && batch.records.last().is_some_and(|r| r.seq >= next_tr.from_seq)
-                {
-                    continue;
                 }
 
                 let start_offset = batch.start_offset;
@@ -1079,6 +1157,7 @@ impl UploadEngine {
                     }
                     return Err(pe.into_client_error());
                 }
+                self.confirmed_store_tokens.insert(self.meta.client_attempt_token.clone());
 
                 // If this spool reopened a finished run with the SAME explicit token, transition
                 // the server state back to `running` without creating a separate attempt.
@@ -1268,7 +1347,7 @@ impl UploadEngine {
                             self.switch_to_store(Some(remote_sid))?;
                         }
                         Ok(Some(_)) => {
-                            match self.http.fetch_remote_run_id(&self.meta, self.meta.store_id.as_deref()).await {
+                            match self.http.fetch_remote_run_detail(&self.meta, self.meta.store_id.as_deref()).await {
                                 Ok(None) => {
                                     return Err(ClientError::Server {
                                         status: StatusCode::NOT_FOUND.as_u16(),
@@ -1280,18 +1359,16 @@ impl UploadEngine {
                                         retry_after: None,
                                     });
                                 }
-                                Ok(Some(remote_run_id)) if self.meta.run_id.is_some_and(|old| old != remote_run_id) => {
-                                    // Run was deleted and re-created under the same name with a new
-                                    // `run_id`: re-register attempt/writer on the new run instead of
-                                    // spinning forever on "transient 404".
+                                Ok(Some(remote)) if self.meta.run_id.is_some_and(|old| old != remote.run_id) => {
                                     tracing::warn!(
                                         old_run_id = ?self.meta.run_id,
-                                        new_run_id = remote_run_id,
+                                        new_run_id = remote.run_id,
                                         "run was recreated on server with a new run_id; re-registering"
                                     );
                                     store_reset_once = true;
                                     self.in_flight = None;
-                                    self.meta.run_id = Some(remote_run_id);
+                                    self.confirmed_store_tokens.clear();
+                                    self.meta.run_id = Some(remote.run_id);
                                     self.meta.attempt_id = None;
                                     self.meta.writer_id = None;
                                     save_meta(&self.spool_dir, &self.meta)?;
@@ -1386,24 +1463,32 @@ impl UploadEngine {
 
     /// Drains any pending unlocked `fork-*` child spool directories inside `self.spool_dir`.
     /// Historical child directories that are already drained for our `store_id` are skipped in
-    /// O(1) with 0 HTTP requests. Returns `true` when all children are cleanly drained (so
-    /// `finish()` may mark the run finished), or `false` if any child failed or is still locked.
-    async fn drain_fork_children(&mut self) -> bool {
+    /// O(1) with 0 HTTP requests. Retryable transport/5xx errors return `ChildDrainOutcome::Retryable`
+    /// so `worker_loop` keeps retrying until the `finish()` deadline instead of giving up early.
+    async fn drain_fork_children(&mut self) -> ChildDrainOutcome {
         let children = list_fork_spools(&self.spool_dir);
         if children.is_empty() {
-            return true;
+            return ChildDrainOutcome::AllOk;
         }
-        let child_opts = SyncOptions { max_retries: 2, mark_finished: false, retry_rejected_metrics: false };
-        let current_sid = self.meta.store_id.as_deref();
-        let mut all_ok = true;
-        let mut errors: Vec<String> = Vec::new();
+        let child_opts = SyncOptions { max_retries: 0, mark_finished: false, retry_rejected_metrics: false };
+        let current_sid = self.meta.store_id.clone();
+        let parent_latest_tok = self.meta.attempt_history().last().map(|t| t.token.clone());
+        let mut permanent_errors: Vec<String> = Vec::new();
+        let mut first_retryable: Option<(PathBuf, ClientError)> = None;
 
         for child_dir in children {
-            // Fast O(1) skip for historical fork directories already fully uploaded to this store.
-            if is_child_spool_already_drained(&child_dir, current_sid) {
+            if is_child_spool_already_drained(&child_dir, current_sid.as_deref()) {
                 continue;
             }
-            match sync_single_spool_async(&child_dir, Some(&self.target_server), self.token.clone(), child_opts).await {
+            match sync_single_spool_async(
+                &child_dir,
+                Some(&self.target_server),
+                self.token.clone(),
+                child_opts,
+                parent_latest_tok.as_deref(),
+            )
+            .await
+            {
                 Ok((child_stats, new_quarantined, new_dropped)) => {
                     self.uploaded_records += child_stats.uploaded_records;
                     self.uploaded_points += child_stats.uploaded_points;
@@ -1411,28 +1496,40 @@ impl UploadEngine {
                     self.cursor.quarantined_records += new_quarantined;
                     self.cursor.dropped_points += new_dropped;
                     if let Some(err) = child_stats.last_error {
-                        errors.push(format!("fork spool {}: {err}", child_dir.display()));
+                        self.record_rejection(format!("fork spool {}: {err}", child_dir.display()));
                     }
                 }
                 Err(ClientError::Locked(_)) => {
-                    all_ok = false;
-                    errors.push(format!(
+                    permanent_errors.push(format!(
                         "fork spool {} is still locked by a running child process with unsent records",
                         child_dir.display()
                     ));
                 }
+                Err(e) if e.is_retryable() => {
+                    if first_retryable.is_none() {
+                        first_retryable = Some((child_dir, e));
+                    }
+                }
                 Err(e) => {
-                    all_ok = false;
-                    errors.push(format!("fork spool {}: {e}", child_dir.display()));
+                    permanent_errors.push(format!("fork spool {}: {e}", child_dir.display()));
                 }
             }
         }
-        if !errors.is_empty() {
-            self.child_error = Some(errors.join("; "));
-            self.last_error = self.child_error.clone();
+        if let Some((dir, err)) = first_retryable {
+            self.last_error = Some(format!("fork spool {}: {err}", dir.display()));
+            self.sync_shared();
+            return ChildDrainOutcome::Retryable(err);
         }
+        if !permanent_errors.is_empty() {
+            let msg = permanent_errors.join("; ");
+            self.child_error = Some(msg.clone());
+            self.last_error = Some(msg.clone());
+            self.sync_shared();
+            return ChildDrainOutcome::Permanent;
+        }
+        self.child_error = None;
         self.sync_shared();
-        all_ok
+        ChildDrainOutcome::AllOk
     }
 }
 
@@ -1560,6 +1657,7 @@ async fn worker_loop(
         token,
         needs_store_check,
         false,
+        true,
         Some(Arc::clone(&shared)),
     ) {
         Ok(e) => e,
@@ -1587,7 +1685,9 @@ async fn worker_loop(
         if complete_expired(&shared, &mut pending) {
             break;
         }
-        complete_satisfied_flushes(&shared, &mut pending);
+        if engine.store_checked {
+            complete_satisfied_flushes(&shared, &mut pending);
+        }
 
         let now = Instant::now();
         let has_unacked = shared.has_unacked() || engine.in_flight.is_some();
@@ -1664,7 +1764,18 @@ async fn worker_loop(
                             break;
                         }
                         match drain_res {
-                            Cancellable::Done(ok) => children_ok = ok,
+                            Cancellable::Done(ChildDrainOutcome::AllOk) => {}
+                            Cancellable::Done(ChildDrainOutcome::Retryable(err)) => {
+                                let any_time_left = pending.iter().any(|p| p.exit_after && Instant::now() < p.deadline);
+                                if any_time_left {
+                                    bo.on_error(&err);
+                                    continue;
+                                }
+                                children_ok = false;
+                            }
+                            Cancellable::Done(ChildDrainOutcome::Permanent) => {
+                                children_ok = false;
+                            }
                             Cancellable::Interrupted => continue,
                         }
                     }
@@ -1724,10 +1835,10 @@ async fn worker_loop(
             }
         }
 
-        // Compute next wakeup: when in backoff, do NOT wake early for an already-elapsed cadence
-        // timer (that would busy-spin at ~900 wakeups/sec while the server is down).
+        // Compute next wakeup without busy-spinning on an already-elapsed `retry_at` or cadence.
+        let wake_now = Instant::now();
         let mut sleep_until: Option<Instant> = None;
-        if let Some(at) = bo.retry_at {
+        if let Some(at) = bo.retry_at.filter(|&at| at > wake_now) {
             sleep_until = Some(at);
         } else if let Some(since) = first_pending_since {
             sleep_until = Some(since + flush_interval);
@@ -1933,6 +2044,7 @@ async fn sync_single_spool_async(
     server: Option<&str>,
     token: Option<String>,
     opts: SyncOptions,
+    fallback_attempt_token: Option<&str>,
 ) -> Result<(SyncStats, u64, u64)> {
     if !meta_path(spool_dir).exists() {
         return Err(std::io::Error::new(
@@ -1948,8 +2060,10 @@ async fn sync_single_spool_async(
         token,
         server.is_some(),
         opts.retry_rejected_metrics,
+        false,
         None,
     )?;
+    engine.fallback_attempt_token = fallback_attempt_token.map(ToOwned::to_owned);
     let mut backoff = INITIAL_BACKOFF;
     let mut retries = 0usize;
 
@@ -2016,6 +2130,7 @@ pub async fn sync_spool_async_inner(
         token.clone(),
         server.is_some(),
         opts.retry_rejected_metrics,
+        false,
         None,
     )?;
     let mut backoff = INITIAL_BACKOFF;
@@ -2050,12 +2165,19 @@ pub async fn sync_spool_async_inner(
     };
     let target_server = engine.target_server.clone();
     let current_sid = engine.meta.store_id.clone();
+    let parent_latest_tok = engine.meta.attempt_history().last().map(|t| t.token.clone());
     for child_dir in list_fork_spools(spool_dir) {
         if !opts.retry_rejected_metrics && is_child_spool_already_drained(&child_dir, current_sid.as_deref()) {
             continue;
         }
-        let (child_stats, new_q, new_d) =
-            sync_single_spool_async(&child_dir, Some(&target_server), token.clone(), child_opts).await?;
+        let (child_stats, new_q, new_d) = sync_single_spool_async(
+            &child_dir,
+            Some(&target_server),
+            token.clone(),
+            child_opts,
+            parent_latest_tok.as_deref(),
+        )
+        .await?;
         engine.uploaded_records += child_stats.uploaded_records;
         engine.uploaded_points += child_stats.uploaded_points;
         engine.duplicates += child_stats.duplicates;
