@@ -3,7 +3,7 @@
 use super::{BUCKETS, HEARTBEAT, Key, Memo, Pace, Session, Slot};
 use crate::{
     anomaly,
-    evals::{self, EvalMatrix, ExactSample, ExactSamples, RunRef},
+    evals::{self, EvalMatrix, RunRef},
     panels::Strip,
     scene::Scene,
 };
@@ -16,17 +16,19 @@ use trk_core::{
     RunState,
     api::{QueryKind, RunDetail},
 };
-use trk_viz_data::{Answer, Ask, Failure, Meta, series::Bands};
+use trk_viz_data::{
+    Answer, Ask, Failure, Meta,
+    series::{Bands, Ranks},
+};
 
-/// High-resolution buckets fetched for eval matrix columns so `@step` queries stay exact.
+/// The matrix judges noise by these curves, and the drawer shows them until its own have loaded.
 const EVAL_BUCKETS: u32 = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Run,
     Bands,
-    Narrow(usize),
-    Narrow2(usize),
+    Ends,
     Focus,
 }
 
@@ -35,10 +37,8 @@ struct EvalSide {
     key: RunRefKey,
     run: Slot<RunDetail>,
     bands: Slot<Bands>,
-    /// Pass-1 zoom on multi-sample final buckets (covers up to ~4.19M steps at width=1).
-    narrow: Vec<(i64, i64, Slot<Bands>)>,
-    /// Pass-2 zoom when pass-1 still has `width > 1` (covers up to ~8.6B steps at width=1).
-    narrow2: Vec<(i64, i64, Slot<Bands>)>,
+    /// What [`evals::endpoint_query`] found.
+    ends: Slot<Ranks>,
     focus: Slot<Bands>,
     round: u64,
     polled: f64,
@@ -85,7 +85,7 @@ impl EvalSide {
     fn step_error(&self) -> Option<String> {
         let step = self.key.at_step?;
         let d = self.run.value()?;
-        let last = crate::scene::last_step(d);
+        let last = evals::end_step(d);
         (step > last).then(|| format!("step {step} is past the end of '{}' (last step {last})", d.run.name))
     }
 }
@@ -148,45 +148,14 @@ impl Evals {
         match part {
             Part::Run => file!(run, Run, *),
             Part::Bands => file!(bands, Bands),
-            Part::Narrow(idx) => {
-                if let Some(side) = self
-                    .sides
-                    .iter_mut()
-                    .find(|s| s.narrow.get(idx).is_some_and(|(_, _, sl)| sl.sent.as_ref().is_some_and(|q| q.0 == seq)))
-                {
-                    let answer = answer.map(|a| match a {
-                        Answer::Bands(v) => v,
-                        other => unreachable!("asked for {part:?}, got {other:?}"),
-                    });
-                    side.narrow[idx].2.receive(seq, meta, answer, now);
-                }
-            }
-            Part::Narrow2(idx) => {
-                if let Some(side) = self
-                    .sides
-                    .iter_mut()
-                    .find(|s| s.narrow2.get(idx).is_some_and(|(_, _, sl)| sl.sent.as_ref().is_some_and(|q| q.0 == seq)))
-                {
-                    let answer = answer.map(|a| match a {
-                        Answer::Bands(v) => v,
-                        other => unreachable!("asked for {part:?}, got {other:?}"),
-                    });
-                    side.narrow2[idx].2.receive(seq, meta, answer, now);
-                }
-            }
+            Part::Ends => file!(ends, Ranks),
             Part::Focus => file!(focus, Bands),
         }
     }
 
     pub fn retry(&mut self) {
         for s in &mut self.sides {
-            (s.run.failed, s.bands.failed, s.focus.failed) = (None, None, None);
-            for (_, _, sl) in &mut s.narrow {
-                sl.failed = None;
-            }
-            for (_, _, sl) in &mut s.narrow2 {
-                sl.failed = None;
-            }
+            (s.run.failed, s.bands.failed, s.ends.failed, s.focus.failed) = (None, None, None, None);
         }
     }
 
@@ -196,9 +165,8 @@ impl Evals {
                 .failed
                 .as_ref()
                 .or(s.bands.failed.as_ref())
+                .or(s.ends.failed.as_ref())
                 .or(s.focus.failed.as_ref())
-                .or_else(|| s.narrow.iter().find_map(|(_, _, sl)| sl.failed.as_ref()))
-                .or_else(|| s.narrow2.iter().find_map(|(_, _, sl)| sl.failed.as_ref()))
                 .map(|f| (&f.1, f.2))
         })
     }
@@ -210,21 +178,16 @@ impl Evals {
                 self.side(&k).is_some_and(|s| {
                     s.run.have.is_some()
                         && (s.step_error().is_some()
-                            || ((s.bands.have.is_some() || s.has_no_eval_metrics())
-                                && s.narrow.iter().all(|(_, _, sl)| sl.have.is_some())
-                                && s.narrow2.iter().all(|(_, _, sl)| sl.have.is_some())))
+                            || s.has_no_eval_metrics()
+                            || (s.bands.have.is_some() && s.ends.have.is_some()))
                 })
             })
     }
 
     pub fn is_loading(&self) -> bool {
-        self.sides.iter().any(|s| {
-            s.run.sent.is_some()
-                || s.bands.sent.is_some()
-                || s.focus.sent.is_some()
-                || s.narrow.iter().any(|(_, _, sl)| sl.sent.is_some())
-                || s.narrow2.iter().any(|(_, _, sl)| sl.sent.is_some())
-        })
+        self.sides
+            .iter()
+            .any(|s| s.run.sent.is_some() || s.bands.sent.is_some() || s.focus.sent.is_some() || s.ends.sent.is_some())
     }
 }
 
@@ -251,10 +214,7 @@ impl Session {
             self.ask_eval_bands(i, &project, now, wake);
         }
         for i in 0..self.evals.sides.len() {
-            self.ask_eval_narrow(i, &project, now, wake);
-        }
-        for i in 0..self.evals.sides.len() {
-            self.ask_eval_narrow2(i, &project, now, wake);
+            self.ask_eval_ends(i, &project, now, wake);
         }
 
         if let Some(m) = self.eval_matrix(scene) {
@@ -331,150 +291,25 @@ impl Session {
         }
     }
 
-    /// Follows up on the full final bucket for any eval metric whose final wide bucket spans
-    /// multiple samples (`ask_eval_narrow2` zooms one more level if width is still > 1).
-    fn ask_eval_narrow(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
-        if self.evals.sides[i].step_error().is_some() {
+    fn ask_eval_ends(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
+        let side = &mut self.evals.sides[i];
+        let Some(d) = side.run.value().cloned() else { return };
+        if side.step_error().is_some() || side.has_no_eval_metrics() {
             return;
         }
-        let Some(d) = self.evals.sides[i].run.value().cloned() else { return };
-        let Some(b) = self.evals.sides[i].bands.value().cloned() else { return };
-        if b.width <= 1 {
-            self.evals.sides[i].narrow.clear();
-            self.evals.sides[i].narrow2.clear();
-            return;
-        }
-        let at_step = self.evals.sides[i].key.at_step;
-        let mut groups: std::collections::BTreeMap<(i64, i64), Vec<i32>> = std::collections::BTreeMap::new();
-        for ser in &b.series {
-            if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
-                && ser.count.get(pos).copied().unwrap_or(1) > 1
-            {
-                let bkt = ser.bucket[pos];
-                let hi = match at_step {
-                    Some(st) => bkt.saturating_add(b.width).min(st.saturating_add(1)),
-                    None => bkt.saturating_add(b.width),
-                };
-                if hi > bkt {
-                    groups.entry((bkt, hi)).or_default().push(ser.metric);
-                }
-            }
-        }
-        let wanted: Vec<(i64, i64, Vec<i32>)> = groups.into_iter().map(|((lo, hi), ms)| (lo, hi, ms)).collect();
-        if wanted.is_empty() {
-            self.evals.sides[i].narrow.clear();
-            self.evals.sides[i].narrow2.clear();
-            return;
-        }
-        let matches_shape = self.evals.sides[i].narrow.len() == wanted.len()
-            && self.evals.sides[i]
-                .narrow
-                .iter()
-                .zip(&wanted)
-                .all(|((lo, hi, _), (wlo, whi, _))| *lo == *wlo && *hi == *whi);
-        if !matches_shape {
-            let mut old = std::mem::take(&mut self.evals.sides[i].narrow);
-            self.evals.sides[i].narrow = wanted
-                .iter()
-                .map(|&(lo, hi, _)| match old.iter().position(|(olo, ohi, _)| *olo == lo && *ohi == hi) {
-                    Some(idx) => old.swap_remove(idx),
-                    None => (lo, hi, Slot::default()),
-                })
-                .collect();
-        }
-        for (idx, (lo, hi, metrics)) in wanted.into_iter().enumerate() {
-            let key = Key {
-                project: project.into(),
-                run: d.run.name.clone(),
-                snapshot: Some(d.snapshot),
-                range: Some([lo, hi]),
-                metrics,
-                ..Key::default()
-            };
-            let due = self.evals.sides[i].narrow[idx].2.due(&key, Pace::Now, now, wake);
-            if due {
-                self.seq += 1;
-                self.evals.sides[i].narrow[idx].2.send(self.seq, key.clone(), now);
-                let mut q = self.query(QueryKind::Bands, &key);
-                q.max_buckets = EVAL_BUCKETS;
-                self.send_eval(
-                    Part::Narrow(idx),
-                    Ask::Query { project: key.project, run: key.run, query: Box::new(q) },
-                );
-            }
-        }
-    }
-
-    /// Second zoom pass for runs >= 4,194,304 steps where pass-1 `narrow` still has `width > 1`.
-    /// Covers runs up to ~8.6 billion steps down to exact `width = 1`.
-    fn ask_eval_narrow2(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
-        if self.evals.sides[i].step_error().is_some() {
-            return;
-        }
-        let Some(d) = self.evals.sides[i].run.value().cloned() else { return };
-        let at_step = self.evals.sides[i].key.at_step;
-        let mut groups: std::collections::BTreeMap<(i64, i64), Vec<i32>> = std::collections::BTreeMap::new();
-        for (_, _, sl) in &self.evals.sides[i].narrow {
-            let Some(nb) = sl.value() else { continue };
-            if nb.width <= 1 {
-                continue;
-            }
-            for ser in &nb.series {
-                if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
-                    && ser.count.get(pos).copied().unwrap_or(1) > 1
-                {
-                    let bkt = ser.bucket[pos];
-                    let hi = match at_step {
-                        Some(st) => bkt.saturating_add(nb.width).min(st.saturating_add(1)),
-                        None => bkt.saturating_add(nb.width),
-                    };
-                    if hi > bkt {
-                        groups.entry((bkt, hi)).or_default().push(ser.metric);
-                    }
-                }
-            }
-        }
-        let wanted: Vec<(i64, i64, Vec<i32>)> = groups.into_iter().map(|((lo, hi), ms)| (lo, hi, ms)).collect();
-        if wanted.is_empty() {
-            self.evals.sides[i].narrow2.clear();
-            return;
-        }
-        let matches_shape = self.evals.sides[i].narrow2.len() == wanted.len()
-            && self.evals.sides[i]
-                .narrow2
-                .iter()
-                .zip(&wanted)
-                .all(|((lo, hi, _), (wlo, whi, _))| *lo == *wlo && *hi == *whi);
-        if !matches_shape {
-            let mut old = std::mem::take(&mut self.evals.sides[i].narrow2);
-            self.evals.sides[i].narrow2 = wanted
-                .iter()
-                .map(|&(lo, hi, _)| match old.iter().position(|(olo, ohi, _)| *olo == lo && *ohi == hi) {
-                    Some(idx) => old.swap_remove(idx),
-                    None => (lo, hi, Slot::default()),
-                })
-                .collect();
-        }
-        for (idx, (lo, hi, metrics)) in wanted.into_iter().enumerate() {
-            let key = Key {
-                project: project.into(),
-                run: d.run.name.clone(),
-                snapshot: Some(d.snapshot),
-                range: Some([lo, hi]),
-                metrics,
-                ..Key::default()
-            };
-            let due = self.evals.sides[i].narrow2[idx].2.due(&key, Pace::Now, now, wake);
-            if due {
-                self.seq += 1;
-                self.evals.sides[i].narrow2[idx].2.send(self.seq, key.clone(), now);
-                let mut q = self.query(QueryKind::Bands, &key);
-                q.max_buckets = EVAL_BUCKETS;
-                self.send_eval(
-                    Part::Narrow2(idx),
-                    Ask::Query { project: key.project, run: key.run, query: Box::new(q) },
-                );
-            }
+        let q = evals::endpoint_query(&d, side.key.at_step);
+        let key = Key {
+            project: project.into(),
+            run: d.run.name.clone(),
+            snapshot: q.snapshot,
+            range: q.step_range,
+            metrics: evals::eval_metric_ids(&d),
+            ..Key::default()
+        };
+        if side.ends.due(&key, Pace::Now, now, wake) {
+            self.seq += 1;
+            side.ends.send(self.seq, key.clone(), now);
+            self.send_eval(Part::Ends, Ask::Query { project: key.project, run: key.run, query: Box::new(q) });
         }
     }
 
@@ -533,45 +368,24 @@ impl Session {
             return None;
         }
         let runs = self.eval_runs(scene)?;
+        let Evals { sides: loaded, matrix } = &mut self.evals;
         let mut inputs = Vec::with_capacity(runs.len() * 4);
-        let mut at_steps = Vec::with_capacity(runs.len());
-        let mut bands = Vec::with_capacity(runs.len());
-        let mut exact = ExactSamples::new();
-        for (col_idx, r) in scene.evals.runs.iter().enumerate() {
-            let side = self.evals.side(&RunRefKey::from(r))?;
-            inputs.push(side.run.version());
-            inputs.push(side.bands.version());
-            let mut nh = DefaultHasher::new();
-            for (lo, hi, sl) in side.narrow.iter().chain(&side.narrow2) {
-                (lo, hi, sl.version()).hash(&mut nh);
-            }
-            inputs.push(nh.finish());
+        let mut sides = Vec::with_capacity(runs.len());
+        for r in &scene.evals.runs {
+            let key = RunRefKey::from(r);
+            let side = loaded.iter().find(|s| s.key == key)?;
             let mut h = DefaultHasher::new();
             r.hash(&mut h);
-            inputs.push(h.finish());
-            at_steps.push(r.at_step);
-            bands.push(side.bands.value().cloned());
-
-            let id_to_name: std::collections::HashMap<i32, &str> =
-                runs[col_idx].metrics.iter().map(|m| (m.id.0, m.name.as_str())).collect();
-            for (_, _, sl) in side.narrow.iter().chain(&side.narrow2) {
-                if let Some(nb) = sl.value() {
-                    for ser in &nb.series {
-                        if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
-                            && let Some(&name) = id_to_name.get(&ser.metric)
-                        {
-                            let count = ser.count.get(pos).copied().unwrap_or(1);
-                            if nb.width == 1 || count == 1 {
-                                let step = if nb.width == 1 { ser.bucket[pos] } else { ser.max_step[pos] };
-                                exact.insert((col_idx, name.to_owned()), ExactSample { step, value: ser.median[pos] });
-                            }
-                        }
-                    }
-                }
-            }
+            inputs.extend([side.run.version(), side.bands.version(), side.ends.version(), h.finish()]);
+            sides.push(side);
         }
-        let make = || Arc::new(EvalMatrix::build_with_exact(&runs, &at_steps, &bands, &exact));
-        Some(self.evals.matrix.get(0, &inputs, make))
+        let make = || {
+            let at_steps: Vec<_> = scene.evals.runs.iter().map(|r| r.at_step).collect();
+            let ends: Vec<_> =
+                sides.iter().map(|s| s.ends.value().map(|r| evals::endpoints(r)).unwrap_or_default()).collect();
+            Arc::new(EvalMatrix::build(&runs, &at_steps, &ends, sides[0].bands.value().map(|b| &**b)))
+        };
+        Some(matrix.get(0, &inputs, make))
     }
 
     /// Progression curve for column `col` on `metric_name` (2048 buckets once Focus loads).

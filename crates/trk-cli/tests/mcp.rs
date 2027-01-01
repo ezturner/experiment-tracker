@@ -569,7 +569,7 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     post(&format!("/{c_name}/batches"), json!({ "attempt": c_att, "writer": c_w, "seq": 1, "points": cpts })).await;
 
     // 2. Two writers logging different values (10 and 90) at the exact same step:
-    //    lower median (10) matches Screen 7 and pinned == unpinned.
+    //    the lowest writer's (10) counts, and pinned == unpinned.
     let (tw_name, tw_att, tw_w0) = make_run("twowriter").await;
     let tw_w1 =
         post(&format!("/{tw_name}/attempts/{tw_att}/writers"), json!({ "label": "w1" })).await["writer_id"].clone();
@@ -654,10 +654,10 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     assert_eq!(r_extra_repeat["compared"][0]["summary"], r_extra["compared"][0]["summary"], "{r_extra_repeat}");
     assert_eq!(r_extra_repeat["baseline"]["snapshot"], r_extra["baseline"]["snapshot"], "{r_extra_repeat}");
 
-    // Check two writers (10 and 90 at step 1000): lower median = 10 (loss vs 30), pinned == unpinned.
+    // Check two writers (10 and 90 at step 1000): the lowest writer's 10 (loss vs 30), pinned == unpinned.
     let r_tw = a2.tool("eval_matrix", json!({ "runs": ["base", "twowriter"] }));
     let r_tw_pin = a2.tool("eval_matrix", json!({ "runs": ["base", "twowriter"], "snapshots": r_tw["snapshots"] }));
-    assert_eq!(r_tw["compared"][0]["summary"]["losses"], 1, "lower median of [10, 90] is 10 (loss): {r_tw}");
+    assert_eq!(r_tw["compared"][0]["summary"]["losses"], 1, "the lowest writer logged 10 (loss): {r_tw}");
     assert_eq!(r_tw["top_regressions"][0][2].as_f64().unwrap(), 10.0, "{r_tw}");
     assert_eq!(r_tw_pin["compared"][0]["summary"], r_tw["compared"][0]["summary"], "pinned must match unpinned");
 

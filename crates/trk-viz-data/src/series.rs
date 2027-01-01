@@ -160,6 +160,8 @@ pub struct Ranks {
     pub min: Vec<f64>,
     pub max: Vec<f64>,
     pub last: Vec<f64>,
+    /// Step of `last`.
+    pub last_step: Vec<i64>,
     pub nan_count: Vec<i64>,
 }
 
@@ -184,6 +186,7 @@ impl Ranks {
             min: c.floats("min")?,
             max: c.floats("max")?,
             last: c.floats("last")?,
+            last_step: c.i64("last_step")?.to_vec(),
             nan_count: c.i64("nan_count")?.to_vec(),
         })
     }

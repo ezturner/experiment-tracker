@@ -5,8 +5,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use trk_core::{CheckpointRole, Clock, EVAL_HASHES, Goal, MetricKind, api::RunDetail};
-use trk_viz_data::{RunsTable, series::Bands};
+use trk_core::{
+    CheckpointRole, Clock, EVAL_HASHES, Goal, MetricKind,
+    api::{QueryKind, QueryRequest, RunDetail},
+    ingest::MetricRef,
+};
+use trk_viz_data::{
+    RunsTable,
+    series::{Bands, Ranks},
+};
 
 /// Maximum checkpoint columns shown side by side (`A`..`F`).
 pub const MOST: usize = 6;
@@ -533,6 +540,44 @@ pub fn format_z(z: f64) -> String {
 
 // ------------------------------------------------------------------------------------------ matrix
 
+/// The sample that a checkpoint is scored by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Endpoint {
+    pub step: i64,
+    pub value: f64,
+}
+
+/// By metric id.
+pub type Endpoints = BTreeMap<i32, Endpoint>;
+
+/// Asks what `d` scored at step `at`, or at its end. [`endpoints`] reads the answer.
+pub fn endpoint_query(d: &RunDetail, at: Option<i64>) -> QueryRequest {
+    QueryRequest {
+        snapshot: Some(d.snapshot),
+        step_range: at.map(|s| [0, s.saturating_add(1)]),
+        metrics: eval_metric_ids(d).into_iter().map(MetricRef::Id).collect(),
+        max_buckets: 1,
+        ..QueryRequest::new(QueryKind::Chart)
+    }
+}
+
+/// The newest sample of each metric, and the lowest writer's where several logged that step: the rule
+/// behind `SummaryValues::lst`. A NaN stays one, or an older score would pass for the checkpoint's.
+pub fn endpoints(ranks: &Ranks) -> Endpoints {
+    let mut out = Endpoints::new();
+    // Lines are in order of their writers.
+    for line in &ranks.lines {
+        for row in line.rows.clone() {
+            let new = Endpoint { step: ranks.last_step[row], value: ranks.last[row] };
+            let end = out.entry(line.metric).or_insert(new);
+            if new.step > end.step {
+                *end = new;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnMeta {
     pub name: String,
@@ -598,31 +643,11 @@ pub struct EvalMatrix {
     pub verified_hashes: usize,
 }
 
-/// Exact last logged sample `(step, value)` resolved for a multi-sample final bucket.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExactSample {
-    pub step: i64,
-    pub value: f64,
-}
-
-/// Optional exact sample overrides per `(column_index, metric_name)` (used by MCP Scan and Screen 7 Narrow).
-pub type ExactSamples = BTreeMap<(usize, String), ExactSample>;
-
 impl EvalMatrix {
-    /// Builds the full eval comparison matrix across `runs` (column 0 is baseline `A`).
-    pub fn build(runs: &[Arc<RunDetail>], at_steps: &[Option<i64>], bands: &[Option<Arc<Bands>>]) -> Self {
-        Self::build_with_exact(runs, at_steps, bands, &ExactSamples::new())
-    }
-
-    /// Builds the matrix using logged band samples plus exact last-sample overrides for multi-sample
-    /// final buckets. Never substitutes unhistorical `run.summary` values so pinned and unpinned
-    /// views at the same snapshot always agree.
-    pub fn build_with_exact(
-        runs: &[Arc<RunDetail>],
-        at_steps: &[Option<i64>],
-        bands: &[Option<Arc<Bands>>],
-        exact_samples: &ExactSamples,
-    ) -> Self {
+    /// Compares `runs`, the first of them the baseline. `ends` has what each scored, and `curve` the
+    /// baseline's history, which says how far its scores scatter. `run.summary` has no part in it: it
+    /// is not kept per snapshot.
+    pub fn build(runs: &[Arc<RunDetail>], at_steps: &[Option<i64>], ends: &[Endpoints], curve: Option<&Bands>) -> Self {
         if runs.is_empty() {
             return Self::default();
         }
@@ -674,12 +699,8 @@ impl EvalMatrix {
             } else {
                 None
             };
-            // Always derive the displayed step from the actual last logged eval sample at this
-            // snapshot (`exact_samples` for multi-sample wide buckets, `bucket`/`max_step` for
-            // single-sample or width-1 buckets) so historical snapshots never show a newer step
-            // and multi-sample final buckets never show an earlier peak step.
-            let eff_step =
-                at.or_else(|| snapshot_data_step(i, d, bands.get(i).and_then(|b| b.as_deref()), exact_samples));
+            let newest = || ends.get(i)?.values().map(|e| e.step).max();
+            let eff_step = at.or_else(newest).or_else(|| Some(end_step(d)).filter(|s| *s > 0));
             let is_avg_at_step = weights > 1 && avg_step.is_some() && eff_step == avg_step;
             let provenance = if is_avg_at_step { format!("{weights}-avg") } else { "ckpt".into() };
             let short_run = strip_common_prefix(&d.run.name, runs);
@@ -711,25 +732,10 @@ impl EvalMatrix {
         for (metric, group, locked, goal) in eval_names {
             let mut values = Vec::with_capacity(n);
             let mut hashes: Vec<Option<String>> = Vec::with_capacity(n);
-            let mut base_strip: Option<Strip> = None;
-
             for i in 0..n {
-                let at = at_steps.get(i).copied().flatten();
-                let mid = id_maps[i].get(metric.as_str()).copied();
-                let strip = mid.and_then(|id| {
-                    let b = bands.get(i)?.as_ref()?;
-                    let s = Strip::build(b, id, &[], |_| None);
-                    (!s.rows.is_empty()).then_some(s)
-                });
-                let val = exact_samples
-                    .get(&(i, metric.clone()))
-                    .map(|s| s.value)
-                    .or_else(|| strip.as_ref().and_then(|s| sample_at(s, at)))
-                    .filter(|v| v.is_finite());
-                if i == 0 {
-                    base_strip = strip;
-                }
-                values.push(val);
+                let id = id_maps[i].get(metric.as_str());
+                let end = id.and_then(|id| ends.get(i)?.get(id));
+                values.push(end.map(|e| e.value).filter(|v| v.is_finite()));
                 hashes.push(eval_hash(&runs[i], &metric));
             }
 
@@ -738,7 +744,8 @@ impl EvalMatrix {
             }
 
             let base_val = values[0];
-            let empirical = base_strip.as_ref().map(eval_noise).unwrap_or(0.0);
+            let strip = curve.zip(id_maps[0].get(metric.as_str())).map(|(c, id)| Strip::build(c, *id, &[], |_| None));
+            let empirical = strip.as_ref().map_or(0.0, eval_noise);
             let max_mag = values.iter().copied().flatten().map(f64::abs).fold(0.0_f64, f64::max);
             let floor = match goal {
                 Some(Goal::Maximize) if max_mag > 1.0 => (max_mag * 0.002).max(0.25),
@@ -1030,44 +1037,9 @@ pub fn snapshot_last_step(d: &RunDetail) -> Option<i64> {
     d.metrics.iter().filter(|m| m.clock == Clock::Step && m.samples > 0).map(|m| m.last).max()
 }
 
-fn snapshot_data_step(
-    col_idx: usize,
-    d: &RunDetail,
-    bands: Option<&Bands>,
-    exact_samples: &ExactSamples,
-) -> Option<i64> {
-    let from_exact = exact_samples.iter().filter(|&((c, _), _)| *c == col_idx).map(|(_, s)| s.step).max();
-    let from_bands = bands.and_then(|b| {
-        b.series
-            .iter()
-            .filter_map(|s| {
-                let pos = s.median.iter().rposition(|v| v.is_finite())?;
-                if b.width == 1 {
-                    s.bucket.get(pos).copied()
-                } else if s.count.get(pos).copied().unwrap_or(1) == 1 {
-                    // Single sample in the bucket: `max_step` is that sample's exact step.
-                    s.max_step.get(pos).copied()
-                } else {
-                    // Multi-sample wide bucket: `max_step` is the peak's step, not the last step;
-                    // exact step comes from `exact_samples` (Scan / Narrow).
-                    None
-                }
-            })
-            .max()
-    });
-    match (from_exact, from_bands) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => {
-            // Never fall back to `max_step` of a multi-sample wide bucket (that is the peak's step,
-            // not the last step); fall back to run metadata only when no bands exist at all.
-            snapshot_last_step(d).or_else(|| {
-                let last = last_step(d);
-                (last > 0).then_some(last)
-            })
-        }
-    }
+/// The step that a checkpoint of `d` may be at most: what this snapshot holds, not what came later.
+pub fn end_step(d: &RunDetail) -> i64 {
+    snapshot_last_step(d).unwrap_or_else(|| last_step(d))
 }
 
 /// Picks `[marin-535b-v2-parent, marin-535b-hero, marin-535b-fork-lr2e4]` when present, else falls back
@@ -1077,17 +1049,6 @@ pub fn default_runs(table: &RunsTable, own: Option<&str>) -> Vec<RunRef> {
         return FAVORITES.into_iter().map(|n| RunRef::new(n, None)).collect();
     }
     compare::default_pair(table, own).into_iter().map(|n| RunRef::new(n, None)).collect()
-}
-
-fn sample_at(strip: &Strip, at_step: Option<i64>) -> Option<f64> {
-    let mut finite = strip.rows.iter().filter(|r| r.median.is_finite());
-    match at_step {
-        // Every sample returned by `step_range = [0, step + 1]` has step <= `step`; never skip
-        // a bucket whose nominal `bucket + width` extends past `step`, while guarding unclamped
-        // test strips via `r.max_step <= step`.
-        Some(step) => finite.rfind(|r| r.bucket <= step && r.max_step <= step).map(|r| r.median),
-        None => finite.next_back().map(|r| r.median),
-    }
 }
 
 fn eval_hash(d: &RunDetail, metric: &str) -> Option<String> {
@@ -1155,7 +1116,7 @@ mod tests {
     use crate::panels::tests::detail;
     use serde_json::json;
     use trk_core::{CheckpointInput, HistoryParent, SummaryValues};
-    use trk_viz_data::series::Band;
+    use trk_viz_data::series::{Band, RankLine};
 
     fn run_with(
         name: &str,
@@ -1203,6 +1164,13 @@ mod tests {
             })
             .collect();
         Arc::new(Bands { width: 1, series })
+    }
+
+    /// Matrix of runs that logged `curves`, each read at its end.
+    fn build(runs: &[Arc<RunDetail>], curves: &[Arc<Bands>]) -> EvalMatrix {
+        let end = |b: &Band| Some((b.metric, Endpoint { step: *b.bucket.last()?, value: *b.median.last()? }));
+        let ends: Vec<Endpoints> = curves.iter().map(|c| c.series.iter().filter_map(end).collect()).collect();
+        EvalMatrix::build(runs, &vec![None; runs.len()], &ends, Some(&curves[0]))
     }
 
     #[test]
@@ -1305,7 +1273,7 @@ mod tests {
         );
         let b0 = bands_of(&[(1, &[(1000, 0.0)]), (2, &[(1000, 74.0)]), (3, &[(1000, 86.0)]), (4, &[(1000, 0.70)])]);
         let b1 = bands_of(&[(1, &[(1000, 0.1)]), (2, &[(1000, 60.0)]), (3, &[(1000, 70.0)])]);
-        let m = EvalMatrix::build(&[base, cand], &[None, None], &[Some(b0), Some(b1)]);
+        let m = build(&[base, cand], &[b0, b1]);
         let sc = &m.scorecards[1];
         assert!(sc.mean_z_delta < 0.0, "zero baseline must not swamp two large regressions: {sc:?}");
         assert_eq!(sc.missing, 1, "skipped held-out benchmark counted as missing");
@@ -1316,45 +1284,53 @@ mod tests {
     }
 
     #[test]
-    fn sample_at_wide_bucket_returns_exact_step_and_unknown_direction_stays_visible() {
+    fn a_checkpoint_is_scored_by_its_newest_sample() {
+        let mut r = Ranks::default();
+        let mut line = |metric: i32, writer: i32, samples: &[(i64, f64)]| {
+            let from = r.last.len();
+            for (step, value) in samples {
+                r.last_step.push(*step);
+                r.last.push(*value);
+            }
+            r.lines.push(RankLine { metric, writer, attempt: None, rows: from..r.last.len() });
+        };
+        line(1, 0, &[(99_000, 99.0), (100_000, 5.0)]);
+        // One writer is ahead of the other, and two finish together.
+        line(2, 0, &[(3_000, 60.0)]);
+        line(2, 1, &[(3_001, 80.0)]);
+        line(3, 2, &[(1_000, 80.0)]);
+        line(3, 5, &[(1_000, 60.0)]);
+        line(3, 6, &[(1_000, 50.0)]);
+        line(4, 0, &[(900, 80.0), (1_000, f64::NAN)]);
+        let e = endpoints(&r);
+        assert_eq!([1, 2, 3].map(|m| (e[&m].step, e[&m].value)), [(100_000, 5.0), (3_001, 80.0), (1_000, 80.0)]);
+        assert!(e[&4].step == 1_000 && e[&4].value.is_nan(), "{:?}", e[&4]);
+
+        let d = run_with("a", &["eval/core/piqa", "train/loss"], 1000, 0, false, json!({}));
+        let q = endpoint_query(&d, Some(400));
+        assert_eq!((q.snapshot, q.step_range, q.metrics.len()), (Some(d.snapshot), Some([0, 401]), 1));
+        assert_eq!(endpoint_query(&d, None).step_range, None);
+    }
+
+    #[test]
+    fn a_score_that_came_out_as_nan_is_missing() {
+        let metrics = ["eval/core/mmlu_5shot"];
+        let runs = ["base", "broke"].map(|n| run_with(n, &metrics, 1000, 0, false, json!({})));
+        let m = build(&runs, &[bands_of(&[(1, &[(1000, 70.0)])]), bands_of(&[(1, &[(900, 80.0), (1000, f64::NAN)])])]);
+        assert_eq!((m.rows[0].cells[1].value, m.columns[1].step), (None, Some(1000)));
+        assert_eq!((m.scorecards[1].missing, m.scorecards[1].wins), (1, 0));
+    }
+
+    #[test]
+    fn a_benchmark_of_unknown_direction_stays_visible() {
         let metrics = ["eval/core/mmlu_5shot", "eval/custom/mystery_bench"];
         let base = run_with("base", &metrics, 100_000, 0, false, json!({}));
         let cand = run_with("sparse", &metrics, 100_000, 0, false, json!({}));
-        // Wide bucket (width = 64): bucket starts at 99_968, nominal end 100_031 > 100_000,
-        // actual logged step is 100_000 with value 5.0 (previous bucket at 99_000 had 99.0).
         let b0 = bands_of(&[(1, &[(100_000, 30.0)]), (2, &[(100_000, 80.0)])]);
-        let b1 = Arc::new(Bands {
-            width: 64,
-            series: vec![
-                Band {
-                    metric: 1,
-                    attempt: Some(1),
-                    bucket: vec![98_944, 99_968],
-                    min: vec![99.0, 5.0],
-                    max: vec![99.0, 5.0],
-                    median: vec![99.0, 5.0],
-                    count: vec![1, 1],
-                    nan_count: vec![0, 0],
-                    max_step: vec![99_000, 100_000],
-                    max_writer: vec![0, 0],
-                },
-                Band {
-                    metric: 2,
-                    attempt: Some(1),
-                    bucket: vec![99_968],
-                    min: vec![20.0],
-                    max: vec![20.0],
-                    median: vec![20.0],
-                    count: vec![1],
-                    nan_count: vec![0],
-                    max_step: vec![100_000],
-                    max_writer: vec![0],
-                },
-            ],
-        });
-        let m = EvalMatrix::build(&[base, cand], &[None, Some(100_000)], &[Some(b0), Some(b1)]);
+        let b1 = bands_of(&[(1, &[(99_000, 99.0), (100_000, 5.0)]), (2, &[(100_000, 20.0)])]);
+        let m = build(&[base, cand], &[b0, b1]);
         let mmlu = m.rows.iter().find(|r| r.metric == "eval/core/mmlu_5shot").unwrap();
-        assert_eq!(mmlu.cells[1].value, Some(5.0), "must return 5.0 at step 100_000, not 99.0 from step 99_000");
+        assert_eq!(mmlu.cells[1].value, Some(5.0));
         assert_eq!(mmlu.cells[1].verdict, EvalVerdict::Loss);
 
         let custom = m.rows.iter().find(|r| r.metric == "eval/custom/mystery_bench").unwrap();
@@ -1368,25 +1344,15 @@ mod tests {
     }
 
     #[test]
-    fn pinned_and_unpinned_both_read_logged_samples_not_unhistorical_summary() {
+    fn the_summary_never_stands_in_for_a_logged_sample() {
         let metrics = ["eval/core/mmlu_5shot"];
         let mut base = (*run_with("base", &metrics, 1000, 0, false, json!({}))).clone();
         base.run
             .summary
             .insert("eval/core/mmlu_5shot".into(), SummaryValues { ckpt: Some(99.0), ..SummaryValues::default() });
-        let base = Arc::new(base);
         let cand = run_with("cand", &metrics, 1000, 0, false, json!({}));
-        let b0 = bands_of(&[(1, &[(500, 50.0)])]);
-        let b1 = bands_of(&[(1, &[(500, 55.0)])]);
-
-        let unpinned =
-            EvalMatrix::build(&[base.clone(), cand.clone()], &[None, None], &[Some(b0.clone()), Some(b1.clone())]);
-        let pinned =
-            EvalMatrix::build_with_exact(&[base, cand], &[None, None], &[Some(b0), Some(b1)], &ExactSamples::new());
-        assert_eq!(unpinned.rows[0].cells[0].value, Some(50.0));
-        assert_eq!(pinned.rows[0].cells[0].value, Some(50.0));
-        assert_eq!(unpinned.columns[0].step, Some(500));
-        assert_eq!(pinned.columns[0].step, Some(500));
+        let m = build(&[Arc::new(base), cand], &[bands_of(&[(1, &[(500, 50.0)])]), bands_of(&[(1, &[(500, 55.0)])])]);
+        assert_eq!((m.rows[0].cells[0].value, m.columns[0].step), (Some(50.0), Some(500)));
     }
 
     #[test]
@@ -1455,8 +1421,7 @@ mod tests {
             (4, &[(396_000, 0.6940)]),
         ]);
 
-        let m =
-            EvalMatrix::build(&[base, hero, fork], &[None, None, None], &[Some(b_base), Some(b_hero), Some(b_fork)]);
+        let m = build(&[base, hero, fork], &[b_base, b_hero, b_fork]);
         assert_eq!(m.columns[0].provenance, "ckpt");
         assert_eq!(m.columns[1].provenance, "11-avg");
         assert!(m.columns[1].dirty);
