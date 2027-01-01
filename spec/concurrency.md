@@ -50,6 +50,7 @@ Every `POST /batches` returns `Receipt { snapshot, duplicate, watermarks }`. Dur
 | Crash Point | Recovery Guarantee |
 | --- | --- |
 | After WAL append, before `fdatasync` / ack | Unacknowledged batch may be dropped; torn trailing WAL frame truncated via CRC32C; `trk-client` replays from local disk WAL. |
+| Bytes changed inside a journal or the newest WAL file | Not a crash. A bad frame with anything written after it stops the start with the file and offset, and changes nothing, so that the records behind it can still be recovered. |
 | After `fdatasync` / group-commit, before HTTP ack | Client retries identical bytes → receipt map returns original `snapshot` (`duplicate = true`); zero double-counting. |
 | After Parquet + pyramid upload, before manifest commit | Unreferenced objects ignored by readers and swept by orphan GC after grace window; WAL still holds data and re-seals cleanly. |
 | After manifest commit, before WAL retirement | Manifest records covered WAL revision range; startup/sealer skips committed revisions and retires WAL cleanly. |

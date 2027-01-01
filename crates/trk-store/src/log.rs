@@ -1,8 +1,12 @@
 //! CRC32C-framed append-only files. The metric WAL and the Mode 1 catalog journal both use them.
 //!
 //! Frame: `magic:[u8;4] version:u16 kind:u16 len:u32 crc32c:u32 payload`. The CRC covers everything
-//! but itself. A frame that fails its check ends the readable log: at the tail of the newest file
-//! that is a torn write and is cut off; anywhere else it is corruption and startup stops.
+//! but itself.
+//!
+//! A crash can only leave the last write unfinished: a frame that ends early, or whose last pages
+//! never reached the disk. Such a torn tail was never acknowledged, and the newest file may be cut
+//! back to it. A bad frame with anything written behind it is damage to data that was acknowledged.
+//! Then reading stops with an error, because cutting there would drop the records that follow.
 
 use crate::{io_err, wire::crc32c};
 use std::{
@@ -10,7 +14,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use trk_core::Result;
+use trk_core::{Error, Result};
 
 pub const VERSION: u16 = 1;
 const HEADER: usize = 16;
@@ -42,24 +46,58 @@ impl Extent {
     }
 }
 
-/// Calls `f(kind, payload)` for every intact frame, in order.
+/// A frame whose length fits into the data, and whether its checksum holds.
+struct Found<'a> {
+    version: u16,
+    kind: u16,
+    payload: &'a [u8],
+    end: usize,
+    intact: bool,
+}
+
+fn frame_at(data: &[u8], at: usize, magic: [u8; 4]) -> Option<Found<'_>> {
+    let body = at + HEADER;
+    let head = data.get(at..body).filter(|h| h[..4] == magic)?;
+    let word = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+    let end = body.saturating_add(word(8) as usize);
+    let payload = data.get(body..end)?;
+    Some(Found {
+        version: u16::from_le_bytes([head[4], head[5]]),
+        kind: u16::from_le_bytes([head[6], head[7]]),
+        payload,
+        end,
+        intact: crc32c(crc32c(0, &head[..12]), payload) == word(12),
+    })
+}
+
+/// Why the bytes from a bad frame at `at` cannot be what a crash leaves of the last write.
+fn damage(data: &[u8], at: usize, magic: [u8; 4]) -> Option<String> {
+    // The length of the bad frame may be what is damaged, so look for the next one everywhere.
+    let starts = (at + 1..data.len()).filter(|i| data[*i..].starts_with(&magic));
+    if let Some(next) = starts.into_iter().find(|i| frame_at(data, *i, magic).is_some_and(|f| f.intact)) {
+        return Some(format!("an intact record follows at byte {next}"));
+    }
+    let end = frame_at(data, at, magic)?.end;
+    data[end..].iter().any(|b| *b != 0).then(|| format!("more was written after it, from byte {end}"))
+}
+
+/// Calls `f(kind, payload)` for every intact frame, in order. Changes nothing on disk.
 pub fn read(path: &Path, magic: [u8; 4], mut f: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<Extent> {
     let mut data = Vec::new();
     File::open(path).and_then(|mut file| file.read_to_end(&mut data)).map_err(io_err("read log"))?;
     let mut at = 0;
-    while let Some(head) = data.get(at..at + HEADER) {
-        let word = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
-        let body = at + HEADER;
-        let Some(payload) = data.get(body..body.saturating_add(word(8) as usize)) else { break };
-        let version = u16::from_le_bytes([head[4], head[5]]);
-        if head[..4] != magic || crc32c(crc32c(0, &head[..12]), payload) != word(12) {
-            break;
+    while let Some(frame) = frame_at(&data, at, magic).filter(|f| f.intact) {
+        if frame.version != VERSION {
+            return Err(Error::Unsupported(format!("log version {} in {}", frame.version, path.display())));
         }
-        if version != VERSION {
-            return Err(trk_core::Error::Unsupported(format!("log version {version} in {}", path.display())));
-        }
-        f(u16::from_le_bytes([head[6], head[7]]), payload)?;
-        at = body + payload.len();
+        f(frame.kind, frame.payload)?;
+        at = frame.end;
+    }
+    if let Some(why) = damage(&data, at, magic) {
+        return Err(Error::Corrupt(format!(
+            "{} is damaged at byte {at}, and {why}; nothing was changed, restore the store from a backup",
+            path.display()
+        )));
     }
     Ok(Extent { valid: at as u64, total: data.len() as u64 })
 }
@@ -67,6 +105,8 @@ pub fn read(path: &Path, magic: [u8; 4], mut f: impl FnMut(u16, &[u8]) -> Result
 pub struct Writer {
     file: File,
     pub len: u64,
+    /// A failed append may have left bytes after `len`.
+    half_written: bool,
 }
 
 impl Writer {
@@ -80,26 +120,31 @@ impl Writer {
             }
             Ok(file)
         };
-        Ok(Self { file: open().map_err(io_err("open log"))?, len: valid })
+        Ok(Self { file: open().map_err(io_err("open log"))?, len: valid, half_written: false })
     }
 
     /// Appends whole frames and waits for the disk. On failure the file is cut back, so a half
-    /// written group cannot sit in front of later frames.
+    /// written group cannot sit in front of later frames. Nothing is appended until that worked.
     pub fn append(&mut self, frames: &[u8]) -> Result<()> {
-        let result = self.file.write_all(frames).and_then(|()| self.file.sync_data());
-        match result {
-            Ok(()) => {
-                self.len += frames.len() as u64;
-                Ok(())
-            }
-            Err(e) => {
-                let undo = self.file.set_len(self.len).and_then(|()| self.file.sync_data());
-                if let Err(undo) = undo {
-                    tracing::error!("could not undo a failed log append: {undo}");
-                }
-                Err(io_err("append to log")(e))
-            }
+        if self.half_written {
+            self.cut_back().map_err(io_err("undo a failed log append"))?;
         }
+        if let Err(e) = self.file.write_all(frames).and_then(|()| self.file.sync_data()) {
+            self.half_written = true;
+            if let Err(undo) = self.cut_back() {
+                tracing::error!("could not undo a failed log append, will retry before the next one: {undo}");
+            }
+            return Err(io_err("append to log")(e));
+        }
+        self.len += frames.len() as u64;
+        Ok(())
+    }
+
+    fn cut_back(&mut self) -> std::io::Result<()> {
+        self.file.set_len(self.len)?;
+        self.file.sync_data()?;
+        self.half_written = false;
+        Ok(())
     }
 }
 
@@ -158,8 +203,16 @@ mod tests {
         }
     }
 
+    fn failure(path: &Path) -> String {
+        let before = std::fs::read(path).unwrap();
+        let e = read(path, MAGIC, |_, _| Ok(())).unwrap_err();
+        assert!(matches!(e, trk_core::Error::Corrupt(_)), "{e}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        e.to_string()
+    }
+
     #[test]
-    fn a_flipped_bit_ends_the_log() {
+    fn a_flipped_bit_is_never_read_as_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log");
         let mut bytes = vec![];
@@ -168,7 +221,79 @@ mod tests {
             let mut bad = bytes.clone();
             bad[i] ^= 4;
             std::fs::write(&path, &bad).unwrap();
-            assert_eq!(frames(&path).0.len(), 0, "byte {i}");
+            // A length that became shorter leaves bytes behind the frame, which no crash does.
+            if i == 8 {
+                failure(&path);
+            } else {
+                let (got, extent) = frames(&path);
+                assert_eq!((got.len(), extent.valid), (0, 0), "byte {i}");
+            }
         }
+    }
+
+    #[test]
+    fn damage_before_an_intact_frame_is_not_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut bytes = vec![];
+        let mut starts = vec![];
+        for payload in [b"first ", b"second", b"third "] {
+            starts.push(bytes.len());
+            push_frame(&mut bytes, MAGIC, 1, &[payload]);
+        }
+        // Every byte of the first two frames, the length field included.
+        for i in 0..starts[2] {
+            for bit in [1, 0x80] {
+                let mut bad = bytes.clone();
+                bad[i] ^= bit;
+                std::fs::write(&path, &bad).unwrap();
+                let (at, next) = if i < starts[1] { (0, starts[1]) } else { (starts[1], starts[2]) };
+                let e = failure(&path);
+                assert!(e.contains(&format!("byte {at},")) && e.contains(&format!("byte {next}")), "byte {i}: {e}");
+            }
+        }
+        // The third frame is itself cut short, so nothing intact follows the damage in the second.
+        let mut bad = bytes[..bytes.len() - 2].to_vec();
+        bad[starts[1] + HEADER] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(failure(&path).contains(&format!("byte {},", starts[1])));
+    }
+
+    #[test]
+    fn pages_that_never_landed_are_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut bytes = vec![];
+        push_frame(&mut bytes, MAGIC, 1, &[b"kept"]);
+        let first = bytes.len();
+        push_frame(&mut bytes, MAGIC, 1, &[&[7; 9000]]);
+        // The file grew to its full length, but only part of the last frame reached the disk.
+        for (from, to) in [(first, bytes.len()), (first + 4, bytes.len()), (4096, 8192), (8192, bytes.len())] {
+            let mut torn = bytes.clone();
+            torn[from..to].fill(0);
+            for zeros in [0, 4096] {
+                torn.resize(bytes.len() + zeros, 0);
+                std::fs::write(&path, &torn).unwrap();
+                let (got, extent) = frames(&path);
+                assert_eq!((got, extent.valid), (vec![b"kept".to_vec()], first as u64), "{from}..{to}");
+                assert!(extent.is_torn());
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_written_group_is_cut_before_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut frame = vec![];
+        push_frame(&mut frame, MAGIC, 1, &[b"whole"]);
+        let mut w = Writer::open(&path, 0).unwrap();
+        w.append(&frame).unwrap();
+        // What a failed write leaves when cutting the file back failed too.
+        w.file.write_all(&frame[..9]).unwrap();
+        w.half_written = true;
+        w.append(&frame).unwrap();
+        let (got, extent) = frames(&path);
+        assert_eq!((got.len(), extent.is_torn(), extent.valid), (2, false, w.len));
     }
 }

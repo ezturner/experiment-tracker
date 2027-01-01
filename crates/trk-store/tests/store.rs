@@ -3,6 +3,8 @@
 use arrow_array::{Array, cast::AsArray, types::*};
 use futures::FutureExt;
 use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::Arc,
     task::Poll,
     time::{Duration, Instant},
@@ -46,10 +48,39 @@ impl Env {
     async fn open(&self) -> Arc<Store> {
         Store::open(self.config()).await.unwrap()
     }
-    fn wal(&self) -> std::path::PathBuf {
+    fn wal(&self) -> PathBuf {
         let files = std::fs::read_dir(self.dir.path().join("wal")).unwrap();
         files.map(|f| f.unwrap().path()).max().unwrap()
     }
+}
+
+/// Every file below `dir` and what it holds.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    out
+}
+
+/// Opening is refused as corruption in both modes, and changes nothing. Returns the explanation.
+async fn refused(cfg: &StoreConfig) -> String {
+    let before = files(&cfg.data);
+    let mut why = String::new();
+    for read_only in [true, false] {
+        match Store::open(StoreConfig { read_only, ..cfg.clone() }).await {
+            Err(e @ Error::Corrupt(_)) => why = e.to_string(),
+            Err(e) => panic!("read_only {read_only}: {e}"),
+            Ok(_) => panic!("read_only {read_only}: the store opened"),
+        }
+        assert!(files(&cfg.data) == before, "read_only {read_only}: files changed");
+    }
+    why
 }
 
 /// Runs a scenario in file mode, with Postgres at hand in local mode, and with S3 in cluster mode.
@@ -226,6 +257,35 @@ every_mode!(acknowledged_batches_survive_a_crash, env, {
     let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
     assert_eq!(store.query(run, &q).await.unwrap().1.batch.num_rows(), 1400);
 });
+
+#[tokio::test]
+async fn damage_in_the_middle_of_a_log_stops_the_start() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    for seq in 1..=3 {
+        lab.log(lab.key(0, seq), line(seq * 10..seq * 10 + 10, seq as f64)).await.unwrap();
+    }
+    let (run, before) = (lab.run, lab.lineage(lab.run).await);
+    drop(lab);
+    for (path, magic) in [(env.wal(), b"TRKW"), (env.dir.path().join("catalog/catalog-000001.log"), b"TRKC")] {
+        let bytes = std::fs::read(&path).unwrap();
+        let starts: Vec<usize> = (0..bytes.len()).filter(|i| bytes[*i..].starts_with(magic)).collect();
+        let at = starts[1];
+        // A payload byte, then the length, so that the frame seems to reach past the end.
+        for (byte, bit) in [(at + 20, 1), (at + 11, 0x40)] {
+            let mut bad = bytes.clone();
+            bad[byte] ^= bit;
+            std::fs::write(&path, &bad).unwrap();
+            let why = refused(&env.config()).await;
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(why.contains(name) && why.contains(&format!("byte {at},")), "{why}");
+        }
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    // With the bytes back, so is everything else.
+    let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
+    assert_eq!(env.open().await.query(run, &q).await.unwrap().1.batch.num_rows(), before.len());
+}
 
 every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let lab = Lab::new(env.open().await, 1).await;
