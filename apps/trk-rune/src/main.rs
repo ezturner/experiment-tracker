@@ -683,4 +683,123 @@ mod tests {
         // After Retry Now on a still-dead server, problem-bar must reappear.
         wait_problem(&mut rt);
     }
+
+    #[test]
+    fn curves_zoom_pan_marks_and_anomaly_jumps() {
+        let mut rt = make_runtime(Link::parse("run=marin-535b-hero"));
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.screen, Screen::Run);
+        assert!(!rt.state.scene.is_zoomed());
+        let full_span = rt.state.derived.run.full.span();
+
+        // Zoom in via compact button `btn-zoom-in`.
+        click(&mut rt, "btn-zoom-in");
+        rt.frame(0.3);
+        assert!(rt.state.scene.is_zoomed(), "clicking btn-zoom-in must zoom Curves");
+        let z1 = rt.state.derived.run.viewport;
+        assert!(z1.span() < full_span * 0.6, "viewport span shrank: {} vs {}", z1.span(), full_span);
+
+        // Pan right and left via arrow keys.
+        press_key(&mut rt, Key::Right, Mods::default());
+        let z_right = rt.state.derived.run.viewport;
+        assert!(z_right.start > z1.start, "Right arrow must pan forward");
+        press_key(&mut rt, Key::Left, Mods::default());
+        let z_left = rt.state.derived.run.viewport;
+        assert!(z_left.start < z_right.start, "Left arrow must pan backward");
+
+        // Zoom in further with `+` key, then zoom out with `-` key, then reset with `0`.
+        press_key(&mut rt, Key::Text("+".into()), Mods::default());
+        let z2 = rt.state.derived.run.viewport;
+        assert!(z2.span() < z_left.span(), "`+` key must zoom in");
+        press_key(&mut rt, Key::Text("-".into()), Mods::default());
+        let z3 = rt.state.derived.run.viewport;
+        assert!(z3.span() > z2.span(), "`-` key must zoom out");
+        press_key(&mut rt, Key::Text("0".into()), Mods::default());
+        assert!(!rt.state.scene.is_zoomed(), "`0` key must reset zoom");
+
+        // Clicking rewind mark switches to AllAttempts and zooms around the rewind step.
+        if rt.find("btn-rewind-mark-0").is_some() {
+            rt.frame(0.3);
+            click(&mut rt, "btn-rewind-mark-0");
+            assert_eq!(rt.state.scene.view, trk_core::api::ViewName::AllAttempts);
+            assert!(rt.state.scene.is_zoomed());
+        }
+
+        // Clicking anomaly count chip jumps straight to Screen 3 filtered to NaNs.
+        assert!(rt.find("btn-anom-nans").is_some(), "marin-535b-hero has NaNs chip");
+        rt.frame(0.3);
+        click(&mut rt, "btn-anom-nans");
+        assert_eq!(rt.state.scene.screen, Screen::Routing);
+        assert_eq!(rt.state.scene.kinds, trk_viz_scene::link::Kinds::Nans);
+    }
+
+    #[test]
+    fn trust_pill_reports_anomaly_for_frozen_loss_and_dirty_git_without_opening_ledger() {
+        use trk_core::{
+            AttemptSpec, WriterSpec,
+            api::{CreateRun, Verdict},
+        };
+        use trk_store::{Mode, Store, StoreConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        tokio::runtime::Runtime::new().expect("tokio").block_on(async {
+            let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.expect("open store");
+            let proj = store.runs.ensure_project("audit", "audit").await.expect("proj").id;
+            let run = trk_core::RunId(
+                store
+                    .create_run(
+                        proj,
+                        CreateRun { name: "frozen-dirty".into(), git_dirty: true, ..CreateRun::default() },
+                    )
+                    .await
+                    .expect("run")
+                    .run_id,
+            );
+            let att = store.create_attempt(run, AttemptSpec::default()).await.expect("att").attempt_id;
+            let w = store
+                .runs
+                .register_writer(run, &WriterSpec { label: "r0".into(), rank: Some(0), ..WriterSpec::default() })
+                .await
+                .expect("writer")
+                .id
+                .0;
+            let steps: Vec<i64> = (1000..2500).collect();
+            let values: Vec<f64> = vec![2.0; steps.len()];
+            let body = serde_json::from_value(serde_json::json!({
+                "attempt": att,
+                "writer": w,
+                "seq": 1,
+                "series": [{ "metric": "train/loss", "steps": steps, "values": values }]
+            }))
+            .unwrap();
+            store.append_json(proj, run, body).await.expect("append");
+            store.close().await.expect("close");
+        });
+
+        let cfg = LaunchConfig {
+            source: DataSource::Dir(dir.path().to_path_buf()),
+            link: Link::parse("project=audit&run=frozen-dirty"),
+        };
+        let state = AppState::from_config(cfg).expect("open store");
+        let mut rt = build_app(state).headless_runtime((1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+
+        assert_eq!(rt.state.scene.screen, Screen::Run);
+        assert!(!rt.state.scene.ledger, "ledger starts closed");
+        assert_eq!(rt.state.derived.run.hits_counts, (0, 0, 0), "no spikes or NaNs");
+        let health = rt.state.derived.run.health.as_ref().expect("health fetched automatically on Curves");
+        let detail = rt.state.derived.run.detail.as_ref().expect("detail loaded");
+        assert_eq!(health.verdict(&detail.run, rt.state.now_ms), (Verdict::Anomaly, 2));
+
+        let pill = trk_viz_scene::ledger::trust_pill(
+            detail,
+            Ok(Some(health.as_ref())),
+            rt.state.session.hits_loaded(),
+            0,
+            0,
+            rt.state.now_ms,
+        );
+        assert_eq!(pill.label, "× Anomaly (2) · Ledger");
+        assert_eq!(pill.tone, trk_viz_scene::ledger::Tone::Bad);
+    }
 }

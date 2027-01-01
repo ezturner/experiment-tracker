@@ -978,11 +978,45 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
     }
 }
 
+const SETTINGS_W: f32 = 448.0;
+const SETTINGS_HEAD: f32 = 32.0;
+const SETTINGS_SEC_GAP: f32 = 6.0;
+const SETTINGS_SEC_HEAD: f32 = 20.0;
+const SETTINGS_ROW: f32 = 28.0;
+const SETTINGS_ROW_SM: f32 = 26.0;
+const SETTINGS_PAD_BOTTOM: f32 = 8.0;
+const SETTINGS_H: f32 = SETTINGS_HEAD
+    + (SETTINGS_SEC_GAP + SETTINGS_SEC_HEAD + SETTINGS_ROW * 2.0)
+    + (SETTINGS_SEC_GAP * 2.0 + SETTINGS_SEC_HEAD + SETTINGS_ROW * 2.0)
+    + (SETTINGS_SEC_GAP * 2.0 + SETTINGS_SEC_HEAD + SETTINGS_ROW_SM + SETTINGS_ROW)
+    + (SETTINGS_SEC_GAP * 2.0 + SETTINGS_SEC_HEAD + SETTINGS_ROW + SETTINGS_ROW_SM)
+    + SETTINGS_PAD_BOTTOM;
+
+const DISPLAY_W: f32 = 288.0;
+const DISPLAY_HEAD: f32 = 30.0;
+const DISPLAY_TOP_GAP: f32 = 6.0;
+const DISPLAY_ROW: f32 = 28.0;
+const DISPLAY_PAD_BOTTOM: f32 = 8.0;
+
+const fn display_popover_rows(screen: Screen) -> usize {
+    match screen {
+        Screen::Run => 5,
+        Screen::Routing => 2,
+        Screen::Compare => 4,
+        Screen::Evals => 3,
+        _ => 0,
+    }
+}
+
+const fn display_popover_height(screen: Screen) -> f32 {
+    DISPLAY_HEAD + DISPLAY_TOP_GAP + DISPLAY_ROW * display_popover_rows(screen) as f32 + DISPLAY_PAD_BOTTOM
+}
+
 /// Settings modal (`Ctrl+,` or top-right `Settings`), matching `design/trk-ui.fig`.
 pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
     let t = cx.t;
     let screen = ctx.content_rect();
-    let size_box = vec2(448.0, 344.0);
+    let size_box = vec2(SETTINGS_W, SETTINGS_H);
     let at = pos2((screen.right() - size_box.x - 12.0).max(12.0), size::TOP_BAR + 8.0);
     let r = Rect::from_min_size(at, size_box);
     let mut close = false;
@@ -998,7 +1032,7 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
         };
 
         // Header
-        let head_r = next_row(&mut y, 32.0);
+        let head_r = next_row(&mut y, SETTINGS_HEAD);
         paint::hline(ui.painter(), r.left()..=r.right(), head_r.bottom(), t.hairline);
         let mut head = Bar::new(ui, t, head_r);
         head.text(Side::Left, Spans::new("Settings", font::brand(), t.ink_primary));
@@ -1010,11 +1044,11 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
         }
 
         // Section 1: Appearance
-        y += 6.0;
-        let sec = next_row(&mut y, 20.0);
+        y += SETTINGS_SEC_GAP;
+        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
         place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("APPEARANCE", font::small(), t.ink_muted));
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
             row.text(Side::Left, Spans::new("Theme", font::ui(), t.ink_primary));
             let now = cx.scene.theme;
             let items = [
@@ -1036,8 +1070,15 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
         }
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
-            row.text(Side::Left, Spans::new("Heatmap palette", font::ui(), t.ink_primary));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
+            row.text(
+                Side::Left,
+                Spans::new("Heatmap palette", font::ui(), t.ink_primary).then(
+                    "  (LogRatio: MoE)",
+                    font::small(),
+                    t.ink_muted,
+                ),
+            );
             let now = cx.scene.colormap;
             let items = Colormap::ALL.map(|c| {
                 (c, Spans::new(c.name(), font::small(), if c == now { t.ink_primary } else { t.ink_secondary }))
@@ -1048,13 +1089,13 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
         }
 
         // Section 2: Performance & Compute
-        y += 6.0;
+        y += SETTINGS_SEC_GAP;
         paint::hline(ui.painter(), r.left() + 8.0..=r.right() - 8.0, y, t.hairline);
-        y += 6.0;
-        let sec = next_row(&mut y, 20.0);
+        y += SETTINGS_SEC_GAP;
+        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
         place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("PERFORMANCE & COMPUTE", font::small(), t.ink_muted));
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
             row.text(Side::Left, Spans::new("Compute backend", font::ui(), t.ink_primary));
             if cx.gpu.compute {
                 let now = cx.scene.chosen_compute();
@@ -1070,7 +1111,7 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
         }
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
             row.text(Side::Left, Spans::new("GPU / CPU Profiler", font::ui(), t.ink_primary));
             let lbl = if cx.scene.profiler { "Hide Profiler" } else { "Open Profiler (Shift+P)" };
             if row
@@ -1082,13 +1123,13 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
         }
 
         // Section 3: Workspace & Snapshot
-        y += 6.0;
+        y += SETTINGS_SEC_GAP;
         paint::hline(ui.painter(), r.left() + 8.0..=r.right() - 8.0, y, t.hairline);
-        y += 6.0;
-        let sec = next_row(&mut y, 20.0);
+        y += SETTINGS_SEC_GAP;
+        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
         place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("WORKSPACE & SNAPSHOT", font::small(), t.ink_muted));
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 26.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW_SM));
             row.text(Side::Left, Spans::new("Storage mode", font::ui(), t.ink_primary));
             let mode = cx.session.projects().map_or("File", |p| match p.mode.as_str() {
                 "local" => "PG+Local",
@@ -1099,7 +1140,7 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
             row.text(Side::Right, Spans::new(src, font::mono(), t.ink_secondary));
         }
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
             row.text(Side::Left, Spans::new("Snapshot", font::ui(), t.ink_primary));
             let snap_now = cx.session.snapshot(cx.scene);
             let lbl = match cx.scene.snap {
@@ -1117,13 +1158,13 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
         }
 
         // Section 4: Developer & Shortcuts
-        y += 6.0;
+        y += SETTINGS_SEC_GAP;
         paint::hline(ui.painter(), r.left() + 8.0..=r.right() - 8.0, y, t.hairline);
-        y += 6.0;
-        let sec = next_row(&mut y, 20.0);
+        y += SETTINGS_SEC_GAP;
+        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
         place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("DEVELOPER & SHORTCUTS", font::small(), t.ink_muted));
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
             row.text(Side::Left, Spans::new("Render telemetry footer", font::ui(), t.ink_primary));
             let on = cx.scene.show_telemetry;
             let items = [
@@ -1135,7 +1176,7 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
         }
         {
-            let mut row = Bar::new(ui, t, next_row(&mut y, 26.0));
+            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW_SM));
             row.text(Side::Left, Spans::new("Keyboard shortcuts bar", font::ui(), t.ink_primary));
             let lbl = if cx.scene.help { "Hide (?)" } else { "Show (?)" };
             if row
@@ -1145,6 +1186,7 @@ pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
                 cx.scene.help = !cx.scene.help;
             }
         }
+        debug_assert!(y <= r.bottom(), "settings_modal rows ({y}) overflowed box ({})", r.bottom());
     });
     let outside = ctx.input(|i| {
         i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && p.y > size::TOP_BAR)
@@ -1162,14 +1204,7 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
     }
     let t = cx.t;
     let screen = ctx.content_rect();
-    let h = match cx.scene.screen {
-        Screen::Run => 192.0,
-        Screen::Routing => 106.0,
-        Screen::Compare => 164.0,
-        Screen::Evals => 136.0,
-        _ => 100.0,
-    };
-    let size_box = vec2(288.0, h);
+    let size_box = vec2(DISPLAY_W, display_popover_height(cx.scene.screen));
     let at = pos2((screen.right() - size_box.x - 64.0).max(12.0), size::TOP_BAR + 8.0);
     let r = Rect::from_min_size(at, size_box);
     let mut close = false;
@@ -1183,7 +1218,7 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
             *y += rh;
             rect
         };
-        let head_r = next_row(&mut y, 30.0);
+        let head_r = next_row(&mut y, DISPLAY_HEAD);
         paint::hline(ui.painter(), r.left()..=r.right(), head_r.bottom(), t.hairline);
         let mut head = Bar::new(ui, t, head_r);
         head.text(
@@ -1196,7 +1231,7 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
         {
             close = true;
         }
-        y += 6.0;
+        y += DISPLAY_TOP_GAP;
 
         match cx.scene.screen {
             Screen::Run => {
@@ -1501,6 +1536,7 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
             _ => {}
         }
+        debug_assert!(y <= r.bottom(), "display_popover rows ({y}) overflowed box ({})", r.bottom());
     });
     let outside = ctx.input(|i| {
         i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && p.y > size::TOP_BAR)
@@ -1538,6 +1574,27 @@ mod tests {
     fn the_profiler_fits_its_rows() {
         // Title, eight rows and the action bar.
         const { assert!(24.0 + 18.0 * 8.0 + 28.0 <= PROFILER.y) };
+    }
+
+    #[test]
+    fn the_settings_modal_fits_its_rows() {
+        // Header + 4 section headers + 7 section gaps + 6 regular rows + 2 compact rows + bottom padding.
+        let used = SETTINGS_HEAD
+            + SETTINGS_SEC_GAP * 7.0
+            + SETTINGS_SEC_HEAD * 4.0
+            + SETTINGS_ROW * 6.0
+            + SETTINGS_ROW_SM * 2.0;
+        assert!(used + SETTINGS_PAD_BOTTOM <= SETTINGS_H, "used={used}, box={SETTINGS_H}");
+        assert!(used < SETTINGS_H, "last row must stay strictly inside click hit-test rect");
+    }
+
+    #[test]
+    fn the_display_popover_fits_its_rows() {
+        for screen in [Screen::Run, Screen::Routing, Screen::Compare, Screen::Evals] {
+            let h = display_popover_height(screen);
+            let used = DISPLAY_HEAD + DISPLAY_TOP_GAP + DISPLAY_ROW * display_popover_rows(screen) as f32;
+            assert!(used + DISPLAY_PAD_BOTTOM <= h, "{screen:?}: used={used}, box={h}");
+        }
     }
 
     #[test]

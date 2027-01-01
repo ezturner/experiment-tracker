@@ -1,4 +1,4 @@
-//! Screen 2: Single-run inspection — scrubber & trust strip, metric tree sidebar, 6 overview plots with
+//! Screen 2: Single-run inspection — unified run context bar, metric tree sidebar, 6 overview plots with
 //! rendered min-max bands & median curves, docked layer heatmap preview, and Run Integrity Ledger (`i`).
 
 use crate::chart;
@@ -8,7 +8,8 @@ use rune::{Align, El, ImageFilter, LineCap, ScrollSpec, Shape, canvas, col, el, 
 use trk_core::api::{RunDetail, Verdict, ViewName};
 use trk_viz_scene::{
     Viewport, axis, format,
-    ledger::{Ledger, Line, Tone},
+    ledger::{self, Ledger, Line, Tone},
+    link::{Kinds, Screen},
     tree,
 };
 
@@ -111,7 +112,45 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
         )
         .child(text(end_lbl).font(font::TICK).color(c.ink_muted));
 
-    // Unified `28 px` context bar: Tree toggle + step scrubber + Reset (only when zoomed) + Trust/Ledger pill.
+    // Unified `28 px` context bar: Tree toggle + step scrubber + compact zoom controls + marks + anomaly jumps + Trust/Ledger pill.
+    let d_in = detail.clone();
+    let d_out = detail.clone();
+    bar = bar
+        .child(
+            row()
+                .key("btn-zoom-out")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .border(1.0, c.hairline)
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    let v = s.scene.viewport(&d_out);
+                    let mid = (v.start + v.end) * 0.5;
+                    s.scene.zoom_at(mid, 2.0, &d_out);
+                    s.mark_dirty();
+                })
+                .child(text("−").font(font::TICK).color(c.ink_secondary)),
+        )
+        .child(
+            row()
+                .key("btn-zoom-in")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .border(1.0, c.hairline)
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    let v = s.scene.viewport(&d_in);
+                    let mid = (v.start + v.end) * 0.5;
+                    s.scene.zoom_at(mid, 0.5, &d_in);
+                    s.mark_dirty();
+                })
+                .child(text("+").font(font::TICK).color(c.ink_secondary)),
+        );
+
     if s.scene.is_zoomed() {
         bar = bar.child(
             row()
@@ -132,32 +171,102 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
     }
 
     if let Some(parent) = &detail.parent {
+        let d_fork = detail.clone();
+        let fork_step = parent.link.fork_step;
         bar = bar.child(
-            text(format!("↳ {} @ {}", parent.name, format::steps(parent.link.fork_step)))
-                .font(font::TICK)
-                .color(c.annotation_cyan)
-                .truncate(),
+            row()
+                .key("btn-fork-mark")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    s.scene.zoom_to(Viewport::around(fork_step, 200), &d_fork);
+                    s.mark_dirty();
+                })
+                .child(
+                    text(format!("fork@{}", format::steps(fork_step)))
+                        .font(font::TICK)
+                        .color(c.annotation_cyan)
+                        .truncate(),
+                ),
+        );
+    }
+    for (idx, step) in detail.attempts.iter().filter_map(|a| a.abandoned_from).enumerate() {
+        let d_rew = detail.clone();
+        bar = bar.child(
+            row()
+                .key(format!("btn-rewind-mark-{idx}"))
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    s.scene.open_rewind(step, &d_rew);
+                    s.mark_dirty();
+                })
+                .child(text(format!("rewind@{}", format::steps(step))).font(font::TICK).color(c.spike_amber)),
         );
     }
 
     let (_, spikes, nans) = s.derived.run.hits_counts;
-    let verdict = s.derived.run.health.as_ref().map(|h| h.verdict(&detail.run, s.now_ms));
-    let (trust_label, trust_col) = if spikes > 0 || nans > 0 {
-        let mut parts = Vec::new();
-        if spikes > 0 {
-            parts.push(format!("▲ {spikes} spike{}", if spikes == 1 { "" } else { "s" }));
-        }
-        if nans > 0 {
-            parts.push(format!("⚠ {nans} NaN{}", if nans == 1 { "" } else { "s" }));
-        }
-        let col = if nans > 0 { c.nan_vermilion } else { c.spike_amber };
-        (format!("{} · Ledger", parts.join(" · ")), col)
-    } else {
-        match verdict {
-            Some((Verdict::Warn, _)) => ("▲ Warn · Ledger".to_owned(), c.spike_amber),
-            Some((Verdict::Anomaly, _)) => ("× Anomaly · Ledger".to_owned(), c.nan_vermilion),
-            _ => ("● Healthy · Ledger".to_owned(), c.healthy_green),
-        }
+    let hits_loaded = s.session.hits_loaded();
+    if hits_loaded && spikes > 0 {
+        bar = bar.child(
+            row()
+                .key("btn-anom-spikes")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(|s: &mut AppState| {
+                    s.scene.kinds = Kinds::Spikes;
+                    s.scene.anomaly_filter.clear();
+                    s.go(Screen::Routing);
+                })
+                .child(
+                    text(format!("▲ {} spike{}", format::steps(spikes as i64), if spikes == 1 { "" } else { "s" }))
+                        .font(font::TICK)
+                        .color(c.spike_amber),
+                ),
+        );
+    }
+    if hits_loaded && nans > 0 {
+        bar = bar.child(
+            row()
+                .key("btn-anom-nans")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(|s: &mut AppState| {
+                    s.scene.kinds = Kinds::Nans;
+                    s.scene.anomaly_filter.clear();
+                    s.go(Screen::Routing);
+                })
+                .child(
+                    text(format!("⚠ {} NaN{}", format::steps(nans as i64), if nans == 1 { "" } else { "s" }))
+                        .font(font::TICK)
+                        .color(c.nan_vermilion),
+                ),
+        );
+    }
+
+    let health_arg = match s.session.health() {
+        Ok(h) => Ok(h.map(std::sync::Arc::as_ref)),
+        Err(_) => Err(()),
+    };
+    let pill = ledger::trust_pill(detail, health_arg, hits_loaded, spikes, nans, s.now_ms);
+    let trust_col = match pill.tone {
+        Tone::Good => c.healthy_green,
+        Tone::Warn => c.spike_amber,
+        Tone::Bad => c.nan_vermilion,
+        Tone::Plain => c.ink_secondary,
+        Tone::Quiet => c.ink_muted,
     };
 
     bar.child(
@@ -174,7 +283,7 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
                 s.scene.ledger = !s.scene.ledger;
                 s.mark_dirty();
             })
-            .child(text(trust_label).font(font::TICK).color(trust_col)),
+            .child(text(pill.label).font(font::TICK).color(trust_col)),
     )
 }
 

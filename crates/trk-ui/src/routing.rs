@@ -244,7 +244,7 @@ fn kpis(cx: &Cx<'_>, ui: &mut Ui, d: &RunDetail, epochs: &[Epoch], window: [i64;
 }
 
 fn hover_row(
-    _cx: &mut Cx<'_>,
+    cx: &mut Cx<'_>,
     ui: &mut Ui,
     epochs: &[Epoch],
     window: [i64; 2],
@@ -252,7 +252,7 @@ fn hover_row(
     under: Option<(usize, usize)>,
     r: Rect,
 ) {
-    let t = _cx.t;
+    let t = cx.t;
     let mono = |s: &str, c| Spans::new(s, font::mono(), c);
     // Nothing under the pointer: the hottest cell is the one worth reading.
     let hot = m.and_then(|m| m.kpi.hot).map(|(row, e, _)| (row, e));

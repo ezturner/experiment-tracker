@@ -1,4 +1,4 @@
-//! Screen 2: metric tree, trust strip, six overview panels and the docked layer heatmap.
+//! Screen 2: metric tree, run context bar, six overview panels and the docked layer heatmap.
 
 use crate::{
     app::Cx,
@@ -12,7 +12,10 @@ use eframe::egui::{
 };
 use trk_core::{CheckpointRole, RunState, api::RunDetail, rollout::Status, trace::gpu};
 use trk_viz_scene::{
-    anomaly, format, ledger, traces,
+    anomaly, format,
+    ledger::{self, Tone},
+    link::{Kinds, Screen},
+    traces,
     tree::{self, Flags, Row},
 };
 
@@ -116,34 +119,21 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
     let mut bar = Bar::new(ui, t, r);
     let mono = |s: String, c| Spans::new(s, font::tick(), c);
 
-    // Right: clickable Trust / Anomaly pill (opens Integrity Ledger `i`), plus Reset/Live when zoomed.
+    // Right: clickable Trust / Ledger pill (derived strictly from `Health::verdict` + loaded hits),
+    // clickable anomaly counts (jump straight to filtered Anomaly table), fork & rewind marks, and Reset/Live.
     let (_, spikes, nans) = anomaly::counts(cx.session.hits());
-    let limit = spikes + nans >= anomaly::LIMIT;
-    let more = if limit { "+" } else { "" };
-    let trust_spans = if !cx.session.hits_loaded() {
-        Spans::new("● Checking…", font::mono(), t.ink_muted)
-    } else if spikes == 0 && nans == 0 {
-        Spans::new("● Healthy · Ledger", font::mono(), t.healthy_green)
-    } else {
-        let mut s = Spans::new("", font::mono(), t.ink_primary);
-        if spikes > 0 {
-            s = s.then(
-                format!("▲ {}{more} spike{}", format::steps(spikes as i64), if spikes == 1 { "" } else { "s" }),
-                font::mono(),
-                t.spike_amber,
-            );
-        }
-        if spikes > 0 && nans > 0 {
-            s = s.then(" · ", font::mono(), t.ink_muted);
-        }
-        if nans > 0 {
-            s = s.then(
-                format!("⚠ {}{more} NaN{}", format::steps(nans as i64), if nans == 1 { "" } else { "s" }),
-                font::mono(),
-                t.nan_vermilion,
-            );
-        }
-        s.then(" · Ledger", font::mono(), t.ink_secondary)
+    let hits_loaded = cx.session.hits_loaded();
+    let health_arg = match cx.session.health() {
+        Ok(h) => Ok(h.map(std::sync::Arc::as_ref)),
+        Err(_) => Err(()),
+    };
+    let pill = ledger::trust_pill(d, health_arg, hits_loaded, spikes, nans, cx.now_ms);
+    let pill_ink = match pill.tone {
+        Tone::Good => t.healthy_green,
+        Tone::Warn => t.spike_amber,
+        Tone::Bad => t.nan_vermilion,
+        Tone::Plain => t.ink_secondary,
+        Tone::Quiet => t.ink_muted,
     };
     let mut tip = String::from("Click for Integrity Ledger (i)");
     if let Some(sha) = &d.run.git_sha {
@@ -155,22 +145,55 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
         tip.push_str(&format!(" · writers: {live}/{all} alive"));
     }
     let mut anchor = (r.right() - 360.0).max(r.left() + size::PAD);
-    if let Some(btn) = bar.button(Side::Right, "trust_ledger", trust_spans) {
+    if let Some(btn) = bar.button(Side::Right, "trust_ledger", Spans::new(&pill.label, font::mono(), pill_ink)) {
         anchor = (btn.rect.right() - 360.0).max(r.left() + size::PAD);
         if btn.on_hover_text(tip).clicked() {
             cx.scene.ledger = !cx.scene.ledger;
         }
     }
-    if let Some(fork) = marks.iter().find(|m| matches!(m.kind, MarkKind::Fork)) {
-        bar.separator(Side::Right);
-        if let Some(btn) =
-            bar.button(Side::Right, "fork_mark", Spans::new(&fork.label, font::mono(), t.annotation_cyan))
+    if hits_loaded && (spikes > 0 || nans > 0) {
+        let more = if spikes + nans >= anomaly::LIMIT { "+" } else { "" };
+        for (glyph, n, unit, kinds, color) in
+            [("⚠", nans, "NaN", Kinds::Nans, t.nan_vermilion), ("▲", spikes, "spike", Kinds::Spikes, t.spike_amber)]
         {
-            if btn.hovered() || cx.local.provenance {
-                provenance(cx, bar.ui, d, btn.rect.left_bottom() + vec2(0.0, 2.0));
+            if n == 0 {
+                continue;
             }
-            if btn.clicked() {
-                cx.scene.zoom_to(trk_viz_scene::Viewport::around(fork.step, 200), d);
+            bar.separator(Side::Right);
+            let plural = if n == 1 { "" } else { "s" };
+            let lbl = format!("{glyph} {}{more} {unit}{plural}", format::steps(n as i64));
+            if bar
+                .button(Side::Right, ("anom_jump", unit), Spans::new(lbl, font::mono(), color))
+                .is_some_and(|b| b.on_hover_text("Open filtered anomaly table (3)").clicked())
+            {
+                cx.scene.kinds = kinds;
+                cx.scene.anomaly_filter.clear();
+                cx.scene.go(Screen::Routing);
+            }
+        }
+    }
+    for m in marks.iter().rev() {
+        bar.separator(Side::Right);
+        match m.kind {
+            MarkKind::Fork => {
+                if let Some(btn) =
+                    bar.button(Side::Right, ("mark", m.step), Spans::new(&m.label, font::mono(), t.annotation_cyan))
+                {
+                    if btn.hovered() || cx.local.provenance {
+                        provenance(cx, bar.ui, d, btn.rect.left_bottom() + vec2(0.0, 2.0));
+                    }
+                    if btn.clicked() {
+                        cx.scene.zoom_to(trk_viz_scene::Viewport::around(m.step, 200), d);
+                    }
+                }
+            }
+            _ => {
+                if bar
+                    .button(Side::Right, ("mark", m.step), Spans::new(&m.label, font::mono(), t.spike_amber))
+                    .is_some_and(|b| b.on_hover_text("Show the abandoned attempt around this rewind").clicked())
+                {
+                    cx.scene.open_rewind(m.step, d);
+                }
             }
         }
     }
@@ -226,11 +249,16 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
         }
     }
     for m in marks {
-        brush::event(ui, track, full, m.step, t.annotation_cyan);
+        let col = match m.kind {
+            MarkKind::Fork => t.annotation_cyan,
+            _ => t.ghost_attempt,
+        };
+        brush::event(ui, track, full, m.step, col);
     }
     let logged = logged(d);
     for l in &logged {
-        brush::event(ui, track, full, l.step, t.annotation_cyan);
+        let col = if l.odd { t.spike_amber } else { t.accent_active };
+        brush::event(ui, track, full, l.step, col);
     }
     let id = ui.scope_id().with("scrubber");
     let (moved, reset) = brush::show(ui, t, id, track, full, [v.start, v.end]);

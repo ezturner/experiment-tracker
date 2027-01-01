@@ -264,7 +264,7 @@ pub fn settings_panel(s: &AppState, c: &Colors) -> Option<El> {
         .gap(6.0)
         .child(text("APPEARANCE").font(font::SMALL).color(c.ink_muted))
         .child(section_row("Theme", theme_seg))
-        .child(section_row("Heatmap palette", cmap_seg))
+        .child(section_row("Heatmap palette (LogRatio: MoE)", cmap_seg))
         .child(el().h(4.0))
         .child(text("PERFORMANCE & COMPUTE").font(font::SMALL).color(c.ink_muted))
         .child(section_row("Compute backend", compute_ctrl));
@@ -864,7 +864,7 @@ pub fn help_bar(s: &AppState, c: &Colors) -> Option<El> {
             .fill(c.bg_panel)
             .border_sides([1.0, 0.0, 0.0, 0.0], c.hairline)
             .child(
-                text("1-7:Screens  ,:Settings  Shift+T:Theme  Shift+S:SQL  i:Ledger  v:View  b:Bands  h:Heatmap  [:Tree  g:Compute  Esc:Close")
+                text("1-7:Screens  ,:Settings  Shift+T:Theme  Shift+S:SQL  i:Ledger  +/-:Zoom  ←/→:Pan  0:Reset  v:View  b:Bands  h:Heatmap  [:Tree  Esc:Close")
                     .font(font::TICK)
                     .color(c.ink_secondary)
                     .truncate(),

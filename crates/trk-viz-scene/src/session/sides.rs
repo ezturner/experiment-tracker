@@ -438,4 +438,15 @@ mod tests {
         assert_eq!((s.sql().unwrap().unwrap_err().status, s.problem(0.0)), (403, None));
         assert_eq!(scene.sql.text, "DROP TABLE runs");
     }
+
+    #[test]
+    fn health_loads_on_curves_even_when_ledger_is_closed() {
+        let mut s = Session::new(Client::open(seeded(), || ()).unwrap());
+        let mut scene = Scene::open(Link::parse("run=marin-535b-hero"));
+        assert!(!scene.ledger);
+        let start = Instant::now();
+        drive(&mut s, &mut scene, start, |s, _| s.health().unwrap().is_some());
+        let h = s.health().unwrap().unwrap();
+        assert_eq!((h.nans.count, h.spikes.count), (14, 3));
+    }
 }

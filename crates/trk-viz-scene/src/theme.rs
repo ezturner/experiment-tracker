@@ -60,7 +60,6 @@ pub mod size {
     pub const FOOTER: f32 = 22.0;
     pub const TOOLBAR: f32 = 26.0;
     pub const SCRUBBER: f32 = 28.0;
-    pub const TRUST: f32 = 20.0;
     pub const FLEET_STRIP: f32 = 20.0;
     pub const TABLE_HEADER: f32 = 24.0;
     pub const TABLE_ROW: f32 = 22.0;

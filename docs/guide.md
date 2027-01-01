@@ -193,9 +193,9 @@ in Rust. The same kernels also run on the CPU. `Auto` picks one of them for ever
 | Curves only, desktop | from 4,096 points | below 2,048 |
 | Curves only, browser | from 512 points | below 256 |
 
-In between it stays where it was, so zooming does not flicker. The footer shows the choice, as in `Auto→GPU`, and the
+In between it stays where it was, so zooming does not flicker. The opt-in render telemetry footer (enable in **Settings → Developer** via `,` / `Ctrl+,`, or pass `?telemetry=1`) shows the choice, as in `Auto→GPU`, and the
 profiler (`Shift+P`) the reason, as in `Auto→GPU (47,830 pts >= 4k)`. Its A/B sweep times both on the screen you are on: one
-run, or a comparison. Without WebGPU everything runs on the CPU and the page says so.
+run, or a comparison. Without WebGPU everything runs on the CPU and Settings says so.
 
 The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,

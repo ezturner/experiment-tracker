@@ -249,6 +249,69 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
     }
 }
 
+/// Summary for the Screen 2 context bar's clickable trust/ledger pill.
+///
+/// Only reports `"● Healthy · Ledger"` when `/health` has returned [`Verdict::Verified`],
+/// anomaly hits have finished loading, and no spikes or NaNs are present in the active view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustPill {
+    pub label: String,
+    pub tone: Tone,
+}
+
+pub fn trust_pill(
+    d: &RunDetail,
+    health: Result<Option<&Health>, ()>,
+    hits_loaded: bool,
+    spikes: usize,
+    nans: usize,
+    now_ms: i64,
+) -> TrustPill {
+    let has_hits = hits_loaded && (spikes > 0 || nans > 0);
+    match health {
+        Ok(Some(h)) => {
+            let (verdict, issues) = h.verdict(&d.run, now_ms);
+            match verdict {
+                Verdict::Anomaly => {
+                    let extra = issues.saturating_sub(usize::from(h.spikes.count > 0) + usize::from(h.nans.count > 0));
+                    let label = if has_hits && extra == 0 {
+                        "× Ledger".into()
+                    } else {
+                        format!("× Anomaly ({issues}) · Ledger")
+                    };
+                    TrustPill { label, tone: Tone::Bad }
+                }
+                Verdict::Warn => {
+                    let extra = issues.saturating_sub(usize::from(h.spikes.count > 0));
+                    let label = if has_hits && extra == 0 {
+                        "▲ Ledger".into()
+                    } else {
+                        format!("▲ Warn ({issues}) · Ledger")
+                    };
+                    TrustPill { label, tone: Tone::Warn }
+                }
+                Verdict::Verified => {
+                    if has_hits {
+                        TrustPill { label: "Ledger".into(), tone: Tone::Plain }
+                    } else if !hits_loaded {
+                        TrustPill { label: "Checking… · Ledger".into(), tone: Tone::Quiet }
+                    } else {
+                        TrustPill { label: "● Healthy · Ledger".into(), tone: Tone::Good }
+                    }
+                }
+            }
+        }
+        Ok(None) => {
+            if has_hits {
+                TrustPill { label: "Ledger".into(), tone: Tone::Plain }
+            } else {
+                TrustPill { label: "Checking… · Ledger".into(), tone: Tone::Quiet }
+            }
+        }
+        Err(()) => TrustPill { label: "Ledger".into(), tone: if has_hits { Tone::Plain } else { Tone::Quiet } },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +402,43 @@ mod tests {
         );
         assert_eq!((rows[1].role, rows[1].weight.as_str()), ("optimizer", "1.00"));
         assert!(blend(&[]).is_empty());
+    }
+
+    #[test]
+    fn trust_pill_never_claims_healthy_without_verified_health_and_loaded_hits() {
+        let mut d = detail(&["train/loss"]);
+        let ok = healthy();
+        // Before health arrives, never claim Healthy.
+        let p = trust_pill(&d, Ok(None), true, 0, 0, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("Checking… · Ledger", Tone::Quiet));
+        // Even with Verified health, never claim Healthy before hits finish loading.
+        let p = trust_pill(&d, Ok(Some(&ok)), false, 0, 0, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("Checking… · Ledger", Tone::Quiet));
+        // If health failed to fetch, show neutral Ledger.
+        let p = trust_pill(&d, Err(()), true, 0, 0, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("Ledger", Tone::Quiet));
+        // Verified + loaded + 0 spikes/NaNs => Healthy.
+        let p = trust_pill(&d, Ok(Some(&ok)), true, 0, 0, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("● Healthy · Ledger", Tone::Good));
+        // Frozen loss + dirty git with 0 spikes & 0 NaNs => Anomaly (2), never Healthy!
+        d.run.git_dirty = true;
+        let frozen = Health {
+            loss: Some(LossCheck { metric: "train/loss".into(), sigma: 0.0, samples: 501, frozen: true }),
+            ..ok.clone()
+        };
+        let p = trust_pill(&d, Ok(Some(&frozen)), true, 0, 0, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("× Anomaly (2) · Ledger", Tone::Bad));
+        // Dirty git alone with 0 spikes & 0 NaNs => Warn (1), never Healthy!
+        let p = trust_pill(&d, Ok(Some(&ok)), true, 0, 0, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("▲ Warn (1) · Ledger", Tone::Warn));
+        // Spikes & NaNs present with matching Anomaly => compact "× Ledger" alongside counts.
+        d.run.git_dirty = false;
+        let with_hits = Health {
+            spikes: SpikeCheck { count: 3, top: None },
+            nans: NanCheck { count: 14, attempts: vec![1] },
+            ..ok
+        };
+        let p = trust_pill(&d, Ok(Some(&with_hits)), true, 3, 14, AT.now_ms);
+        assert_eq!((p.label.as_str(), p.tone), ("× Ledger", Tone::Bad));
     }
 }
