@@ -119,8 +119,9 @@ Other clients take the same as JSON:
 | `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
 
-Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of less than
-1,500 bytes, unless `limit` asks for more. It names the `snapshot` it was read at, says how many rows it left out, and ends with
+Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of at most
+1,500 bytes of UTF-8, unless `limit` asks for more. To fit, it first shortens the `example`, then leaves out rows, but never the
+last one, and then cuts long texts. It names the `snapshot` it was read at, says how many rows it left out, and ends with
 `next_hint`, mostly a call worth making next. Pass `snapshot` to keep reading the same state while a run goes on. In the
 integrity ledger (`i`), **Copy MCP** copies the call for what is on screen.
 

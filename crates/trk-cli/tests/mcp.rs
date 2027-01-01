@@ -744,3 +744,64 @@ async fn a_comparison_reports_the_operands_of_its_difference() {
     assert_eq!(v["rows"], json!([]), "{v}");
     agent.end();
 }
+
+/// A Chinese character is three bytes of UTF-8 and an emoji four.
+#[tokio::test]
+async fn an_answer_is_short_in_every_language_and_keeps_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Served::new(dir.path());
+    s.run("r", &[("train/loss", 1, 1.0)]).await;
+    let completions = [
+        "第一步，先读取给定的时间区间，将所有的日期换算为同一个时区，再按时间从早到晚逐项排列。这里采用左闭右开的区间表示方式。\n第二步，逐项检查是否存在日期交叉的情况。如果两个区间前后紧邻，则合并后再计算天数，同时把重复出现的日期只计算一次。\n第三步，将得到的总天数与原始日历逐日对应，确认最后的日期不在区间范围之内，按照上述方式可以得到最终结果为十四天。",
+        "首先，把两个列表依照它们给出的起止日期逐项相加。为方便人工核对，在整个操作过程中将保留原有的排列次序以及各个区间的名称。\n然后按照日历检查每个区间的起止日期，认为只要一个日期写在题目里就应该计入总数。这样就把最后一天也算进了每个区间的长度。\n最后把这些时间长度全部相加，题目中的几个时间区间虽然彼此有少量交叉，仍然分别使用各自的完整时长，得到总数为十八天。",
+    ];
+    for (i, completion) in completions.iter().enumerate() {
+        let episode = json!({ "episode_id": 7, "prompt": "计算总天数。", "completion": completion, "reward": 1 - i,
+            "verifier": "calendar", "verifier_output": "Check interval endpoints." });
+        s.post("/r/rollouts", json!({ "step": i + 1, "episodes": [episode] })).await;
+    }
+    // The verifier's own words are the row, and too long for an answer.
+    let long = |id: usize| {
+        json!({ "episode_id": id, "prompt": "🧮".repeat(300), "completion": "🙂".repeat(900),
+        "reward": 0, "verifier": "日历".repeat(200), "verifier_output": "🚫".repeat(900) })
+    };
+    s.post("/r/rollouts", json!({ "step": 3, "episodes": (0..40).map(long).collect::<Vec<_>>() })).await;
+    // Six checkpoints whose names are as long as they get, and differ in the middle.
+    let names: Vec<String> = (0..6).map(|i| format!("{}lr{i}e4{}", "a-".repeat(30), "-z".repeat(30))).collect();
+    for (i, name) in names.iter().enumerate() {
+        let score = if i == 0 { 80.0 } else { 20.0 };
+        s.run(name, &[("eval/core/数学推理能力综合测评_accuracy", 1000, score), ("eval/core/piqa", 1000, score)]).await;
+    }
+    // A metric's name may be long as well.
+    let loss = format!("train/{}/loss", "损失函数".repeat(60));
+    let sides = [format!("a{}", names[0]), format!("b{}", names[0])];
+    for (run, value) in sides.iter().zip([2.0, 1.0]) {
+        s.run(run, &[(&loss, 1, value), (&loss, 2, value)]).await;
+    }
+
+    let mut a = Agent::greeted(dir.path());
+    let v = a.tool("rollout_failures", json!({ "run": "r", "step": 2 }));
+    assert_eq!((&v["episodes"]["fail"], &v["rows"][0][0], v.get("more")), (&json!(1), &json!(7), None), "{v}");
+    assert!(v["example"]["diff"].as_array().is_some_and(|d| !d.is_empty()), "{v}");
+    let v = a.tool("rollout_failures", json!({ "run": "r", "step": 3 }));
+    let shown = v["rows"].as_array().unwrap().len();
+    assert!(shown >= 1 && v["more"] == 40 - shown, "{v}");
+
+    // Names this long leave no room for a hint.
+    let r = a.call("eval_matrix", json!({ "runs": names }));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= BRIEF, "{} bytes: {text}", text.len());
+    let v: Value = serde_json::from_str(text).unwrap();
+    let compared = v["compared"].as_array().unwrap();
+    let mut shown: Vec<&str> = compared.iter().map(|c| c["run"].as_str().unwrap()).collect();
+    shown.sort_unstable();
+    shown.dedup();
+    assert_eq!(shown.len(), 5, "every checkpoint can be told from the others: {v}");
+    assert!(compared.iter().all(|c| c["summary"]["losses"] == 2), "{v}");
+    assert!(!v["top_regressions"].as_array().unwrap().is_empty(), "{v}");
+
+    let v = a.tool("compare_runs", json!({ "run_a": sides[0], "run_b": sides[1], "align": "step" }));
+    assert_eq!((&v["a"]["run"], &v["b"]["run"]), (&json!(sides[0]), &json!(sides[1])), "{v}");
+    assert_eq!((v["rows"].as_array().unwrap().len(), &v["rows"][0][4]), (1, &json!(-1)), "{v}");
+    a.end();
+}

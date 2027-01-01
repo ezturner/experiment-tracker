@@ -167,7 +167,7 @@ pub async fn rollouts(s: &Scope<'_>) -> Result<String> {
     let columns = ["episode", "status", "verifier", "reward", "kl", "tokens", "env"];
     out.table(&columns, found.iter().take(limit).map(row).collect(), found.len());
     if let Some(r) = found.iter().find(|r| r.status != Some(Status::Pass)) {
-        out.put("example", example(s, run, step, r.episode_id).await?);
+        out.example("example", example(s, run, step, r.episode_id).await?);
     }
     let sql = "SELECT step, verifier, count(*) AS n FROM rollouts WHERE status <> 'pass' GROUP BY step, verifier \
                ORDER BY step DESC, n DESC";

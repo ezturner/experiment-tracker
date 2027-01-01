@@ -35,30 +35,22 @@ async fn resolve_run_ref(s: &Scope<'_>, raw: &str) -> Result<(RunId, RunRef)> {
     Ok((rec.id, RunRef::new(rec.name, None)))
 }
 
-/// Middle-eliding clip (`head…tail`) so both leading hyperparams and trailing suffixes stay visible.
+/// Middle-eliding clip (`head…tail`) to about `most` bytes, so both leading hyperparams and trailing
+/// suffixes stay visible.
 fn clip_middle(text: &str, most: usize) -> String {
-    let chars: Vec<char> = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if chars.len() <= most {
-        return chars.into_iter().collect();
+    let text = text.replace(char::is_control, " ");
+    if text.len() <= most {
+        return text;
     }
-    let avail = most.saturating_sub(1);
-    let head = avail.div_ceil(2);
-    let tail = avail - head;
-    let mut out = String::with_capacity(most + 2);
-    for ch in &chars[..head] {
-        out.push(*ch);
-    }
-    out.push('…');
-    for ch in &chars[chars.len() - tail..] {
-        out.push(*ch);
-    }
-    out
+    let tail = most.saturating_sub(1) / 2;
+    let head = text.floor_char_boundary(most.saturating_sub(1) - tail);
+    format!("{}…{}", &text[..head], &text[text.ceil_char_boundary(text.len() - tail)..])
 }
 
-/// Shortens column display names to fit `max_chars` while guaranteeing every column stays distinct:
+/// Shortens column display names to about `most` bytes while guaranteeing every column stays distinct:
 /// keeps both head and tail of `col.name`, and prefixes colliding entries with `A:`..`F:`.
-fn compact_names(columns: &[evals::ColumnMeta], max_chars: usize) -> Vec<String> {
-    let mut names: Vec<String> = columns.iter().map(|c| clip_middle(&c.name, max_chars)).collect();
+fn compact_names(columns: &[evals::ColumnMeta], most: usize) -> Vec<String> {
+    let mut names: Vec<String> = columns.iter().map(|c| clip_middle(&c.name, most)).collect();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for n in &names {
         *counts.entry(n.clone()).or_default() += 1;
@@ -66,7 +58,7 @@ fn compact_names(columns: &[evals::ColumnMeta], max_chars: usize) -> Vec<String>
     for (i, name) in names.iter_mut().enumerate() {
         if counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
             let letter = (b'A' + i as u8) as char;
-            *name = format!("{letter}:{}", clip_middle(&columns[i].name, max_chars.saturating_sub(2)));
+            *name = format!("{letter}:{}", clip_middle(&columns[i].name, most.saturating_sub(2)));
         }
     }
     names
@@ -233,13 +225,14 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     }
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let entry_json = |&(z, r_idx, c_idx): &(f64, usize, usize)| -> Value {
+    // `names` is how many bytes are left for one.
+    let entry_json = |&(z, r_idx, c_idx): &(f64, usize, usize), names: Option<usize>| -> Value {
         let row = &m.rows[r_idx];
         let cell = &row.cells[c_idx];
         let col = &m.columns[c_idx];
         let mut arr = vec![
-            json!(col.tag),
-            json!(row.short_name),
+            json!(names.map_or_else(|| col.tag.clone(), |most| clip_middle(&col.tag, most))),
+            json!(names.map_or_else(|| row.short_name.clone(), |_| clip_middle(&row.short_name, 40))),
             cell.value.map_or(Value::Null, rounded),
             cell.delta.map_or(Value::Null, rounded),
             rounded(z),
@@ -250,11 +243,12 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         Value::Array(arr)
     };
 
-    let all_regs: Vec<Value> =
-        entries.iter().filter(|(z, _, _)| *z < -evals::TIE_SIGMA).take(4).map(entry_json).collect();
+    let regressions = |names| -> Vec<Value> {
+        entries.iter().filter(|(z, _, _)| *z < -evals::TIE_SIGMA).take(4).map(|e| entry_json(e, names)).collect()
+    };
     let total_regs = entries.iter().filter(|(z, _, _)| *z < -evals::TIE_SIGMA).count();
     let all_gains: Vec<Value> =
-        entries.iter().rev().filter(|(z, _, _)| *z > evals::TIE_SIGMA).take(4).map(entry_json).collect();
+        entries.iter().rev().filter(|(z, _, _)| *z > evals::TIE_SIGMA).take(4).map(|e| entry_json(e, None)).collect();
     let total_gains = entries.iter().filter(|(z, _, _)| *z > evals::TIE_SIGMA).count();
 
     // Never suggest `compare_runs(run_a=X, run_b=X)` when comparing two `@step`s of the same run.
@@ -285,33 +279,30 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
             if include_hint {
                 out.put("next_hint", hint.clone());
             }
-            out.finish(BRIEF)
+            // What gives way is decided below: two cut names may look the same.
+            out.finish(usize::MAX)
         };
 
     let full_names: Vec<String> = m.columns.iter().map(|c| c.name.clone()).collect();
-    let compared_full = build_compared(&full_names);
-    let mut text = build_answer(&baseline_full, &compared_full, &all_regs, &all_gains, true);
-    if text.len() > BRIEF {
-        // Trim gains first (via `Answer::list`), then regressions with explicit `top_regressions_more`,
-        // then middle-elide long names (with column-letter disambiguation if any collide) so runs
-        // differing at the start, middle, or end all stay distinct within `BRIEF` (1,500 B).
-        for r_keep in (0..=all_regs.len()).rev() {
-            text = build_answer(&baseline_full, &compared_full, &all_regs[..r_keep], &[], true);
-            if text.len() <= BRIEF {
-                return Ok(text);
-            }
+    let mut text = String::new();
+    let (compared, regs) = (build_compared(&full_names), regressions(None));
+    for keep in (0..=all_gains.len()).rev() {
+        text = build_answer(&baseline_full, &compared, &regs, &all_gains[..keep], true);
+        if text.len() <= BRIEF {
+            return Ok(text);
         }
-        for (max_c, include_hint) in [(28usize, true), (28, false), (20, false), (14, false)] {
-            let names = compact_names(&m.columns, max_c);
-            let base_c = json!({
-                "run": names[0],
-                "step": col0.step,
-                "snapshot": details[0].snapshot,
-                "provenance": col0.provenance,
-            });
-            let comp_c = build_compared(&names);
-            for r_keep in (0..=all_regs.len()).rev() {
-                text = build_answer(&base_c, &comp_c, &all_regs[..r_keep], &[], include_hint);
+    }
+    // Gains go first, then regressions, which `top_regressions_more` counts. The worst one stays as long
+    // as shorter names make room for it (with column-letter disambiguation if any collide, so runs
+    // differing at the start, middle, or end all stay distinct), and then the hint.
+    for least in [1, 0] {
+        for (most, hint) in [(None, true), (Some(28), true), (Some(28), false), (Some(20), false), (Some(14), false)] {
+            let names = most.map_or_else(|| full_names.clone(), |n| compact_names(&m.columns, n));
+            let mut base = baseline_full.clone();
+            base["run"] = json!(names[0]);
+            let (compared, regs) = (build_compared(&names), regressions(most));
+            for keep in (least..=regs.len()).rev() {
+                text = build_answer(&base, &compared, &regs[..keep], &[], hint);
                 if text.len() <= BRIEF {
                     return Ok(text);
                 }
