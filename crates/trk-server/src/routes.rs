@@ -611,7 +611,7 @@ async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlReq
     let accept = request.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
         let rows = trk_core::table::json(&a.batch);
-        let columns: Vec<String> = a.batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+        let columns = trk_core::table::labels(&a.batch.schema());
         Json(json!({ "columns": columns, "rows": rows, "snapshot": a.snapshot, "truncated": a.truncated }))
             .into_response()
     } else {

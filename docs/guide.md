@@ -65,7 +65,8 @@ trk query health --mode file --run marin-535b-hero    # exits with 1 if the run 
 ```
 
 The same goes to a server as `POST /v1/query/sql` with `{"sql": …, "project": …, "run": …, "snapshot": …}`; the
-answer is an Arrow file, or JSON for `accept: application/json`. There are five tables:
+answer is an Arrow file, or JSON for `accept: application/json`. In JSON the second of two columns called `name` is
+`name_2`. There are five tables:
 
 | Table | One row for each | Columns |
 | --- | --- | --- |

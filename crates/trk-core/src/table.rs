@@ -6,7 +6,7 @@ use arrow_array::{
     cast::AsArray,
     types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type},
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Schema};
 use serde_json::{Value, json};
 use std::fmt;
 
@@ -103,9 +103,28 @@ pub fn tsv(b: &RecordBatch) -> String {
     out
 }
 
-/// One object per row. JSON has no NaN or infinity, so those are strings, as everywhere in the API.
+/// What the columns are called where names must differ, as in a JSON object: the second `name` is
+/// `name_2`.
+pub fn labels(schema: &Schema) -> Vec<String> {
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let mut out: Vec<String> = vec![];
+    for name in &names {
+        let mut label = (*name).to_owned();
+        let mut n = 1;
+        // A name that stands in the schema itself is never given to another column.
+        while out.contains(&label) || (n > 1 && names.contains(&label.as_str())) {
+            n += 1;
+            label = format!("{name}_{n}");
+        }
+        out.push(label);
+    }
+    out
+}
+
+/// One object per row, by [`labels`]. JSON has no NaN or infinity, so those are strings, as
+/// everywhere in the API.
 pub fn json(b: &RecordBatch) -> Vec<Value> {
-    let schema = b.schema();
+    let labels = labels(&b.schema());
     let value = |c: Cell<'_>| match c {
         Cell::Null => Value::Null,
         Cell::Bool(v) => json!(v),
@@ -121,7 +140,7 @@ pub fn json(b: &RecordBatch) -> Vec<Value> {
         },
     };
     let row = |r: usize| {
-        let cells = schema.fields().iter().zip(b.columns()).map(|(f, c)| (f.name().clone(), value(cell(c, r))));
+        let cells = labels.iter().zip(b.columns()).map(|(l, c)| (l.clone(), value(cell(c, r))));
         Value::Object(cells.collect())
     };
     (0..b.num_rows()).map(row).collect()
@@ -157,5 +176,15 @@ mod tests {
         assert_eq!(rows[0]["f"], "NaN");
         assert_eq!(rows[0]["s"], 0.1);
         assert_eq!((&rows[1]["n"], &rows[1]["s"]), (&Value::Null, &json!("Infinity")));
+    }
+
+    #[test]
+    fn columns_of_one_name_all_reach_json() {
+        let one = |v: i64| Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+        let fields =
+            ["name", "name", "name_2", "name", "x"].map(|n| arrow_schema::Field::new(n, DataType::Int64, true));
+        let b = RecordBatch::try_new(Arc::new(Schema::new(fields.to_vec())), (1..=5).map(one).collect()).unwrap();
+        assert_eq!(labels(&b.schema()), ["name", "name_3", "name_2", "name_4", "x"]);
+        assert_eq!(json(&b), [json!({ "name": 1, "name_3": 2, "name_2": 3, "name_4": 4, "x": 5 })]);
     }
 }

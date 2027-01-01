@@ -361,6 +361,13 @@ both_modes!(sql_reads_and_never_writes, env, {
     let r = api.request(Method::POST, "/v1/query/sql").header("accept", "application/json").json(&ask);
     let r = api.send(r).await.ok().json();
     assert_eq!((&r["rows"][0]["name"], &r["truncated"]), (&json!("r1"), &json!(false)));
+    // Two columns of one name are both there, under the labels `columns` lists.
+    let twice = "SELECT runs.name, metrics.name FROM runs CROSS JOIN metrics WHERE metrics.name = 'train/loss'";
+    let ask = json!({ "sql": twice, "project": "demo", "run": "r1" });
+    let r = api.request(Method::POST, "/v1/query/sql").header("accept", "application/json").json(&ask);
+    let r = api.send(r).await.ok().json();
+    assert_eq!(r["columns"], json!(["name", "name_2"]));
+    assert_eq!(r["rows"], json!([{ "name": "r1", "name_2": "train/loss" }]));
 
     for write in [
         "DROP TABLE runs",

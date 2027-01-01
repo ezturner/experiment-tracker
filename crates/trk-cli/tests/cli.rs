@@ -190,6 +190,9 @@ fn queries_from_the_shell() {
     assert!(t.contains('—'), "a run without a parent");
     let t = stdout(&ask("SELECT kind, value FROM anomalies ORDER BY kind LIMIT 1", &["--format", "tsv"]));
     assert_eq!(t, "kind\tvalue\nnan\tNaN\n");
+    // Rows of nothing but NULL are empty lines, the last ones too.
+    let nulls = "SELECT forked_from FROM runs WHERE forked_from IS NULL LIMIT 3";
+    assert_eq!(stdout(&ask(nulls, &["--format", "tsv"])), "forked_from\n\n\n\n");
     let t = stdout(&ask("SELECT count(*) AS n FROM routing", &["--format", "json", "--project", "east"]));
     assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!([{ "n": 18_432 }]));
 

@@ -52,7 +52,11 @@ pub async fn run(q: Query) -> Result<bool> {
     let a = trk_sql::Sql::new(store).query(&request).await?;
     let took = start.elapsed().as_secs_f64() * 1e3;
     match q.format {
-        Format::Tsv => say!("{}", table::tsv(&a.batch).trim_end_matches('\n')),
+        Format::Tsv => {
+            // `say!` ends the last line again. Any newline before that one is an empty row.
+            let t = table::tsv(&a.batch);
+            say!("{}", t.strip_suffix('\n').unwrap_or(&t));
+        }
         Format::Json => say!("{:#}", serde_json::Value::Array(table::json(&a.batch))),
         Format::Table => print(&a.batch),
     }
