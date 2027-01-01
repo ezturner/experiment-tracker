@@ -25,7 +25,22 @@ settings = {"base_url": "http://127.0.0.1:8080", "api_key": "local-" + "a" * 40}
 ```
 
 A project called `demo` under the local entity stays `demo`. Other entities
-become part of the project slug, such as `team--demo`.
+become part of the project slug, such as `team--demo`. A name that is not a path
+segment, such as `my run`, is stored as `my-run-7dcbb3`.
+
+Different names can lead to the same slug, such as the local project `team--demo`
+and the project `demo` of `team`. The tracker therefore keeps the exact names
+with the project and the run (`external_name` in the run's details), and the slug
+belongs to the first of them. Any other name that leads to it is refused with a
+`Conflict` before anything is written. The message says which name holds the
+slug; the client has to use another one. The native API addresses slugs, so it is
+not affected.
+
+Projects and runs without an exact name come from the native API or from a build
+before names were kept. They take the name of the first client that starts there.
+There is one exception. If such a project has runs from this adapter and belongs
+to another entity, they may be somebody else's. The start is then refused, and
+the message names the entity and project that continue them.
 
 ## Interoperability contract
 

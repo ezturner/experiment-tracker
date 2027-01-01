@@ -21,13 +21,17 @@ use axum::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
-use trk_core::{Error, ProjectId, Result, RunId, RunRecordV4, WriterRole, WriterSpec, check_slug};
+use trk_core::{Error, ProjectId, ProjectRecord, Result, RunId, RunRecordV4, WriterRole, WriterSpec, check_slug};
 use trk_store::Store;
 
 /// Largest request body, before and after decompression.
 const MAX_BODY: usize = 64 << 20;
 /// The entity of everyone who has not named one.
 const LOCAL: &str = "local";
+/// Starts the message about a name that leads to somebody else's project or run.
+const TAKEN: &str = "this name is taken: ";
+/// `host_meta.client` of the runs made here.
+const CLIENT: &str = "compat";
 
 struct Adapter {
     store: Arc<Store>,
@@ -78,7 +82,8 @@ impl IntoResponse for Failure {
 }
 
 /// The client allows names that are not path segments here, such as `my project`. Those become
-/// readable names with a hash, so two different ones never share a run.
+/// readable names with a hash. Another client may still use such a name literally, so the exact
+/// names are kept with the project and the run, and [`check_name`] compares them.
 fn slug(raw: &str) -> String {
     if check_slug("", raw).is_ok() && raw != "columns" {
         return raw.to_owned();
@@ -89,7 +94,30 @@ fn slug(raw: &str) -> String {
 }
 
 fn project_slug(entity: &str, project: &str) -> String {
-    if entity.is_empty() || entity == LOCAL { slug(project) } else { slug(&format!("{entity}--{project}")) }
+    match entity_or_local(entity) {
+        LOCAL => slug(project),
+        entity => slug(&format!("{entity}--{project}")),
+    }
+}
+
+fn entity_or_local(entity: &str) -> &str {
+    if entity.is_empty() { LOCAL } else { entity }
+}
+
+/// What tells two projects apart, whatever their slugs are. An entity has no slash in it.
+fn full_name(entity: &str, project: &str) -> String {
+    format!("{}/{project}", entity_or_local(entity))
+}
+
+/// Refuses a project or run that another name already leads to. One without a name, from the
+/// native API or an earlier release, is anybody's who finds it.
+fn check_name(kind: &str, slug: &str, owner: Option<&str>, name: &str) -> Result<()> {
+    match owner {
+        Some(owner) if owner != name => Err(Error::Conflict(format!(
+            "{TAKEN}{kind} '{name}' would be stored as '{slug}', which holds '{owner}'. Use another name"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Every history line has its own `seq`, so this writer must never carry anything else.
@@ -101,13 +129,45 @@ fn system_writer() -> WriterSpec {
 }
 
 impl Adapter {
+    /// The project a client starts in, made or named if need be.
     async fn project(&self, entity: &str, project: &str) -> Result<ProjectId> {
-        let org = if entity.is_empty() { LOCAL } else { entity };
-        Ok(self.store.runs.ensure_project(org, &project_slug(entity, project)).await?.id)
+        let (org, slug, name) = (entity_or_local(entity), project_slug(entity, project), full_name(entity, project));
+        match self.store.runs.get_project(&slug).await {
+            Ok(p) if p.external_name.is_none() => self.check_unnamed(&p, org).await?,
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let p = self.store.runs.claim_project(org, &slug, &name).await?;
+        check_name("project", &p.slug, p.external_name.as_deref(), &name)?;
+        Ok(p.id)
+    }
+
+    /// Earlier releases kept the entity but not the name of a project, so its runs may be those of
+    /// another one with the same slug. Refuses unless the entity or the slug says otherwise.
+    async fn check_unnamed(&self, p: &ProjectRecord, org: &str) -> Result<()> {
+        let prefix = format!("{}--", p.org);
+        if p.org == org || (org == LOCAL && !p.slug.starts_with(&prefix)) {
+            return Ok(());
+        }
+        let ours = |r: &RunRecordV4| r.deleted_at.is_none() && r.host_meta.get("client") == Some(&CLIENT.into());
+        if !self.store.runs.all_runs(p.id).await?.iter().any(ours) {
+            return Ok(());
+        }
+        Err(Error::Conflict(format!(
+            "{TAKEN}project '{}' has runs from before full names were kept. To go on with them, use entity '{}' and \
+             project '{}'; otherwise use another project name",
+            p.slug,
+            p.org,
+            p.slug.strip_prefix(&prefix).unwrap_or(&p.slug)
+        )))
     }
 
     async fn run(&self, entity: &str, project: &str, run: &str) -> Result<RunRecordV4> {
-        self.store.run(&project_slug(entity, project), &slug(run)).await
+        let p = self.store.project(&project_slug(entity, project)).await?;
+        check_name("project", &p.slug, p.external_name.as_deref(), &full_name(entity, project))?;
+        let (r, _) = self.store.runs.get_run(p.id, &slug(run)).await?;
+        check_name("run", &r.name, r.external_name.as_deref(), run)?;
+        Ok(r)
     }
 
     fn warn_once(&self, run: &RunRecordV4, message: impl Into<String>) {

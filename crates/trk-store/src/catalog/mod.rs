@@ -183,6 +183,13 @@ impl RunStoreV4 for Catalog {
         .await
     }
 
+    async fn claim_project(&self, org: &str, slug: &str, external_name: &str) -> Result<ProjectRecord> {
+        match self.get_project(slug).await {
+            Ok(p) if p.external_name.is_some() => Ok(p),
+            _ => self.write(|s| s.plan_claim_project(org, slug, external_name)).await,
+        }
+    }
+
     async fn get_project(&self, slug: &str) -> Result<ProjectRecord> {
         self.find(|s| s.project(slug).cloned()).await
     }
@@ -202,6 +209,13 @@ impl RunStoreV4 for Catalog {
         expected: Option<Version>,
     ) -> Result<(RunState, RunRecordV4)> {
         self.write(|s| s.plan_patch(run, patch, expected)).await
+    }
+
+    async fn claim_run(&self, run: RunId, external_name: &str) -> Result<RunRecordV4> {
+        match self.get_run_by_id(run).await? {
+            r if r.external_name.is_some() => Ok(r),
+            _ => self.write(|s| s.plan_claim_run(run, external_name)).await,
+        }
     }
 
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)> {

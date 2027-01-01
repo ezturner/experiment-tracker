@@ -402,6 +402,7 @@ impl Store {
         let record = RunRecordV4 {
             project,
             name: new.name,
+            external_name: new.external_name,
             display_name: new.display_name,
             group: new.group,
             tags: new.tags,

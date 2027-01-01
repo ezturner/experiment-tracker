@@ -26,8 +26,12 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 3] =
-    [(1, include_str!("schema.sql")), (2, include_str!("schema2.sql")), (4, include_str!("schema4.sql"))];
+const MIGRATIONS: [(i32, &str); 4] = [
+    (1, include_str!("schema.sql")),
+    (2, include_str!("schema2.sql")),
+    (4, include_str!("schema4.sql")),
+    (8, include_str!("schema8.sql")),
+];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
 pub(crate) fn db(e: sqlx::Error) -> Error {
@@ -242,6 +246,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "org_id": "text" => |p| p.org.as_str(),
         "slug": "text" => |p| p.slug.as_str(),
         "created_at": "bigint" => |p| p.created_at,
+        "external_name": "text" => |p| p.external_name.as_deref(),
     });
     let runs: Vec<&RunRecordV4> =
         ops.iter().filter_map(|op| if let Op::Run(r) = op { Some(&**r) } else { None }).collect();
@@ -249,6 +254,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "run_id": "bigint" => |r| r.id.0,
         "project_id": "bigint" => |r| r.project.0,
         "name": "text" => |r| r.name.as_str(),
+        "external_name": "text" => |r| r.external_name.as_deref(),
         "display_name": "text" => |r| r.display_name.as_deref(),
         "group_name": "text" => |r| r.group.as_deref(),
         "tags": "jsonb" => |r| json(&r.tags),
@@ -438,6 +444,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             org: col(r, "org_id")?,
             slug: col(r, "slug")?,
             created_at: col(r, "created_at")?,
+            external_name: r.try_get("external_name").unwrap_or_default(),
         }));
         Ok(())
     })
@@ -468,6 +475,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             id: RunId(col(r, "run_id")?),
             project: ProjectId(col(r, "project_id")?),
             name: col(r, "name")?,
+            external_name: r.try_get("external_name").unwrap_or_default(),
             display_name: col(r, "display_name")?,
             group: col(r, "group_name")?,
             tags: doc(r, "tags")?,
@@ -692,7 +700,8 @@ mod tests {
             Catalog::new(o.state, Box::new(journal))
         };
         let c = open().await;
-        let p = c.ensure_project("local", "east").await.unwrap();
+        c.ensure_project("local", "east").await.unwrap();
+        let p = c.claim_project("local", "east", "local/é st").await.unwrap();
         let sum = SummaryValues { sum: Some(f64::NAN), min: Some(-1.5), ..SummaryValues::default() };
         let run = RunRecordV4 {
             project: p.id,
@@ -728,8 +737,11 @@ mod tests {
             c.commit_seal(&seal).await.unwrap();
         }
         c.acquire_or_renew_lease(id, "me", Duration::from_secs(60)).await.unwrap();
+        c.claim_run(id, "my r").await.unwrap();
 
         let d = open().await;
+        assert_eq!(d.claim_project("x", "east", "x/east").await.unwrap(), p);
+        assert_eq!(d.claim_run(id, "r").await.unwrap().external_name.as_deref(), Some("my r"));
         let (r, _) = d.get_run(p.id, "r").await.unwrap();
         assert_eq!((r.tags, r.config), (run.tags, run.config));
         assert!(r.summary["m"].sum.unwrap().is_nan());
@@ -751,10 +763,10 @@ mod tests {
         pg.close().await;
     }
 
-    /// A catalog from before migration 4 can be read as it is, and is upgraded when it is written.
+    /// A catalog of an earlier release can be read as it is, and is upgraded when it is written.
     #[tokio::test]
-    async fn an_older_catalog_gains_the_mark_for_due_counts() {
-        let Some(pg) = PgSchema::new("recount").await else { return };
+    async fn an_older_catalog_is_read_as_it_is_and_then_upgraded() {
+        let Some(pg) = PgSchema::new("older").await else { return };
         let open = |migrate| load(&pg.url, Some(&pg.schema), migrate);
         let o = open(true).await.unwrap();
         let c = Catalog::new(o.state, Box::new(PgJournal::take_over(o.pool.clone(), "store").await.unwrap()));
@@ -765,7 +777,10 @@ mod tests {
         let seal = SealCommit { run: id, covered_rev: 2, parts: vec![part], ..SealCommit::default() };
         c.commit_seal(&seal).await.unwrap();
         assert!(open(false).await.unwrap().state.head(id).unwrap().recount);
-        let back = "ALTER TABLE trk_heads DROP COLUMN recount; DELETE FROM trk_schema_migrations WHERE version = 4";
+        let back = "ALTER TABLE trk_heads DROP COLUMN recount;
+            ALTER TABLE trk_projects DROP COLUMN external_name;
+            ALTER TABLE trk_runs DROP COLUMN external_name;
+            DELETE FROM trk_schema_migrations WHERE version > 2";
         sqlx::Executor::execute(&o.pool, sqlx::raw_sql(back)).await.unwrap();
 
         let head = RunHead { head: 2, covered_rev: 2, ..RunHead::default() };

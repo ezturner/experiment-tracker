@@ -9,6 +9,7 @@ use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::io::Write;
+use trk_core::api::CreateRun;
 use trk_server::Options;
 
 const UPSERT: &str = "mutation UpsertBucket($id: String, $name: String, $project: String, $entity: String, \
@@ -255,3 +256,121 @@ async fn what_is_not_supported_says_so() {
     assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "alert" && e["detail"]["title"] == "hot"));
     api.server.stop().await.unwrap();
 }
+
+/// A process starts under these names. Returns the whole answer, errors included.
+async fn start(api: &Api, entity: &str, project: &str, name: &str) -> Value {
+    let vars = json!({ "name": name, "project": project, "entity": entity, "displayName": format!("{entity}/{project}/{name}"),
+        "host": "box" });
+    api.post("/graphql", json!({ "query": UPSERT, "variables": vars })).await.ok().json()
+}
+
+/// The name belongs to somebody else: said in the answer, where the client does not retry it.
+fn assert_taken(answer: &Value, owner: &str) {
+    assert_eq!(answer["data"]["upsertBucket"], Value::Null, "{answer}");
+    assert_eq!(answer["errors"][0]["extensions"]["code"], "Conflict");
+    let message = answer["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(owner), "{message}");
+}
+
+both_modes!(names_that_share_a_path_stay_apart, env, {
+    let mut api = env.serve(Options::default()).await;
+    for (first, second) in [(["team", "demo"], ["local", "team--demo"]), (["local", "a--b--c"], ["a--b", "c"])] {
+        let path = format!("/v1/projects/{}/runs/r", if first[0] == "team" { "team--demo" } else { "a--b--c" });
+        let made = start(&api, first[0], first[1], "r").await["data"]["upsertBucket"].clone();
+        assert_eq!(made["inserted"], true, "{made}");
+        let own = format!("/files/{}/{}/r", first[0], first[1]);
+        let end = json!({ "files": history(0, &[r#"{"loss":3}"#])["files"], "complete": true });
+        api.post(&format!("{own}/file_stream"), end).await.ok();
+
+        // Names are remembered with the store, not by this process.
+        api.server.stop().await.unwrap();
+        api = env.serve(Options::default()).await;
+        let before = api.get(&path).await.ok().json();
+        assert_eq!((&before["run"]["external_name"], &before["run"]["state"]), (&json!("r"), &json!("finished")));
+        assert_taken(&start(&api, second[0], second[1], "r").await, &first.join("/"));
+        assert_taken(&start(&api, second[0], second[1], "other").await, &first.join("/"));
+        let other = format!("/files/{}/{}/r", second[0], second[1]);
+        api.post(&format!("{other}/file_stream"), history(1, &[r#"{"loss":9}"#])).await.error(409, "Conflict");
+        let put = api.request(Method::PUT, &format!("{other}/upload/config.yaml")).body("a: 1");
+        api.send(put).await.error(409, "Conflict");
+        let resume = RESUME.replace("CONFIG_FIELD", wire::CONFIG);
+        let vars = json!({ "project": second[1], "entity": second[0], "name": "r" });
+        let r = api.post("/graphql", json!({ "query": resume, "variables": vars })).await.ok().json();
+        assert_eq!(r["errors"][0]["extensions"]["code"], "Conflict", "{r}");
+        let alert = format!(
+            r#"mutation {{ notifyScriptableRunAlert(input: {{entityName: "{}", projectName: "{}", runName: "r", title: "x"}}) {{ success }} }}"#,
+            second[0], second[1]
+        );
+        let r = api.post("/graphql", json!({ "query": alert })).await.ok().json();
+        assert_eq!(r["errors"][0]["extensions"]["code"], "Conflict", "{r}");
+        assert_eq!(api.get(&path).await.ok().json(), before, "nothing of it reached the first run");
+
+        // Whoever had the name goes on as before, and so does the native API.
+        let again = start(&api, first[0], first[1], "r").await["data"]["upsertBucket"].clone();
+        assert_eq!((&again["inserted"], &again["bucket"]["id"]), (&json!(false), &made["bucket"]["id"]));
+        api.post(&path.replace("/runs/r", "/runs"), json!({ "name": "r" })).await.ok();
+    }
+
+    // Run names, in both orders. `my run` is stored under a readable name with a hash.
+    for spaced_first in [true, false] {
+        let project = format!("runs-{spaced_first}");
+        let names = ["my run", "my-run-7dcbb3"];
+        let [first, second] = if spaced_first { names } else { [names[1], names[0]] };
+        assert_eq!(start(&api, "local", &project, first).await["data"]["upsertBucket"]["inserted"], true);
+        assert_taken(&start(&api, "local", &project, second).await, first);
+        let d = api.get(&format!("/v1/projects/{project}/runs/my-run-7dcbb3")).await.ok().json();
+        assert_eq!(d["run"]["display_name"], format!("local/{project}/{first}"));
+    }
+
+    // Two projects whose names only look alike when joined with a dash.
+    let id = async |entity: &str, project: &str| {
+        start(&api, entity, project, "r").await["data"]["upsertBucket"]["bucket"]["project"]["id"].clone()
+    };
+    assert_ne!(id("team-a", "demo").await, id("team", "a-demo").await);
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(projects_from_before_names_were_kept_still_resume, env, {
+    let api = env.serve(Options::default()).await;
+    // What the native API and earlier releases of this adapter left behind.
+    let old = async |org: &str, slug: &str, client: Value| {
+        let store = &api.server.store;
+        let project = store.runs.ensure_project(org, slug).await.unwrap().id;
+        let new = CreateRun { name: "r".into(), host_meta: client, ..CreateRun::default() };
+        store.create_run(project, new).await.unwrap().run_id
+    };
+    let compat = || json!({ "client": "compat" });
+    let cases = [
+        // The stored entity says whose project it is, and a local one needs no entity.
+        (old("team", "team--demo", compat()).await, ["team", "demo"]),
+        (old("local", "plain", compat()).await, ["local", "plain"]),
+        (old("local", "plain2", compat()).await, ["", "plain2"]),
+        // Nobody but the native API was here, so the first client to ask may have it.
+        (old("local", "team--native", json!({})).await, ["team", "native"]),
+        (old("marin", "east", compat()).await, ["local", "east"]),
+        // Its path spells out the local name, whoever created it.
+        (old("local", "team--unclear", compat()).await, ["local", "team--unclear"]),
+    ];
+    for (id, [entity, project]) in cases {
+        // A process that outlived the upgrade sends lines without starting again.
+        let stream = format!("/files/{}/{project}/r/file_stream", if entity.is_empty() { "local" } else { entity });
+        api.post(&stream, history(0, &[r#"{"loss":1}"#])).await.ok();
+        let made = start(&api, entity, project, "r").await["data"]["upsertBucket"].clone();
+        assert_eq!(
+            (&made["inserted"], &made["bucket"]["id"]),
+            (&json!(false), &json!(format!("run-{id}"))),
+            "{project}"
+        );
+    }
+
+    // These may belong to somebody else. The answer says how to go on with them all the same.
+    old("local", "team--mixed", compat()).await;
+    assert_taken(&start(&api, "team", "mixed", "r").await, "entity 'local' and project 'team--mixed'");
+    old("team", "team--other", compat()).await;
+    assert_taken(&start(&api, "local", "team--other", "r").await, "entity 'team' and project 'other'");
+    for project in ["team--mixed", "team--other"] {
+        let d = api.get(&format!("/v1/projects/{project}/runs/r")).await.ok().json();
+        assert_eq!((&d["attempts"], &d["run"]["version"]), (&json!([]), &json!(1)), "{d}");
+    }
+    api.server.stop().await.unwrap();
+});

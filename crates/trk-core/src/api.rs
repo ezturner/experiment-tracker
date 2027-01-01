@@ -269,6 +269,9 @@ pub struct ForkSpec {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CreateRun {
     pub name: String,
+    /// See [`RunRecordV4::external_name`]. Only the logging adapter sets it.
+    #[serde(skip)]
+    pub external_name: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]

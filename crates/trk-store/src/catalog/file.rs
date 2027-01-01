@@ -210,6 +210,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_external_name_stays_with_the_first() {
+        // What earlier versions wrote, and still write for whatever has no such name.
+        let old = [
+            r#"{"op":"project","v":{"id":1,"org":"local","slug":"east","created_at":5}}"#,
+            r#"{"op":"run","v":{"id":1,"project":1,"name":"r","state":"created","version":1,"created_at":5,"updated_at":5}}"#,
+        ];
+        let old: Vec<Op> = old.iter().map(|op| serde_json::from_str(op).unwrap()).collect();
+        assert!(old.iter().all(|op| !serde_json::to_string(op).unwrap().contains("external_name")));
+        for compact_at in [u64::MAX, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = open(dir.path(), compact_at);
+            c.import(old.clone()).await.unwrap();
+            drop(c);
+            let c = open(dir.path(), compact_at);
+            let (p, run) = (c.get_project("east").await.unwrap(), RunId(1));
+            assert_eq!((&p.external_name, c.get_run_by_id(run).await.unwrap().external_name), (&None, None));
+            // Two at once: one wins, and both are told who.
+            let (a, b) = tokio::join!(c.claim_project("x", "east", "a/b"), c.claim_project("y", "east", "c/d"));
+            let owner = a.unwrap();
+            assert_eq!((&owner, owner.org.as_str()), (&b.unwrap(), "local"));
+            assert!(["a/b", "c/d"].contains(&owner.external_name.as_deref().unwrap()));
+            let named = c.claim_run(run, "r é").await.unwrap();
+            assert_eq!((named.external_name.as_deref(), named.version), (Some("r é"), 2));
+            assert_eq!(c.claim_run(run, "r").await.unwrap(), named);
+            // An update by someone who read the record before, or by a version without the field.
+            let stale = RunRecordV4 { external_name: Some("other".into()), ..named.clone() };
+            c.put_run(&stale, Some(2)).await.unwrap();
+            c.import(vec![Op::Run(Box::new(RunRecordV4 { external_name: None, ..named }))]).await.unwrap();
+            let made = c.claim_project("new", "new", "new/new").await.unwrap();
+            drop(c);
+
+            let c = open(dir.path(), compact_at);
+            assert_eq!(c.get_project("east").await.unwrap(), owner);
+            assert_eq!(c.ensure_project("other", "new").await.unwrap(), made);
+            assert_eq!(c.get_run_by_id(run).await.unwrap().external_name.as_deref(), Some("r é"));
+            assert!(matches!(c.claim_run(run, "nul\0").await, Ok(r) if r.external_name.as_deref() == Some("r é")));
+            assert!(matches!(c.claim_project("x", "nul", "nul\0").await, Err(Error::Invalid(_))));
+            assert!(c.get_project("nul").await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn a_torn_commit_is_dropped_whole() {
         let dir = tempfile::tempdir().unwrap();
         let c = open(dir.path(), u64::MAX);

@@ -529,9 +529,20 @@ async fn nodes_share_one_catalog() {
     .await;
     let ids: Vec<_> = ids.into_iter().map(|r| r.unwrap()).collect();
     assert!(ids.iter().all(|r| r.run_id == ids[0].run_id) && ids.iter().filter(|r| r.created).count() == 1);
+    // Different names that lead to one path: every node learns whose it is, and nobody takes it over.
+    let owners = futures::future::join_all(nodes.iter().zip(["a/b", "c/d", "e/f"]).map(|(n, name)| async move {
+        let project = n.runs.claim_project("local", "lab", name).await.unwrap().external_name;
+        let named = CreateRun { name: "x".into(), external_name: Some(name.into()), ..CreateRun::default() };
+        let run = RunId(n.create_run(ProjectId(1), named).await.unwrap().run_id);
+        (project, n.runs.claim_run(run, name).await.unwrap().external_name)
+    }))
+    .await;
+    assert!(owners[0].0.is_some() && owners[0].1.is_some() && owners.iter().all(|o| *o == owners[0]), "{owners:?}");
     // A node that slept through more than the log keeps reads the tables instead.
     let late = c.node().await;
-    assert_eq!(late.runs.all_runs(ProjectId(1)).await.unwrap().len(), 25);
+    assert_eq!(late.runs.get_project("lab").await.unwrap().external_name, owners[0].0);
+    assert_eq!(late.runs.get_run(ProjectId(1), "x").await.unwrap().0.external_name, owners[0].1);
+    assert_eq!(late.runs.all_runs(ProjectId(1)).await.unwrap().len(), 26);
     drop((nodes, late));
     c.close().await;
 }

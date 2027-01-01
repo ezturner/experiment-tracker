@@ -1,7 +1,7 @@
 //! `POST /graphql`: starting and resuming runs. Everything else is refused by name.
 
 use crate::{
-    Adapter, Failure, LOCAL, Shared,
+    Adapter, CLIENT, Failure, LOCAL, Shared, TAKEN, check_name, full_name,
     graphql::{self, Field},
     history_writer, rows, slug, system_writer, wire,
 };
@@ -64,13 +64,14 @@ impl Adapter {
         for (from, to) in [("host", "host"), ("jobType", "job_type"), ("jobRepo", "repo"), ("sweep", "sweep")] {
             host.extend(text(input, from).map(|v| (to.to_owned(), v.into())));
         }
-        host.insert("client".into(), "compat".into());
+        host.insert("client".into(), CLIENT.into());
         let made = self
             .store
             .create_run(
                 project_id,
                 CreateRun {
                     name: slug(&raw),
+                    external_name: Some(raw.clone()),
                     display_name: owned(input, "displayName"),
                     group: owned(input, "groupName"),
                     tags: tags.clone().unwrap_or_default(),
@@ -84,11 +85,12 @@ impl Adapter {
             )
             .await?;
         let id = RunId(made.run_id);
+        let run = self.store.runs.claim_run(id, &raw).await?;
+        check_name("run", &run.name, run.external_name.as_deref(), &raw)?;
 
         // Only a process that is starting says where it runs. One that starts over a run with data
         // is a restart, with its own line numbers.
         let starting = text(input, "host").is_some() || text(input, "jobProgram").is_some();
-        let run = self.store.runs.get_run_by_id(id).await?;
         let attempts = self.store.runs.graph(id).await?.attempts.iter().filter(|a| !a.deleted).count();
         if attempts == 0 || (starting && (run.state.is_terminal() || self.line_count(id, &history_writer()).await? > 0))
         {
@@ -231,7 +233,7 @@ fn entity_json(name: &str) -> Value {
     json!({ "id": format!("entity-{name}"), "name": name, "isTeam": false, "organization": null })
 }
 fn project_json(entity: &str, name: &str) -> Value {
-    json!({ "id": format!("project-{entity}-{name}"), "name": name, "entityName": entity, "entity": entity_json(entity) })
+    json!({ "id": format!("project-{}", full_name(entity, name)), "name": name, "entityName": entity, "entity": entity_json(entity) })
 }
 fn viewer() -> Value {
     json!({
@@ -239,6 +241,16 @@ fn viewer() -> Value {
         "flags": "{}", "deletedAt": null, "teams": { "edges": [{ "node": entity_json(LOCAL) }] },
         "apiKeys": { "edges": [] }, "entities": [entity_json(LOCAL)],
     })
+}
+
+/// Whether the same request can never work. Other conflicts, such as a run that is moving to
+/// another node, pass with time.
+fn is_mistake(e: &Error) -> bool {
+    match e {
+        Error::Invalid(_) | Error::NotFound(_) | Error::TooLarge(_) => true,
+        Error::Conflict(m) => m.starts_with(TAKEN),
+        _ => false,
+    }
 }
 
 pub async fn graphql(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, Failure> {
@@ -267,7 +279,7 @@ pub async fn graphql(State(app): State<Shared>, headers: HeaderMap, body: Bytes)
                 Value::Null
             }
             // The client's own mistakes go into the answer. The rest is for its retry logic.
-            Err(e @ (Error::Invalid(_) | Error::NotFound(_) | Error::TooLarge(_))) => {
+            Err(e) if is_mistake(&e) => {
                 fail(e.to_string(), e.code());
                 Value::Null
             }

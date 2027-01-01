@@ -356,6 +356,9 @@ pub enum IdKind {
 #[async_trait]
 pub trait RunStoreV4: Send + Sync {
     async fn ensure_project(&self, org: &str, slug: &str) -> Result<ProjectRecord>;
+    /// Like `ensure_project`, and gives the project this external name if it has none. The answer
+    /// says whose it is: the first name stays.
+    async fn claim_project(&self, org: &str, slug: &str, external_name: &str) -> Result<ProjectRecord>;
     async fn get_project(&self, slug: &str) -> Result<ProjectRecord>;
     /// Projects with their live run counts.
     async fn list_projects(&self) -> Result<Vec<(ProjectRecord, usize)>>;
@@ -370,6 +373,8 @@ pub trait RunStoreV4: Send + Sync {
         patch: &PatchRun,
         expected: Option<Version>,
     ) -> Result<(RunState, RunRecordV4)>;
+    /// Gives a run this external name if it has none. The answer says whose it is.
+    async fn claim_run(&self, run: RunId, external_name: &str) -> Result<RunRecordV4>;
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)>;
     async fn get_run_by_id(&self, run: RunId) -> Result<RunRecordV4>;
     async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<RunsPage>;

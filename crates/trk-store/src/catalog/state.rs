@@ -250,9 +250,11 @@ impl State {
                     }
                 }
             }
-            Op::Run(r) => {
+            Op::Run(mut r) => {
                 self.next.run = self.next.run.max(r.id.0 + 1);
                 let entry = self.runs.entry(r.id).or_default();
+                // An older node of the cluster does not know this field and leaves it out.
+                r.external_name = r.external_name.or(entry.record.external_name.take());
                 let graph = Arc::make_mut(&mut entry.graph);
                 (graph.run, graph.project, graph.parent) = (r.id, r.project, r.history_parent);
                 (graph.name, graph.deleted) = (r.name.as_str().into(), r.deleted_at.is_some());
@@ -512,12 +514,41 @@ impl State {
         }
         let id = ProjectId(self.next.project);
         self.next.project += 1;
-        Ok(Err(Op::Project(ProjectRecord { id, org: org.into(), slug: slug.into(), created_at: now_ms() })))
+        let (org, slug) = (org.into(), slug.into());
+        Ok(Err(Op::Project(ProjectRecord { id, org, slug, created_at: now_ms(), external_name: None })))
+    }
+
+    pub fn plan_claim_project(&mut self, org: &str, slug: &str, name: &str) -> Result<(ProjectRecord, Vec<Op>)> {
+        check_text("project name", name, 1 << 20)?;
+        let mut p = match self.plan_project(org, slug)? {
+            Ok(p) | Err(Op::Project(p)) => p,
+            Err(_) => return Err(Error::Unavailable("unexpected catalog plan".into())),
+        };
+        if p.external_name.is_some() {
+            return Ok((p, vec![]));
+        }
+        p.external_name = Some(name.into());
+        Ok((p.clone(), vec![Op::Project(p)]))
+    }
+
+    pub fn plan_claim_run(&self, run: RunId, name: &str) -> Result<(RunRecordV4, Vec<Op>)> {
+        check_text("run name", name, 1 << 20)?;
+        let mut r = self.run(run)?.clone();
+        if r.deleted_at.is_some() {
+            return Err(no_run(run));
+        }
+        if r.external_name.is_some() {
+            return Ok((r, vec![]));
+        }
+        r.external_name = Some(name.into());
+        (r.version, r.updated_at) = (r.version + 1, now_ms());
+        Ok((r.clone(), vec![Op::Run(Box::new(r))]))
     }
 
     pub fn plan_put_run(&mut self, new: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version, Vec<Op>)> {
         check_slug("run", &new.name)?;
         for (kind, text) in [
+            ("external name", &new.external_name),
             ("display name", &new.display_name),
             ("group", &new.group),
             ("notes", &new.notes),
@@ -593,6 +624,7 @@ impl State {
                     let (a, b) = (old.state.as_str(), r.state.as_str());
                     return Err(Error::Conflict(format!("a {a} run cannot become {b}")));
                 }
+                r.external_name = old.external_name.clone();
                 // Facts that follow from data may have moved since the caller read the record.
                 (r.last_step, r.last_visible_ms) = (old.last_step, old.last_visible_ms);
                 (r.spike_count, r.nan_count) = (old.spike_count, old.nan_count);
