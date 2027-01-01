@@ -1087,6 +1087,7 @@ impl Plan {
                     counts: counts.get(&id).copied(),
                     clock: def.spec.clock,
                     unit: def.spec.unit.clone(),
+                    goal: def.spec.goal,
                     writers: a.writers.len() as u32,
                     samples: a.samples,
                     nan_count: a.nan,

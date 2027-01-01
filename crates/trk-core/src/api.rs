@@ -1,7 +1,7 @@
 //! JSON bodies of the `/v1` API, shared by the server, the CLI and the UI.
 
 use crate::{
-    AttemptRecord, CheckpointInput, Clock, Error, Event, GlobalAttemptId, HistoryParent, MetricId, MetricKind,
+    AttemptRecord, CheckpointInput, Clock, Error, Event, GlobalAttemptId, Goal, HistoryParent, MetricId, MetricKind,
     MetricSpec, PieceV4, Result, RunRecordV4, RunState, SchemaOrPlacementSpec, Summary, ViewMode, Watermarks,
     WriterRecord, fold::GroupKind, ingest::MetricRef, rollout::RolloutInfo, schema::PrecisionMode, trace::TraceInfo,
 };
@@ -387,6 +387,9 @@ pub struct MetricInfo {
     pub clock: Clock,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// As registered. Without one, clients go by the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
     pub writers: u32,
     /// Samples and NaNs across every attempt, before any view masks a rewind.
     pub samples: i64,
@@ -648,6 +651,18 @@ impl QueryRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_metric_carries_its_goal_if_it_has_one() {
+        // What servers sent before there was one.
+        let old = r#"{"id":3,"name":"eval/brier","kind":"scalar","clock":"step","writers":1,"samples":2,"nan_count":0,"first":0,"last":9}"#;
+        let mut m: MetricInfo = serde_json::from_str(old).unwrap();
+        assert_eq!((m.goal, serde_json::to_string(&m).unwrap()), (None, old.to_owned()));
+        m.goal = Some(Goal::Minimize);
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(text.contains(r#""goal":"minimize""#), "{text}");
+        assert_eq!(serde_json::from_str::<MetricInfo>(&text).unwrap().goal, m.goal);
+    }
 
     #[test]
     fn requests_accept_the_shapes_the_ui_sends() {

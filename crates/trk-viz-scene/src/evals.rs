@@ -231,11 +231,14 @@ pub enum EvalVerdict {
     Loss,
 }
 
-/// Tri-state held-out verification status so unlogged held-out suites are never reported as clean.
+/// Whether the held-out suites hold up. Only `Ok` is clean: what is missing or unproven says so.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeldoutStatus {
     Ok,
+    /// A suite regressed, or ran on another harness than the baseline.
     Failed,
+    /// Scores hold, but nothing says that both ran the same harness.
+    Unverified,
     #[default]
     Missing,
 }
@@ -245,6 +248,7 @@ impl HeldoutStatus {
         match self {
             Self::Ok => "ok",
             Self::Failed => "failed",
+            Self::Unverified => "unverified",
             Self::Missing => "missing",
         }
     }
@@ -599,7 +603,9 @@ pub struct EvalCell {
     /// Goal-aligned standardized delta (`> 0` is better than baseline, `< 0` is worse).
     pub z_delta: Option<f64>,
     pub verdict: EvalVerdict,
+    /// Digest of the harness behind `value`, if both are known.
     pub hash: Option<String>,
+    /// It is not the baseline's.
     pub hash_drift: bool,
 }
 
@@ -611,6 +617,7 @@ pub struct EvalRow {
     pub locked: bool,
     /// Known optimization direction, or `None` for custom benchmarks shown unscored.
     pub goal: Option<Goal>,
+    /// The baseline's digest, or the one that all others agree on.
     pub hash: String,
     pub hash_status: HashStatus,
     pub hash_drift: bool,
@@ -630,7 +637,7 @@ pub struct Scorecard {
     pub mean_z_delta: f64,
     pub heldout: HeldoutStatus,
     pub hash_drifts: usize,
-    /// Number of benchmarks in this column whose harness hash parity could not be verified.
+    /// Number of benchmarks for which this column's harness or the baseline's is unknown.
     pub unverified_hashes: usize,
 }
 
@@ -667,7 +674,8 @@ impl EvalMatrix {
                 if shadowed_by_bpb(name, &all_names) {
                     return None;
                 }
-                Some((name.to_owned(), group, locked, compare::goal(name)))
+                let goal = compare::registered_goal(runs, name).or_else(|| compare::goal(name));
+                Some((name.to_owned(), group, locked, goal))
             })
             .collect();
         eval_names.sort_by(|a, b| (a.1 as u8, &a.0).cmp(&(b.1 as u8, &b.0)));
@@ -734,9 +742,9 @@ impl EvalMatrix {
             let mut hashes: Vec<Option<String>> = Vec::with_capacity(n);
             for i in 0..n {
                 let id = id_maps[i].get(metric.as_str());
-                let end = id.and_then(|id| ends.get(i)?.get(id));
-                values.push(end.map(|e| e.value).filter(|v| v.is_finite()));
-                hashes.push(eval_hash(&runs[i], &metric));
+                let end = id.and_then(|id| ends.get(i)?.get(id)).filter(|e| e.value.is_finite());
+                values.push(end.map(|e| e.value));
+                hashes.push(end.and_then(|e| eval_hash(runs, &runs[i], &metric, e.step)));
             }
 
             if values.iter().all(Option::is_none) {
@@ -756,21 +764,20 @@ impl EvalMatrix {
             };
             let sigma = if empirical.is_finite() { empirical.max(floor) } else { floor };
 
-            // Determine harness hash status honestly: Drift if any two disagree, Verified only if
-            // every column with a score has the exact same non-empty hash, else Unverified.
-            let present_hashes: Vec<&str> =
-                values.iter().zip(&hashes).filter_map(|(v, h)| v.and(h.as_deref())).collect();
-            let any_scored = values.iter().filter(|v| v.is_some()).count();
-            let base_hash = hashes[0].clone().or_else(|| present_hashes.first().map(|s| (*s).to_owned()));
-            let display_hash = base_hash.as_deref().map(short_hash).unwrap_or_else(|| "—".into());
+            // Only scores have a harness, and only two known digests can differ. Each column is held
+            // against the baseline alone, so the order of the others means nothing.
+            let any_scored = values.iter().flatten().count();
+            let known: Vec<&str> = hashes.iter().flatten().map(String::as_str).collect();
+            let row_drift = known.windows(2).any(|w| w[0] != w[1]);
+            let display_hash = match (&hashes[0], known.first()) {
+                (Some(h), _) => short_hash(h),
+                (None, Some(h)) if !row_drift => short_hash(h),
+                _ => "—".into(),
+            };
 
-            let mut row_drift = false;
             let mut cells = Vec::with_capacity(n);
             for i in 0..n {
-                let col_drift = i > 0 && matches!((&base_hash, &hashes[i]), (Some(a), Some(b)) if a != b);
-                if col_drift {
-                    row_drift = true;
-                }
+                let col_drift = hashes[0].as_ref().zip(hashes[i].as_ref()).is_some_and(|(a, b)| a != b);
                 if i == 0 {
                     cells.push(EvalCell {
                         value: values[0],
@@ -810,7 +817,7 @@ impl EvalMatrix {
             let hash_status = if row_drift {
                 total_hash_drifts += 1;
                 HashStatus::Drift
-            } else if any_scored >= 2 && present_hashes.len() == any_scored {
+            } else if any_scored >= 2 && known.len() == any_scored {
                 verified_hashes += 1;
                 HashStatus::Verified
             } else {
@@ -832,22 +839,23 @@ impl EvalMatrix {
         }
 
         // Compute per-column scorecards with clamped z-scores, missing/unscored/unverified counts,
-        // and tri-state held-out status.
+        // and held-out status.
         let total_locked = rows.iter().filter(|r| r.locked).count();
         let mut scorecards = vec![Scorecard::default(); n];
         for (i, sc) in scorecards.iter_mut().enumerate().skip(1) {
             let (mut z_sum, mut z_n) = (0.0, 0usize);
-            let (mut locked_failed, mut locked_missing) = (false, false);
+            let (mut locked_failed, mut locked_missing, mut locked_unverified) = (false, false, false);
             for row in &rows {
-                let c = &row.cells[i];
-                let base_has = row.cells[0].value.is_some();
+                let (base, c) = (&row.cells[0], &row.cells[i]);
+                let base_has = base.value.is_some();
                 if c.hash_drift {
                     sc.hash_drifts += 1;
                     if row.locked {
                         locked_failed = true;
                     }
-                } else if (c.value.is_some() || base_has) && row.hash_status == HashStatus::Unverified {
+                } else if (c.value.is_some() || base_has) && (c.hash.is_none() || base.hash.is_none()) {
                     sc.unverified_hashes += 1;
+                    locked_unverified |= row.locked;
                 }
                 if row.goal.is_none() {
                     if c.value.is_some() && base_has {
@@ -885,6 +893,8 @@ impl EvalMatrix {
                 HeldoutStatus::Failed
             } else if total_locked == 0 || locked_missing {
                 HeldoutStatus::Missing
+            } else if locked_unverified {
+                HeldoutStatus::Unverified
             } else {
                 HeldoutStatus::Ok
             };
@@ -1051,8 +1061,15 @@ pub fn default_runs(table: &RunsTable, own: Option<&str>) -> Vec<RunRef> {
     compare::default_pair(table, own).into_iter().map(|n| RunRef::new(n, None)).collect()
 }
 
-fn eval_hash(d: &RunDetail, metric: &str) -> Option<String> {
-    d.run.host_meta.get(EVAL_HASHES)?.as_object()?.get(metric)?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+/// Digest of the harness behind what `d` scored at `step`. A score from before a fork is the parent's
+/// work, whose harness is only known if the parent is compared, too.
+fn eval_hash(runs: &[Arc<RunDetail>], d: &RunDetail, metric: &str, step: i64) -> Option<String> {
+    let logged = d.pieces.iter().find(|p| p.step_range.as_ref().is_some_and(|r| r.contains(&step)));
+    let by = match logged.map(|p| p.run).filter(|run| *run != d.run.id) {
+        Some(run) => runs.iter().find(|r| r.run.id == run)?,
+        None => d,
+    };
+    by.run.host_meta.get(EVAL_HASHES)?.as_object()?.get(metric)?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 fn short_hash(h: &str) -> String {
@@ -1319,6 +1336,32 @@ mod tests {
         let m = build(&runs, &[bands_of(&[(1, &[(1000, 70.0)])]), bands_of(&[(1, &[(900, 80.0), (1000, f64::NAN)])])]);
         assert_eq!((m.rows[0].cells[1].value, m.columns[1].step), (None, Some(1000)));
         assert_eq!((m.scorecards[1].missing, m.scorecards[1].wins), (1, 0));
+    }
+
+    #[test]
+    fn a_harness_is_held_against_the_baselines_alone() {
+        const LOCK: &str = "eval/heldout/accuracy";
+        let run = |name: &str, digest: &str| run_with(name, &[LOCK], 1000, 0, false, json!({ LOCK: digest }));
+        let (unknown, one, two, again) = (run("u", ""), run("one", "h111"), run("two", "h222"), run("again", "h111"));
+        let score = |runs: &[&Arc<RunDetail>]| {
+            let runs: Vec<_> = runs.iter().map(|r| Arc::clone(r)).collect();
+            build(&runs, &vec![bands_of(&[(1, &[(1000, 70.0)])]); runs.len()])
+        };
+        use HeldoutStatus::{Failed, Ok, Unverified};
+        let of = |m: &EvalMatrix| m.scorecards[1..].iter().map(|s| (s.heldout, s.hash_drifts)).collect::<Vec<_>>();
+
+        // The others disagree, which the row says. Neither is known to differ from the baseline.
+        let (ab, ba) = (score(&[&unknown, &one, &two]), score(&[&unknown, &two, &one]));
+        assert_eq!(of(&ab), [(Unverified, 0), (Unverified, 0)]);
+        assert_eq!(ab.scorecards[1..], ba.scorecards[1..]);
+        for m in [&ab, &ba] {
+            assert_eq!((m.rows[0].hash_status, m.rows[0].hash.as_str()), (HashStatus::Drift, "—"));
+        }
+        let m = score(&[&one, &two, &unknown, &again]);
+        assert_eq!(of(&m), [(Failed, 1), (Unverified, 0), (Ok, 0)]);
+        assert_eq!((m.rows[0].hash_status, m.rows[0].hash.as_str()), (HashStatus::Drift, "h111"));
+        let m = score(&[&unknown, &one, &again]);
+        assert_eq!((m.rows[0].hash_status, m.rows[0].hash.as_str()), (HashStatus::Unverified, "h111"));
     }
 
     #[test]

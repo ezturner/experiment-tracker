@@ -284,10 +284,15 @@ pub fn overview(runs: &[Arc<RunDetail>]) -> Vec<Panel> {
     };
     let of = |p: panels::Panel| Panel {
         metrics: runs.iter().map(|d| id(d, &p.name)).collect(),
-        goal: goal(&p.name),
+        goal: registered_goal(runs, &p.name).or_else(|| goal(&p.name)),
         name: p.name,
     };
     panels::overview(a, None).into_iter().map(of).collect()
+}
+
+/// Which way a metric should move, if whoever logged it said so. That beats what [`goal`] makes of its name.
+pub fn registered_goal(runs: &[Arc<RunDetail>], name: &str) -> Option<Goal> {
+    runs.iter().find_map(|d| d.metrics.iter().find(|m| m.name == name)?.goal)
 }
 
 /// Which way a metric should move, by its name. `None` where more is neither better nor worse.
@@ -1044,6 +1049,13 @@ mod tests {
         ] {
             assert_eq!(goal(name), want, "{name}");
         }
+        // What was registered beats the name, in whichever run it is known.
+        let mut b = run("b", &[], 10, json!({}));
+        let a = run("a", &[], 10, json!({}));
+        Arc::make_mut(&mut b).metrics.iter_mut().for_each(|m| m.goal = Some(Goal::Maximize));
+        let goals = |runs: &[Arc<RunDetail>]| overview(runs).iter().map(|p| p.goal).collect::<Vec<_>>();
+        assert_eq!(goals(std::slice::from_ref(&a)), [Some(Goal::Minimize), None, Some(Goal::Maximize)]);
+        assert_eq!(goals(&[a, b]), [Some(Goal::Maximize); 3]);
         assert_eq!(improves(Some(Goal::Minimize), -0.1), Some(true));
         assert_eq!(improves(Some(Goal::Maximize), -0.1), Some(false));
         assert_eq!((improves(None, 1.0), improves(Some(Goal::Minimize), 0.0)), (None, None));

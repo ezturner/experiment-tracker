@@ -177,6 +177,39 @@ fn a_checkpoint_scores_its_newest_sample() {
 }
 
 #[test]
+fn a_registered_goal_decides_what_is_better() {
+    let dir = store();
+    let (_, _, m) = screen(dir.path(), "runs=old,new");
+    assert_eq!(m.rows.iter().map(|r| r.goal).collect::<Vec<_>>(), [Some(Goal::Minimize); 2]);
+    assert_eq!((m.scorecards[1].wins, m.scorecards[1].losses), (0, 2));
+    let v = tool(dir.path(), json!({ "runs": ["old", "new"] }));
+    let sum = &v["compared"][0]["summary"];
+    assert_eq!((&sum["wins"], &sum["losses"], &sum["unscored"]), (&json!(0), &json!(2), &json!(0)), "{v}");
+}
+
+#[test]
+fn held_out_status_survives_reordering() {
+    let dir = store();
+    let ask = |runs: &[&str]| tool(dir.path(), json!({ "runs": runs }));
+    let ab = ask(&["unknown", "one", "two"]);
+    let ba = ask(&["unknown", "two", "one"]);
+    assert_eq!(ab["compared"][0]["summary"], ba["compared"][1]["summary"]);
+    assert_eq!(ab["compared"][1]["summary"], ba["compared"][0]["summary"]);
+    let of = |v: &Value| {
+        let s = &v["compared"][0]["summary"];
+        (s["heldout"].as_str().unwrap().to_owned(), s["hash_drifts"].as_i64(), s["unverified"].as_i64())
+    };
+    assert_eq!(of(&ab), ("unverified".into(), Some(0), Some(1)));
+    assert_eq!(of(&ask(&["one", "two"])), ("failed".into(), Some(1), Some(0)));
+    assert_eq!(of(&ask(&["one", "again"])), ("ok".into(), Some(0), Some(0)));
+    // Without a score there is nothing that a digest could vouch for.
+    assert_eq!(of(&ask(&["one", "absent"])), ("missing".into(), Some(0), Some(1)));
+    // A fork's score from before the fork is its parent's, and so is the harness behind it.
+    assert_eq!(of(&ask(&["one", "child@1000"])), ("ok".into(), Some(0), Some(0)));
+    assert_eq!(of(&ask(&["two", "child@1000"])), ("unverified".into(), Some(0), Some(1)));
+}
+
+#[test]
 fn a_copied_call_repeats_the_verdict() {
     let dir = store();
     // The heads differ, and another run's was on screen before.

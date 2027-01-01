@@ -336,6 +336,7 @@ pub(crate) mod tests {
             counts: None,
             clock: Clock::Step,
             unit: None,
+            goal: None,
             writers: 64,
             samples: 100,
             nan_count: 0,

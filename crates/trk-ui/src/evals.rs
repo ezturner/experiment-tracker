@@ -612,7 +612,7 @@ fn draw_scorecard(ui: &Ui, t: &WireframeTheme, m: &EvalMatrix, layout: &Layout, 
         let (ho_str, ho_color) = match sc.heldout {
             HeldoutStatus::Ok => (" HO✓", t.healthy_green),
             HeldoutStatus::Failed => (" HO✗", t.nan_vermilion),
-            HeldoutStatus::Missing => (" HO?", t.spike_amber),
+            HeldoutStatus::Missing | HeldoutStatus::Unverified => (" HO?", t.spike_amber),
         };
         let mut spans = Spans::new(format!("{}W", sc.wins), font::footer(), t.healthy_green)
             .then("·", font::footer(), t.ink_muted)

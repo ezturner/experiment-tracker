@@ -392,7 +392,7 @@ fn scorecard_row(m: &EvalMatrix, c: &Colors) -> El {
         let (ho_str, ho_ink) = match sc.heldout {
             HeldoutStatus::Ok => ("HO✓", c.healthy_green),
             HeldoutStatus::Failed => ("HO✗", c.nan_vermilion),
-            HeldoutStatus::Missing => ("HO?", c.spike_amber),
+            HeldoutStatus::Missing | HeldoutStatus::Unverified => ("HO?", c.spike_amber),
         };
         let mut cell = row()
             .w(w)
