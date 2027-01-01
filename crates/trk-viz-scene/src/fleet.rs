@@ -25,7 +25,7 @@ pub struct FleetSummary {
 /// run using its peak MFU so a collapse below `1.0%` in a percentage-logged run is never rescaled.
 #[inline]
 pub fn mfu_scale(cur: f64, peak: Option<f64>) -> f64 {
-    let reference = peak.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(cur);
+    let reference = peak.filter(|v| v.is_finite() && *v > 0.0).map_or(cur, |p| p.max(cur));
     if (0.0..=1.0).contains(&reference) { 100.0 } else { 1.0 }
 }
 

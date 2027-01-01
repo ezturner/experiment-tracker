@@ -262,6 +262,7 @@ impl Scene {
             }
             s.filter.push_str("state:run,stale");
         }
+        s.sync_fleet_from_filter();
         for name in &link.runs {
             s.compare.add(name);
         }
@@ -385,19 +386,21 @@ impl Scene {
         self.sort = Sort::default();
     }
 
-    /// True if `self.filter` still carries the Active Fleet `state:run,stale` predicate.
+    /// Keeps `self.fleet` in sync with `self.filter`. Half-typed filters that do not parse yet
+    /// leave `self.fleet` untouched until the user finishes typing.
     pub fn sync_fleet_from_filter(&mut self) {
         if !self.fleet {
             return;
         }
-        let matches = trk_core::filter::parse(&self.filter).is_ok_and(|terms| {
-            terms.iter().any(|t| {
-                matches!(
-                    t,
-                    trk_core::filter::Term::Compare { column, op: trk_core::filter::Cmp::Has | trk_core::filter::Cmp::Eq, value }
-                        if column == "state" && value.eq_ignore_ascii_case("run,stale")
-                )
-            })
+        let Ok(terms) = trk_core::filter::parse(&self.filter) else {
+            return;
+        };
+        let matches = terms.iter().any(|t| {
+            matches!(
+                t,
+                trk_core::filter::Term::Compare { column, op: trk_core::filter::Cmp::Has | trk_core::filter::Cmp::Eq, value }
+                    if column == "state" && value.eq_ignore_ascii_case("run,stale")
+            )
         });
         if !matches {
             self.fleet = false;
@@ -732,7 +735,10 @@ fn split_state_terms(filter: &str) -> (String, Vec<String>) {
     let mut i = 0;
     while i < words.len() {
         let w = words[i];
-        if w.starts_with("state:") || w.starts_with("state=") || w.starts_with("state!=") {
+        if matches!(w, "state:" | "state=" | "state!=") && i + 1 < words.len() {
+            removed.push(format!("{} {}", words[i], words[i + 1]));
+            i += 2;
+        } else if w.starts_with("state:") || w.starts_with("state=") || w.starts_with("state!=") {
             removed.push(w.to_owned());
             i += 1;
         } else if w == "state" && i + 2 < words.len() && matches!(words[i + 1], "=" | "!=") {
@@ -1111,12 +1117,22 @@ mod tests {
         assert!(!s.fleet);
         assert_eq!(s.filter, "moe loss < 2.2 state=fin", "prior state filter is restored");
 
-        // Replacing state filter deactivates fleet cleanly.
+        // Half-typed filters must not deactivate fleet mid-keystroke.
         s.toggle_fleet();
         assert!(s.fleet);
+        s.filter = "state:run,stale loss <".into();
+        s.sync_fleet_from_filter();
+        assert!(s.fleet, "half-typed comparison keeps fleet active");
+
+        // Replacing state filter deactivates fleet cleanly.
         s.filter = "state:fin".into();
         s.sync_fleet_from_filter();
         assert!(!s.fleet);
+
+        // Links with a conflicting state filter deactivate fleet on open.
+        let conflicting = Scene::open(Link::parse("fleet=1&q=state:fin"));
+        assert!(!conflicting.fleet);
+        assert_eq!(conflicting.filter, "state:fin");
     }
 
     #[test]
