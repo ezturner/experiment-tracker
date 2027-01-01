@@ -438,6 +438,22 @@ every_mode!(an_interrupted_seal_does_not_bring_back_a_deleted_attempt, env, {
     assert!(lab.lineage(lab.run).await.is_empty());
 });
 
+every_mode!(reading_a_run_does_not_put_off_its_seal, env, {
+    let mut cfg = env.config();
+    cfg.engine.seal_age_ms = 300;
+    let store = Store::open(cfg).await.unwrap();
+    // The new attempt is a revision without rows.
+    let lab = Lab::new(store, 1).await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        lab.store.run_detail(lab.run).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lab.store.engine().due(), [lab.run]);
+    lab.store.seal(lab.run).await.unwrap();
+    assert!(lab.store.engine().due().is_empty());
+});
+
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     let lab = Lab::new(env.open().await, 2).await;
     let runs = &lab.store.runs;

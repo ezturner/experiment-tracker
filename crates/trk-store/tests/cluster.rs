@@ -4,7 +4,10 @@
 //! unless `TRK_REQUIRE_CLUSTER=1`.
 
 use arrow_array::cast::AsArray;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use trk_core::{
     AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricSpec, ProjectId, RunId,
     ScalarColumns, SchemaOrPlacementSpec, WriterSpec, api::*, frame::Key, ingest::MetricRef,
@@ -276,6 +279,35 @@ async fn rows_of_other_nodes_never_hold_up_a_write() {
     assert_eq!(d.metrics.stats().live_bytes, 0);
     d.close().await.unwrap();
     drop((a, b, d));
+    c.close().await;
+}
+
+/// A run goes back once nobody writes it any more, however often it is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_run_moves_on_while_it_is_read() {
+    let Some(c) = Cluster::new("idle").await else { return };
+    let mut cfg = StoreConfig { lease_ttl: Duration::from_secs(60), ..c.config() };
+    (cfg.engine.seal_age_ms, cfg.engine.idle_ms) = (500, 500);
+    let (a, b) = (Store::open(cfg).await.unwrap(), c.node().await);
+    // Its attempt is a revision without rows, which has to be sealed like any other.
+    let t = target(&a, "watched").await;
+    a.engine().renew().await.unwrap();
+    let refused = log(&b, t, 1, 1.0).await;
+    assert!(matches!(&refused, Err(Error::Unavailable(m)) if m.contains("another node")), "{refused:?}");
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        a.run_detail(t.run).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // What the maintenance loop does.
+    for run in a.engine().due() {
+        a.seal(run).await.unwrap();
+    }
+    a.engine().renew().await.unwrap();
+    log(&b, t, 1, 1.0).await.unwrap();
+    assert_eq!((values(&a, t).await, values(&b, t).await), (tens(&[1.0]), tens(&[1.0])));
+    drop((a, b));
     c.close().await;
 }
 

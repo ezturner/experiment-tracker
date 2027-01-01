@@ -60,11 +60,20 @@ pub struct EngineOptions {
     /// Seal a run once its live tail reaches this size or age.
     pub seal_bytes: usize,
     pub seal_age_ms: i64,
+    /// A run nobody has logged to for this long goes back to the cluster once it is sealed, so that
+    /// any node can continue it.
+    pub idle_ms: i64,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { live_ring_bytes: 1 << 30, tile_cache_bytes: 512 << 20, seal_bytes: 64 << 20, seal_age_ms: 5 * 60_000 }
+        Self {
+            live_ring_bytes: 1 << 30,
+            tile_cache_bytes: 512 << 20,
+            seal_bytes: 64 << 20,
+            seal_age_ms: 5 * 60_000,
+            idle_ms: 60_000,
+        }
     }
 }
 
@@ -193,9 +202,7 @@ impl Hot {
             *s = [s[0].min(lo), s[1].max(hi)];
         }
         let mut table = s.active.write();
-        if table.is_empty() {
-            table.since_ms = p.received_ms;
-        }
+        table.pending(p.received_ms);
         let clock = |m| clock_of(&dict, m);
         let bytes = table.insert(f.key.attempt, f.key.writer, f.key.seq, p.revision, &f.scalars, &f.counts, clock);
         drop(table);
@@ -206,10 +213,11 @@ impl Hot {
         counters.live_bytes.fetch_add(bytes, Relaxed);
     }
 
-    fn publish_bump(&self, revision: i64) {
+    fn publish_bump(&self, revision: i64, received_ms: i64) {
         let mut s = self.state.write();
         s.head = s.head.max(revision);
         s.applied = s.applied.max(revision);
+        s.active.write().pending(received_ms);
     }
 
     pub fn view(&self) -> View {
@@ -312,12 +320,12 @@ impl Engine {
         for (run, revision, received_ms, frame) in records {
             let hot = engine.hot(run).await?;
             let Some(f) = frame else {
-                hot.publish_bump(revision);
+                hot.publish_bump(revision, received_ms);
                 continue;
             };
             let graph = engine.runs.graph(run).await?;
             if graph.attempt(GlobalAttemptId(f.key.attempt)).is_none_or(|a| a.deleted) {
-                hot.publish_bump(revision);
+                hot.publish_bump(revision, received_ms);
                 continue;
             }
             hot.publish(Published { digest: f.digest, revision, received_ms }, &f, &counters);
@@ -416,7 +424,7 @@ impl Engine {
                         let p = Published { digest: f.digest, revision: b.revision, received_ms: b.received_ms };
                         hot.publish(p, &f, &self.counters);
                     }
-                    _ => hot.publish_bump(b.revision),
+                    _ => hot.publish_bump(b.revision, b.received_ms),
                 }
             }
         }
@@ -511,10 +519,12 @@ impl Engine {
             tracing::warn!("another node took over run {run}");
             self.evict(run);
         }
-        for run in node.idle() {
+        let before = crate::now_ms() - self.options.idle_ms;
+        for run in node.idle(before) {
             let hot = self.hot.read().get(&run).cloned();
             if hot.is_none_or(|h| !h.needs_seal()) {
-                node.release(run).await?;
+                // Unless a batch has come in since.
+                node.release(run, before).await?;
             }
         }
         Ok(())
@@ -524,7 +534,7 @@ impl Engine {
     pub async fn leave(&self) -> Result<()> {
         let Some(node) = &self.node else { return Ok(()) };
         for run in node.held() {
-            node.release(run).await?;
+            node.release(run, i64::MAX).await?;
         }
         Ok(())
     }
@@ -659,9 +669,9 @@ impl Engine {
         for h in hot {
             let s = h.state.read();
             let t = s.active.read();
-            let old = s.head > s.covered && now - t.since_ms.max(h.used.load(Relaxed)) >= self.options.seal_age_ms;
-            let aged = !t.is_empty() && now - t.since_ms >= self.options.seal_age_ms;
-            if t.bytes >= self.options.seal_bytes || aged || old || s.sealing.is_some() {
+            // From when it was written, however often it is read.
+            let old = s.head > s.covered && now - t.since_ms >= self.options.seal_age_ms;
+            if t.bytes >= self.options.seal_bytes || old || s.sealing.is_some() {
                 out.push(h.run);
             } else if !t.is_empty() {
                 sizes.push((t.bytes, h.run));

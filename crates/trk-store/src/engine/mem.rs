@@ -44,13 +44,20 @@ pub struct MemTable {
     pub counts: FxHashMap<(i32, i32), BTreeMap<i32, Vec<CountRow>>>,
     pub bytes: usize,
     pub rows: u64,
-    /// When the oldest row arrived.
+    /// When the oldest revision arrived. It may have brought no rows. 0 if there is none.
     pub since_ms: i64,
 }
 
 impl MemTable {
     pub fn is_empty(&self) -> bool {
         self.rows == 0
+    }
+
+    /// A revision arrived that has to be sealed.
+    pub fn pending(&mut self, received_ms: i64) {
+        if self.since_ms == 0 {
+            self.since_ms = received_ms;
+        }
     }
 
     /// Adds one batch; returns the bytes it occupies.

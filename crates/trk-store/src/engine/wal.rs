@@ -291,7 +291,7 @@ pub(crate) fn settle(
                     let p = Published { digest: *digest, revision: rev, received_ms: now };
                     job.hot.publish(p, decoded, counters);
                 } else {
-                    job.hot.publish_bump(rev);
+                    job.hot.publish_bump(rev, now);
                 }
                 Ok(job.hot.receipt_for(rev, false))
             }

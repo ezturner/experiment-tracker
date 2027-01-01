@@ -206,8 +206,9 @@ kubectl -n trk-cluster get pods -o wide
   routing update. During rollouts or failures a run can move while the prior
   lease is still valid. Honor `503` and `Retry-After`, resending the original
   writer, sequence number and batch. A silent owner's lease expires after
-  15 seconds. A healthy owner can keep an idle run for about a minute before
-  releasing it. See [cluster behavior](guide.md#run-a-cluster).
+  15 seconds. A healthy owner releases a run that nobody has written for a
+  minute, once its last batches are sealed: five minutes after they arrived.
+  Reading the run does not delay that. See [cluster behavior](guide.md#run-a-cluster).
 - **Capacity.** Each replica holds the catalog and its own caches. Tune
   `liveRingMiB` and `cacheMiB` with the pod memory limit, leaving space for
   queries and compaction. Cluster pods use temporary disk for staging. Schedule
