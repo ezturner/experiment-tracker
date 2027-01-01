@@ -246,14 +246,39 @@ async fn run(cli: Cli) -> Result<bool> {
                     .await
                     .map_err(|e| match e {
                         trk_client::ClientError::Invalid(m) => trk_core::Error::Invalid(m),
+                        trk_client::ClientError::Locked(m) => trk_core::Error::Conflict(m),
+                        trk_client::ClientError::Corrupt(m) => trk_core::Error::Corrupt(m),
+                        trk_client::ClientError::Json(j) => trk_core::Error::Corrupt(format!(
+                            "unreadable spool metadata in {}: {j}",
+                            spool_dir.display()
+                        )),
                         trk_client::ClientError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
                             trk_core::Error::NotFound(format!("no spool at {}: {io}", spool_dir.display()))
+                        }
+                        trk_client::ClientError::Server { status: 400 | 422, message, .. } => {
+                            trk_core::Error::Invalid(message)
+                        }
+                        trk_client::ClientError::Server { status: 401 | 403, message, .. } => {
+                            trk_core::Error::Forbidden(message)
+                        }
+                        trk_client::ClientError::Server { status: 409, message, .. } => {
+                            trk_core::Error::Conflict(message)
                         }
                         other => trk_core::Error::Unavailable(other.to_string()),
                     })?;
             let state = if stats.run_finished { ", run finished" } else { "" };
+            let tail = if stats.truncated_tail_bytes > 0 {
+                format!(", ignored {} torn tail bytes", stats.truncated_tail_bytes)
+            } else {
+                String::new()
+            };
+            let quarantined = if stats.quarantined_records > 0 {
+                format!(", quarantined {} rejected records", stats.quarantined_records)
+            } else {
+                String::new()
+            };
             say!(
-                "synced {}: {} records ({} points), {} duplicate batches, acked seq {}/{}{state}",
+                "synced {}: {} records ({} points), {} duplicate batches, acked seq {}/{}{state}{tail}{quarantined}",
                 spool_dir.display(),
                 stats.uploaded_records,
                 stats.uploaded_points,

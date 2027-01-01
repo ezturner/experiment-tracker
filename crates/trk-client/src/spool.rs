@@ -1,11 +1,12 @@
-//! Local append-only, BLAKE3-checksummed WAL spool (`meta.json`, `cursor.json`, `spool.wal`).
+//! Local append-only, BLAKE3-checksummed WAL spool (`meta.json`, `cursor.json`, `spool.wal`,
+//! `batches.log`, `quarantine.wal`, `spool.lock`).
 
 use crate::error::{ClientError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -13,22 +14,36 @@ use std::{
 pub const META_FILE: &str = "meta.json";
 pub const CURSOR_FILE: &str = "cursor.json";
 pub const WAL_FILE: &str = "spool.wal";
+pub const BATCHES_FILE: &str = "batches.log";
+pub const QUARANTINE_FILE: &str = "quarantine.wal";
+pub const LOCK_FILE: &str = "spool.lock";
 
 pub const WAL_MAGIC: [u8; 4] = *b"TRKW";
 pub const WAL_FRAME_HEADER_LEN: usize = 4 + 4 + 32;
 pub const WAL_RECORD_VERSION: u8 = 1;
 pub const MAX_WAL_FRAME_LEN: usize = 32 << 20;
+const BATCH_PLAN_ENTRY_LEN: usize = 32;
 
 const FLAG_HAS_STEP: u8 = 1 << 0;
 const FLAG_HAS_TIME_MS: u8 = 1 << 1;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Clock axis for a scalar metric (step-indexed vs wall-time-only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricClock {
+    Step,
+    WallTime,
+}
+
 /// Persisted spool metadata (`meta.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpoolMeta {
     pub version: u32,
     pub server: String,
+    #[serde(default)]
+    pub store_id: Option<String>,
     pub project: String,
     pub run_name: String,
     #[serde(default)]
@@ -49,6 +64,10 @@ pub struct SpoolMeta {
     pub writer_id: Option<i32>,
     #[serde(default)]
     pub metric_ids: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub metric_clocks: BTreeMap<String, MetricClock>,
+    #[serde(default)]
+    pub run_finished: bool,
 }
 
 fn default_max_batch_points() -> usize {
@@ -61,16 +80,21 @@ impl SpoolMeta {
         self.attempt_id = None;
         self.writer_id = None;
         self.metric_ids.clear();
+        self.run_finished = false;
     }
 }
 
 /// Persisted acknowledgement cursor (`cursor.json`), updated atomically after server ACK.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpoolCursor {
     pub acked_seq: u64,
     pub acked_offset: u64,
     #[serde(default)]
     pub acked_points: u64,
+    #[serde(default)]
+    pub store_id: Option<String>,
+    #[serde(default)]
+    pub quarantined_records: u64,
 }
 
 /// One sequenced record in `spool.wal`.
@@ -82,13 +106,22 @@ pub struct WalRecord {
     pub points: Vec<(String, f64)>,
 }
 
+/// Details of mid-file corruption when an intact frame follows damaged bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalCorruption {
+    pub offset: u64,
+    pub next_valid_offset: u64,
+}
+
 /// A batch of contiguous validated records read from `spool.wal`.
 #[derive(Clone, Debug, Default)]
 pub struct WalBatch {
     pub records: Vec<WalRecord>,
+    pub start_offset: u64,
     pub next_offset: u64,
     pub total_points: usize,
     pub truncated_tail_bytes: u64,
+    pub corruption: Option<WalCorruption>,
 }
 
 /// Result of scanning `spool.wal` from a starting offset.
@@ -98,6 +131,17 @@ pub struct WalScan {
     pub valid_end_offset: u64,
     pub file_len: u64,
     pub records: u64,
+    pub points: u64,
+    pub corruption: Option<WalCorruption>,
+}
+
+/// Persisted batch boundary written to `batches.log` before `POST /batches` so replays after a
+/// lost ACK or missing `cursor.json` produce byte-identical `(attempt, writer, seq)` frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedBatch {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub last_seq: u64,
 }
 
 pub fn meta_path(spool_dir: &Path) -> PathBuf {
@@ -112,7 +156,94 @@ pub fn wal_path(spool_dir: &Path) -> PathBuf {
     spool_dir.join(WAL_FILE)
 }
 
-/// Writes JSON atomically via sibling temp file + `sync_all` + `rename`.
+pub fn batches_path(spool_dir: &Path) -> PathBuf {
+    spool_dir.join(BATCHES_FILE)
+}
+
+pub fn quarantine_path(spool_dir: &Path) -> PathBuf {
+    spool_dir.join(QUARANTINE_FILE)
+}
+
+pub fn lock_path(spool_dir: &Path) -> PathBuf {
+    spool_dir.join(LOCK_FILE)
+}
+
+/// Exclusive advisory lock on `spool.lock` preventing concurrent writers or `trk sync` runs
+/// against the same spool directory.
+pub struct SpoolLock {
+    file: File,
+    #[cfg(not(unix))]
+    key: PathBuf,
+}
+
+#[cfg(not(unix))]
+static IN_PROCESS_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl SpoolLock {
+    pub fn acquire(spool_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(spool_dir)?;
+        let path = lock_path(spool_dir);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file` is an open file descriptor owned by this struct.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(ClientError::Locked(format!(
+                        "spool directory {} is already open by another trk writer or sync process",
+                        spool_dir.display()
+                    )));
+                }
+                return Err(err.into());
+            }
+            Ok(Self { file })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let key = std::fs::canonicalize(spool_dir).unwrap_or_else(|_| spool_dir.to_path_buf());
+            let mut set = IN_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.insert(key.clone()) {
+                return Err(ClientError::Locked(format!(
+                    "spool directory {} is already open by another trk writer or sync process",
+                    spool_dir.display()
+                )));
+            }
+            Ok(Self { file, key })
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn raw_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        self.file.as_raw_fd()
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for SpoolLock {
+    fn drop(&mut self) {
+        let _ = &self.file;
+        let mut set = IN_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) {
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) {}
+
+/// Writes JSON atomically via sibling temp file + `sync_all` + `rename` + directory sync.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let parent =
         path.parent().ok_or_else(|| ClientError::Invalid(format!("path has no parent: {}", path.display())))?;
@@ -121,15 +252,21 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(value)?;
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    sync_parent_dir(parent);
     Ok(())
 }
 
@@ -150,11 +287,13 @@ pub fn load_cursor(spool_dir: &Path) -> Result<SpoolCursor> {
     }
 }
 
-/// Loads `cursor.json` and clamps/resets `acked_offset` to `0` if `spool.wal` was externally
-/// truncated or recreated shorter than the persisted offset so new records are never skipped.
+/// Loads `cursor.json` and reconciles `acked_offset` if `spool.wal` is shorter than the persisted
+/// offset (e.g. after power loss where the fsynced cursor outran the OS page cache for `spool.wal`).
+/// Frames already acknowledged (`seq <= cursor.acked_seq`) are skipped rather than re-sent.
 pub fn load_cursor_checked(spool_dir: &Path) -> Result<SpoolCursor> {
     let mut cursor = load_cursor(spool_dir)?;
-    let wal_len = match std::fs::metadata(wal_path(spool_dir)) {
+    let wal = wal_path(spool_dir);
+    let wal_len = match std::fs::metadata(&wal) {
         Ok(m) => m.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
@@ -162,17 +301,100 @@ pub fn load_cursor_checked(spool_dir: &Path) -> Result<SpoolCursor> {
     if cursor.acked_offset > wal_len {
         tracing::warn!(
             acked_offset = cursor.acked_offset,
+            acked_seq = cursor.acked_seq,
             wal_len,
-            "spool.wal is shorter than cursor.acked_offset; resetting offset to 0"
+            "spool.wal is shorter than cursor.acked_offset; reconciling offset past acknowledged seqs"
         );
-        cursor.acked_offset = 0;
+        let reconciled = offset_after_acked_seq(&wal, cursor.acked_seq)?;
+        cursor.acked_offset = reconciled;
         save_cursor(spool_dir, &cursor)?;
     }
     Ok(cursor)
 }
 
+fn offset_after_acked_seq(path: &Path, acked_seq: u64) -> Result<u64> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut pos = 0u64;
+    while let FrameRead::Ok(rec, next) = read_one_frame(&mut reader, pos, file_len)? {
+        if rec.seq > acked_seq {
+            break;
+        }
+        pos = next;
+    }
+    Ok(pos)
+}
+
 pub fn save_cursor(spool_dir: &Path, cursor: &SpoolCursor) -> Result<()> {
     write_json_atomic(&cursor_path(spool_dir), cursor)
+}
+
+/// Loads previously planned batch boundaries from `batches.log`, ignoring any truncated tail.
+pub fn load_batch_plan(spool_dir: &Path) -> Result<BTreeMap<u64, PlannedBatch>> {
+    let bytes = match std::fs::read(batches_path(spool_dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut plan = BTreeMap::new();
+    for chunk in bytes.as_chunks::<BATCH_PLAN_ENTRY_LEN>().0 {
+        let digest = blake3::hash(&chunk[0..24]);
+        if digest.as_bytes()[0..8] != chunk[24..32] {
+            break;
+        }
+        let start_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let end_offset = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let last_seq = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        if end_offset > start_offset {
+            plan.insert(start_offset, PlannedBatch { start_offset, end_offset, last_seq });
+        }
+    }
+    Ok(plan)
+}
+
+/// Appends one planned batch boundary to `batches.log` before transmitting the HTTP frame.
+pub fn append_batch_plan(spool_dir: &Path, entry: PlannedBatch) -> Result<()> {
+    let mut buf = [0u8; BATCH_PLAN_ENTRY_LEN];
+    buf[0..8].copy_from_slice(&entry.start_offset.to_le_bytes());
+    buf[8..16].copy_from_slice(&entry.end_offset.to_le_bytes());
+    buf[16..24].copy_from_slice(&entry.last_seq.to_le_bytes());
+    let digest = blake3::hash(&buf[0..24]);
+    buf[24..32].copy_from_slice(&digest.as_bytes()[0..8]);
+    let mut f = OpenOptions::new().create(true).append(true).open(batches_path(spool_dir))?;
+    f.write_all(&buf)?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Removes `batches.log` (used when switching to a confirmed different store).
+pub fn clear_batch_plan(spool_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(batches_path(spool_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Copies the raw WAL bytes `[start_offset..end_offset)` of a permanently rejected record to
+/// `quarantine.wal` so it can be inspected without blocking later valid records.
+pub fn quarantine_wal_slice(spool_dir: &Path, start_offset: u64, end_offset: u64) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
+    let len = (end_offset - start_offset) as usize;
+    let mut src = File::open(wal_path(spool_dir))?;
+    src.seek(SeekFrom::Start(start_offset))?;
+    let mut buf = vec![0u8; len];
+    src.read_exact(&mut buf)?;
+    let mut dst = OpenOptions::new().create(true).append(true).open(quarantine_path(spool_dir))?;
+    dst.write_all(&buf)?;
+    dst.flush()?;
+    Ok(())
 }
 
 /// Encodes a single `WalRecord` into a framed `[TRKW | len | blake3 | payload]` buffer.
@@ -274,91 +496,230 @@ fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
 enum FrameRead {
     Ok(WalRecord, u64),
     Eof,
-    Torn,
+    Bad,
 }
 
-fn read_one_frame(file: &mut File, pos: u64, file_len: u64) -> Result<FrameRead> {
+fn read_one_frame<R: Read>(reader: &mut R, pos: u64, file_len: u64) -> Result<FrameRead> {
     if pos >= file_len {
         return Ok(FrameRead::Eof);
     }
     let remaining = file_len - pos;
     if remaining < WAL_FRAME_HEADER_LEN as u64 {
-        return Ok(FrameRead::Torn);
+        return Ok(FrameRead::Bad);
     }
     let mut header = [0u8; WAL_FRAME_HEADER_LEN];
-    file.read_exact(&mut header)?;
+    reader.read_exact(&mut header)?;
     if header[0..4] != WAL_MAGIC {
-        return Ok(FrameRead::Torn);
+        return Ok(FrameRead::Bad);
     }
     let payload_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     if payload_len > MAX_WAL_FRAME_LEN || (payload_len as u64) > remaining - WAL_FRAME_HEADER_LEN as u64 {
-        return Ok(FrameRead::Torn);
+        return Ok(FrameRead::Bad);
     }
     let mut payload = vec![0u8; payload_len];
-    file.read_exact(&mut payload)?;
+    reader.read_exact(&mut payload)?;
     let expected = &header[8..40];
     let actual = blake3::hash(&payload);
     if actual.as_bytes() != expected {
-        return Ok(FrameRead::Torn);
+        return Ok(FrameRead::Bad);
     }
     let Some(record) = decode_wal_payload(&payload) else {
-        return Ok(FrameRead::Torn);
+        return Ok(FrameRead::Bad);
     };
     let next_pos = pos + WAL_FRAME_HEADER_LEN as u64 + payload_len as u64;
     Ok(FrameRead::Ok(record, next_pos))
 }
 
-/// Scans `spool.wal` from `start_offset` to find the last valid sequence number and end offset.
+/// Checks whether any intact BLAKE3-verified frame follows a damaged byte offset `bad_pos`.
+/// If so, the WAL has mid-file corruption (not a torn trailing write) and must never be truncated.
+fn find_next_valid_frame(path: &Path, bad_pos: u64, file_len: u64) -> Result<Option<u64>> {
+    if bad_pos + 1 + WAL_FRAME_HEADER_LEN as u64 > file_len {
+        return Ok(None);
+    }
+    let mut file = File::open(path)?;
+    const CHUNK: usize = 256 * 1024;
+    let mut scan_pos = bad_pos + 1;
+    let mut buf = vec![0u8; CHUNK + 3];
+    let mut carry = 0usize;
+
+    while scan_pos < file_len {
+        file.seek(SeekFrom::Start(scan_pos))?;
+        let to_read = ((file_len - scan_pos) as usize).min(CHUNK);
+        file.read_exact(&mut buf[carry..carry + to_read])?;
+        let window_start = scan_pos - carry as u64;
+        let slice_len = carry + to_read;
+        let slice = &buf[..slice_len];
+
+        let mut i = 0usize;
+        while i + 4 <= slice.len() {
+            if slice[i..i + 4] == WAL_MAGIC {
+                let cand = window_start + i as u64;
+                if cand > bad_pos {
+                    let mut probe = File::open(path)?;
+                    probe.seek(SeekFrom::Start(cand))?;
+                    let mut br = BufReader::with_capacity(4096, probe);
+                    if let FrameRead::Ok(_, _) = read_one_frame(&mut br, cand, file_len)? {
+                        return Ok(Some(cand));
+                    }
+                }
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+
+        scan_pos += to_read as u64;
+        let keep = slice_len.min(3);
+        buf.copy_within(slice_len - keep..slice_len, 0);
+        carry = keep;
+    }
+    Ok(None)
+}
+
+/// Scans `spool.wal` from `start_offset` to find the last valid sequence number, end offset,
+/// point count, and whether any damaged bytes are followed by intact frames (mid-file corruption).
 pub fn scan_wal(path: &Path, start_offset: u64) -> Result<WalScan> {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WalScan::default()),
         Err(e) => return Err(e.into()),
     };
     let file_len = file.metadata()?.len();
     let mut pos = if start_offset <= file_len { start_offset } else { 0 };
-    file.seek(SeekFrom::Start(pos))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(pos))?;
 
     let mut last_seq = 0;
     let mut records = 0;
-    while let FrameRead::Ok(rec, next) = read_one_frame(&mut file, pos, file_len)? {
-        last_seq = last_seq.max(rec.seq);
-        records += 1;
-        pos = next;
+    let mut points = 0;
+    let mut corruption = None;
+
+    loop {
+        match read_one_frame(&mut reader, pos, file_len)? {
+            FrameRead::Ok(rec, next) => {
+                last_seq = last_seq.max(rec.seq);
+                records += 1;
+                points += rec.points.len() as u64;
+                pos = next;
+            }
+            FrameRead::Eof => break,
+            FrameRead::Bad => {
+                if let Some(next_valid) = find_next_valid_frame(path, pos, file_len)? {
+                    corruption = Some(WalCorruption { offset: pos, next_valid_offset: next_valid });
+                }
+                break;
+            }
+        }
     }
-    Ok(WalScan { last_seq, valid_end_offset: pos, file_len, records })
+    Ok(WalScan { last_seq, valid_end_offset: pos, file_len, records, points, corruption })
 }
 
-/// Reads up to `max_points` (and `max_approx_bytes`) of validated records starting at `start_offset`.
-/// Tolerates a torn or corrupt trailing frame cleanly by stopping at the last valid frame boundary.
-pub fn read_wal_batch(path: &Path, start_offset: u64, max_points: usize, max_approx_bytes: usize) -> Result<WalBatch> {
-    let mut file = match File::open(path) {
+/// Scans `spool.wal` from offset 0 to recover previously logged metric clocks when reopening a
+/// spool whose `meta.json` predates `metric_clocks`.
+pub fn scan_metric_clocks(path: &Path) -> Result<BTreeMap<String, MetricClock>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut pos = 0u64;
+    let mut clocks = BTreeMap::new();
+    while let FrameRead::Ok(rec, next) = read_one_frame(&mut reader, pos, file_len)? {
+        let clock = if rec.step.is_none() && rec.time_ms.is_some() { MetricClock::WallTime } else { MetricClock::Step };
+        for (name, _) in rec.points {
+            clocks.entry(name).or_insert(clock);
+        }
+        pos = next;
+    }
+    Ok(clocks)
+}
+
+/// Reads an exact previously planned byte range `[start_offset..end_offset)` from `spool.wal`.
+pub fn read_wal_exact_range(path: &Path, start_offset: u64, end_offset: u64) -> Result<Option<WalBatch>> {
+    if end_offset <= start_offset {
+        return Ok(None);
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let file_len = file.metadata()?.len();
+    if end_offset > file_len {
+        return Ok(None);
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(start_offset))?;
+
+    let mut pos = start_offset;
+    let mut records = Vec::new();
+    let mut total_points = 0usize;
+    while pos < end_offset {
+        match read_one_frame(&mut reader, pos, end_offset)? {
+            FrameRead::Ok(rec, next) => {
+                total_points += rec.points.len();
+                records.push(rec);
+                pos = next;
+            }
+            FrameRead::Eof | FrameRead::Bad => return Ok(None),
+        }
+    }
+    if pos != end_offset || records.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(WalBatch {
+        records,
+        start_offset,
+        next_offset: end_offset,
+        total_points,
+        truncated_tail_bytes: 0,
+        corruption: None,
+    }))
+}
+
+/// Reads up to `max_points` (and `max_approx_bytes` / `max_records`) of validated records starting
+/// at `start_offset`. Tolerates a true torn trailing frame cleanly; reports mid-file corruption
+/// via `WalBatch::corruption` whenever valid frames follow damaged bytes.
+pub fn read_wal_batch(
+    path: &Path,
+    start_offset: u64,
+    max_points: usize,
+    max_approx_bytes: usize,
+    max_records: Option<usize>,
+) -> Result<WalBatch> {
+    let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(WalBatch { next_offset: start_offset, ..WalBatch::default() });
+            return Ok(WalBatch { start_offset, next_offset: start_offset, ..WalBatch::default() });
         }
         Err(e) => return Err(e.into()),
     };
     let file_len = file.metadata()?.len();
     if start_offset >= file_len {
-        return Ok(WalBatch { next_offset: start_offset, ..WalBatch::default() });
+        return Ok(WalBatch { start_offset, next_offset: start_offset, ..WalBatch::default() });
     }
     let mut pos = start_offset;
-    file.seek(SeekFrom::Start(pos))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader.seek(SeekFrom::Start(pos))?;
 
     let mut records = Vec::new();
     let mut total_points = 0usize;
     let mut approx_bytes = 0usize;
     let mut truncated_tail_bytes = 0u64;
+    let mut corruption = None;
 
     loop {
-        match read_one_frame(&mut file, pos, file_len)? {
+        match read_one_frame(&mut reader, pos, file_len)? {
             FrameRead::Ok(rec, next) => {
                 let rec_points = rec.points.len();
                 let rec_bytes = (next - pos) as usize;
                 // Always include at least one record so forward progress is guaranteed.
                 if !records.is_empty()
-                    && (total_points + rec_points > max_points || approx_bytes + rec_bytes > max_approx_bytes)
+                    && (total_points + rec_points > max_points
+                        || approx_bytes + rec_bytes > max_approx_bytes
+                        || max_records.is_some_and(|cap| records.len() >= cap))
                 {
                     break;
                 }
@@ -366,19 +727,26 @@ pub fn read_wal_batch(path: &Path, start_offset: u64, max_points: usize, max_app
                 approx_bytes += rec_bytes;
                 records.push(rec);
                 pos = next;
-                if total_points >= max_points || approx_bytes >= max_approx_bytes {
+                if total_points >= max_points
+                    || approx_bytes >= max_approx_bytes
+                    || max_records.is_some_and(|cap| records.len() >= cap)
+                {
                     break;
                 }
             }
             FrameRead::Eof => break,
-            FrameRead::Torn => {
-                truncated_tail_bytes = file_len - pos;
+            FrameRead::Bad => {
+                if let Some(next_valid) = find_next_valid_frame(path, pos, file_len)? {
+                    corruption = Some(WalCorruption { offset: pos, next_valid_offset: next_valid });
+                } else {
+                    truncated_tail_bytes = file_len - pos;
+                }
                 break;
             }
         }
     }
 
-    Ok(WalBatch { records, next_offset: pos, total_points, truncated_tail_bytes })
+    Ok(WalBatch { records, start_offset, next_offset: pos, total_points, truncated_tail_bytes, corruption })
 }
 
 /// Append-only WAL writer owned exclusively by [`crate::RunHandle`] callers (never locked by the
@@ -387,18 +755,29 @@ pub struct SpoolWriter {
     file: File,
     last_seq: u64,
     wal_len: u64,
+    logged_points: u64,
+    metric_clocks: BTreeMap<String, MetricClock>,
     buf: Vec<u8>,
 }
 
 impl SpoolWriter {
-    /// Opens or creates `spool.wal`, truncating any torn trailing frame left by a previous crash.
-    pub fn open(spool_dir: &Path, cursor: SpoolCursor) -> Result<Self> {
+    /// Opens or creates `spool.wal`, truncating a true torn trailing frame left by a previous
+    /// crash while refusing to truncate mid-file corruption when intact frames follow.
+    pub fn open(spool_dir: &Path, cursor: &SpoolCursor, initial_clocks: BTreeMap<String, MetricClock>) -> Result<Self> {
         std::fs::create_dir_all(spool_dir)?;
         let path = wal_path(spool_dir);
         let mut file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)?;
         let file_len = file.metadata()?.len();
         let scan_start = if cursor.acked_offset <= file_len { cursor.acked_offset } else { 0 };
         let scan = scan_wal(&path, scan_start)?;
+        if let Some(c) = scan.corruption {
+            return Err(ClientError::Corrupt(format!(
+                "corrupt WAL frame at byte offset {} in {} (intact frame follows at byte {}); refusing to truncate",
+                c.offset,
+                path.display(),
+                c.next_valid_offset,
+            )));
+        }
         if scan.valid_end_offset < scan.file_len {
             let dropped = scan.file_len - scan.valid_end_offset;
             tracing::warn!(
@@ -412,12 +791,29 @@ impl SpoolWriter {
         }
         let wal_len = file.seek(SeekFrom::End(0))?;
         let last_seq = scan.last_seq.max(cursor.acked_seq);
-        Ok(Self { file, last_seq, wal_len, buf: Vec::with_capacity(4096) })
+        let logged_points = cursor.acked_points.saturating_add(scan.points);
+        let metric_clocks =
+            if initial_clocks.is_empty() && wal_len > 0 { scan_metric_clocks(&path)? } else { initial_clocks };
+        Ok(Self { file, last_seq, wal_len, logged_points, metric_clocks, buf: Vec::with_capacity(4096) })
     }
 
     /// Appends a single sequenced, BLAKE3-checksummed frame to `spool.wal` and flushes it to the OS.
-    /// Rolls back to the previous valid frame boundary if writing fails mid-frame.
+    /// Enforces per-metric clock consistency (step vs wall-time) and rolls back cleanly on write error.
     pub fn append(&mut self, step: Option<i64>, time_ms: Option<i64>, metrics: &[(&str, f64)]) -> Result<u64> {
+        let clock = if step.is_none() && time_ms.is_some() { MetricClock::WallTime } else { MetricClock::Step };
+        for &(name, _) in metrics {
+            if let Some(&prev) = self.metric_clocks.get(name)
+                && prev != clock
+            {
+                let (was, now) = match (prev, clock) {
+                    (MetricClock::Step, MetricClock::WallTime) => ("step-indexed", "wall-time"),
+                    _ => ("wall-time", "step-indexed"),
+                };
+                return Err(ClientError::Invalid(format!(
+                    "metric '{name}' was already logged as {was} and cannot also be logged as {now}"
+                )));
+            }
+        }
         let seq =
             self.last_seq.checked_add(1).ok_or_else(|| ClientError::Invalid("sequence number overflow".into()))?;
         encode_wal_frame(seq, step, time_ms, metrics, &mut self.buf)?;
@@ -426,8 +822,12 @@ impl SpoolWriter {
             let _ = self.file.seek(SeekFrom::Start(self.wal_len));
             return Err(e.into());
         }
+        for &(name, _) in metrics {
+            self.metric_clocks.entry(name.to_owned()).or_insert(clock);
+        }
         self.last_seq = seq;
         self.wal_len += self.buf.len() as u64;
+        self.logged_points = self.logged_points.saturating_add(metrics.len() as u64);
         Ok(seq)
     }
 
@@ -435,9 +835,12 @@ impl SpoolWriter {
         self.last_seq
     }
 
-    #[cfg(test)]
     pub fn wal_len(&self) -> u64 {
         self.wal_len
+    }
+
+    pub fn logged_points(&self) -> u64 {
+        self.logged_points
     }
 }
 
@@ -448,7 +851,7 @@ mod tests {
     #[test]
     fn wal_round_trips_special_floats_and_tolerates_torn_tail() {
         let dir = tempfile::tempdir().unwrap();
-        let mut w = SpoolWriter::open(dir.path(), SpoolCursor::default()).unwrap();
+        let mut w = SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()).unwrap();
         let s1 = w.append(Some(0), Some(1_700_000_000_000), &[("loss", 2.5), ("nan_m", f64::NAN)]).unwrap();
         let s2 = w
             .append(Some(1), Some(1_700_000_000_010), &[("inf_m", f64::INFINITY), ("ninf", f64::NEG_INFINITY)])
@@ -464,10 +867,11 @@ mod tests {
         raw.write_all(b"TRKW\x99\x00\x00\x00partial_corrupt_tail").unwrap();
         drop(raw);
 
-        let batch = read_wal_batch(&wal, 0, 1000, 1 << 20).unwrap();
+        let batch = read_wal_batch(&wal, 0, 1000, 1 << 20, None).unwrap();
         assert_eq!(batch.records.len(), 3);
         assert_eq!(batch.next_offset, valid_end);
         assert!(batch.truncated_tail_bytes > 0);
+        assert!(batch.corruption.is_none());
         assert_eq!(batch.records[0].step, Some(0));
         assert!(batch.records[0].points[1].1.is_nan());
         assert_eq!(batch.records[1].points[0].1, f64::INFINITY);
@@ -475,37 +879,59 @@ mod tests {
         assert_eq!(batch.records[2].step, None);
 
         // Reopening SpoolWriter truncates the torn tail cleanly and continues seq numbering.
-        let mut w2 = SpoolWriter::open(dir.path(), SpoolCursor::default()).unwrap();
+        let mut w2 = SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()).unwrap();
         assert_eq!(w2.wal_len(), valid_end);
         assert_eq!(w2.last_seq(), 3);
         let s4 = w2.append(Some(2), Some(1_700_000_000_030), &[("loss", 1.25)]).unwrap();
         assert_eq!(s4, 4);
 
-        let all = read_wal_batch(&wal, 0, 1000, 1 << 20).unwrap();
+        let all = read_wal_batch(&wal, 0, 1000, 1 << 20, None).unwrap();
         assert_eq!(all.records.len(), 4);
         assert_eq!(all.truncated_tail_bytes, 0);
         assert_eq!(all.records[3].seq, 4);
     }
 
     #[test]
-    fn wal_detects_bitflip_checksum_mismatch() {
+    fn wal_detects_bitflip_checksum_mismatch_and_mid_file_corruption() {
         let dir = tempfile::tempdir().unwrap();
-        let mut w = SpoolWriter::open(dir.path(), SpoolCursor::default()).unwrap();
+        let mut w = SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()).unwrap();
         w.append(Some(0), None, &[("loss", 1.0)]).unwrap();
         let first_end = w.wal_len();
         w.append(Some(1), None, &[("loss", 2.0)]).unwrap();
+        let second_end = w.wal_len();
+        w.append(Some(2), None, &[("loss", 3.0)]).unwrap();
         drop(w);
 
         let wal = wal_path(dir.path());
-        let mut bytes = std::fs::read(&wal).unwrap();
-        // Flip a byte in the second frame's payload.
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0x42;
-        std::fs::write(&wal, &bytes).unwrap();
+        let orig = std::fs::read(&wal).unwrap();
 
-        let batch = read_wal_batch(&wal, 0, 100, 1 << 20).unwrap();
+        // Bitflip in the middle frame (frame 2 of 3) must be reported as corruption, not torn tail,
+        // and SpoolWriter::open must refuse to truncate intact frame 3.
+        let mut mid = orig.clone();
+        mid[(second_end - 1) as usize] ^= 0x42;
+        std::fs::write(&wal, &mid).unwrap();
+
+        let batch = read_wal_batch(&wal, 0, 100, 1 << 20, None).unwrap();
         assert_eq!(batch.records.len(), 1);
         assert_eq!(batch.next_offset, first_end);
-        assert_eq!(batch.truncated_tail_bytes, (bytes.len() as u64) - first_end);
+        assert_eq!(batch.truncated_tail_bytes, 0);
+        assert_eq!(batch.corruption, Some(WalCorruption { offset: first_end, next_valid_offset: second_end }));
+        assert!(matches!(
+            SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()),
+            Err(ClientError::Corrupt(_))
+        ));
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), orig.len() as u64, "WAL must not be truncated");
+
+        // Bitflip in the final frame (no valid frame follows) is treated as damaged tail.
+        let mut tail = orig.clone();
+        let last = tail.len() - 1;
+        tail[last] ^= 0x42;
+        std::fs::write(&wal, &tail).unwrap();
+
+        let tail_batch = read_wal_batch(&wal, 0, 100, 1 << 20, None).unwrap();
+        assert_eq!(tail_batch.records.len(), 2);
+        assert_eq!(tail_batch.next_offset, second_end);
+        assert!(tail_batch.corruption.is_none());
+        assert_eq!(tail_batch.truncated_tail_bytes, (tail.len() as u64) - second_end);
     }
 }

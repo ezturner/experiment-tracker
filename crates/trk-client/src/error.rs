@@ -8,6 +8,12 @@ pub enum ClientError {
     #[error("invalid argument: {0}")]
     Invalid(String),
 
+    #[error("spool directory locked: {0}")]
+    Locked(String),
+
+    #[error("corrupt WAL spool: {0}")]
+    Corrupt(String),
+
     #[error("spool I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -32,7 +38,9 @@ impl ClientError {
     /// that may succeed on retry.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Http(_) => true,
+            // Request-building errors (e.g. invalid header/token characters) and response
+            // decoding errors are deterministic and must fail promptly rather than retrying.
+            Self::Http(e) => !e.is_builder() && !e.is_decode(),
             Self::Server { status, .. } => matches!(*status, 408 | 429 | 500 | 502 | 503 | 504),
             _ => false,
         }

@@ -19,6 +19,7 @@ pub mod headers {
     pub const ROWS: &str = "x-trk-rows";
     pub const SERVER_US: &str = "x-trk-server-us";
     pub const INSTANCE: &str = "x-trk-instance";
+    pub const STORE_ID: &str = "x-trk-store-id";
     pub const COMPRESSION: &str = "x-trk-arrow-compression";
     /// `/runs/columns`: runs in the project, runs that match the filter, and the next page.
     pub const TOTAL: &str = "x-trk-total";
@@ -26,7 +27,7 @@ pub mod headers {
     pub const NEXT_CURSOR: &str = "x-trk-next-cursor";
     /// `/query/sql`: present when the row cap cut the result short.
     pub const TRUNCATED: &str = "x-trk-truncated";
-    pub const ALL: [&str; 13] = [
+    pub const ALL: [&str; 14] = [
         SNAPSHOT,
         LINEAGE_EPOCH,
         TRUNCATE_FROM,
@@ -35,6 +36,7 @@ pub mod headers {
         ROWS,
         SERVER_US,
         INSTANCE,
+        STORE_ID,
         COMPRESSION,
         TOTAL,
         MATCHED,
