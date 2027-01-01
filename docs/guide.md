@@ -102,6 +102,7 @@ Other clients take the same as JSON:
 | `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
 | `straggler_summary(run, step)` | the slowest GPU against p50 and p99, and the five spans that cost it most |
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
+| `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
 
 Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of less than
@@ -114,9 +115,10 @@ MCP over HTTP yet.
 
 ## Look at runs
 
-One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has six screens: all runs, one
+One codebase, `crates/trk-ui`, is both a desktop app and a web page. It has seven screens: all runs, one
 run, expert routing with a table of every spike and NaN, a comparison of up to five runs, the traces of a step on
-every GPU, and the rollouts of a reinforcement learning run.
+every GPU, the rollouts of a reinforcement learning run, and a checkpoint eval matrix (`7:Evals`) across downstream
+and held-out suites.
 
 ```sh
 # Desktop. --dir reads a data directory without any server; no other trk process may have it open.
@@ -127,13 +129,18 @@ target/release/trk-ui --dir data/file --screen run --run marin-535b-hero
 # Web: build once with trunk and the wasm32-unknown-unknown target, then let trk serve it.
 (cd crates/trk-ui && trunk build --release)
 target/release/trk serve --mode file --web-dir crates/trk-ui/dist
+
+# Native desktop (Rune): standalone Rust desktop app sharing trk-viz-scene & trk-shaders across all 7 screens.
+(cd apps/trk-rune && cargo run --release -- --dir ../../data/file --screen evals)
+# Headless snapshot / tree inspection via Rune's built-in tooling:
+(cd apps/trk-rune && cargo run --release -- --dir ../../data/file --scene evals --snap /tmp/evals.png --settle --size 1440x900)
 ```
 
 The browser's address always holds the current view, and the desktop app takes the same text after `--link`:
 
 | Part | Values |
 | --- | --- |
-| `screen`, `project`, `run` | `runs`, `run`, `routing`, `compare`, `traces` or `rollouts`; a project; a run |
+| `screen`, `project`, `run` | `runs`, `run`, `routing`, `compare`, `traces`, `rollouts` or `evals`; a project; a run |
 | `view` | `lineage` (default), `exec`, or `all` for abandoned attempts too |
 | `step` | `352068..352568`; one step for `rollouts` |
 | `trace_step`, `target`, `ref`, `mode` | the step of a trace; a rank such as `7`; a rank or `median`; `diff` or `abs` |
@@ -151,7 +158,7 @@ The browser's address always holds the current view, and the desktop app takes t
 | `snap` | a pinned snapshot, so every number stays the same |
 | `theme`, `compute`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `webgl2` to try the fallback |
 
-`?` shows the keys of a screen. The main ones are `1` to `6` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
+`?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
 the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on `Auto`, the GPU or the CPU, `Shift+P` for
 the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
 

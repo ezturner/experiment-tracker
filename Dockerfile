@@ -51,4 +51,5 @@ CMD ["serve"]
 # Default runtime image serving both the API and the built browser UI.
 FROM runtime-api AS runtime
 COPY --from=build-web /usr/share/trk/web /usr/share/trk/web
+COPY crates/trk-ui/fonts/*.txt /usr/share/doc/experiment-tracker/fonts/
 ENV TRK_WEB_DIR=/usr/share/trk/web

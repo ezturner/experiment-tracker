@@ -43,6 +43,14 @@ docker compose --profile app run --rm tracker bench seed-marin
 docker compose --profile app up -d
 ```
 
+Open <http://127.0.0.1:8080/> for the UI. The server requires `TRK_TOKEN`, and the
+UI reads the same value from the browser's local storage. In the storage panel of
+the browser developer tools, select local storage for `http://127.0.0.1:8080`, add
+the key `trk_token` with the server's token as its value, then reload the page.
+Compose uses your exported `TRK_TOKEN` if set and otherwise defaults to
+`trk-local-dev-token`, which is only for loopback use. Remove the `trk_token`
+entry when you are done.
+
 The named volume survives the container. The image and chart default to `file`.
 The standalone CLI defaults to `local`. Set `TRK_MODE` and supply the variables
 [below](#storage-and-credentials) to use another mode. Use addresses reachable

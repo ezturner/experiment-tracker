@@ -253,6 +253,8 @@ pub type Summary = BTreeMap<String, SummaryValues>;
 
 /// Key in [`RunRecordV4::host_meta`]: paths that differed from `git_sha` when the run started.
 pub const GIT_DIRTY_FILES: &str = "git_dirty_files";
+/// Key in [`RunRecordV4::host_meta`]: map of eval benchmark metric name to harness digest.
+pub const EVAL_HASHES: &str = "eval_hashes";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunRecordV4 {

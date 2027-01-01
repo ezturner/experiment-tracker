@@ -6,6 +6,7 @@
 pub mod anomaly;
 pub mod axis;
 pub mod compare;
+pub mod evals;
 pub mod fleet;
 pub mod format;
 pub mod heat;

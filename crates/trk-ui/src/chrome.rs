@@ -93,10 +93,14 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         }
         bar.separator(Side::Left);
 
-        // Tabs and toggles keep their room. A long run name gives way first, and then the views.
+        // Tabs and toggles keep their room. Below 1200 px, compact tab names so the 28 px top bar never wraps.
         let on_run = cx.scene.screen.has_run();
         let views = matches!(cx.scene.screen, Screen::Run | Screen::Routing);
-        let tabs = Screen::ALL.map(|s| (s, format!("{}:{}", s.digit(), s.name())));
+        let compact = r.width() < 1200.0;
+        let tabs = Screen::ALL.map(|s| {
+            let label = if compact { s.short_name() } else { s.name() };
+            (s, format!("{}:{label}", s.digit()))
+        });
         let width = |ui: &Ui, s: &str| Spans::new(s, font::ui(), t.ink_primary).galley(ui.painter()).size().x;
         let mut need: f32 = tabs.iter().map(|(_, name)| width(bar.ui, name) + TAB).sum::<f32>() + 18.0;
         let segments = 9.0 + ["Lineage", "Exec", "All"].iter().map(|n| width(bar.ui, n).ceil() + 12.0).sum::<f32>();
@@ -380,8 +384,8 @@ pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
 
 /// The keys that do something on a screen.
 fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
-    // On the last screen the first digits filter.
-    let digits = if screen == Screen::Rollouts { "4 5" } else { "1-6" };
+    // On the sixth screen the first digits filter.
+    let digits = if screen == Screen::Rollouts { "4-7" } else { "1-7" };
     let screens = std::iter::once((digits, "screens"));
     let all: &[_] = &[("Ctrl K", "go to"), ("Shift S", "SQL")];
     let own: &[_] = match screen {
@@ -417,9 +421,14 @@ fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
             ("/", "filter"),
             ("Esc", "back"),
         ],
+        Screen::Evals => {
+            &[("m", "mode"), ("s", "sort"), ("h", "drawer"), ("a", "align"), ("j k", "rows"), ("0", "reset zoom")]
+        }
     };
     let plots: &[_] = match screen {
-        Screen::Run | Screen::Compare => &[("drag", "zoom"), ("wheel", "zoom at cursor"), ("Shift wheel", "pan")],
+        Screen::Run | Screen::Compare | Screen::Evals => {
+            &[("drag", "zoom"), ("wheel", "zoom at cursor"), ("Shift wheel", "pan")]
+        }
         _ => &[],
     };
     let rest: &[_] = &[("g", "Auto/GPU/CPU"), ("Shift P", "profiler"), ("Shift T", "theme")];
@@ -436,6 +445,7 @@ fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
     match cx.scene.screen {
         Screen::Traces => return crate::traces::footer(cx, &mut bar),
         Screen::Rollouts => return crate::rollouts::footer(cx, &mut bar),
+        Screen::Evals => return crate::evals::footer(cx, &mut bar),
         _ => {}
     }
     let mono = |s: String, c| Spans::new(s, font::footer(), c);

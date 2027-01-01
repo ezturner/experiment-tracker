@@ -206,7 +206,7 @@ mod tests {
         let run = "marin-535b-hero".to_owned();
         let (meta, a) = get(Ask::Run { project: project.clone(), run: run.clone() });
         let Ok(Answer::Run(d)) = a else { panic!("{a:?}") };
-        assert_eq!((meta.snapshot, d.groups.len()), (Some(d.snapshot), 258));
+        assert_eq!((meta.snapshot, d.groups.len()), (Some(d.snapshot), 258 + seed::EVAL_BENCHMARKS.len()));
         assert!(d.run.last_visible_ms.unwrap() >= opened, "the sample's live runs are heard of");
         let query = |q: QueryRequest| Ask::Query { project: project.clone(), run: run.clone(), query: Box::new(q) };
         let loss = vec![trk_core::ingest::MetricRef::Name("train/loss".into())];

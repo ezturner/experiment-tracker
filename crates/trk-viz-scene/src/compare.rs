@@ -292,10 +292,11 @@ pub fn overview(runs: &[Arc<RunDetail>]) -> Vec<Panel> {
 
 /// Which way a metric should move, by its name. `None` where more is neither better nor worse.
 pub fn goal(name: &str) -> Option<Goal> {
-    const LESS: [&str; 16] = [
+    const LESS: [&str; 17] = [
         "loss",
         "bpb",
         "perplexity",
+        "ppl",
         "grad_norm",
         "drop_fraction",
         "truncation",
@@ -310,27 +311,72 @@ pub fn goal(name: &str) -> Option<Goal> {
         "nan",
         "overflow",
     ];
-    const MORE: [&str; 11] = [
+    const MORE_SUFFIX: [&str; 10] =
+        ["f1", "acc", "accuracy", "score", "bleu", "rouge", "pass", "em", "exact_match", "win_rate"];
+    const MORE: [&str; 37] = [
         "mfu",
         "reward",
         "accuracy",
         "mmlu",
+        "arc",
+        "bbh",
+        "gsm8k",
+        "math_500",
+        "aime",
+        "humaneval",
+        "mbpp",
+        "hellaswag",
+        "piqa",
+        "winogrande",
+        "truthfulqa",
+        "gpqa",
+        "boolq",
+        "copa",
+        "lambada",
+        "openbookqa",
+        "triviaqa",
+        "siqa",
+        "ifeval",
+        "livecodebench",
+        "bigcodebench",
+        "agieval",
+        "ceval",
+        "cmmlu",
+        "squad",
+        "exact_match",
+        "pass_at",
+        "rouge",
         "tokens_per_sec",
         "tflops",
         "per_second",
         "win_rate",
         "f1",
-        "bleu",
-        "score",
     ];
+    const MORE_EXTRA: [&str; 2] = ["bleu", "score"];
     let name = name.to_lowercase();
     let last = name.rsplit('/').next().unwrap_or_default();
     // Short words only on their own: `kl` is not in `weekly`.
-    let has = |w: &str| if w.len() < 4 { last.split(['_', '.', '-']).any(|p| p == w) } else { name.contains(w) };
-    if MORE.iter().any(|w| has(w)) {
+    let has_in = |text: &str, w: &str| {
+        if w.len() < 4 { text.split(['_', '.', '-']).any(|p| p == w) } else { text.contains(w) }
+    };
+    let ends_with_token = |text: &str, w: &str| {
+        text == w
+            || text.strip_suffix(w).is_some_and(|pre| pre.ends_with('_') || pre.ends_with('-') || pre.ends_with('.'))
+    };
+    let is_more = |text: &str| MORE.iter().chain(&MORE_EXTRA).any(|w| has_in(text, w));
+    // Trailing maximize suffixes on the leaf (e.g. `eval/error_detection_f1`, `eval/error_correction_accuracy`)
+    // beat an earlier `error` prefix, while leaf minimize metrics (`eval/gsm8k/loss`, `eval/humaneval/error_rate`)
+    // beat an earlier benchmark name.
+    if MORE_SUFFIX.iter().any(|w| ends_with_token(last, w)) {
         Some(Goal::Maximize)
-    } else if LESS.iter().any(|w| has(w)) {
+    } else if LESS.iter().any(|w| has_in(last, w)) {
         Some(Goal::Minimize)
+    } else if is_more(last) {
+        Some(Goal::Maximize)
+    } else if LESS.iter().any(|w| has_in(&name, w)) {
+        Some(Goal::Minimize)
+    } else if is_more(&name) {
+        Some(Goal::Maximize)
     } else {
         None
     }
