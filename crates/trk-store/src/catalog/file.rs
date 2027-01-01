@@ -5,6 +5,9 @@
 //! catalog-000003.snap     the whole catalog when generation 3 began
 //! catalog-000003.log      one frame per commit since
 //! ```
+//!
+//! Both files of a generation are on disk before `CURRENT` names it, and the files of the last one
+//! are deleted only after that.
 
 use super::{Journal, Op, State, Turn};
 use crate::{io_err, log};
@@ -28,8 +31,40 @@ struct Current {
 
 pub struct FileJournal {
     dir: PathBuf,
-    log: Arc<Mutex<(u64, log::Writer)>>,
+    log: Arc<Mutex<Log>>,
     compact_at: u64,
+}
+
+struct Log {
+    generation: u64,
+    writer: log::Writer,
+    /// The next generation is complete, but it is not certain which of the two a restart would
+    /// find. Nothing may be committed to either until it is.
+    next: Option<log::Writer>,
+}
+
+impl Log {
+    /// Makes `CURRENT` name the next generation, and deletes the files of this one.
+    fn switch(&mut self, dir: &Path) -> Result<()> {
+        if self.next.is_some() {
+            point(dir, self.generation + 1)?;
+        }
+        if let Some(writer) = self.next.take() {
+            self.writer = writer;
+            self.generation += 1;
+            remove(dir, self.generation - 1);
+        }
+        Ok(())
+    }
+}
+
+/// What a catalog directory holds.
+pub struct Found {
+    pub state: State,
+    /// What `CURRENT` names; 0 if the directory shows no sign of a commit.
+    generation: u64,
+    /// `None` if an older version stopped before creating the log.
+    log: Option<log::Extent>,
 }
 
 fn snap(dir: &Path, generation: u64) -> PathBuf {
@@ -58,42 +93,75 @@ fn replay(path: &Path, state: &mut State) -> Result<log::Extent> {
     })
 }
 
-/// Loads the catalog without changing anything on disk. Returns the generation and log extent.
-pub fn load(dir: &Path) -> Result<(State, u64, log::Extent)> {
-    let mut state = State::default();
-    let current = dir.join("CURRENT");
-    let empty = log::Extent { valid: 0, total: 0 };
-    if !current.exists() {
-        return Ok((state, 0, empty));
+/// The generation `CURRENT` names, or 0 if there is no such file.
+fn current(dir: &Path) -> Result<u64> {
+    match std::fs::read(dir.join("CURRENT")) {
+        Ok(text) => {
+            let current = serde_json::from_slice(&text).map(|c: Current| c.generation);
+            current.map_err(|_| Error::Corrupt("CURRENT is unreadable".into()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io_err("read CURRENT")(e)),
     }
-    let text = std::fs::read(&current).map_err(io_err("read CURRENT"))?;
-    let Current { generation } =
-        serde_json::from_slice(&text).map_err(|_| Error::Corrupt("CURRENT is unreadable".into()))?;
-    let snapshot = snap(dir, generation);
-    // Written and synced before CURRENT pointed at it, so any damage is real.
-    if replay(&snapshot, &mut state)?.is_torn() {
-        return Err(Error::Corrupt(format!("{} is damaged", snapshot.display())));
+}
+
+/// Loads the catalog without changing anything on disk.
+pub fn load(dir: &Path) -> Result<Found> {
+    match current(dir)? {
+        0 => Ok(Found { state: State::default(), generation: 0, log: None }),
+        generation => load_generation(dir, generation),
     }
-    let path = wal(dir, generation);
-    let extent = if path.exists() { replay(&path, &mut state)? } else { empty };
-    Ok((state, generation, extent))
+}
+
+fn load_generation(dir: &Path, generation: u64) -> Result<Found> {
+    let (path, older) = (wal(dir, generation), generation - 1);
+    if path.exists() {
+        let mut state = load_snapshot(dir, generation)?;
+        let extent = replay(&path, &mut state)?;
+        return Ok(Found { state, generation, log: Some(extent) });
+    }
+    // Older versions created the log after `CURRENT` named it, and went on with the previous
+    // generation if that failed. Its files are still there then, and have everything.
+    let failed = snap(dir, older).exists() && wal(dir, older).exists();
+    let mut state = load_snapshot(dir, if failed { older } else { generation })?;
+    if failed {
+        replay(&wal(dir, older), &mut state)?;
+    }
+    Ok(Found { state, generation, log: None })
+}
+
+/// Snapshots were written and synced before `CURRENT` named them, so any damage is real.
+fn load_snapshot(dir: &Path, generation: u64) -> Result<State> {
+    let (path, mut state) = (snap(dir, generation), State::default());
+    if replay(&path, &mut state)?.is_torn() {
+        return Err(Error::Corrupt(format!("{} is damaged", path.display())));
+    }
+    Ok(state)
 }
 
 impl FileJournal {
     /// Opens or creates the catalog. The caller holds `writer.lock`.
     pub fn open(dir: &Path) -> Result<(Self, State)> {
         std::fs::create_dir_all(dir).map_err(io_err("create catalog directory"))?;
-        let (state, mut generation, extent) = load(dir)?;
-        if extent.is_torn() {
-            tracing::warn!("dropping {} bytes of a torn catalog commit", extent.total - extent.valid);
-        }
-        if generation == 0 {
-            generation = 1;
-            start(dir, generation, &state)?;
-        }
-        let writer = log::Writer::open(&wal(dir, generation), extent.valid)?;
+        let found = load(dir)?;
+        let state = found.state;
+        let (generation, writer) = match found.log {
+            Some(extent) => {
+                if extent.is_torn() {
+                    tracing::warn!("dropping {} bytes of a torn catalog commit", extent.total - extent.valid);
+                }
+                (found.generation, log::Writer::open(&wal(dir, found.generation), extent.valid)?)
+            }
+            None => {
+                let generation = found.generation.max(1);
+                let writer = start(dir, generation, &state)?;
+                point(dir, generation)?;
+                remove(dir, generation - 1);
+                (generation, writer)
+            }
+        };
         log::sync_dir(dir)?;
-        let log = Arc::new(Mutex::new((generation, writer)));
+        let log = Arc::new(Mutex::new(Log { generation, writer, next: None }));
         Ok((Self { dir: dir.to_owned(), log, compact_at: COMPACT_AT }, state))
     }
 
@@ -104,11 +172,30 @@ impl FileJournal {
     }
 }
 
-/// Writes the snapshot of a generation and points `CURRENT` at it.
-fn start(dir: &Path, generation: u64, state: &State) -> Result<()> {
+/// Writes the snapshot of a generation and its empty log.
+fn start(dir: &Path, generation: u64, state: &State) -> Result<log::Writer> {
     log::replace(&snap(dir, generation), &encode(&state.dump())?)?;
+    let writer = log::Writer::open(&wal(dir, generation), 0)?;
+    log::sync_dir(dir)?;
+    Ok(writer)
+}
+
+/// Makes `CURRENT` name a generation whose files are complete.
+fn point(dir: &Path, generation: u64) -> Result<()> {
     let current = serde_json::to_vec(&Current { generation }).unwrap_or_default();
     log::replace(&dir.join("CURRENT"), &current)
+}
+
+/// Deletes the files of a generation that `CURRENT` no longer names.
+fn remove(dir: &Path, generation: u64) {
+    for path in [snap(dir, generation), wal(dir, generation)] {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("could not remove old catalog file: {e}");
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -118,31 +205,24 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 #[async_trait]
 impl Journal for FileJournal {
     async fn commit(&self, _: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
-        let log = self.log.clone();
+        let (dir, log) = (self.dir.clone(), self.log.clone());
         blocking(move || {
             let frame = encode(&ops)?;
-            log.lock().1.append(&frame)
+            let mut log = log.lock();
+            log.switch(&dir)?;
+            log.writer.append(&frame)
         })
         .await
     }
 
     async fn applied(&self, state: &RwLock<State>) -> Result<()> {
-        if self.log.lock().1.len < self.compact_at {
+        // Commits are serialized by the catalog, so nothing lands between the dump and the switch.
+        let mut log = self.log.lock();
+        if log.writer.len < self.compact_at {
             return Ok(());
         }
-        // Commits are serialized by the catalog, so nothing lands between the dump and the switch.
-        let dir = self.dir.clone();
-        let mut log = self.log.lock();
-        let (old, next) = (log.0, log.0 + 1);
-        start(&dir, next, &state.read())?;
-        *log = (next, log::Writer::open(&wal(&dir, next), 0)?);
-        log::sync_dir(&dir)?;
-        for path in [snap(&dir, old), wal(&dir, old)] {
-            if let Err(e) = std::fs::remove_file(&path) {
-                tracing::warn!("could not remove old catalog file: {e}");
-            }
-        }
-        Ok(())
+        log.next = Some(start(&self.dir, log.generation + 1, &state.read())?);
+        log.switch(&self.dir)
     }
 
     async fn ping(&self) -> Result<()> {
@@ -307,6 +387,60 @@ mod tests {
         let c = open(dir.path(), 1);
         assert!(!c.run_head(id).await.unwrap().recount);
         assert_eq!(c.get_run_by_id(id).await.unwrap().nan_count, 6);
+    }
+
+    /// Names of the projects a restart would find.
+    fn found(dir: &Path) -> Vec<String> {
+        load(dir).unwrap().state.projects().map(|(p, _)| p.slug.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_compaction_never_hides_a_commit() {
+        // Creating the next log fails, then naming the next generation does.
+        for (blocked, accepts) in [("catalog-000002.log", true), ("CURRENT.tmp", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = open(dir.path(), u64::MAX);
+            c.ensure_project("local", "one").await.unwrap();
+            drop(c);
+            let blocked = dir.path().join(blocked);
+            std::fs::create_dir(&blocked).unwrap();
+            let c = open(dir.path(), 1);
+            let mut acknowledged = vec!["one".to_owned()];
+            for name in ["two", "three", "four"] {
+                if c.ensure_project("local", name).await.is_ok() {
+                    acknowledged.push(name.into());
+                }
+                assert_eq!(found(dir.path()), acknowledged, "{}", blocked.display());
+            }
+            // While it is uncertain which generation is next, commits are refused rather than lost.
+            assert_eq!(acknowledged.len(), if accepts { 4 } else { 2 });
+            std::fs::remove_dir(&blocked).unwrap();
+            c.ensure_project("local", "last").await.unwrap();
+            acknowledged.push("last".into());
+            assert_eq!(found(dir.path()), acknowledged);
+            assert!(!wal(dir.path(), 1).exists() && current(dir.path()).unwrap() > 1, "compaction went on");
+            drop(c);
+            assert_eq!(open(dir.path(), 1).list_projects().await.unwrap().len(), acknowledged.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_without_a_log_falls_back_to_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path(), u64::MAX);
+        c.ensure_project("local", "one").await.unwrap();
+        // What older versions left when they could not create the next log: `CURRENT` names it, but
+        // commits went on in this one.
+        let state = load(dir.path()).unwrap().state;
+        log::replace(&snap(dir.path(), 2), &encode(&state.dump()).unwrap()).unwrap();
+        point(dir.path(), 2).unwrap();
+        c.ensure_project("local", "two").await.unwrap();
+        drop(c);
+        assert_eq!(found(dir.path()), ["one", "two"]);
+        let c = open(dir.path(), u64::MAX);
+        c.ensure_project("local", "three").await.unwrap();
+        drop(c);
+        assert_eq!(found(dir.path()), ["one", "two", "three"]);
     }
 
     #[tokio::test]

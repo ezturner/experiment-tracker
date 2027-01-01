@@ -202,7 +202,7 @@ impl Store {
             Mode::File => {
                 let dir = data.join("catalog");
                 if cfg.read_only {
-                    Arc::new(Catalog::new(file::load(&dir)?.0, Box::new(ReadOnly)))
+                    Arc::new(Catalog::new(file::load(&dir)?.state, Box::new(ReadOnly)))
                 } else {
                     let (journal, state) = file::FileJournal::open(&dir)?;
                     Arc::new(Catalog::new(state, Box::new(journal)))
