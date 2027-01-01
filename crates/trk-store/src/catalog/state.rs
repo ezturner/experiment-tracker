@@ -23,7 +23,7 @@ use std::{
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, HistoryParent, MetricDef, MetricId, MetricSpec, ProjectId,
     ProjectRecord, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord,
-    WriterSpec, check_slug, check_step, check_text,
+    WriterSpec, api::PatchRun, check_slug, check_step, check_text,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -610,6 +610,39 @@ impl State {
             }
         }
         Ok((r.id, r.version, ops))
+    }
+
+    /// Changes only the fields that are in `patch`, in the newest version or in the one that is
+    /// `expected`. Returns the state the run was in and the new record.
+    pub fn plan_patch(
+        &mut self,
+        run: RunId,
+        patch: &PatchRun,
+        expected: Option<Version>,
+    ) -> Result<((RunState, RunRecordV4), Vec<Op>)> {
+        let old = self.run(run)?;
+        let (was, version) = (old.state, expected.unwrap_or(old.version));
+        let mut r = old.clone();
+        r.state = patch.state.unwrap_or(r.state);
+        r.display_name = patch.display_name.clone().or(r.display_name);
+        r.group = patch.group.clone().or(r.group);
+        r.tags = patch.tags.clone().unwrap_or(r.tags);
+        r.notes = patch.notes.clone().or(r.notes);
+        match (&mut r.config, &patch.config) {
+            (serde_json::Value::Object(old), Some(serde_json::Value::Object(new))) => {
+                old.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            (old, Some(new)) => *old = new.clone(),
+            _ => {}
+        }
+        for (k, v) in patch.summary.iter().flatten() {
+            r.summary.entry(k.clone()).or_default().merge(v);
+        }
+        let (_, _, ops) = self.plan_put_run(&r, Some(version))?;
+        match &ops[..] {
+            [Op::Run(new), ..] => Ok(((was, (**new).clone()), ops)),
+            _ => Err(Error::Unavailable("unexpected catalog plan".into())),
+        }
     }
 
     /// Closes the newest attempt if nothing has closed it yet.

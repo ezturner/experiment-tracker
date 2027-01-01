@@ -15,7 +15,8 @@ pub use state::{LIVE_SAMPLE, Lease, LineageRef, Next, Op, RunGraph, RunHead, Sta
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, MetricDef, MetricSpec, ProjectId, ProjectRecord, Result, RunId,
-    RunRecordV4, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec, api::RunsTableQuery,
+    RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec,
+    api::{PatchRun, RunsTableQuery},
 };
 
 /// What other nodes changed.
@@ -192,6 +193,15 @@ impl RunStoreV4 for Catalog {
 
     async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version)> {
         self.write(|s| s.plan_put_run(run, expected).map(|(id, version, ops)| ((id, version), ops))).await
+    }
+
+    async fn patch_run(
+        &self,
+        run: RunId,
+        patch: &PatchRun,
+        expected: Option<Version>,
+    ) -> Result<(RunState, RunRecordV4)> {
+        self.write(|s| s.plan_patch(run, patch, expected)).await
     }
 
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)> {

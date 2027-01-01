@@ -425,43 +425,18 @@ impl Store {
         }
     }
 
-    /// Applies a partial update. Without `expected` the newest version is retried on a race.
+    /// Applies a partial update to the `expected` version, or to the newest one.
     pub async fn patch_run(
         self: &Arc<Self>,
         run: RunId,
         patch: PatchRun,
         expected: Option<i64>,
     ) -> Result<RunRecordV4> {
-        for attempt in 0.. {
-            let old = self.runs.get_run_by_id(run).await?;
-            let mut r = old.clone();
-            r.state = patch.state.unwrap_or(r.state);
-            r.display_name = patch.display_name.clone().or(r.display_name);
-            r.group = patch.group.clone().or(r.group);
-            r.tags = patch.tags.clone().unwrap_or(r.tags);
-            r.notes = patch.notes.clone().or(r.notes);
-            match (&mut r.config, &patch.config) {
-                (serde_json::Value::Object(old), Some(serde_json::Value::Object(new))) => {
-                    old.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-                (old, Some(new)) => *old = new.clone(),
-                _ => {}
-            }
-            for (k, v) in patch.summary.iter().flatten() {
-                r.summary.entry(k.clone()).or_default().merge(v);
-            }
-            match self.runs.put_run(&r, Some(expected.unwrap_or(old.version))).await {
-                Ok(_) => {
-                    if r.state.is_terminal() && !old.state.is_terminal() {
-                        self.archive(run);
-                    }
-                    return self.runs.get_run_by_id(run).await;
-                }
-                Err(Error::Conflict(_)) if expected.is_none() && attempt < 8 && old.state.can_become(r.state) => {}
-                Err(e) => return Err(e),
-            }
+        let (was, new) = self.runs.patch_run(run, &patch, expected).await?;
+        if new.state.is_terminal() && !was.is_terminal() {
+            self.archive(run);
         }
-        Err(Error::Conflict("the run keeps changing".into()))
+        Ok(new)
     }
 
     /// Seals and merges an ended run without making the caller wait.

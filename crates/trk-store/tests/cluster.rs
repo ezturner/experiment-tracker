@@ -201,6 +201,32 @@ async fn a_merge_spares_what_a_fork_elsewhere_pins() {
     c.close().await;
 }
 
+/// A node that lags behind is asked to change one field of a version it has not seen yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_patch_keeps_what_another_node_has_written() {
+    let Some(c) = Cluster::new("patch").await else { return };
+    let a = c.node().await;
+    let t = target(&a, "edited").await;
+    let b = c.node().await;
+    let seen = b.runs.get_run_by_id(t.run).await.unwrap().version;
+    let notes = |text: &str| PatchRun { notes: Some(text.into()), ..PatchRun::default() };
+    let tags = |tag: &str| PatchRun { tags: Some(vec![tag.into()]), ..PatchRun::default() };
+    let v = a.patch_run(t.run, notes("keep"), Some(seen)).await.unwrap().version;
+    assert_eq!(b.runs.get_run_by_id(t.run).await.unwrap().version, seen, "nobody has told the other node");
+
+    let r = b.patch_run(t.run, tags("one"), Some(v)).await.unwrap();
+    assert_eq!((r.version, r.notes.as_deref(), &r.tags[..]), (v + 1, Some("keep"), &["one".to_owned()][..]));
+    // The first node is behind now. The version it knows is refused, and without one the newest counts.
+    assert!(matches!(a.patch_run(t.run, notes("late"), Some(v)).await, Err(Error::Conflict(_))));
+    let config = PatchRun { config: Some(serde_json::json!({"lr": 1})), ..PatchRun::default() };
+    b.patch_run(t.run, config, None).await.unwrap();
+    let r = a.patch_run(t.run, notes("new"), None).await.unwrap();
+    assert_eq!((r.version, r.notes.as_deref(), &r.tags[..]), (v + 3, Some("new"), &["one".to_owned()][..]));
+    assert_eq!(r.config["lr"], 1);
+    drop((a, b));
+    c.close().await;
+}
+
 /// The seal of a node that was overtaken while it uploaded: the objects exist, the manifest never
 /// mentions them, and `gc` finds them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

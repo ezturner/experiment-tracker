@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
 use trk_core::{
     AttemptRecord, BatchV4, Event, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4, ProjectId, ProjectRecord,
-    Receipt, Result, RunId, RunRecordV4, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId, WriterRecord,
-    WriterSpec,
-    api::{MetricInfo, RunsTableQuery, Test},
+    Receipt, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId,
+    WriterRecord, WriterSpec,
+    api::{MetricInfo, PatchRun, RunsTableQuery, Test},
     schema::PrecisionMode,
 };
 
@@ -359,6 +359,14 @@ pub trait RunStoreV4: Send + Sync {
 
     /// Creates when `expected` is `None`, otherwise updates if the version still matches.
     async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version)>;
+    /// Changes the fields that are in `patch`, if the version is still the `expected` one. Returns the
+    /// state before the change and the new record.
+    async fn patch_run(
+        &self,
+        run: RunId,
+        patch: &PatchRun,
+        expected: Option<Version>,
+    ) -> Result<(RunState, RunRecordV4)>;
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)>;
     async fn get_run_by_id(&self, run: RunId) -> Result<RunRecordV4>;
     async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<RunsPage>;
