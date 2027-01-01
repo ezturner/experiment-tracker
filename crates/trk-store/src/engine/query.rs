@@ -1023,74 +1023,182 @@ impl Plan {
         Ok(out)
     }
 
+    /// Every metric with samples in the view, and how many.
     pub fn contents(&self) -> Result<Vec<MetricInfo>> {
-        let counts = self.count_kinds()?;
-        #[derive(Default)]
-        struct Acc {
-            writers: Vec<i32>,
-            samples: i64,
-            nan: i64,
-            first: Option<i64>,
-            last: Option<i64>,
-        }
-        let mut by_metric: FxHashMap<i32, Acc> = FxHashMap::default();
-        let mut add = |metric: i32, writer: i32, samples: i64, nan: i64, first: i64, last: i64| {
-            let a = by_metric.entry(metric).or_default();
-            a.writers.push(writer);
-            a.samples += samples;
-            a.nan += nan;
-            a.first = Some(a.first.map_or(first, |f| f.min(first)));
-            a.last = Some(a.last.map_or(last, |l| l.max(last)));
-        };
-        for s in self.scalars.iter().chain(&self.counts) {
-            let map = &self.pieces[s.piece].writers;
-            for x in &s.open.index.series {
-                add(x.metric, map.get(x.writer), x.total.count, x.total.nan, x.first, x.last);
-            }
-        }
+        let kinds = self.count_kinds()?;
+        let mut counted: Vec<i32> =
+            self.counts.iter().flat_map(|s| s.open.index.metrics.iter().map(|m| m.id)).collect();
         for p in &self.pieces {
             for t in &p.view.tables {
                 let t = t.read();
-                let own = |k: &(i32, i32)| k.0 == p.piece.attempt.0;
-                for (k, (_, writers)) in t.scalars.iter().filter(|(k, _)| own(k)) {
-                    for (w, s) in writers {
-                        add(k.1, p.writers.get(*w), s.rows.len() as i64, s.nans, s.first, s.last);
-                    }
+                counted.extend(t.counts.keys().filter(|k| k.0 == p.piece.attempt.0).map(|k| k.1));
+            }
+        }
+        counted.sort_unstable();
+        counted.dedup();
+        let info = |id: i32, counts: bool| {
+            let Some(def) = self.dict.by_id.get(&MetricId(id)) else { return Ok(None) };
+            let all = match self.totals(id, counts) {
+                Some(all) => all,
+                None if counts => self.recount_vectors(id)?,
+                None => self.recount_samples(id)?,
+            };
+            let (Some(first), Some(last)) = (all.iter().map(|t| t.1.first).min(), all.iter().map(|t| t.1.last).max())
+            else {
+                return Ok(None);
+            };
+            let mut writers: Vec<i32> = all.iter().map(|t| t.0.1).collect();
+            writers.sort_unstable();
+            writers.dedup();
+            Ok(Some(MetricInfo {
+                id: def.id,
+                name: def.spec.name.clone(),
+                kind: def.spec.kind,
+                counts: kinds.get(&id).copied(),
+                clock: def.spec.clock,
+                unit: def.spec.unit.clone(),
+                goal: def.spec.goal,
+                writers: writers.len() as u32,
+                samples: all.iter().map(|t| t.1.samples).sum(),
+                nan_count: all.iter().map(|t| t.1.nan).sum(),
+                first,
+                last,
+            }))
+        };
+        let scalars = self.metrics()?.into_par_iter().map(|id| info(id, false));
+        let found = scalars.chain(counted.into_par_iter().map(|id| info(id, true)));
+        let mut out: Vec<MetricInfo> = found.filter_map(Result::transpose).collect::<Result<_>>()?;
+        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// What each writer logged in each piece, from indexes alone. `None` if a source is visible only
+    /// in part, or if two of them may hold the same step.
+    fn totals(&self, metric: i32, counts: bool) -> Option<Vec<(Who, Tally)>> {
+        let clock = self.dict.by_id.get(&MetricId(metric)).map_or(Clock::Step, |m| m.spec.clock);
+        let mut all: Vec<(Who, Tally)> = vec![];
+        for s in if counts { &self.counts } else { &self.scalars } {
+            let Some(m) = s.open.index.metric(metric) else { continue };
+            let (p, clip) = (&self.pieces[s.piece], self.clip(s.piece, clock));
+            for x in s.open.index.series_of(m) {
+                all.push(((s.piece, p.writers.get(x.writer)), Tally::of(x, &clip, p.piece.snapshot)?));
+            }
+        }
+        for (i, p) in self.pieces.iter().enumerate() {
+            let (clip, key) = (self.clip(i, clock), (p.piece.attempt.0, metric));
+            for t in &p.view.tables {
+                let t = t.read();
+                for (writer, s) in t.scalars.get(&key).iter().filter(|_| !counts).flat_map(|(_, w)| w) {
+                    all.push(((i, p.writers.get(*writer)), s.tally(&clip, p.piece.snapshot)?));
                 }
-                for (k, writers) in t.counts.iter().filter(|(k, _)| own(k)) {
-                    for (w, rows) in writers {
-                        let at = || rows.iter().map(|r| r.at);
-                        if let (Some(a), Some(b)) = (at().min(), at().max()) {
-                            add(k.1, p.writers.get(*w), rows.len() as i64, 0, a, b);
-                        }
-                    }
+                for (writer, rows) in t.counts.get(&key).iter().filter(|_| counts).flat_map(|w| *w) {
+                    let shown = rows.iter().filter(|r| r.rev <= p.piece.snapshot && clip.contains(&r.at));
+                    all.push(((i, p.writers.get(*writer)), Tally::rising(shown.map(|r| r.at))?));
                 }
             }
         }
-        let mut out: Vec<MetricInfo> = by_metric
-            .into_iter()
-            .filter_map(|(id, mut a)| {
-                let def = self.dict.by_id.get(&MetricId(id))?;
-                a.writers.sort_unstable();
-                a.writers.dedup();
-                Some(MetricInfo {
-                    id: def.id,
-                    name: def.spec.name.clone(),
-                    kind: def.spec.kind,
-                    counts: counts.get(&id).copied(),
-                    clock: def.spec.clock,
-                    unit: def.spec.unit.clone(),
-                    goal: def.spec.goal,
-                    writers: a.writers.len() as u32,
-                    samples: a.samples,
-                    nan_count: a.nan,
-                    first: a.first.unwrap_or(0),
-                    last: a.last.unwrap_or(0),
-                })
-            })
-            .collect();
-        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        all.retain(|t| t.1.samples > 0);
+        all.sort_unstable_by_key(|(who, t)| (*who, t.first));
+        all.windows(2).all(|w| w[0].0 != w[1].0 || w[0].1.last < w[1].1.first).then_some(all)
+    }
+
+    /// The same from the winning samples.
+    fn recount_samples(&self, metric: i32) -> Result<Vec<(Who, Tally)>> {
+        let src = self.sources(metric)?;
+        let (cells, _) = self.writer_cells(&src, &[(0, WHOLE)], WHOLE, true)?;
+        let tally = |(writer, piece, cells): (i32, usize, Cells)| {
+            let cell = cells.first()?.1;
+            let own = src.writers.iter().find(|w| (w.piece, w.writer) == (piece, writer))?;
+            // A view that is described cuts off ends, never beginnings, so a part starts with a sample.
+            let first = own.parts.iter().map(|p| p.lo).min()?;
+            Some(((piece, writer), Tally { samples: cell.count, nan: cell.nan, first, last: cell.last_at }))
+        };
+        Ok(cells.into_iter().filter_map(tally).collect())
+    }
+
+    /// The same for count vectors, without reading the vectors.
+    fn recount_vectors(&self, metric: i32) -> Result<Vec<(Who, Tally)>> {
+        let mut steps: FxHashMap<Who, Vec<i64>> = FxHashMap::default();
+        for s in &self.counts {
+            let Some(m) = s.open.index.metric(metric) else { continue };
+            let (p, clip) = (&self.pieces[s.piece], self.clip(s.piece, Clock::Step));
+            for x in s.open.index.series_of(m) {
+                let rows = s.seg.locate(&s.open, x, Clock::Step, clip.start, clip.end);
+                let shown = s.seg.steps(&s.open, vec![rows], p.piece.snapshot)?;
+                let own = steps.entry((s.piece, p.writers.get(x.writer))).or_default();
+                own.extend(shown.into_iter().filter(|at| clip.contains(at)));
+            }
+        }
+        for (i, p) in self.pieces.iter().enumerate() {
+            let clip = self.clip(i, Clock::Step);
+            for t in &p.view.tables {
+                let t = t.read();
+                for (writer, rows) in t.counts.get(&(p.piece.attempt.0, metric)).into_iter().flatten() {
+                    let shown = rows.iter().filter(|r| r.rev <= p.piece.snapshot && clip.contains(&r.at));
+                    steps.entry((i, p.writers.get(*writer))).or_default().extend(shown.map(|r| r.at));
+                }
+            }
+        }
+        let tally = |(who, mut at): (Who, Vec<i64>)| {
+            at.sort_unstable();
+            at.dedup();
+            Some((who, Tally::rising(at.into_iter())?))
+        };
+        Ok(steps.into_iter().filter_map(tally).filter(|t| t.1.samples > 0).collect())
+    }
+}
+
+/// A piece and the canonical id of a writer in it. Only within one can a step be logged twice.
+type Who = (usize, i32);
+
+/// The distinct steps somebody logged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Tally {
+    pub samples: i64,
+    pub nan: i64,
+    pub first: i64,
+    pub last: i64,
+}
+
+impl Tally {
+    pub const NONE: Self = Self { samples: 0, nan: 0, first: 0, last: 0 };
+
+    /// The part of a sealed series that `clip` and `snapshot` show, if its index entry tells.
+    fn of(s: &Series, clip: &Range<i64>, snapshot: i64) -> Option<Self> {
+        if s.last < clip.start || s.first >= clip.end {
+            return Some(Self::NONE);
+        }
+        if s.rev_max > snapshot {
+            return None;
+        }
+        if clip.start <= s.first && s.last < clip.end {
+            return Some(Self { samples: s.total.count, nan: s.total.nan, first: s.first, last: s.last });
+        }
+        if s.stride == 0 || s.total.nan > 0 {
+            return None;
+        }
+        // With a constant stride, samples can be counted without looking.
+        let from = ((clip.start - s.first).max(0) as u64).div_ceil(s.stride as u64) as i64;
+        let to = (s.last.min(clip.end - 1) - s.first) / s.stride;
+        let at = |i: i64| s.first + i * s.stride;
+        Some(if from > to {
+            Self::NONE
+        } else {
+            Self { samples: to - from + 1, nan: 0, first: at(from), last: at(to) }
+        })
+    }
+
+    /// Steps in the order they were logged, if that is also their own.
+    fn rising(mut steps: impl Iterator<Item = i64>) -> Option<Self> {
+        let Some(first) = steps.next() else { return Some(Self::NONE) };
+        let mut out = Self { samples: 1, nan: 0, first, last: first };
+        for at in steps {
+            if at <= out.last {
+                return None;
+            }
+            (out.samples, out.last) = (out.samples + 1, at);
+        }
+        Some(out)
     }
 }
 

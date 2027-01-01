@@ -842,6 +842,69 @@ every_mode!(a_snapshot_expires_for_every_reader_at_once, env, {
     assert!(!readable(pinned).await);
 });
 
+every_mode!(a_run_is_described_as_it_was, env, {
+    let lab = Lab::new(env.open().await, 2).await;
+    let ids = [MetricSpec::scalar("late"), MetricSpec::fixed_counts("moe")];
+    let ids = lab.store.runs.intern_metrics(lab.project, &ids).await.unwrap();
+    let schema = SchemaOrPlacementSpec::Routing { experts: 2 };
+    let schema_id = lab.store.runs.register_schema(lab.run, &schema).await.unwrap();
+    let route = async |seq: i64, steps: std::ops::Range<i64>| {
+        let n = steps.clone().count();
+        let series = FixedCountsSeries {
+            metric: ids[1].id.0,
+            schema_id,
+            placement_id: 0,
+            width: 2,
+            steps: steps.collect(),
+            times_ms: vec![NULL; n],
+            counts: Counts::U32(vec![seq as u32; n * 2]),
+        };
+        let counts = FixedCountsBatch { series: vec![series] };
+        let r = lab.store.append_columns(lab.project, lab.run, lab.key(0, seq), ScalarColumns::default(), counts);
+        r.await.unwrap().snapshot
+    };
+    let nan_at_50 = (0..100).map(|s| (s, if s == 50 { f64::NAN } else { 1.0 }));
+    lab.log(lab.key(0, 1), nan_at_50).await.unwrap();
+    lab.log(lab.key(1, 1), line(0..50, 1.0)).await.unwrap();
+    let one = route(2, 0..10).await;
+    lab.store.seal(lab.run).await.unwrap();
+    // A correction of steps that are sealed, of scalars as well as counts, and new steps after them.
+    lab.log(lab.key(0, 3), [(50, 5.0)].into_iter().chain(line(100..120, 1.0))).await.unwrap();
+    let two = route(4, 5..15).await;
+    let child = lab.child("child", Some(("base", 59))).await;
+    lab.attempt(child, None).await;
+    // Neither the past nor the child knows this metric, or anything else from here on.
+    let mut c = ScalarColumns::default();
+    c.push(ids[0].id.0, Some(7), None, None, 1.0);
+    let counts = FixedCountsBatch::default();
+    lab.store.append_columns(lab.project, lab.run, lab.key(1, 2), c, counts).await.unwrap();
+    lab.log(lab.key(0, 5), line(120..130, 1.0)).await.unwrap();
+
+    // Name, writers, samples, NaNs, and the first and last step.
+    let describe = async |run: RunId, snapshot: Option<i64>| {
+        let d = lab.store.run_detail_at(run, snapshot).await.unwrap();
+        let of = |m: &MetricInfo| (m.name.clone(), m.writers, m.samples, m.nan_count, m.first, m.last);
+        d.metrics.iter().map(of).collect::<Vec<_>>()
+    };
+    let row = |name: &str, writers, samples, nan, first, last| (name.to_owned(), writers, samples, nan, first, last);
+    let routed = row("moe", 1, 15, 0, 0, 14);
+    for stage in ["live", "sealed", "compacted"] {
+        if stage != "compacted" {
+            let then = [row("loss", 2, 150, 1, 0, 99), row("moe", 1, 10, 0, 0, 9)];
+            assert_eq!(describe(lab.run, Some(one)).await, then, "{stage}");
+        }
+        let then = [row("loss", 2, 170, 0, 0, 119), routed.clone()];
+        assert_eq!(describe(lab.run, Some(two)).await, then, "{stage}");
+        assert_eq!(describe(child, None).await, [row("loss", 2, 110, 0, 0, 59), routed.clone()], "{stage}");
+        let now = [row("late", 1, 1, 0, 7, 7), row("loss", 2, 180, 0, 0, 129), routed.clone()];
+        assert_eq!(describe(lab.run, None).await, now, "{stage}");
+        match stage {
+            "live" => drop(lab.store.metrics.seal(lab.run).await.unwrap()),
+            _ => drop(lab.store.metrics.compact(lab.run, 2).await.unwrap()),
+        }
+    }
+});
+
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     let lab = Lab::new(env.open().await, 2).await;
     let runs = &lab.store.runs;

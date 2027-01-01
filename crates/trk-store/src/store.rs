@@ -633,7 +633,11 @@ impl Store {
             }
         }
         if !q.groups.is_empty() {
-            let contents = self.contents(&scope, lineage.epoch()).await?;
+            // The groups are those of the run's description, which does not depend on the request. What a
+            // rewind hides of them is then empty rather than unknown.
+            let view = if let ViewMode::Execution(_) = view { view } else { ViewMode::AllAttempts };
+            let all = self.scope(graph.project, run, snapshot, view, &lineage)?;
+            let contents = self.contents(&all, lineage.epoch()).await?;
             for key in &q.groups {
                 // Folding sorts by key.
                 let g = contents.groups.binary_search_by(|g| g.key.as_str().cmp(key)).ok();

@@ -222,6 +222,32 @@ impl Reference {
             .collect()
     }
 
+    /// `(piece, writer, step)` of every visible count vector, and the newest row that holds it.
+    fn counted(
+        &self,
+        scope: &QueryScope,
+        names: &HashMap<u64, i32>,
+        metric: i32,
+    ) -> BTreeMap<(usize, i32, i64), (i64, usize)> {
+        let mut best: BTreeMap<(usize, i32, i64), (i64, usize)> = BTreeMap::new();
+        for (piece, p) in scope.pieces.iter().enumerate() {
+            let (lo, hi) = self.clip(scope, piece, metric);
+            for (i, c) in self.counts.iter().enumerate() {
+                if c.metric != metric || c.attempt != p.attempt.0 || c.rev > p.snapshot {
+                    continue;
+                }
+                // Other runs have writers that this one has no name for.
+                let writer = names[&c.slot];
+                let kept = scope.writers.as_ref().is_none_or(|w| w.iter().any(|w| w.0 == writer));
+                if kept && c.at >= lo && c.at < hi {
+                    let e = best.entry((piece, writer, c.at)).or_insert((c.seq, i));
+                    *e = (*e).max((c.seq, i));
+                }
+            }
+        }
+        best
+    }
+
     /// `(min, max, max_at, max_writer, count, nan, last per contributor)` per bucket.
     fn buckets(samples: &[Sample], width: i64, split: bool) -> BTreeMap<i64, Bucket> {
         let mut out: BTreeMap<i64, Bucket> = BTreeMap::new();
@@ -654,6 +680,7 @@ impl Bench {
         for _ in 0..rounds.div_ceil(10) {
             let snapshot = floor + self.rng.below((head - floor + 1) as u64) as i64;
             self.check_lineage(stage, run, snapshot).await?;
+            self.check_contents(stage, run, snapshot, &names).await?;
         }
         for round in 0..rounds {
             let kinds = [
@@ -751,6 +778,47 @@ impl Bench {
         }
         self.comparisons += 1;
         Ok(())
+    }
+
+    /// The metrics of a run as its description lists them, against what `all_attempts` shows.
+    async fn check_contents(
+        &mut self,
+        stage: &str,
+        run: RunId,
+        snapshot: i64,
+        names: &HashMap<u64, i32>,
+    ) -> Result<()> {
+        let q = QueryRequest {
+            view: ViewName::AllAttempts,
+            snapshot: Some(snapshot),
+            metrics: self.scalars.iter().map(|m| MetricRef::Id(*m)).collect(),
+            ..QueryRequest::new(QueryKind::Scan)
+        };
+        let scope = self.store.resolve(run, &q).await?.scope;
+        // Id, writers, samples, NaNs, and the first and last step.
+        let mut want: Vec<Line> = vec![];
+        let mut add = |metric: i32, seen: Vec<(i32, i64, bool)>| {
+            let writers: BTreeSet<i32> = seen.iter().map(|s| s.0).collect();
+            let nan = seen.iter().filter(|s| s.2).count();
+            let at = || seen.iter().map(|s| s.1);
+            if let (Some(first), Some(last)) = (at().min(), at().max()) {
+                let counts = [writers.len(), seen.len(), nan].map(|n| n as i64);
+                want.push((vec![metric.into(), counts[0], counts[1], counts[2], first, last], vec![]));
+            }
+        };
+        for m in &self.scalars {
+            let samples = self.reference.samples(&scope, names, *m);
+            add(*m, samples.iter().map(|s| (s.writer, s.at, s.value.is_nan())).collect());
+        }
+        let counted = self.reference.counted(&scope, names, self.counts);
+        add(self.counts, counted.keys().map(|(_, writer, at)| (*writer, *at, false)).collect());
+        let detail = self.store.run_detail_at(run, Some(snapshot)).await?;
+        let line =
+            |m: &MetricInfo| (vec![m.id.0.into(), m.writers.into(), m.samples, m.nan_count, m.first, m.last], vec![]);
+        let mut got: Vec<Line> = detail.metrics.iter().map(line).collect();
+        got.sort_by_key(|l| l.0[0]);
+        self.comparisons += 1;
+        compare(&format!("{stage}, run {run}, metrics at snapshot {snapshot}"), got, want)
     }
 
     /// A delta must agree with the full answer and contain every bucket that changed.
@@ -951,19 +1019,7 @@ impl Bench {
                 compare(what, got, want)
             }
             QueryKind::RoutingSum => {
-                let mut best: BTreeMap<(usize, i32, i64), (i64, usize)> = BTreeMap::new();
-                for (piece, p) in scope.pieces.iter().enumerate() {
-                    let (lo, hi) = self.reference.clip(scope, piece, self.counts);
-                    for (i, c) in self.reference.counts.iter().enumerate() {
-                        let writer = names[&c.slot];
-                        let hit = c.metric == self.counts && c.attempt == p.attempt.0 && c.rev <= p.snapshot;
-                        let kept = scope.writers.as_ref().is_none_or(|w| w.iter().any(|w| w.0 == writer));
-                        if hit && kept && c.at >= lo && c.at < hi {
-                            let e = best.entry((piece, writer, c.at)).or_insert((c.seq, i));
-                            *e = (*e).max((c.seq, i));
-                        }
-                    }
-                }
+                let best = self.reference.counted(scope, names, self.counts);
                 let steps: BTreeSet<i64> = best.keys().map(|k| k.2).collect();
                 let mut total = vec![0u64; EXPERTS as usize];
                 for (_, i) in best.values() {

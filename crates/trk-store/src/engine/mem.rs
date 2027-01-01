@@ -2,6 +2,7 @@
 
 use super::{
     counts::{CountRow, CountSource},
+    query::Tally,
     rows::Rows,
     write::{SeriesSource, SeriesSpec},
 };
@@ -19,6 +20,8 @@ pub struct LiveSeries {
     pub rows: Rows,
     /// `(at, seq)` never went backwards.
     sorted: bool,
+    /// Every sample came at a later step than the one before, so none replaced another.
+    rising: bool,
     pub first: i64,
     pub last: i64,
     pub nans: i64,
@@ -34,6 +37,21 @@ impl LiveSeries {
             (0..r.len()).max_by_key(|i| (r.at[*i], r.seq[*i], *i))?
         };
         Some((r.at[i], r.val[i]))
+    }
+
+    /// The part that `clip` and `snapshot` show, unless telling takes a sort.
+    pub(super) fn tally(&self, clip: &Range<i64>, snapshot: i64) -> Option<Tally> {
+        let r = &self.rows;
+        if !self.rising {
+            return None;
+        }
+        // Rows are in arrival order, so the visible ones come first.
+        let at = &r.at[..r.rev.partition_point(|rev| *rev <= snapshot)];
+        let (from, to) = (at.partition_point(|a| *a < clip.start), at.partition_point(|a| *a < clip.end));
+        let (Some(first), Some(last)) = (at[..to].get(from), at[..to].last()) else { return Some(Tally::NONE) };
+        let nan =
+            if to - from == r.len() { self.nans } else { r.val[from..to].iter().filter(|v| v.is_nan()).count() as i64 };
+        Some(Tally { samples: (to - from) as i64, nan, first: *first, last: *last })
     }
 }
 
@@ -83,6 +101,7 @@ impl MemTable {
             let s = writers.entry(writer).or_insert_with(|| LiveSeries {
                 rows: Rows::default(),
                 sorted: true,
+                rising: true,
                 first: i64::MAX,
                 last: i64::MIN,
                 nans: 0,
@@ -97,6 +116,7 @@ impl MemTable {
                 let r = &mut s.rows;
                 if let (Some(a), Some(q)) = (r.at.last(), r.seq.last()) {
                     s.sorted &= (*a, *q) <= (at[k], seq);
+                    s.rising &= *a < at[k];
                 }
                 if scalars.source_step[k] != NULL || !r.src.is_empty() {
                     r.src.resize(r.at.len(), NULL);

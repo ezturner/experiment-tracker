@@ -307,16 +307,20 @@ impl Segment {
             };
             let mut ranges: Vec<Range<u64>> = group.iter().map(beyond).filter(|r| !r.is_empty()).collect();
             ranges.sort_unstable_by_key(|r| r.start);
-            // Scalars and counts keep these two columns in the same place.
-            for b in self.batches(&o, ranges, |c| c == STEP || c == REV)? {
-                let (mut step, mut rev) = (vec![], vec![]);
-                extend_i64(&mut step, b.column(0))?;
-                extend_i64(&mut rev, b.column(1))?;
-                let seen = step.into_iter().zip(rev).filter(|(_, rev)| *rev <= snapshot);
-                best = seen.fold(best, |best, (at, _)| end.further(best, at));
-            }
+            best = self.steps(&o, ranges, snapshot)?.into_iter().fold(best, |best, at| end.further(best, at));
         }
         Ok(best)
+    }
+
+    /// Steps of the rows that `snapshot` shows, out of ascending ranges.
+    pub fn steps(&self, o: &Opened, ranges: Vec<Range<u64>>, snapshot: i64) -> Result<Vec<i64>> {
+        let (mut step, mut rev) = (vec![], vec![]);
+        // Scalars and counts keep these two columns in the same place.
+        for b in self.batches(o, ranges, |c| c == STEP || c == REV)? {
+            extend_i64(&mut step, b.column(0))?;
+            extend_i64(&mut rev, b.column(1))?;
+        }
+        Ok(step.into_iter().zip(rev).filter(|(_, rev)| *rev <= snapshot).map(|(at, _)| at).collect())
     }
 
     pub fn read(&self, o: &Opened, ranges: Vec<Range<u64>>, columns: Columns) -> Result<Block> {
