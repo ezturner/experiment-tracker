@@ -121,7 +121,9 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
 fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) {
     let t = cx.t;
     let mut bar = Bar::new(ui, t, rect);
-    bar.text(Side::Left, Spans::new("[/]", font::mono(), t.ink_muted));
+    if let Some(r) = bar.take(Side::Left, 22.0) {
+        paint::keycap(bar.ui.painter(), pos2(r.left(), r.center().y), "/", t);
+    }
     bar.gap(Side::Left, 6.0);
     let focus = std::mem::take(&mut cx.local.focus_filter);
     let id = egui::Id::unique("runs filter");
@@ -136,7 +138,7 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
     let checked = cx.scene.checked.len();
     let on = checked >= 2;
     let ink = if on { t.ink_primary } else { t.ink_muted };
-    let compare = bar.button(Side::Right, "compare", Spans::new(format!("[Compare ({checked})]"), font::ui(), ink));
+    let compare = bar.chip(Side::Right, "compare", Spans::new(format!("Compare ({checked})"), font::small(), ink), on);
     if let Some(r) = compare {
         let r = r.on_hover_text(if on { "what sets these runs apart (4)" } else { "check two runs to compare them" });
         if r.clicked() && on {
@@ -167,22 +169,21 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
     }
     bar.gap(Side::Left, 8.0);
     let fleet_ink = if cx.scene.fleet { t.ink_primary } else { t.ink_secondary };
-    if let Some(r) = bar.button(Side::Left, "active_fleet", Spans::new("[Active Fleet]", font::ui(), fleet_ink)) {
-        if cx.scene.fleet {
-            paint::hline(bar.ui.painter(), r.rect.left()..=r.rect.right(), rect.bottom() - 1.0, t.accent_active);
-        }
-        if r.on_hover_text("Filter live & stale jobs, sorted by anomalies, staleness and MFU drop").clicked() {
-            cx.scene.toggle_fleet();
-            cx.local.runs_row = None;
-        }
+    if let Some(r) =
+        bar.chip(Side::Left, "active_fleet", Spans::new("Active Fleet", font::small(), fleet_ink), cx.scene.fleet)
+        && r.on_hover_text("Filter live & stale jobs, sorted by anomalies, staleness and MFU drop").clicked()
+    {
+        cx.scene.toggle_fleet();
+        cx.local.runs_row = None;
     }
     bar.gap(Side::Left, 6.0);
     let current = cx.scene.filter.split_whitespace().find_map(|w| w.strip_prefix("state:")).unwrap_or("All").to_owned();
-    let states = Spans::new(format!("[State: {current} ▾]"), font::ui(), t.ink_secondary);
-    let states = bar.button(Side::Left, "states", states);
+    let states = Spans::new(format!("State: {current} ▾"), font::small(), t.ink_secondary);
+    let states = bar.chip(Side::Left, "states", states, cx.local.state_menu);
     if !cx.scene.filter.is_empty() || cx.scene.fleet || cx.scene.sort != Sort::default() {
-        let reset = bar.button(Side::Left, "reset", Spans::new("[Reset (Esc)]", font::ui(), t.ink_primary));
-        if reset.is_some_and(|r| r.clicked()) {
+        bar.gap(Side::Left, 6.0);
+        let reset = bar.chip(Side::Left, "reset", Spans::new("Reset", font::small(), t.ink_primary), false);
+        if reset.is_some_and(|r| r.on_hover_text("Reset filters and sort (Esc)").clicked()) {
             cx.scene.reset_runs_view();
         }
     }
@@ -356,7 +357,7 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
             );
             bar.gap(Side::Left, 8.0);
             if bar
-                .button(Side::Left, "copy seed", Spans::new("[Copy]", font::ui(), t.ink_primary))
+                .chip(Side::Left, "copy seed", Spans::new("Copy", font::small(), t.ink_primary), false)
                 .is_some_and(|r| r.clicked())
             {
                 bar.ui.ctx().copy_text(command.into());
@@ -365,8 +366,12 @@ fn rows(cx: &mut Cx<'_>, ui: &mut Ui, table: &RunsTable, body: Rect) {
             let text = format!("0 / {} runs match filter.", format::steps(table.total as i64));
             bar.text(Side::Left, Spans::new(text, font::mono(), t.ink_secondary));
             bar.gap(Side::Left, 8.0);
-            let reset =
-                bar.button(Side::Left, "reset empty", Spans::new("[Reset Filter (Esc)]", font::ui(), t.ink_primary));
+            let reset = bar.chip(
+                Side::Left,
+                "reset empty",
+                Spans::new("Reset Filter (Esc)", font::small(), t.ink_primary),
+                false,
+            );
             if reset.is_some_and(|r| r.clicked()) {
                 cx.scene.reset_runs_view();
                 cx.local.only_checked = false;

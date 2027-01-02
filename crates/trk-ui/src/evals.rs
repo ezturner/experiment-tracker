@@ -185,9 +185,9 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
         let resp = bar.ui.interact(face, bar.ui.scope_id().with(("eval_col", i)), Sense::click());
         let p = bar.ui.painter();
         if resp.hovered() && i > 0 {
-            p.rect_filled(face, 2.0, t.bg_hover);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.bg_hover);
         }
-        p.rect_stroke(face, 2.0, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
+        p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
         p.rect_filled(square(face.left() + 6.0, face.center().y), 0.0, t.series[i % 8]);
         let inner = Rect::from_min_max(pos2(face.left() + 17.0, face.top()), face.max - vec2(5.0 + close, 0.0));
         place(p, inner, Align2::LEFT_CENTER, text);
@@ -223,7 +223,12 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
         cx.local.add_ckpt = None;
         return;
     }
-    let Some(button) = bar.button(Side::Left, "add ckpt", Spans::new("[+Ckpt]", font::ui(), t.ink_secondary)) else {
+    let Some(button) = bar.chip(
+        Side::Left,
+        "add ckpt",
+        Spans::new("+Ckpt", font::small(), t.ink_secondary),
+        cx.local.add_ckpt.is_some(),
+    ) else {
         return;
     };
     if button.clicked() {
@@ -350,11 +355,19 @@ fn filter_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
             .on_hover_cursor(CursorIcon::PointingHand);
         let p = bar.ui.painter();
         if on {
-            p.rect_filled(face, 2.0, t.bg_selected);
-            p.rect_stroke(face, 2.0, Stroke::new(1.0, t.accent_active), StrokeKind::Inside);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
+            p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline_strong), StrokeKind::Inside);
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(face.left() + 1.0, face.bottom() - 2.0),
+                    pos2(face.right() - 1.0, face.bottom()),
+                ),
+                0.0,
+                t.accent_active,
+            );
         } else if resp.hovered() {
-            p.rect_filled(face, 2.0, t.bg_hover);
-            p.rect_stroke(face, 2.0, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.bg_hover);
+            p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
         }
         let mut text_x = face.left() + 5.0;
         if g == EvalGroup::HeldOut {
@@ -633,7 +646,7 @@ fn draw_scorecard(ui: &Ui, t: &WireframeTheme, m: &EvalMatrix, layout: &Layout, 
         let loss_color = if sc.losses > 0 { t.nan_vermilion } else { t.ink_muted };
         let (ho_str, ho_color) = match sc.heldout {
             HeldoutStatus::Ok => (" HO✓", t.healthy_green),
-            HeldoutStatus::Failed => (" HO✗", t.nan_vermilion),
+            HeldoutStatus::Failed => (" HO×", t.nan_vermilion),
             HeldoutStatus::Missing => (" HO?", t.spike_amber),
         };
         let mut spans = Spans::new(format!("{}W", sc.wins), font::footer(), t.healthy_green)
@@ -848,16 +861,16 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
         cx.scene.evals.zoom = None;
     }
 
-    // Right side actions: `[h:Hide]`, `[Open in Compare →]`, `[Inspect Failed Rollouts →]`.
+    // Right side actions: Hide, Open in Compare, Inspect Failed Rollouts.
     if bar
-        .button(Side::Right, "eval_hide", Spans::new("[h:Hide]", font::tick(), t.ink_secondary))
+        .chip(Side::Right, "eval_hide", Spans::new("Hide (h)", font::tick(), t.ink_secondary), false)
         .is_some_and(|b| b.clicked())
     {
         cx.scene.evals.drawer = false;
     }
     bar.gap(Side::Right, 6.0);
     if bar
-        .button(Side::Right, "eval_compare", Spans::new("[Open in Compare →]", font::tick(), t.ink_primary))
+        .chip(Side::Right, "eval_compare", Spans::new("Open in Compare →", font::tick(), t.ink_primary), false)
         .is_some_and(|b| b.clicked())
     {
         let mut names = vec![];
@@ -877,10 +890,11 @@ fn draw_drawer(cx: &mut Cx<'_>, ui: &mut Ui, m: &EvalMatrix, runs: &[Arc<RunDeta
     if let Some(rl) = rollout_target {
         bar.gap(Side::Right, 6.0);
         if bar
-            .button(
+            .chip(
                 Side::Right,
                 "eval_rollouts",
-                Spans::new("[Inspect Failed Rollouts →]", font::tick(), t.accent_active),
+                Spans::new("Inspect Failed Rollouts →", font::tick(), t.accent_active),
+                false,
             )
             .is_some_and(|b| b.clicked())
         {
@@ -1108,7 +1122,7 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
     }
     bar.separator(Side::Left);
     if bar
-        .button(Side::Left, "copy_eval_tsv", Spans::new("[Copy TSV]", font::footer(), t.ink_secondary))
+        .chip(Side::Left, "copy_eval_tsv", Spans::new("Copy TSV", font::footer(), t.ink_secondary), false)
         .is_some_and(|b| b.clicked())
     {
         bar.ui.ctx().copy_text(m.to_tsv());
@@ -1116,7 +1130,7 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
     }
     bar.gap(Side::Left, 4.0);
     if bar
-        .button(Side::Left, "copy_eval_mcp", Spans::new("[Copy MCP]", font::footer(), t.ink_secondary))
+        .chip(Side::Left, "copy_eval_mcp", Spans::new("Copy MCP", font::footer(), t.ink_secondary), false)
         .is_some_and(|b| b.clicked())
     {
         let snaps = cx.session.eval_snapshots(cx.scene);

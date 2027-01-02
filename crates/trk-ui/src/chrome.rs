@@ -15,7 +15,7 @@ use trk_viz_data::{Failure, series::median};
 use trk_viz_scene::{
     evals::{EvalMode, EvalSort},
     format,
-    link::{Align, BandMode, Colormap, Compute, ComputePolicy, Kinds, Screen, Theme},
+    link::{Align, BandMode, Colormap, Compute, ComputePolicy, Kinds, Screen},
     timing::{Quantiles, SweepResult, ratio},
 };
 
@@ -28,24 +28,32 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut bar = Bar::new(ui, t, r);
         bar.text(Side::Left, Spans::new("trk", font::brand(), t.ink_primary));
 
-        // Right actions (Spotify / Linear quiet header): Settings | Display ▾ | SQL | (pinned snap)
-        let settings_ink = if cx.scene.settings { t.ink_primary } else { t.ink_secondary };
-        if let Some(r) = bar.button(Side::Right, "settings", Spans::new("Settings", font::ui(), settings_ink)) {
-            if cx.scene.settings {
+        // Right actions (Zed / Linear quiet header): Settings | Display ▾ | SQL | (pinned snap)
+        let in_settings = cx.scene.settings;
+        let settings_ink = if in_settings { t.ink_primary } else { t.ink_secondary };
+        let settings_galley = Spans::new("Settings", font::ui(), settings_ink).galley(bar.ui.painter());
+        if let Some(btn_r) = bar.take(Side::Right, settings_galley.size().x.ceil() + 24.0) {
+            let resp = bar
+                .click(btn_r, "settings")
+                .on_hover_text("Appearance, compute, workspace & developer settings (Ctrl ,)");
+            if in_settings {
+                let face = btn_r.shrink2(vec2(0.0, 3.0));
+                bar.ui.painter().rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
                 let line = Rect::from_min_max(
-                    pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
-                    pos2(r.rect.right() - 4.0, r.rect.bottom()),
+                    pos2(btn_r.left() + 4.0, btn_r.bottom() - 2.0),
+                    pos2(btn_r.right() - 4.0, btn_r.bottom()),
                 );
                 bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
             }
-            if r.on_hover_text("Appearance, compute, workspace & developer settings (Ctrl ,)").clicked() {
-                cx.scene.settings = !cx.scene.settings;
-                if cx.scene.settings {
-                    cx.scene.display_menu = false;
-                }
+            let gear_center = pos2(btn_r.left() + 11.0, btn_r.center().y);
+            paint::gear(bar.ui.painter(), gear_center, 5.2, if in_settings { t.accent_active } else { settings_ink });
+            let at = pos2(btn_r.left() + 20.0, btn_r.center().y - settings_galley.size().y * 0.5);
+            bar.ui.painter().galley(paint::snap(bar.ui.painter(), at), settings_galley, egui::Color32::PLACEHOLDER);
+            if resp.clicked() {
+                cx.scene.toggle_settings();
             }
         }
-        if cx.scene.screen.has_display_options() {
+        if !in_settings && cx.scene.screen.has_display_options() {
             bar.separator(Side::Right);
             let disp_ink = if cx.scene.display_menu { t.ink_primary } else { t.ink_secondary };
             if let Some(r) = bar.button(Side::Right, "display", Spans::new("Display ▾", font::ui(), disp_ink)) {
@@ -59,15 +67,16 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                 if r.on_hover_text("View and overlay options for this screen").clicked() {
                     cx.scene.display_menu = !cx.scene.display_menu;
                     if cx.scene.display_menu {
-                        cx.scene.settings = false;
+                        cx.scene.close_settings();
                     }
                 }
             }
         }
         bar.separator(Side::Right);
-        let sql_ink = if cx.scene.sql.open { t.ink_primary } else { t.ink_secondary };
+        let sql_on = !in_settings && cx.scene.sql.open;
+        let sql_ink = if sql_on { t.ink_primary } else { t.ink_secondary };
         if let Some(r) = bar.button(Side::Right, "sql", Spans::new("SQL", font::ui(), sql_ink)) {
-            if cx.scene.sql.open {
+            if sql_on {
                 let line = Rect::from_min_max(
                     pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
                     pos2(r.rect.right() - 4.0, r.rect.bottom()),
@@ -75,7 +84,14 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                 bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
             }
             if r.on_hover_text("Ask with SQL, read-only (Shift S)").clicked() {
-                crate::sql::toggle(cx.scene, cx.local);
+                if in_settings {
+                    cx.scene.close_settings();
+                    if !cx.scene.sql.open {
+                        crate::sql::toggle(cx.scene, cx.local);
+                    }
+                } else {
+                    crate::sql::toggle(cx.scene, cx.local);
+                }
             }
         }
         if let Some(snap) = cx.scene.snap {
@@ -113,10 +129,14 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
 
         for (i, (screen, name)) in tabs.iter().enumerate() {
             let on = cx.scene.screen == *screen;
-            let ink = if on { t.ink_primary } else { t.ink_secondary };
+            let ink = if on && !in_settings { t.ink_primary } else { t.ink_secondary };
             let galley = Spans::new(*name, font::ui(), ink).galley(bar.ui.painter());
             let Some(tab) = bar.take(Side::Left, galley.size().x + TAB) else { continue };
             let response = bar.click(tab, ("tab", i)).on_hover_text(format!("{} ({})", screen.name(), screen.digit()));
+            if on && !in_settings {
+                let face = tab.shrink2(vec2(1.0, 3.0));
+                bar.ui.painter().rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
+            }
             let at = tab.center() - galley.size() / 2.0;
             bar.ui.painter().galley(paint::snap(bar.ui.painter(), at), galley, t.ink_primary);
             if on {
@@ -124,7 +144,8 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                     pos2(tab.left() + 4.0, tab.bottom() - 2.0),
                     pos2(tab.right() - 4.0, tab.bottom()),
                 );
-                bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
+                let bar_color = if in_settings { t.hairline_strong } else { t.accent_active };
+                bar.ui.painter().rect_filled(line, 0.0, bar_color);
             }
             if response.clicked() {
                 cx.go(*screen);
@@ -197,7 +218,7 @@ pub fn problem(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut bar = Bar::new(ui, t, r);
         let ink = if p.failure.is_temporary() { t.spike_amber } else { t.nan_vermilion };
         if bar
-            .button(Side::Right, "retry", Spans::new("[Retry Now]", font::ui(), t.ink_primary))
+            .chip(Side::Right, "retry", Spans::new("Retry Now", font::small(), t.ink_primary), false)
             .is_some_and(|r| r.clicked())
         {
             cx.session.retry();
@@ -234,7 +255,7 @@ pub fn missing_run(cx: &mut Cx<'_>, ui: &mut Ui) {
                 place(ui.painter(), line(0.0), Align2::LEFT_CENTER, Spans::new(text, font::mono(), t.nan_vermilion));
                 let mut bar = Bar::new(ui, t, line(1.0));
                 if bar
-                    .button(Side::Left, "back", Spans::new("[Back to Runs (1)]", font::ui(), t.ink_primary))
+                    .chip(Side::Left, "back", Spans::new("Back to Runs (1)", font::small(), t.ink_primary), false)
                     .is_some_and(|r| r.clicked())
                 {
                     cx.go(Screen::Runs);
@@ -274,7 +295,9 @@ pub fn stand_in(cx: &mut Cx<'_>, ui: &mut Ui, what: &str) {
         let mut bar = Bar::new(ui, t, r);
         let mono = |s: &str, c| Spans::new(s, font::mono(), c);
         let small = |s: &str| Spans::new(s, font::small(), t.ink_muted);
-        if bar.button(Side::Right, "keep", mono("[Open Its Curves (2)]", t.ink_secondary)).is_some_and(|b| b.clicked())
+        if bar
+            .chip(Side::Right, "keep", Spans::new("Open Its Curves (2)", font::small(), t.ink_secondary), false)
+            .is_some_and(|b| b.clicked())
         {
             cx.scene.keep_stand_in();
             cx.go(Screen::Run);
@@ -283,9 +306,8 @@ pub fn stand_in(cx: &mut Cx<'_>, ui: &mut Ui, what: &str) {
         bar.text(Side::Left, mono(&missing, t.ink_secondary));
         bar.text(Side::Left, small(&format!("  logged no {what} · showing  ")));
         let now = cx.scene.run.clone().unwrap_or_default();
-        let label =
-            mono("[", t.ink_muted).then(&now, font::mono(), t.ink_primary).then(" ▾]", font::mono(), t.ink_muted);
-        if let Some(b) = bar.button(Side::Left, "other run", label)
+        let label = mono(&now, t.ink_primary).then(" ▾", font::mono(), t.ink_muted);
+        if let Some(b) = bar.chip(Side::Left, "other run", label, false)
             && b.clicked()
         {
             cx.local.open_menu(Menu::Run, b.rect.left_bottom());
@@ -319,10 +341,11 @@ pub fn missing_files(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
         let mut bar = Bar::new(ui, t, line(1.0));
         bar.text(Side::Left, Spans::new(format!("{what} at:"), font::mono(), t.ink_muted));
         for s in steps.iter().rev().take(8) {
-            let label = Spans::new(format!("[{}]", format::steps(*s)), font::mono(), t.ink_primary);
-            if bar.button(Side::Left, ("step", s), label).is_some_and(|b| b.clicked()) {
+            let label = Spans::new(format::steps(*s), font::mono(), t.ink_primary);
+            if bar.chip(Side::Left, ("step", s), label, false).is_some_and(|b| b.clicked()) {
                 if traces { cx.scene.traces.open(*s) } else { cx.scene.rollouts.open(*s) }
             }
+            bar.gap(Side::Left, 4.0);
         }
     } else if steps.is_empty() && cx.session.knows_files() && cx.session.runs_with(cx.scene.screen).is_empty() {
         say(ui, 0.0, format!("no run of this project has logged {what} yet"), t.ink_secondary);
@@ -434,7 +457,7 @@ fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
     };
     let snap = cx.session.snapshot(cx.scene).unwrap_or(d.snapshot);
     let label = match cx.scene.snap {
-        Some(_) => mono(format!("snap={snap} [pinned · Resume Live]"), t.spike_amber),
+        Some(_) => mono(format!("snap={snap} · pinned · Resume Live"), t.spike_amber),
         None => mono("snap=".into(), t.ink_muted).then(snap.to_string(), font::footer(), t.ink_primary),
     };
     let tip = if cx.scene.snap.is_some() {
@@ -476,7 +499,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     let mut bar = Bar::new(ui, t, r);
     let mono = |s: String, c| Spans::new(s, font::footer(), c);
     const DIGIT: f32 = 6.6;
-    if bar.button(Side::Right, "help", mono("[?]".into(), t.ink_secondary)).is_some_and(|r| r.clicked()) {
+    if bar.chip(Side::Right, "help", mono("?".into(), t.ink_secondary), cx.scene.help).is_some_and(|r| r.clicked()) {
         cx.scene.help = !cx.scene.help;
     }
     bar.separator(Side::Right);
@@ -532,11 +555,8 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     bar.separator(Side::Right);
     let (glyph, name, ink) = route_label(cx);
     let dot = if on_gpu { t.accent_active } else { t.ink_secondary };
-    let label = mono("[".into(), t.ink_muted)
-        .then(glyph, font::footer(), dot)
-        .then(format!(" {name}"), font::footer(), ink)
-        .then("]", font::footer(), t.ink_muted);
-    let button = bar.button(Side::Right, "profile", label);
+    let label = mono(glyph.into(), dot).then(format!(" {name}"), font::footer(), ink);
+    let button = bar.chip(Side::Right, "profile", label, cx.scene.profiler);
     let all = button.as_ref().map(|b| Rect::from_min_max(b.rect.min, pos2(r.right() - 34.0, r.bottom())));
     if let Some(all) = all {
         let r = bar
@@ -584,7 +604,7 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
         let row = |i: f32| Rect::from_min_size(r.min + vec2(0.0, 24.0 + 18.0 * i), vec2(r.width(), 18.0));
         let mut head = Bar::new(ui, t, Rect::from_min_size(r.min, vec2(r.width(), 24.0)));
         if head
-            .button(Side::Right, "close profiler", Spans::new("[×]", font::mono(), t.ink_secondary))
+            .button(Side::Right, "close profiler", Spans::new("×", font::mono(), t.ink_secondary))
             .is_some_and(|r| r.clicked())
         {
             cx.scene.profiler = false;
@@ -670,7 +690,7 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
             None => {
                 let on = cx.scene.can_sweep() && cx.session.viewport(cx.scene).is_some();
                 let ink = if on { t.ink_primary } else { t.ink_muted };
-                let b = bar.button(Side::Left, "sweep", Spans::new("[Run 100-Frame A/B Sweep]", font::ui(), ink));
+                let b = bar.chip(Side::Left, "sweep", Spans::new("Run 100-Frame A/B Sweep", font::small(), ink), false);
                 let tip = if on {
                     "10 warm-up and 100 measured frames each, panning ±1 %"
                 } else {
@@ -682,8 +702,9 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
         }
         if progress.is_none() {
+            bar.gap(Side::Left, 6.0);
             let s = swept.unwrap_or(SweepResult { gpu, cpu });
-            let b = bar.button(Side::Left, "copy tsv", Spans::new("[Copy TSV]", font::ui(), t.ink_primary));
+            let b = bar.chip(Side::Left, "copy tsv", Spans::new("Copy TSV", font::small(), t.ink_primary), false);
             if b.is_some_and(|b| b.clicked()) {
                 ui_copy(cx, bar.ui, s.tsv(cx.gpu.backend));
             }
@@ -902,6 +923,8 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
     let on_run = |cx: &mut Cx<'_>| {
         if !matches!(cx.scene.screen, Screen::Run | Screen::Routing) {
             cx.scene.go(Screen::Run);
+        } else {
+            cx.scene.close_settings();
         }
     };
     match c {
@@ -926,26 +949,48 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.go(Screen::Run);
             cx.scene.tree = !cx.scene.tree;
         }
-        Command::ResetZoom => cx.scene.reset_zoom(),
+        Command::ResetZoom => {
+            cx.scene.close_settings();
+            cx.scene.reset_zoom();
+        }
         Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
-        Command::Settings => {
-            cx.scene.settings = !cx.scene.settings;
-            cx.scene.display_menu = false;
-        }
+        Command::Settings => cx.scene.toggle_settings(),
         Command::Telemetry => cx.scene.show_telemetry = !cx.scene.show_telemetry,
-        Command::Profiler => cx.scene.profiler = !cx.scene.profiler,
+        Command::Profiler => {
+            if cx.scene.settings {
+                cx.scene.close_settings();
+                cx.scene.profiler = true;
+            } else {
+                cx.scene.profiler = !cx.scene.profiler;
+            }
+        }
         Command::Pin => {
             cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
             cx.session.refresh_run();
         }
         Command::Ledger => {
+            let from_settings = cx.scene.settings;
             let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
             cx.go(Screen::Run);
-            cx.scene.ledger = !on;
+            cx.scene.ledger = if from_settings { true } else { !on };
         }
-        Command::Sql(None) => crate::sql::toggle(cx.scene, cx.local),
-        Command::Sql(Some(i)) => cx.scene.sql.choose(i),
+        Command::Sql(None) => {
+            if cx.scene.settings {
+                cx.scene.close_settings();
+                if !cx.scene.sql.open {
+                    crate::sql::toggle(cx.scene, cx.local);
+                } else {
+                    cx.local.focus_sql = true;
+                }
+            } else {
+                crate::sql::toggle(cx.scene, cx.local);
+            }
+        }
+        Command::Sql(Some(i)) => {
+            cx.scene.close_settings();
+            cx.scene.sql.choose(i);
+        }
         Command::OnlyChecked => {
             cx.go(Screen::Runs);
             cx.local.only_checked = !cx.local.only_checked;
@@ -955,15 +1000,28 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             ctx.copy_text(link);
             cx.local.toast = Some(("link copied".into(), cx.time + 1.5));
         }
-        Command::Perfetto => crate::traces::perfetto(cx),
-        Command::SaveTrace => crate::traces::save(cx),
-        Command::ExportRollouts => crate::rollouts::export(cx),
-        Command::CopyEpisode => crate::rollouts::copy_json(cx, ctx),
+        Command::Perfetto => {
+            cx.scene.close_settings();
+            crate::traces::perfetto(cx);
+        }
+        Command::SaveTrace => {
+            cx.scene.close_settings();
+            crate::traces::save(cx);
+        }
+        Command::ExportRollouts => {
+            cx.scene.close_settings();
+            crate::rollouts::export(cx);
+        }
+        Command::CopyEpisode => {
+            cx.scene.close_settings();
+            crate::rollouts::copy_json(cx, ctx);
+        }
         Command::Run(name) => {
             if matches!(cx.scene.screen, Screen::Routing | Screen::Traces | Screen::Rollouts) {
-                cx.scene.select_run(&name)
+                cx.scene.select_run(&name);
+                cx.scene.close_settings();
             } else {
-                cx.scene.open_run(&name)
+                cx.scene.open_run(&name);
             }
         }
         Command::Metric(id) => {
@@ -977,20 +1035,6 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
         }
     }
 }
-
-const SETTINGS_W: f32 = 448.0;
-const SETTINGS_HEAD: f32 = 32.0;
-const SETTINGS_SEC_GAP: f32 = 6.0;
-const SETTINGS_SEC_HEAD: f32 = 20.0;
-const SETTINGS_ROW: f32 = 28.0;
-const SETTINGS_ROW_SM: f32 = 26.0;
-const SETTINGS_PAD_BOTTOM: f32 = 8.0;
-const SETTINGS_H: f32 = SETTINGS_HEAD
-    + (SETTINGS_SEC_GAP + SETTINGS_SEC_HEAD + SETTINGS_ROW * 2.0)
-    + (SETTINGS_SEC_GAP * 2.0 + SETTINGS_SEC_HEAD + SETTINGS_ROW * 2.0)
-    + (SETTINGS_SEC_GAP * 2.0 + SETTINGS_SEC_HEAD + SETTINGS_ROW_SM + SETTINGS_ROW)
-    + (SETTINGS_SEC_GAP * 2.0 + SETTINGS_SEC_HEAD + SETTINGS_ROW + SETTINGS_ROW_SM)
-    + SETTINGS_PAD_BOTTOM;
 
 const DISPLAY_W: f32 = 288.0;
 const DISPLAY_HEAD: f32 = 30.0;
@@ -1010,190 +1054,6 @@ const fn display_popover_rows(screen: Screen) -> usize {
 
 const fn display_popover_height(screen: Screen) -> f32 {
     DISPLAY_HEAD + DISPLAY_TOP_GAP + DISPLAY_ROW * display_popover_rows(screen) as f32 + DISPLAY_PAD_BOTTOM
-}
-
-/// Settings modal (`Ctrl+,` or top-right `Settings`), matching `design/trk-ui.fig`.
-pub fn settings_modal(cx: &mut Cx<'_>, ctx: &egui::Context) {
-    let t = cx.t;
-    let screen = ctx.content_rect();
-    let size_box = vec2(SETTINGS_W, SETTINGS_H);
-    let at = pos2((screen.right() - size_box.x - 12.0).max(12.0), size::TOP_BAR + 8.0);
-    let r = Rect::from_min_size(at, size_box);
-    let mut close = false;
-    Area::new(Id::unique("settings_modal")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
-        ui.allocate_rect(r, Sense::click());
-        paint::box_(ui.painter(), t, r);
-
-        let mut y = r.top();
-        let next_row = |y: &mut f32, h: f32| {
-            let rect = Rect::from_min_size(pos2(r.left() + 8.0, *y), vec2(r.width() - 16.0, h));
-            *y += h;
-            rect
-        };
-
-        // Header
-        let head_r = next_row(&mut y, SETTINGS_HEAD);
-        paint::hline(ui.painter(), r.left()..=r.right(), head_r.bottom(), t.hairline);
-        let mut head = Bar::new(ui, t, head_r);
-        head.text(Side::Left, Spans::new("Settings", font::brand(), t.ink_primary));
-        if head
-            .button(Side::Right, "close_settings", Spans::new("×", font::mono(), t.ink_secondary))
-            .is_some_and(|b| b.clicked())
-        {
-            close = true;
-        }
-
-        // Section 1: Appearance
-        y += SETTINGS_SEC_GAP;
-        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
-        place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("APPEARANCE", font::small(), t.ink_muted));
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
-            row.text(Side::Left, Spans::new("Theme", font::ui(), t.ink_primary));
-            let now = cx.scene.theme;
-            let items = [
-                (
-                    Theme::Dark,
-                    Spans::new("Dark", font::small(), if now == Theme::Dark { t.ink_primary } else { t.ink_secondary }),
-                ),
-                (
-                    Theme::Light,
-                    Spans::new(
-                        "Light",
-                        font::small(),
-                        if now == Theme::Light { t.ink_primary } else { t.ink_secondary },
-                    ),
-                ),
-            ];
-            if let Some(th) = row.segments(Side::Right, "set_theme", &items, |x| x == now) {
-                cx.scene.theme = th;
-            }
-        }
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
-            row.text(
-                Side::Left,
-                Spans::new("Heatmap palette", font::ui(), t.ink_primary).then(
-                    "  (LogRatio: MoE)",
-                    font::small(),
-                    t.ink_muted,
-                ),
-            );
-            let now = cx.scene.colormap;
-            let items = Colormap::ALL.map(|c| {
-                (c, Spans::new(c.name(), font::small(), if c == now { t.ink_primary } else { t.ink_secondary }))
-            });
-            if let Some(cm) = row.segments(Side::Right, "set_cmap", &items, |x| x == now) {
-                cx.scene.colormap = cm;
-            }
-        }
-
-        // Section 2: Performance & Compute
-        y += SETTINGS_SEC_GAP;
-        paint::hline(ui.painter(), r.left() + 8.0..=r.right() - 8.0, y, t.hairline);
-        y += SETTINGS_SEC_GAP;
-        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
-        place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("PERFORMANCE & COMPUTE", font::small(), t.ink_muted));
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
-            row.text(Side::Left, Spans::new("Compute backend", font::ui(), t.ink_primary));
-            if cx.gpu.compute {
-                let now = cx.scene.chosen_compute();
-                let items = ComputePolicy::ALL.map(|c| {
-                    let lbl = ["Auto", "GPU", "CPU"][c as usize];
-                    (c, Spans::new(lbl, font::small(), if c == now { t.ink_primary } else { t.ink_secondary }))
-                });
-                if let Some(c) = row.segments(Side::Right, "set_compute", &items, |x| x == now) {
-                    cx.scene.choose_compute(c);
-                }
-            } else {
-                row.text(Side::Right, Spans::new(format!("CPU ({})", cx.gpu.backend), font::mono(), t.ink_muted));
-            }
-        }
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
-            row.text(Side::Left, Spans::new("GPU / CPU Profiler", font::ui(), t.ink_primary));
-            let lbl = if cx.scene.profiler { "Hide Profiler" } else { "Open Profiler (Shift+P)" };
-            if row
-                .button(Side::Right, "set_profiler", Spans::new(lbl, font::small(), t.accent_active))
-                .is_some_and(|b| b.clicked())
-            {
-                cx.scene.profiler = !cx.scene.profiler;
-            }
-        }
-
-        // Section 3: Workspace & Snapshot
-        y += SETTINGS_SEC_GAP;
-        paint::hline(ui.painter(), r.left() + 8.0..=r.right() - 8.0, y, t.hairline);
-        y += SETTINGS_SEC_GAP;
-        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
-        place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("WORKSPACE & SNAPSHOT", font::small(), t.ink_muted));
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW_SM));
-            row.text(Side::Left, Spans::new("Storage mode", font::ui(), t.ink_primary));
-            let mode = cx.session.projects().map_or("File", |p| match p.mode.as_str() {
-                "local" => "PG+Local",
-                "cluster" => "Cluster",
-                _ => "Mem/File",
-            });
-            let src = if cx.local.direct { format!("{mode} · direct") } else { mode.into() };
-            row.text(Side::Right, Spans::new(src, font::mono(), t.ink_secondary));
-        }
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
-            row.text(Side::Left, Spans::new("Snapshot", font::ui(), t.ink_primary));
-            let snap_now = cx.session.snapshot(cx.scene);
-            let lbl = match cx.scene.snap {
-                Some(s) => format!("Pinned snap={s} · Resume Live"),
-                None => match snap_now {
-                    Some(s) => format!("Live (snap={s}) · Pin"),
-                    None => "Live (head)".into(),
-                },
-            };
-            let ink = if cx.scene.snap.is_some() { t.spike_amber } else { t.accent_active };
-            if row.button(Side::Right, "set_snap", Spans::new(lbl, font::mono(), ink)).is_some_and(|b| b.clicked()) {
-                cx.scene.snap = if cx.scene.snap.is_some() { None } else { snap_now };
-                cx.session.refresh_run();
-            }
-        }
-
-        // Section 4: Developer & Shortcuts
-        y += SETTINGS_SEC_GAP;
-        paint::hline(ui.painter(), r.left() + 8.0..=r.right() - 8.0, y, t.hairline);
-        y += SETTINGS_SEC_GAP;
-        let sec = next_row(&mut y, SETTINGS_SEC_HEAD);
-        place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("DEVELOPER & SHORTCUTS", font::small(), t.ink_muted));
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW));
-            row.text(Side::Left, Spans::new("Render telemetry footer", font::ui(), t.ink_primary));
-            let on = cx.scene.show_telemetry;
-            let items = [
-                (false, Spans::new("Off", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
-                (true, Spans::new("On", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
-            ];
-            if let Some(v) = row.segments(Side::Right, "set_telemetry", &items, |x| x == on) {
-                cx.scene.show_telemetry = v;
-            }
-        }
-        {
-            let mut row = Bar::new(ui, t, next_row(&mut y, SETTINGS_ROW_SM));
-            row.text(Side::Left, Spans::new("Keyboard shortcuts bar", font::ui(), t.ink_primary));
-            let lbl = if cx.scene.help { "Hide (?)" } else { "Show (?)" };
-            if row
-                .button(Side::Right, "set_help", Spans::new(lbl, font::small(), t.accent_active))
-                .is_some_and(|b| b.clicked())
-            {
-                cx.scene.help = !cx.scene.help;
-            }
-        }
-        debug_assert!(y <= r.bottom(), "settings_modal rows ({y}) overflowed box ({})", r.bottom());
-    });
-    let outside = ctx.input(|i| {
-        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && p.y > size::TOP_BAR)
-    });
-    if close || outside {
-        cx.scene.settings = false;
-    }
 }
 
 /// Contextual `Display ▾` popover (Linear pattern) matching `design/trk-ui.fig`.
@@ -1577,83 +1437,6 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_modal_fits_its_rows() {
-        use crate::{app::Local, gpu::Gpu};
-        use std::sync::Arc;
-        use trk_viz_data::Client;
-        use trk_viz_scene::{Link, Scene, Session};
-
-        let ctx = egui::Context::default();
-        let mut scene = Scene::open(Link::default());
-        scene.settings = true;
-        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
-        let gpu = Gpu {
-            backend: "Vulkan",
-            adapter: "headless".into(),
-            compute: true,
-            timestamps: false,
-            meter: Arc::default(),
-        };
-        let mut local = Local::for_test();
-
-        // Frame 1: render settings modal at minimum 960x600 window; `debug_assert!(y <= r.bottom())`
-        // verifies every drawn row fits strictly inside the modal box.
-        let mut input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0))),
-            time: Some(0.0),
-            ..Default::default()
-        };
-        let at = pos2((960.0 - SETTINGS_W - 12.0).max(12.0), size::TOP_BAR + 8.0);
-        let p = pos2(at.x + SETTINGS_W - 36.0, at.y + SETTINGS_H - SETTINGS_PAD_BOTTOM - SETTINGS_ROW_SM * 0.5);
-        for (step, events) in [
-            vec![],
-            vec![egui::Event::PointerMoved(p)],
-            vec![
-                egui::Event::PointerMoved(p),
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            vec![
-                egui::Event::PointerMoved(p),
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            input.time = Some(step as f64 * 0.05);
-            input.events = events;
-            let mut out = ctx.run_ui(input.clone(), |ui| {
-                let mut cx = Cx {
-                    t: &crate::theme::WireframeTheme::DARK,
-                    scene: &mut scene,
-                    session: &mut session,
-                    gpu: &gpu,
-                    local: &mut local,
-                    keys: Default::default(),
-                    frame: step as u64 + 1,
-                    repeat: None,
-                    now_ms: 0,
-                    time: step as f64 * 0.05,
-                };
-                settings_modal(&mut cx, ui.ctx());
-            });
-            out.textures_delta.clear();
-        }
-        assert!(scene.settings, "clicking bottom row must be inside modal rect, not outside");
-        assert!(scene.help, "clicking 'Show (?)' on bottom row must toggle keyboard shortcuts bar");
-    }
-
-    #[test]
     fn the_display_popover_fits_its_rows() {
         for screen in [Screen::Run, Screen::Routing, Screen::Compare, Screen::Evals] {
             let h = display_popover_height(screen);
@@ -1668,5 +1451,76 @@ mod tests {
         let rows = [pair(q(3.24, 45.17), 1), pair(q(580.0, 12_345.6), 1), pair(q(1.88, 4.06), 2), pair(None, 1)];
         assert_eq!(rows, ["   3.2 /   45.2", " 580.0 /  12346", "  1.88 /   4.06", "     — /      —"]);
         assert!(rows.iter().all(|r| r.chars().count() == 15 && r.chars().nth(7) == Some('/')));
+    }
+
+    #[test]
+    fn command_palette_closes_settings_and_never_toggles_open_drawers_off() {
+        use crate::{app::Local, gpu::Gpu};
+        use std::sync::Arc;
+        use trk_viz_data::Client;
+        use trk_viz_scene::{Link, Scene, Session};
+
+        let ctx = egui::Context::default();
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let mut local = Local::for_test();
+
+        let run_cmd = |scene: &mut Scene, local: &mut Local, session: &mut Session, cmd: Command| {
+            let mut cx = Cx {
+                t: WireframeTheme::of(scene.theme),
+                scene,
+                session,
+                gpu: &gpu,
+                local,
+                keys: Default::default(),
+                frame: 1,
+                repeat: None,
+                now_ms: 0,
+                time: 0.1,
+            };
+            execute(&mut cx, &ctx, cmd);
+        };
+
+        // View change from Settings over Routing closes Settings.
+        let mut scene = Scene::open(Link::parse("screen=routing&run=hero"));
+        scene.open_settings();
+        scene.settings_search = "foo".into();
+        run_cmd(&mut scene, &mut local, &mut session, Command::View(ViewName::Execution));
+        assert!(!scene.settings && scene.settings_search.is_empty());
+        assert_eq!(scene.view, ViewName::Execution);
+
+        // Selecting a run from Settings over Routing closes Settings.
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Run("other".into()));
+        assert!(!scene.settings);
+        assert_eq!(scene.run.as_deref(), Some("other"));
+
+        // ResetZoom closes Settings.
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::ResetZoom);
+        assert!(!scene.settings);
+
+        // SQL and Profiler from Settings keep already-open drawers open instead of toggling them off.
+        scene.sql.open = true;
+        scene.profiler = true;
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Sql(None));
+        assert!(!scene.settings && scene.sql.open, "SQL stays open when invoked from Settings");
+
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Profiler);
+        assert!(!scene.settings && scene.profiler, "Profiler stays open when invoked from Settings");
+
+        scene.go(Screen::Run);
+        scene.ledger = true;
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Ledger);
+        assert!(!scene.settings && scene.ledger, "Ledger stays open when invoked from Settings");
     }
 }
