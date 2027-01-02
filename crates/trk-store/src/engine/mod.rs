@@ -156,6 +156,9 @@ pub struct Hot {
     used: AtomicI64,
     /// Catalog version this was built from.
     version: u64,
+    /// Lease epoch this `Hot` was synced and bound to (`0` for unowned/follower instances).
+    /// Immutable after load so a retained `Arc<Hot>` can never commit under any replacement epoch.
+    pub(super) lease_epoch: i64,
     /// Set when the commit log and this may disagree. It is then loaded again.
     pub(crate) stale: AtomicBool,
     /// When the commit log was last asked for batches of other nodes.
@@ -637,16 +640,22 @@ impl Engine {
             return Ok(h);
         }
         self.evict(run);
+        if let Some(node) = &self.node {
+            let hot = self.load_fresh(node, run, 0).await?;
+            self.keep(&hot);
+            return Ok(hot);
+        }
+        let hot = self.load(run, 0).await?;
+        self.keep(&hot);
+        Ok(hot)
+    }
+
+    async fn load_fresh(&self, node: &Node, run: RunId, lease_epoch: i64) -> Result<Arc<Hot>> {
         for _ in 0..16 {
-            let hot = self.load(run).await?;
-            let Some(node) = &self.node else {
-                self.keep(&hot);
-                return Ok(hot);
-            };
+            let hot = self.load(run, lease_epoch).await?;
             // Between the catalog and the log another node may have sealed. Then neither has the
             // batches that moved, and both must be read again.
             if self.follow(node, &hot).await? {
-                self.keep(&hot);
                 return Ok(hot);
             }
             self.release_memory(&hot);
@@ -797,28 +806,52 @@ impl Engine {
     }
 
     /// The state of a run that is about to change. In a cluster that takes the run's lease, which
-    /// fails while another node holds it.
+    /// fails while another node holds it, and binds a freshly synced `Hot` immutably to that epoch.
     async fn own(&self, run: RunId) -> Result<Arc<Hot>> {
         if self.log.is_none() {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
-        if let Some(node) = &self.node
-            && !node.holds(run)
-        {
+        if let Some(node) = &self.node {
+            if let Some(epoch) = node.epoch(run)
+                && let Some(hot) = self.hot.read().get(&run).cloned()
+                && !hot.stale.load(Acquire)
+                && hot.lease_epoch == epoch
+            {
+                hot.used.store(crate::now_ms(), Relaxed);
+                return Ok(hot);
+            }
             let lock = node.acquire_lock(run);
             let _guard = lock.lock().await;
-            if !node.holds(run) {
-                self.runs.graph(run).await?;
-                let epoch = node.acquire(run).await?;
-                // From here on the last holder can commit nothing, so this reads its final state.
-                self.runs.sync().await?;
-                {
-                    let _guard = self.loading.lock().await;
-                    self.evict(run);
-                }
-                self.hot(run).await?;
-                node.hold(run, epoch);
+            let existing = node.epoch(run);
+            if let Some(epoch) = existing
+                && let Some(hot) = self.hot.read().get(&run).cloned()
+                && !hot.stale.load(Acquire)
+                && hot.lease_epoch == epoch
+            {
+                hot.used.store(crate::now_ms(), Relaxed);
+                return Ok(hot);
             }
+            self.runs.graph(run).await?;
+            let epoch = match existing {
+                Some(epoch) => epoch,
+                None => node.acquire(run).await?,
+            };
+            // From here on the last holder can commit nothing, so this reads its final state.
+            self.runs.sync().await?;
+            let hot = {
+                let _guard = self.loading.lock().await;
+                self.evict(run);
+                let hot = self.load_fresh(node, run, epoch).await?;
+                self.keep(&hot);
+                hot
+            };
+            if existing.is_none() {
+                node.hold(run, epoch);
+            } else if node.epoch(run) != Some(epoch) {
+                self.evict_if(&hot);
+                return Err(Error::Unavailable("another node took over this run; retry".into()));
+            }
+            return Ok(hot);
         }
         self.hot(run).await
     }
@@ -866,17 +899,21 @@ impl Engine {
         }
     }
 
-    /// Captures the lease epoch for `hot` after verifying `hot` has not been marked stale.
+    /// Returns the immutable lease epoch bound to `hot` if this node still holds that exact epoch
+    /// and `hot` has not been marked stale.
     ///
-    /// Reading `hot.stale` with `Acquire` *after* `self.lease_epoch` pairs with `Release` stores in
-    /// `release_memory`/`reload` (which precede `node.hold(run, new_epoch)` in `own`), preventing a
-    /// stale `Arc<Hot>` awaiting `hot.maintenance` from borrowing a replacement lease's epoch.
+    /// Because `hot.lease_epoch` is fixed at load time, a retained `Arc<Hot>` can never borrow a
+    /// replacement lease's epoch even if `node.hold()` was updated directly without invalidating
+    /// `hot.stale`.
     pub(super) fn hot_epoch(&self, hot: &Arc<Hot>) -> Result<Option<i64>> {
-        let epoch = self.lease_epoch(hot.run);
-        if self.node.is_some() && (epoch.is_none() || hot.stale.load(Acquire)) {
+        if self.node.is_none() {
+            return Ok(None);
+        }
+        let held = self.lease_epoch(hot.run);
+        if hot.lease_epoch <= 0 || held != Some(hot.lease_epoch) || hot.stale.load(Acquire) {
             return self.lost_for(hot, None, Err(Error::Conflict(cluster::FENCED.into())));
         }
-        Ok(epoch)
+        Ok(Some(hot.lease_epoch))
     }
 
     pub(super) fn seal_fence(&self, epoch: Option<i64>) -> LeaseFence {
@@ -911,7 +948,7 @@ impl Engine {
         self.node.as_ref().is_none_or(|n| n.holds(run))
     }
 
-    async fn load(&self, run: RunId) -> Result<Arc<Hot>> {
+    async fn load(&self, run: RunId, lease_epoch: i64) -> Result<Arc<Hot>> {
         let graph = self.runs.graph(run).await?;
         // Taken before the rest, so that a change in between is noticed.
         let version = self.runs.manifest_version(run).await?;
@@ -950,6 +987,7 @@ impl Engine {
             dirty: AtomicBool::new(false),
             used: AtomicI64::new(crate::now_ms()),
             version,
+            lease_epoch,
             stale: AtomicBool::new(false),
             followed: tokio::sync::Mutex::new(0),
         });

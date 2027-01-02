@@ -49,10 +49,15 @@ impl Engine {
     /// What the runs table should say about a run now. `all` names every metric and not only those
     /// that may have changed since the last time, for a caller who cannot be sure that this arrives.
     pub(super) async fn live_summary(&self, hot: &Arc<Hot>, all: bool) -> LiveSummary {
-        // Capture lease epoch alongside `view` before awaiting `hot.latest`, checking `hot.stale`
-        // with `Acquire` afterwards so a stale `Hot` can never borrow a replacement lease epoch.
-        let epoch = self.lease_epoch(hot.run);
-        let epoch = if hot.stale.load(Acquire) { None } else { epoch };
+        // Capture lease epoch alongside `view` before awaiting `hot.latest`, requiring `hot` to be
+        // immutably bound to the currently held epoch and not stale.
+        let epoch = if self.node.is_some() {
+            let held = self.lease_epoch(hot.run);
+            (hot.lease_epoch > 0 && held == Some(hot.lease_epoch) && !hot.stale.load(Acquire))
+                .then_some(hot.lease_epoch)
+        } else {
+            None
+        };
         let view = hot.view();
         let mut out = LiveSummary {
             last_step: hot.watermarks().visible_step,

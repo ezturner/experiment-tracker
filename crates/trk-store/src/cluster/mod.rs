@@ -188,8 +188,16 @@ impl Node {
     }
 
     /// Takes the run unless another node's lease on it is still good. The epoch goes up unless the
-    /// lease was this owner's already.
+    /// lease was this owner's already. Serialized against unleased `Node::check` commits via a
+    /// schema-scoped transaction advisory lock so first-time acquisition cannot race with an
+    /// `Exact(None)` fence.
     async fn lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<Option<i64>> {
+        let mut tx = begin(&self.pool).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':lease:' || $1::text, 0))")
+            .bind(run.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let sql = format!(
             "INSERT INTO trk_run_leases AS l (run_id, owner_id, lease_epoch, expires_at_ms) \
              VALUES ($1, $2, 1, {NOW} + $3) \
@@ -199,8 +207,15 @@ impl Node {
              WHERE l.owner_id = $2 OR l.expires_at_ms <= {NOW} \
              RETURNING lease_epoch"
         );
-        let query = sqlx::query_scalar(&sql).bind(run.0).bind(owner).bind(ttl.as_millis() as i64);
-        query.fetch_optional(&self.pool).await.map_err(db)
+        let epoch = sqlx::query_scalar(&sql)
+            .bind(run.0)
+            .bind(owner)
+            .bind(ttl.as_millis() as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(epoch)
     }
 
     /// The epoch under which this node may now write the run.
@@ -366,15 +381,26 @@ impl Node {
         if runs.is_empty() {
             return Ok(());
         }
-        // The lock keeps the lease where it is until this commit is through.
-        let sql = "SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) ORDER BY run_id FOR SHARE";
-        let rows: Vec<(i64, i64)> =
-            sqlx::query_as(sql).bind(ids(runs.iter().copied())).fetch_all(tx).await.map_err(db)?;
-        let epochs: FxHashMap<i64, i64> = rows.into_iter().collect();
         let expected_for = |run: RunId| match fence {
             Some((r, epoch)) if r == run => epoch,
             _ => self.epoch(run),
         };
+        // `SELECT ... FOR SHARE` only locks existing rows. For runs expected to have no lease row
+        // yet (`None`), take shared transaction advisory locks before reading `trk_run_leases` so a
+        // concurrent first-time `Node::lease` (which takes the matching exclusive lock) cannot
+        // insert and commit before this transaction finishes.
+        let unleased: Vec<i64> = runs.iter().copied().filter(|r| expected_for(*r).is_none()).map(|r| r.0).collect();
+        if !unleased.is_empty() {
+            let lock_sql = "SELECT pg_advisory_xact_lock_shared(k) \
+                            FROM (SELECT DISTINCT hashtextextended(current_schema() || ':lease:' || r::text, 0) AS k \
+                                  FROM unnest($1::bigint[]) AS r ORDER BY k) keys";
+            sqlx::query(lock_sql).bind(unleased).execute(&mut *tx).await.map_err(db)?;
+        }
+        // The lock keeps existing leases where they are until this commit is through.
+        let sql = "SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) ORDER BY run_id FOR SHARE";
+        let rows: Vec<(i64, i64)> =
+            sqlx::query_as(sql).bind(ids(runs.iter().copied())).fetch_all(tx).await.map_err(db)?;
+        let epochs: FxHashMap<i64, i64> = rows.into_iter().collect();
         if runs.iter().all(|run| epochs.get(&run.0).copied() == expected_for(*run)) { Ok(()) } else { Err(fenced()) }
     }
 }
@@ -566,6 +592,13 @@ impl Journal for Shared {
 
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
         self.commit_fenced(turn, ops, None).await
+    }
+
+    async fn verify_fence(&self, turn: Option<Turn>, fence: (RunId, Option<i64>)) -> Result<()> {
+        let Some(Turn { mut tx, .. }) = turn else {
+            return Err(Error::Unavailable("a shared catalog commits in turns".into()));
+        };
+        self.node.check(&mut tx, &[], Some(fence)).await
     }
 
     async fn commit_fenced(

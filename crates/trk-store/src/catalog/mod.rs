@@ -52,6 +52,11 @@ pub trait Journal: Send + Sync {
     ) -> Result<()> {
         self.commit(turn, ops).await
     }
+    /// Asserts that `fence` `(run, expected_epoch)` still matches PostgreSQL's lease state when
+    /// planning produced no catalog operations. Non-cluster journals ignore `fence`.
+    async fn verify_fence(&self, _turn: Option<Turn>, _fence: (RunId, Option<i64>)) -> Result<()> {
+        Ok(())
+    }
     /// Whether other nodes write to the same catalog.
     fn shared(&self) -> bool {
         false
@@ -255,6 +260,9 @@ impl Catalog {
             (out, ops)
         };
         if ops.is_empty() {
+            if let Some(fence) = fence {
+                self.inner.journal.verify_fence(turn, fence).await?;
+            }
             return Ok(out);
         }
         let inner = self.inner.clone();
