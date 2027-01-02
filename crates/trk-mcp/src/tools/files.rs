@@ -17,15 +17,36 @@ const SPANS: usize = 5;
 pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
     let (store, run) = (&s.open.store, s.run("run").await?);
     let step = s.args.int("step");
+    let ref_step = s.args.int("ref_step");
+    let ref_run = match s.args.text("ref_run").filter(|r| Some(*r) != s.args.text("run")) {
+        Some(name) => Some((s.run("ref_run").await?, name.to_owned())),
+        None => None,
+    };
+    let target = match s.args.text("target") {
+        Some(v) => Pick::parse(v)?,
+        None => Pick::Slowest,
+    };
+    let reference = match s.args.text("ref") {
+        Some(v) => Pick::parse(v)?,
+        None => Pick::Median,
+    };
     let sum = store.trace_summary(run, step).await?;
-    let flame = store.trace_flame(run, Some(sum.step), Pick::Slowest, Pick::Median).await?;
+    let flame = store.trace_flame_against(run, Some(sum.step), target, ref_run, ref_step, reference).await?;
     let Some(slow) = sum.ranks.iter().find(|r| r.facts.rank == sum.straggler_rank) else {
         return Err(Error::Corrupt("the profile lacks its slowest rank".into()));
     };
-    let verdict = match outlier(slow.total_ms, sum.p50_ms) {
-        Outlier::No => Verdict::Verified,
-        Outlier::Slow => Verdict::Warn,
-        Outlier::Bad => Verdict::Anomaly,
+    let verdict = if flame.ref_step.is_some() {
+        match outlier(flame.target_ms, flame.ref_ms.max(1e-9)) {
+            Outlier::No => Verdict::Verified,
+            Outlier::Slow => Verdict::Warn,
+            Outlier::Bad => Verdict::Anomaly,
+        }
+    } else {
+        match outlier(slow.total_ms, sum.p50_ms) {
+            Outlier::No => Verdict::Verified,
+            Outlier::Slow => Verdict::Warn,
+            Outlier::Bad => Verdict::Anomaly,
+        }
     };
     // Metrics know the rank by the label it logs under.
     let mut writer = None;
@@ -44,6 +65,8 @@ pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
         out.put("recorded_by", sum.run.clone());
     }
     out.put("step", sum.step).put("verdict", word(verdict));
+    out.put_some("ref_step", flame.ref_step.map(|v| json!(v)));
+    out.put_some("ref_run", flame.ref_run.as_ref().map(|v| json!(v)));
     let mut slowest = json!({
         "writer": writer,
         "gpu": slow.label,
@@ -73,7 +96,8 @@ pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
         })
         .collect();
     let total = spans.len();
-    out.table(&["span", "kind", "ms", "median_ms", "delta_ms", "delta_pct"], spans, total);
+    let ref_col = if flame.ref_step.is_some() { "ref_ms" } else { "median_ms" };
+    out.table(&["span", "kind", "ms", ref_col, "delta_ms", "delta_pct"], spans, total);
     // The worst one first. After that, whether it was slow before as well: a broken node stays slow.
     let worst = worst.filter(|t| t.step != sum.step);
     out.put_some("worst_profile", worst.map(|t| json!({ "step": t.step, "over_p50_pct": rounded(over(t)) })));

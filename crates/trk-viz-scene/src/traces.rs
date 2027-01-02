@@ -19,6 +19,8 @@ pub struct Traces {
     pub step: Option<i64>,
     pub target: Pick,
     pub reference: Pick,
+    /// Optional other step to compare `reference` against (`None` = same step).
+    pub ref_step: Option<i64>,
     /// Colors by kind of work instead of by difference.
     pub absolute: bool,
     pub slowest_first: bool,
@@ -36,6 +38,7 @@ impl Default for Traces {
             step: None,
             target: Pick::Slowest,
             reference: Pick::Median,
+            ref_step: None,
             absolute: false,
             slowest_first: false,
             filter: String::new(),
@@ -60,6 +63,13 @@ impl Traces {
     pub fn compare(&mut self, target: Pick, reference: Pick) {
         if (target, reference) != (self.target, self.reference) {
             (self.target, self.reference) = (target, reference);
+            self.zoom = None;
+        }
+    }
+    pub fn compare_step(&mut self, target: Pick, reference: Pick, ref_step: Option<i64>) {
+        let ref_step = ref_step.filter(|rs| Some(*rs) != self.step);
+        if (target, reference, ref_step) != (self.target, self.reference, self.ref_step) {
+            (self.target, self.reference, self.ref_step) = (target, reference, ref_step);
             self.zoom = None;
         }
     }

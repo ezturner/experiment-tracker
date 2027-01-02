@@ -96,8 +96,17 @@ const TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "straggler_summary",
-        about: "The slowest GPU of a profiled step against the median and p99, and the 5 spans that cost it the most.",
-        args: &[PROJECT, RUN, arg("step", Kind::Int(0), "A profiled step; default the newest")],
+        about: "The slowest GPU of a profiled step against the median, p99, or another step/run, and the 5 spans that \
+                cost it the most.",
+        args: &[
+            PROJECT,
+            RUN,
+            arg("step", Kind::Int(0), "A profiled step; default the newest"),
+            arg("ref_step", Kind::Int(0), "Optional earlier/other step to diff against"),
+            arg("ref_run", Kind::Text, "Optional other run in the same project to diff against"),
+            arg("target", Kind::Text, "Rank (`0`, `gpu_07`) or `slowest` (default)"),
+            arg("ref", Kind::Text, "Rank (`0`, `gpu_00`), `slowest`, or `median` (default)"),
+        ],
     },
     Tool {
         name: "rollout_failures",

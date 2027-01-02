@@ -62,6 +62,7 @@ pub enum Of {
         step: i64,
         target: Pick,
         reference: Pick,
+        ref_step: Option<i64>,
     },
     /// One rank's calls, as a file for Perfetto.
     Perfetto {
@@ -86,8 +87,12 @@ impl Of {
     fn path(&self) -> String {
         match self {
             Self::Summary { step } => format!("traces/summary?step={step}"),
-            Self::Flame { step, target, reference } => {
-                format!("traces/flame?step={step}&target={target}&ref={reference}")
+            Self::Flame { step, target, reference, ref_step } => {
+                let mut url = format!("traces/flame?step={step}&target={target}&ref={reference}");
+                if let Some(rs) = ref_step {
+                    url += &format!("&ref_step={rs}");
+                }
+                url
             }
             Self::Perfetto { step, rank } => format!("traces/perfetto?step={step}&rank={rank}"),
             Self::Rollouts(q) => format!("rollouts?{}", pairs(q)),
@@ -460,7 +465,7 @@ mod tests {
         let q = RolloutQuery { status: Some("fail".into()), q: Some("a&b".into()), ..RolloutQuery::default() };
         let r = request("", None, &of(Of::Export { step: 40, query: q.clone() }));
         assert_eq!(r.url, "/v1/projects/p/runs/r%201/rollouts/export.parquet?step=40&status=fail&q=a%26b");
-        let flame = Of::Flame { step: 9, target: Pick::Rank(7), reference: Pick::Median };
+        let flame = Of::Flame { step: 9, target: Pick::Rank(7), reference: Pick::Median, ref_step: None };
         assert_eq!(
             request("", None, &of(flame)).url,
             "/v1/projects/p/runs/r%201/traces/flame?step=9&target=7&ref=median"

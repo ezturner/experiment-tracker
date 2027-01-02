@@ -182,6 +182,7 @@ pub struct Link {
     pub config: Option<bool>,
     /// Step of the profile on the fifth screen, the ranks compared there, and its coloring.
     pub trace_step: Option<i64>,
+    pub ref_step: Option<i64>,
     pub target: Option<Pick>,
     pub reference: Option<Pick>,
     pub absolute: Option<bool>,
@@ -264,6 +265,7 @@ impl Link {
                     l.step = v.parse().ok().filter(|s: &i64| *s >= 0);
                 }
                 "trace_step" => l.trace_step = v.parse().ok().filter(|s: &i64| *s >= 0),
+                "ref_step" => l.ref_step = v.parse().ok().filter(|s: &i64| *s >= 0),
                 // The median of all ranks is a reference, but nobody's profile.
                 "target" => l.target = Pick::parse(&v).ok().filter(|p| *p != Pick::Median),
                 "ref" => l.reference = Pick::parse(&v).ok(),
@@ -367,7 +369,9 @@ impl Link {
         if let Some([a, b]) = self.steps {
             put("step", &format!("{a}..{b}"));
         }
-        for (k, v) in [("trace_step", self.trace_step), ("step", self.step), ("ep", self.episode)] {
+        for (k, v) in
+            [("trace_step", self.trace_step), ("ref_step", self.ref_step), ("step", self.step), ("ep", self.episode)]
+        {
             if let Some(v) = v {
                 put(k, &v.to_string());
             }
@@ -552,6 +556,7 @@ mod tests {
             delta: Some(false),
             config: Some(false),
             trace_step: Some(352_318),
+            ref_step: Some(350_000),
             target: Some(Pick::Rank(7)),
             reference: Some(Pick::Median),
             absolute: Some(true),

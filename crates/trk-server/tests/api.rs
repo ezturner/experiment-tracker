@@ -794,4 +794,43 @@ both_modes!(profiles_and_rollouts_go_in_and_come_out, env, {
         json!({ "traces": [{ "run": "r1", "steps": [40] }], "rollouts": [{ "run": "r1", "steps": [10, 20] }] })
     );
     assert_eq!(api.get("/v1/projects/nope/tables").await.status, 404);
+
+    // Cross-step and cross-run flame diffing.
+    let fast_step = json!({
+        "step": 20,
+        "ranks": [{
+            "rank": 0, "node": "node-00",
+            "spans": [
+                { "name": "step", "category": "ckpt", "start_ns": 0, "dur_ns": 26_000_000 },
+                { "name": "gemm", "category": "compute", "start_ns": 0, "dur_ns": 20_000_000, "parent": 0 },
+                { "name": "all_to_all", "category": "comm", "start_ns": 20_000_000, "dur_ns": 5_000_000, "parent": 0 },
+            ]
+        }]
+    });
+    api.post(&format!("{RUN}/traces"), fast_step).await.ok();
+    let cross = get("/traces/flame?step=40&target=1&ref=0&ref_step=20").await.ok().json();
+    assert_eq!((&cross["step"], &cross["ref_step"], &cross["ref"]), (&json!(40), &json!(20), &json!("gpu_00@step_20")));
+    assert_eq!(cross["delta_ms"], 25.0);
+    assert_eq!(cross["top"][0]["name"], "all_to_all");
+    assert_eq!(cross["top"][0]["delta_ms"], 25.0);
+
+    // Cross-run diff against a second run in the same project.
+    api.post("/v1/projects/demo/runs", json!({ "name": "r2" })).await.ok();
+    let r2_trace = json!({
+        "step": 10,
+        "ranks": [{
+            "rank": 0, "node": "node-00",
+            "spans": [
+                { "name": "step", "category": "ckpt", "start_ns": 0, "dur_ns": 21_000_000 },
+                { "name": "gemm", "category": "compute", "start_ns": 0, "dur_ns": 20_000_000, "parent": 0 },
+            ]
+        }]
+    });
+    api.post("/v1/projects/demo/runs/r2/traces", r2_trace).await.ok();
+    let cross_run = get("/traces/flame?step=40&target=1&ref=0&ref_run=r2&ref_step=10").await.ok().json();
+    assert_eq!(
+        (&cross_run["ref_run"], &cross_run["ref_step"], &cross_run["ref"]),
+        (&json!("r2"), &json!(10), &json!("gpu_00@r2@step_10"))
+    );
+    assert_eq!(cross_run["delta_ms"], 30.0);
 });

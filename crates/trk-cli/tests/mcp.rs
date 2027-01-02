@@ -172,6 +172,12 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     assert!(v["slowest"]["over_p50_pct"].as_f64().unwrap() > 20.0 && v["rows"].as_array().unwrap().len() == 5);
     assert_eq!((&v["rows"][0][0], &v["rows"][1][0]), (&json!("ncclKernel_AllToAll"), &json!("H2D_prefetch")));
 
+    // Cross-step diff via `ref_step`: compare the incident step against the calm latest step.
+    let calm_step = a.tool("straggler_summary", json!({ "run": HERO }))["step"].clone();
+    let v_cross = a.tool("straggler_summary", json!({ "run": HERO, "step": step, "ref_step": calm_step }));
+    assert_eq!((&v_cross["step"], &v_cross["ref_step"]), (&step, &calm_step));
+    assert!(v_cross["against"].as_str().unwrap().contains("@step_"), "{v_cross}");
+
     let grpo = "prime-rl-grpo-32b";
     let v = a.tool("rollout_failures", json!({ "run": grpo, "step": 12_400 }));
     assert_eq!(v["episodes"], json!({ "all": 512, "pass": 184, "fail": 241, "trunc": 87 }));

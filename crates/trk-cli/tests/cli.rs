@@ -262,3 +262,92 @@ async fn sync_subcommand_uploads_offline_spool() {
     let bad_detail = server.call("/v1/projects/cli-proj/runs/corrupt-run", None).await;
     assert_ne!(bad_detail["run"]["state"], "finished");
 }
+
+#[tokio::test]
+async fn import_trace_subcommand_imports_kineto_gz_traceml_and_nsys() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    let data = tempfile::tempdir().unwrap();
+    let traces = tempfile::tempdir().unwrap();
+
+    // 1) Gzipped multi-rank Kineto (torch.profiler) files into local file store.
+    for (rank, comm_us) in [(0, 5_000.0), (1, 35_000.0)] {
+        let doc = json!({
+            "distributedInfo": { "rank": rank },
+            "traceEvents": [
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 1, "args": { "name": "python" } },
+                { "ph": "M", "name": "thread_name", "pid": 0, "tid": 13, "args": { "name": "stream 13 (nccl)" } },
+                { "ph": "X", "name": "ProfilerStep#100", "cat": "user_annotation", "pid": 1, "tid": 1, "ts": 0.0, "dur": 50_000.0 },
+                { "ph": "X", "name": "moe_dispatch", "cat": "user_annotation", "pid": 1, "tid": 1, "ts": 100.0, "dur": 500.0 },
+                { "ph": "X", "name": "cudaLaunchKernel", "cat": "cuda_runtime", "pid": 1, "tid": 1, "ts": 200.0, "dur": 50.0, "args": { "correlation": 77 } },
+                { "ph": "X", "name": "ncclKernel_AllToAll", "cat": "kernel", "pid": 0, "tid": 13, "ts": 1_000.0, "dur": comm_us, "args": { "correlation": 77 } }
+            ]
+        });
+        let p = traces.path().join(format!("rank_{rank:02}.json.gz"));
+        let mut gz = GzEncoder::new(std::fs::File::create(&p).unwrap(), Compression::fast());
+        gz.write_all(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        gz.finish().unwrap();
+    }
+    let f0 = traces.path().join("rank_00.json.gz");
+    let f1 = traces.path().join("rank_01.json.gz");
+    let out = stdout(&run(
+        data.path(),
+        &["import-trace", "--project", "prof", "--run", "train-a", f0.to_str().unwrap(), f1.to_str().unwrap()],
+    ));
+    assert!(out.contains("step 100: 2 ranks") && out.contains("gpu_01"), "{out}");
+
+    // 2) TraceML JSON uploaded over HTTP to a running server, then cross-step diffed.
+    let server = Served::new(data.path());
+    let tml = json!({
+        "step": 200,
+        "ranks": [
+            { "rank": 0, "phases": { "forward": 10.0, "nccl_alltoall": 5.0 } },
+            { "rank": 1, "phases": { "forward": 10.0, "nccl_alltoall": 60.0 } }
+        ]
+    });
+    let tml_path = traces.path().join("step200.traceml.json");
+    std::fs::write(&tml_path, serde_json::to_vec(&tml).unwrap()).unwrap();
+    let out_http = stdout(&run(
+        data.path(),
+        &[
+            "import-trace",
+            "--project",
+            "prof",
+            "--run",
+            "train-a",
+            "--server",
+            &server.base,
+            tml_path.to_str().unwrap(),
+        ],
+    ));
+    assert!(out_http.contains("step 200: 2 ranks") && out_http.contains("gpu_01"), "{out_http}");
+
+    let cross =
+        server.call("/v1/projects/prof/runs/train-a/traces/flame?step=200&target=1&ref=1&ref_step=100", None).await;
+    assert_eq!((&cross["step"], &cross["ref_step"]), (&json!(200), &json!(100)));
+
+    // 3) Nsight Systems `nsys stats --format json` uploaded over HTTP.
+    let nsys = json!([
+        { "Name": "cutlass_gemm_bf16", "Total Time (ns)": 14_000_000, "Instances": 3 },
+        { "Name": "ncclDevKernel_AllReduce", "Total Time (ns)": 8_000_000, "Instances": 2 }
+    ]);
+    let nsys_path = traces.path().join("gpu_00.nsys.json");
+    std::fs::write(&nsys_path, serde_json::to_vec(&nsys).unwrap()).unwrap();
+    let out_nsys = stdout(&run(
+        data.path(),
+        &[
+            "import-trace",
+            "--project",
+            "prof",
+            "--run",
+            "train-a",
+            "--step",
+            "300",
+            "--server",
+            &server.base,
+            nsys_path.to_str().unwrap(),
+        ],
+    ));
+    assert!(out_nsys.contains("step 300: 1 ranks"), "{out_nsys}");
+}
