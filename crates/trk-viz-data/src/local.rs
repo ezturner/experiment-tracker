@@ -47,7 +47,9 @@ fn mode(dir: &Path) -> Result<Mode> {
 impl Local {
     pub fn open(dir: &Path, watch_tx: mpsc::Sender<WatchEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         let mut config = StoreConfig { read_only: true, background: false, ..StoreConfig::new(mode(dir)?, dir) };
-        if let Ok(url) = std::env::var("DATABASE_URL") {
+        if let Ok(url) = std::env::var("TRK_DATABASE_URL")
+            && !url.is_empty()
+        {
             config.database_url = url;
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()

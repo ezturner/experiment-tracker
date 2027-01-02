@@ -7,29 +7,34 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Uses targeted `unsafe impl Send/Sync` for single-threaded wasm32 HttpWatcher (guarded against atomics).
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [features]
-# Opening a data directory without a server, which takes the whole storage engine. Off by default, so
-# that a program decides for itself whatever the crates between depend on.
-directory = ["dep:trk-sql", "dep:trk-store"]
+default = ["http"]
+# Remote HTTP/2 + SSE client (`reqwest` on native, `web_sys::fetch` on wasm32).
+http = ["dep:reqwest", "dep:tokio", "trk-core/http-client"]
+# Opening a data directory without a server, which takes the whole storage engine (native only;
+# no-op on wasm32). Off by default, so that a program decides for itself whatever the crates
+# between depend on.
+directory = ["dep:trk-sql", "dep:trk-store", "dep:tokio"]
 
 [dependencies]
 trk-core.workspace = true
 arrow-array.workspace = true
-arrow-schema.workspace = true
 arrow-select.workspace = true
-ehttp.workspace = true
 memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 web-time.workspace = true
 
-# Opening a data directory without a server (`directory`), plus native SSE watch streaming.
+# Opening a data directory without a server (`directory`), plus native HTTP/2 & SSE client.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 trk-sql = { workspace = true, optional = true }
 trk-store = { workspace = true, optional = true }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
-rustls.workspace = true
-tokio.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 
 # Browser fetch() SSE streaming on wasm32.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

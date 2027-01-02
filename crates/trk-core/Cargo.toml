@@ -7,19 +7,31 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [features]
-default = []
+default = ["arrow"]
+# Apache Arrow schemas, RecordBatch helpers, and Arrow IPC codec (disabled by lean clients like `trk-client`).
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:bytes"]
+# Native `reqwest` + explicit `rustls`/`ring` TLS client helper (no-op on wasm32).
+http-client = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier"]
 # C zstd for compressed ingest frames. Never enable on wasm32.
 zstd = ["dep:zstd"]
 
 [dependencies]
-arrow-array.workspace = true
-arrow-buffer.workspace = true
-arrow-ipc.workspace = true
-arrow-schema.workspace = true
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
 blake3.workspace = true
-bytes.workspace = true
+bytes = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 zstd = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }

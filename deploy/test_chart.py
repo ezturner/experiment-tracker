@@ -42,9 +42,26 @@ class ChartTest(unittest.TestCase):
             objects = render("cluster", "--set", f"replicaCount={count}")
             config = objects["ConfigMap", "tracker-router"]["data"]["haproxy.cfg"]
             template = objects["Deployment", "tracker-router"]["spec"]["template"]
-            self.assertEqual(config.count(".tracker-peers.lab.svc.cluster.local:8080"), count)
-            for i in range(count):
-                self.assertIn(f"tracker-{i}.tracker-peers.lab.svc.cluster.local:8080", config)
+            backends = {}
+            current = None
+            for line in config.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("backend "):
+                    current = stripped.split()[1]
+                    backends[current] = []
+                elif stripped.startswith(("frontend ", "global", "defaults", "resolvers ")):
+                    current = None
+                elif current is not None and stripped.startswith("server "):
+                    backends[current].append(stripped)
+            self.assertEqual(set(backends), {"trackers", "trackers_watch"})
+            for name, servers in backends.items():
+                with self.subTest(backend=name, count=count):
+                    self.assertEqual(len(servers), count)
+                    for i in range(count):
+                        self.assertIn(
+                            f"tracker-{i}.tracker-peers.lab.svc.cluster.local:8080",
+                            servers[i],
+                        )
             return template["metadata"]["annotations"]["checksum/config"]
 
         self.assertNotEqual(routing(2), routing(4))

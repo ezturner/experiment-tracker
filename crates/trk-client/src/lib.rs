@@ -7,11 +7,13 @@
 //! `batches.log`, and advances `cursor.json` atomically only after server acknowledgement.
 
 mod error;
+mod fork_slot;
 mod spool;
 mod uploader;
 
 pub use error::{ClientError, Result};
 
+use fork_slot::ForkSlot;
 use serde_json::json;
 use spool::{
     SpoolLock, SpoolMeta, SpoolWriter, TokenTransition, load_cursor_checked, load_meta, meta_path, save_cursor,
@@ -22,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -152,6 +154,14 @@ struct HandleInner {
     /// `(marked_finished, final_stats)` once shutdown completes.
     shutdown_state: Mutex<Option<(bool, SyncStats)>>,
     lock: Mutex<Option<SpoolLock>>,
+}
+
+impl Drop for HandleInner {
+    fn drop(&mut self) {
+        if let Some(mut worker) = self.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            worker.stop_and_wait(Duration::from_millis(200));
+        }
+    }
 }
 
 impl HandleInner {
@@ -315,19 +325,12 @@ pub struct RunHandle {
     /// Active attempt token resolved from `meta.json` (immutable after open; safe to read in a
     /// forked child without locks so forked children stay on the parent's attempt).
     active_attempt_token: String,
-    inner: AtomicPtr<HandleInner>,
-    owner_pid: AtomicU32,
+    inner: ForkSlot<HandleInner>,
     lock_fd: AtomicI32,
-    fork_init_pid: AtomicU32,
     /// Mirrors closed state across `fork()` so a handle closed before `fork()` stays closed in
     /// forked children without spawning a fresh child spool.
     closed: AtomicBool,
 }
-
-// SAFETY: `HandleInner` is `Send + Sync` and `inner` is only mutated during exclusive post-fork
-// initialization or `&mut self` drop.
-unsafe impl Send for RunHandle {}
-unsafe impl Sync for RunHandle {}
 
 impl RunHandle {
     /// Initializes or reopens `cfg.spool_dir`, acquires an exclusive directory lock, repairs any
@@ -347,91 +350,50 @@ impl RunHandle {
             }
         };
         let pid = current_pid();
-        let ptr = Box::into_raw(Box::new(inner));
         Ok(Self {
             base_config,
             active_attempt_token,
-            inner: AtomicPtr::new(ptr),
-            owner_pid: AtomicU32::new(pid),
+            inner: ForkSlot::new(inner, pid),
             lock_fd: AtomicI32::new(lock_fd),
-            fork_init_pid: AtomicU32::new(0),
             closed: AtomicBool::new(false),
         })
     }
 
     fn current_inner(&self) -> Result<&HandleInner> {
         let now_pid = current_pid();
-        if self.owner_pid.load(Ordering::Acquire) == now_pid {
-            // SAFETY: `inner` was initialized by `open` or `reinit_after_fork` for `now_pid` and
-            // is never freed until `Drop(&mut self)`.
-            return Ok(unsafe { &*self.inner.load(Ordering::Acquire) });
-        }
-        self.reinit_after_fork(now_pid)
-    }
+        self.inner.get_or_reinit(now_pid, || {
+            // Deliberately do NOT emit `tracing::*` events here: a subscriber using a mutex-protected
+            // log writer could have been held by another parent thread at `fork()` time.
+            let mut child_cfg = self.base_config.clone();
+            child_cfg.spool_dir = self.base_config.spool_dir.join(format!("fork-{now_pid}"));
+            child_cfg.writer_label = format!("{}-pid-{now_pid}", self.base_config.writer_label);
+            child_cfg.client_attempt_token = self.active_attempt_token.clone();
 
-    fn reinit_after_fork(&self, now_pid: u32) -> Result<&HandleInner> {
-        loop {
-            let cur = self.fork_init_pid.load(Ordering::Acquire);
-            if cur == now_pid {
-                std::hint::spin_loop();
-                continue;
-            }
-            if self.fork_init_pid.compare_exchange_weak(cur, now_pid, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                break;
-            }
-        }
-
-        struct PidGuard<'a>(&'a AtomicU32);
-        impl Drop for PidGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(0, Ordering::Release);
-            }
-        }
-        let _guard = PidGuard(&self.fork_init_pid);
-
-        if self.owner_pid.load(Ordering::Acquire) == now_pid {
-            // SAFETY: already reinitialized by a sibling thread in this child process.
-            return Ok(unsafe { &*self.inner.load(Ordering::Acquire) });
-        }
-
-        // Deliberately do NOT emit `tracing::*` events here: a subscriber using a mutex-protected
-        // log writer could have been held by another parent thread at `fork()` time.
-        let mut child_cfg = self.base_config.clone();
-        child_cfg.spool_dir = self.base_config.spool_dir.join(format!("fork-{now_pid}"));
-        child_cfg.writer_label = format!("{}-pid-{now_pid}", self.base_config.writer_label);
-        child_cfg.client_attempt_token = self.active_attempt_token.clone();
-
-        // Always force adoption of the parent's active attempt token even when a container restart
-        // reuses an existing `fork-<pid>` directory from an earlier run.
-        let child_inner = HandleInner::open(child_cfg, true)?;
-        let new_lock_fd = {
+            // Always force adoption of the parent's active attempt token even when a container restart
+            // reuses an existing `fork-<pid>` directory from an earlier run.
+            let child_inner = HandleInner::open(child_cfg, true)?;
+            let new_lock_fd = {
+                #[cfg(unix)]
+                {
+                    child_inner.lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(-1, SpoolLock::raw_fd)
+                }
+                #[cfg(not(unix))]
+                {
+                    -1
+                }
+            };
+            let old_fd = self.lock_fd.swap(new_lock_fd, Ordering::AcqRel);
             #[cfg(unix)]
-            {
-                child_inner.lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(-1, SpoolLock::raw_fd)
+            if old_fd >= 0 {
+                // SAFETY: closing only this child's duplicate descriptor leaves the parent's lock intact.
+                unsafe {
+                    libc::close(old_fd);
+                }
             }
             #[cfg(not(unix))]
-            {
-                -1
-            }
-        };
-
-        let new_ptr = Box::into_raw(Box::new(child_inner));
-        let old_fd = self.lock_fd.swap(new_lock_fd, Ordering::AcqRel);
-        #[cfg(unix)]
-        if old_fd >= 0 {
-            // SAFETY: closing only this child's duplicate descriptor leaves the parent's lock intact.
-            unsafe {
-                libc::close(old_fd);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = old_fd;
-
-        self.inner.store(new_ptr, Ordering::Release);
-        self.owner_pid.store(now_pid, Ordering::Release);
-
-        // SAFETY: `new_ptr` was just allocated and remains valid until `Drop(&mut self)`.
-        Ok(unsafe { &*new_ptr })
+            let _ = old_fd;
+            Ok(child_inner)
+        })
     }
 
     /// Appends a sequenced record at `step` to `spool.wal` and wakes the background uploader.
@@ -551,14 +513,7 @@ impl RunHandle {
 
     /// True if [`Self::finish_in_place`] or [`Self::close_in_place`] has already been called.
     pub fn is_closed(&self) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return true;
-        }
-        if self.owner_pid.load(Ordering::Acquire) != current_pid() {
-            return false;
-        }
-        // SAFETY: `owner_pid == current_pid()`, so `inner` belongs to this process.
-        unsafe { &*self.inner.load(Ordering::Acquire) }.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::Acquire)
     }
 
     fn shutdown_ref(&self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
@@ -666,7 +621,7 @@ impl RunHandle {
 impl Drop for RunHandle {
     fn drop(&mut self) {
         let now_pid = current_pid();
-        if self.owner_pid.load(Ordering::Acquire) != now_pid {
+        if !self.inner.drop_if_owned(now_pid) {
             #[cfg(unix)]
             {
                 let old_fd = self.lock_fd.swap(-1, Ordering::AcqRel);
@@ -677,16 +632,6 @@ impl Drop for RunHandle {
                     }
                 }
             }
-            return;
-        }
-        let ptr = self.inner.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !ptr.is_null() {
-            // SAFETY: `ptr` belongs to `now_pid` and `&mut self` guarantees exclusive access.
-            let mut boxed = unsafe { Box::from_raw(ptr) };
-            if let Some(mut worker) = boxed.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-                worker.stop_and_wait(Duration::from_millis(200));
-            }
-            drop(boxed);
         }
     }
 }
@@ -886,11 +831,11 @@ mod tests {
         assert_eq!(handle.log_point(0, "loss", 1.0).unwrap(), 1);
 
         let fake_parent_pid = current_pid().wrapping_add(1).max(1);
-        handle.owner_pid.store(fake_parent_pid, Ordering::Release);
+        let _old_parent_ptr = handle.inner.set_owner_pid_for_test(fake_parent_pid);
         handle.lock_fd.store(-1, Ordering::Release);
 
         assert_eq!(handle.log_point(1, "loss", 0.5).unwrap(), 1);
-        assert_eq!(handle.owner_pid.load(Ordering::Acquire), current_pid());
+        assert_eq!(handle.inner.owner_pid(), current_pid());
         assert!(handle.spool_dir().ends_with(format!("fork-{}", current_pid())));
 
         let stats = handle.finish(Duration::from_millis(50)).unwrap();

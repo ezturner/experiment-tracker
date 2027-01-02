@@ -340,9 +340,10 @@ impl Drop for SpoolLock {
             // Explicitly unlock in the owning process so a forked child that inherited this open
             // file description (and never touched `RunHandle`) does not keep the spool locked
             // after the parent drops or finishes its handle.
-            // SAFETY: `getpid()` and `flock(LOCK_UN)` on our owned fd are safe.
+            // SAFETY: `libc::getpid()` is always safe and async-signal-safe on Unix.
             let now_pid = unsafe { libc::getpid() as u32 };
             if now_pid == self.owner_pid {
+                // SAFETY: `self.file` is open and owned by this process; unlocking its fd is safe.
                 unsafe {
                     libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
                 }

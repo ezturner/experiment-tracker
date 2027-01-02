@@ -57,9 +57,8 @@ impl Served {
         Self { base: base.to_owned(), child }
     }
     async fn call(&self, path: &str, body: Option<Value>) -> Value {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let (http, url) = (reqwest::Client::new(), format!("{}{path}", self.base));
+        let http = trk_core::http::build_client(&self.base, std::time::Duration::from_secs(5), None).unwrap();
+        let url = format!("{}{path}", self.base);
         let r = match body {
             Some(b) => http.post(url).json(&b).send().await,
             None => http.get(url).send().await,
@@ -185,7 +184,8 @@ async fn the_example_notices_broken_segment_storage() {
     std::fs::rename(dir.path().join("segments"), dir.path().join("elsewhere")).unwrap();
     std::fs::write(dir.path().join("segments"), []).unwrap();
     let server = Served::new(dir.path());
-    assert_eq!(reqwest::get(format!("{}/readyz", server.base)).await.unwrap().text().await.unwrap(), "ready");
+    let http = trk_core::http::build_client(&server.base, std::time::Duration::from_secs(5), None).unwrap();
+    assert_eq!(http.get(format!("{}/readyz", server.base)).send().await.unwrap().text().await.unwrap(), "ready");
     assert!(failure(&example(&server, &[])).contains("503"));
     assert!(failure(&example(&server, &[&name])).contains("503"));
 }
@@ -478,8 +478,6 @@ async fn import_trace_subcommand_imports_kineto_gz_traceml_and_nsys() {
 
 #[tokio::test]
 async fn watch_subcommand_streams_run_until_done() {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let server = Served::new(dir.path());
     server.call("/v1/projects/p/runs", Some(json!({ "name": "r" }))).await;
@@ -526,7 +524,7 @@ async fn watch_subcommand_streams_run_until_done() {
         )
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    let http = reqwest::Client::new();
+    let http = trk_core::http::build_client(&server.base, std::time::Duration::from_secs(5), None).unwrap();
     let patch = http
         .patch(format!("{}/v1/projects/p/runs/r", server.base))
         .json(&json!({ "state": "finished" }))

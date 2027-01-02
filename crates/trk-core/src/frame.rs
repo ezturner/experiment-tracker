@@ -12,10 +12,9 @@
 //! The digest is BLAKE3 over the frame as sent, with the digest field zeroed. The first 16 bytes
 //! travel in the header; a header digest of all zeros means the client did not compute one.
 
-use crate::{
-    BatchV4, Counts, Error, FixedCountsBatch, FixedCountsSeries, NULL, Result, ScalarColumns, ScalarView,
-    float::fits_f32,
-};
+#[cfg(feature = "arrow")]
+use crate::{BatchV4, ScalarView};
+use crate::{Counts, Error, FixedCountsBatch, FixedCountsSeries, NULL, Result, ScalarColumns, float::fits_f32};
 use std::collections::HashMap;
 
 pub const CONTENT_TYPE: &str = "application/vnd.trk.batch.v1";
@@ -199,6 +198,7 @@ fn series_header(out: &mut Out, metric: i32, steps: &[i64], times: &[i64], sourc
 }
 
 /// The canonical frame for a batch that arrived as JSON or Arrow.
+#[cfg(feature = "arrow")]
 pub fn encode_batch(b: &BatchV4) -> Result<(Vec<u8>, [u8; 32])> {
     let scalars = match &b.scalars {
         Some(s) => ScalarView::new(s)?.to_columns(),

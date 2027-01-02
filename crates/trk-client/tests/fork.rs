@@ -25,10 +25,29 @@ fn wait_child(pid: i32) -> i32 {
     status
 }
 
+fn fork_child() -> i32 {
+    // SAFETY: test exercises Unix `fork()` safety; the child only calls `RunHandle` and `_exit`.
+    unsafe { libc::fork() }
+}
+
+fn set_alarm(secs: u32) {
+    // SAFETY: `libc::alarm` is async-signal-safe and bounds child test runtime.
+    unsafe { libc::alarm(secs) };
+}
+
+fn exit_child(code: i32) -> ! {
+    // SAFETY: `libc::_exit` terminates the forked child without running parent atexit/drop handlers.
+    unsafe { libc::_exit(code) }
+}
+
+fn get_pid() -> i32 {
+    // SAFETY: `libc::getpid` is always safe and async-signal-safe.
+    unsafe { libc::getpid() }
+}
+
 async fn lineage_count(base: &str, project: &str, run: &str, metric: &str) -> usize {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let resp = reqwest::Client::new()
+    let resp = trk_core::http::build_client(base, Duration::from_secs(5), None)
+        .unwrap()
         .post(format!("{base}/v1/projects/{project}/runs/{run}/query"))
         .json(&serde_json::json!({ "kind": "scan", "metric": metric, "view": "lineage" }))
         .send()
@@ -69,13 +88,13 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
         assert!(h.flush(Duration::from_secs(10)).unwrap().is_drained());
 
         // Fork a child that logs at step 5 and flushes.
-        let pid = unsafe { libc::fork() };
+        let pid = fork_child();
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            unsafe { libc::alarm(10) };
+            set_alarm(10);
             let ok = h.log_point(5, "worker/x", 1.0).is_ok();
             let drained = h.flush(Duration::from_secs(5)).is_ok_and(|s| s.is_drained() && s.last_error.is_none());
-            unsafe { libc::_exit(if ok && drained { 0 } else { 9 }) };
+            exit_child(if ok && drained { 0 } else { 9 });
         }
         let child_status = wait_child(pid);
         assert!(
@@ -102,14 +121,14 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
         let sp2 = tempfile::tempdir().unwrap();
         let h2 = RunHandle::open(ClientConfig::new(&base, "fork-proj", "r2", sp2.path())).unwrap();
         h2.log_point(0, "loss", 1.0).unwrap();
-        let pid2 = unsafe { libc::fork() };
+        let pid2 = fork_child();
         assert!(pid2 >= 0);
         if pid2 == 0 {
-            unsafe { libc::alarm(10) };
+            set_alarm(10);
             for s in 0..20i64 {
                 let _ = h2.log_point(s, "child_metric", 1.0);
             }
-            unsafe { libc::_exit(0) };
+            exit_child(0);
         }
         let st2 = wait_child(pid2);
         assert!(libc::WIFEXITED(st2) && libc::WEXITSTATUS(st2) == 0);
@@ -123,12 +142,12 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
         let sp3 = tempfile::tempdir().unwrap();
         let h3 = RunHandle::open(ClientConfig::new(&base, "fork-proj", "r3", sp3.path())).unwrap();
         h3.log_point(0, "loss", 1.0).unwrap();
-        let pid3 = unsafe { libc::fork() };
+        let pid3 = fork_child();
         assert!(pid3 >= 0);
         if pid3 == 0 {
-            unsafe { libc::alarm(10) };
+            set_alarm(10);
             std::thread::sleep(Duration::from_secs(2));
-            unsafe { libc::_exit(0) };
+            exit_child(0);
         }
         assert!(h3.finish(Duration::from_secs(5)).unwrap().is_drained());
         // While child is still alive, sync and reopen must both succeed!
@@ -144,15 +163,15 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
             h_p1.log_point(s, "loss", 1.0).unwrap();
         }
         assert!(h_p1.flush(Duration::from_secs(5)).unwrap().is_drained());
-        let p_c1 = unsafe { libc::fork() };
+        let p_c1 = fork_child();
         assert!(p_c1 >= 0);
         if p_c1 == 0 {
-            unsafe { libc::alarm(10) };
+            set_alarm(10);
             for s in 0..10i64 {
                 let _ = h_p1.log_point(s, "child", 1.0);
             }
             let ok = h_p1.flush(Duration::from_secs(5)).is_ok_and(|s| s.is_drained());
-            unsafe { libc::_exit(if ok { 0 } else { 9 }) };
+            exit_child(if ok { 0 } else { 9 });
         }
         assert!(libc::WIFEXITED(wait_child(p_c1)) && libc::WEXITSTATUS(0) == 0);
         assert!(h_p1.finish(Duration::from_secs(5)).unwrap().is_drained());
@@ -164,13 +183,13 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
             h_p2.log_point(s, "loss", 1.0).unwrap();
         }
         assert!(h_p2.flush(Duration::from_secs(5)).unwrap().is_drained());
-        let p_c2 = unsafe { libc::fork() };
+        let p_c2 = fork_child();
         assert!(p_c2 >= 0);
         if p_c2 == 0 {
-            unsafe { libc::alarm(10) };
+            set_alarm(10);
             // Pre-seed our own `fork-<my_pid>` directory with the old attempt's metadata to
             // simulate a container restart reusing the exact same child PID!
-            let my_pid = unsafe { libc::getpid() };
+            let my_pid = get_pid();
             let src = sp_pid.path().join(format!("fork-{p_c1}"));
             let dst = sp_pid.path().join(format!("fork-{my_pid}"));
             if src != dst {
@@ -185,7 +204,7 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
                 let _ = h_p2.log_point(s, "child", 1.0);
             }
             let ok = h_p2.flush(Duration::from_secs(5)).is_ok_and(|s| s.is_drained());
-            unsafe { libc::_exit(if ok { 0 } else { 9 }) };
+            exit_child(if ok { 0 } else { 9 });
         }
         let st_c2 = wait_child(p_c2);
         assert!(libc::WIFEXITED(st_c2) && libc::WEXITSTATUS(st_c2) == 0, "reused-pid child status {st_c2}");
@@ -224,12 +243,12 @@ fn real_fork_isolates_child_unlocks_on_finish_drains_children_and_never_deadlock
 
         let mut pids = Vec::new();
         for _ in 0..20 {
-            let pid = unsafe { libc::fork() };
+            let pid = fork_child();
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
-                unsafe { libc::alarm(3) };
+                set_alarm(3);
                 let ok = h.log_point(1, "child", 1.0).is_ok();
-                unsafe { libc::_exit(if ok { 0 } else { 7 }) };
+                exit_child(if ok { 0 } else { 7 });
             }
             pids.push(pid);
             std::thread::sleep(Duration::from_millis(4));

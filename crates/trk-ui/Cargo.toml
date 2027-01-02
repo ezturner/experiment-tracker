@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["directory"]
 # `--dir`. Without it the desktop app reads from servers only and needs no storage engine.
@@ -15,7 +18,7 @@ directory = ["trk-viz-data/directory"]
 [dependencies]
 trk-core.workspace = true
 trk-shaders.workspace = true
-trk-viz-data.workspace = true
+trk-viz-data = { workspace = true, default-features = false, features = ["http"] }
 trk-viz-scene.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true

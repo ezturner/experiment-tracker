@@ -114,7 +114,6 @@ pub async fn upload_trace_async_inner(
     }
     serde_json::from_slice(&buf).map_err(ClientError::Json)
 }
-
 /// Lock-free O(1) progress counters shared between [`crate::RunHandle`] and its background worker.
 /// Allows `stats()`, `flush()`, and `finish()` to report live progress without rescanning `spool.wal`.
 pub struct SharedProgress {
@@ -285,45 +284,9 @@ impl ParsedServerError {
 
 impl TrkHttp {
     pub fn new(server: &str, token: Option<String>) -> Result<Self> {
-        // `ring` for TLS, matching `trk-store`. Someone else may have chosen already.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let base = validate_server_url(server)?;
-
-        // Try the standard platform-verifier client first so both `https://` endpoints and
-        // `http:// -> https://` redirects work on hosts with system CA bundles.
-        let default_res =
-            reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(30)).build();
-        let http = match default_res {
-            Ok(client) => client,
-            Err(default_err) if base.starts_with("http://") => {
-                // On bare containers with no CA bundle, plain `http://` must still succeed.
-                #[allow(deprecated)]
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
-                let tls = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| ClientError::Uploader(format!("failed to initialize TLS config: {e}")))?
-                    .with_root_certificates(rustls::RootCertStore::empty())
-                    .with_no_client_auth();
-                reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(5))
-                    .timeout(Duration::from_secs(30))
-                    .tls_backend_preconfigured(tls)
-                    .build()
-                    .map_err(|_| {
-                        ClientError::Uploader(format!(
-                            "failed to build HTTP client: {}",
-                            format_error_chain(&default_err)
-                        ))
-                    })?
-            }
-            Err(default_err) => {
-                return Err(ClientError::Uploader(format!(
-                    "failed to build HTTPS client (check system CA certificates / SSL_CERT_FILE): {}",
-                    format_error_chain(&default_err)
-                )));
-            }
-        };
+        let http = trk_core::http::build_client(&base, Duration::from_secs(5), Some(Duration::from_secs(30)))
+            .map_err(ClientError::Uploader)?;
         Ok(Self { http, base, token: token.filter(|t| !t.is_empty()) })
     }
 

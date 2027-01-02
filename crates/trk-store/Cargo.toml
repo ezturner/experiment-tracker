@@ -7,8 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Uses targeted `unsafe` for flock/syncfs/SSE4.2 CRC32C; every block must document its invariants.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [dependencies]
-trk-core = { workspace = true, features = ["zstd"] }
+trk-core = { workspace = true, features = ["http-client", "zstd"] }
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-schema.workspace = true
@@ -24,17 +28,15 @@ object_store.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
 rayon.workspace = true
-# The version `object_store` uses, with the TLS it leaves to us.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# The version `object_store` uses, with explicit `ring` TLS via `trk-core/http-client`.
+reqwest.workspace = true
 rustc-hash.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
 tracing.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-futures.workspace = true
 tempfile.workspace = true
