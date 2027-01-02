@@ -1,0 +1,26 @@
+subscription_id       = "00000000-0000-0000-0000-000000000000"
+location              = "eastus2"
+resource_group_name   = "rg-trk-prod"
+create_resource_group = false
+name_prefix           = "trk-prod"
+
+delegated_subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-trk-prod/providers/Microsoft.Network/virtualNetworks/aks-vnet/subnets/postgres-delegated"
+private_dns_zone_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-trk-prod/providers/Microsoft.Network/privateDnsZones/privatelink.postgres.database.azure.com"
+aks_oidc_issuer_url = "https://eastus2.oic.prod-aks.azure.com/00000000-0000-0000-0000-000000000000/11111111-1111-1111-1111-111111111111/"
+
+db_sku_name                  = "GP_Standard_D2ds_v5"
+high_availability_mode       = "ZoneRedundant"
+geo_redundant_backup_enabled = false
+storage_replication_type     = "ZRS"
+
+enable_metrics         = true
+enable_service_monitor = false
+enable_network_policy  = true
+
+kubeconfig_path = "~/.kube/config"
+namespace       = "experiments"
+# Ensure the server image is compiled with `--features cloud-storage` for native `backends.blobs = "azure"`.
+image_repository = "myacr.azurecr.io/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2

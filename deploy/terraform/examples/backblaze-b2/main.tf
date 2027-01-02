@@ -47,9 +47,20 @@ module "helm" {
   existing_secret  = module.s3.secret_name
   database_schema  = var.database_schema
 
-  extra_values = [
-    yamlencode({
-      s3 = module.s3.helm_values.s3
-    }),
-  ]
+  s3 = {
+    auth_mode            = "secret"
+    existing_secret      = module.s3.secret_name
+    endpoint             = module.s3.s3_config.endpoint
+    bucket               = module.s3.s3_config.bucket
+    region               = module.s3.s3_config.region
+    virtual_hosted_style = module.s3.s3_config.virtual_hosted_style
+    allow_http           = module.s3.s3_config.allow_http
+    create_bucket        = module.s3.s3_config.create_bucket
+  }
+
+  metrics         = { enabled = var.enable_metrics }
+  router_metrics  = { enabled = var.enable_metrics }
+  service_monitor = { enabled = var.enable_service_monitor }
+  network_policy  = { enabled = var.enable_network_policy }
+  backup          = var.backup
 }

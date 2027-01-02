@@ -33,22 +33,6 @@ module "s3" {
   secret_name       = "trk-credentials"
 }
 
-locals {
-  helm_overlay = merge(
-    {
-      s3 = module.s3.helm_values.s3
-    },
-    module.s3.ca_configmap_name != null ? {
-      tls = {
-        caBundle = {
-          configMapName = module.s3.ca_configmap_name
-          key           = "ca.crt"
-        }
-      }
-    } : {},
-  )
-}
-
 module "helm" {
   source = "../../modules/helm-release"
 
@@ -64,7 +48,29 @@ module "helm" {
   existing_secret  = module.s3.secret_name
   database_schema  = var.database_schema
 
-  extra_values = [
-    yamlencode(local.helm_overlay),
-  ]
+  s3 = {
+    auth_mode            = "secret"
+    existing_secret      = module.s3.secret_name
+    endpoint             = module.s3.s3_config.endpoint
+    bucket               = module.s3.s3_config.bucket
+    region               = module.s3.s3_config.region
+    virtual_hosted_style = module.s3.s3_config.virtual_hosted_style
+    allow_http           = module.s3.s3_config.allow_http
+    create_bucket        = module.s3.s3_config.create_bucket
+  }
+
+  tls_ca_bundle = module.s3.ca_configmap_name != null ? {
+    config_map_name = module.s3.ca_configmap_name
+    key             = "ca.crt"
+  } : {}
+
+  network_policy = {
+    enabled         = var.enable_network_policy
+    egress_s3_ports = [443, 9000]
+  }
+
+  metrics         = { enabled = var.enable_metrics }
+  router_metrics  = { enabled = var.enable_metrics }
+  service_monitor = { enabled = var.enable_service_monitor }
+  backup          = var.backup
 }

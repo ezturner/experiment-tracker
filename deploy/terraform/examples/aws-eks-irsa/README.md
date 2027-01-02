@@ -8,11 +8,11 @@ Deploys `experiment-tracker` in high-availability **cluster mode** on Amazon EKS
   - Least-privilege **EKS IRSA IAM Role** bound to `system:serviceaccount:<namespace>:<service_account_name>` (explicitly omitting `s3:CreateBucket`).
   - **AWS Secrets Manager** backup entry for `TRK_DATABASE_URL` (`?sslmode=require` by default, enforced by `rds.force_ssl = 1`) and `TRK_TOKEN`.
 - **`modules/helm-release`**:
-  - Deploys `charts/experiment-tracker` with `serviceAccount.annotations["eks.amazonaws.com/role-arn"]`, `s3.authMode`, and optional `tls.caBundle` via `extra_values`.
+  - Deploys `charts/experiment-tracker` v0.2.0 using typed `service_account` (`eks.amazonaws.com/role-arn`), `s3` (`authMode`, SSE, virtual-hosted style), optional `tls_ca_bundle`, `metrics`, `service_monitor`, `network_policy`, and `backup` CronJob inputs.
 
-> **Chart v0.1.0 vs Keyless IRSA (`enable_keyless_irsa`) & RDS `verify-full`:**
-> - **S3 Credentials:** Current `charts/experiment-tracker` v0.1.0 requires `TRK_S3_ACCESS_KEY` and `TRK_S3_SECRET_KEY` in `existingSecret`. By default `enable_keyless_irsa = false` (supply `TF_VAR_s3_access_key` and `TF_VAR_s3_secret_key`) while still provisioning and annotating the least-privilege IRSA role. Once the Wave 2 Helm chart (`serviceaccount.yaml`) and `P3a-2` ambient AWS credential chain are deployed, set `enable_keyless_irsa = true` to omit static S3 keys from Kubernetes completely.
-> - **RDS TLS Verification:** `rds.force_ssl = 1` enforces encrypted connections on the server side (`postgres_ssl_mode = "require"` default). Because `debian:trixie-slim` does not bundle AWS RDS's private root CA (`global-bundle.pem`), pass `rds_ca_bundle_pem = file("global-bundle.pem")` alongside Wave 2's `tls.caBundle` mount before switching `postgres_ssl_mode = "verify-full"`.
+> **Keyless IRSA (`enable_keyless_irsa`) & RDS `verify-full`:**
+> - **S3 Credentials:** `charts/experiment-tracker` v0.2.0 natively supports `s3.authMode = "irsa"`, mounting the projected OIDC token onto tracker server pods (while keeping HAProxy router pods at `automountServiceAccountToken = false`) and omitting `TRK_S3_ACCESS_KEY` / `TRK_S3_SECRET_KEY`. Keyless WebIdentity runtime auth activates once `P3a-2` (`AmazonS3Builder::from_env()`) is present in the `trk-store` server image; set `enable_keyless_irsa = true` for `P3a-2`+ images, or keep `enable_keyless_irsa = false` (`TF_VAR_s3_access_key` + `TF_VAR_s3_secret_key`) on pre-`P3a-2` images while pre-provisioning the IRSA role.
+> - **RDS TLS Verification:** `rds.force_ssl = 1` enforces encrypted connections on the server side (`postgres_ssl_mode = "require"` default). Because `debian:trixie-slim` does not bundle AWS RDS's private root CA (`global-bundle.pem`), pass `rds_ca_bundle_pem = file("global-bundle.pem")` alongside `tls_ca_bundle` before switching `postgres_ssl_mode = "verify-full"`.
 
 ## Usage
 
@@ -21,6 +21,7 @@ cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars with your VPC, private subnets, and EKS OIDC provider details.
 tofu init
 tofu validate
+tofu test
 tofu plan -out=tfplan
 tofu apply tfplan
 ```

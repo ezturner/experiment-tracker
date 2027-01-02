@@ -67,7 +67,7 @@ variable "crr_destination_kms_key_arn" {
 }
 
 variable "postgres_ssl_mode" {
-  description = "PostgreSQL sslmode appended to TRK_DATABASE_URL. Defaults to 'require' (TLS enforced by rds.force_ssl = 1); set to 'verify-full' when rds_ca_bundle_pem is mounted via Wave 2 tls.caBundle."
+  description = "PostgreSQL sslmode appended to TRK_DATABASE_URL. Defaults to 'require' (TLS enforced by rds.force_ssl = 1); set to 'verify-full' when rds_ca_bundle_pem is mounted via tls_ca_bundle."
   type        = string
   default     = "require"
 
@@ -78,13 +78,13 @@ variable "postgres_ssl_mode" {
 }
 
 variable "rds_ca_bundle_pem" {
-  description = "Optional AWS RDS CA certificate bundle PEM. When non-empty, creates a trk-rds-ca-bundle ConfigMap and wires Wave 2 tls.caBundle so postgres_ssl_mode = 'verify-full' validates RDS server certificates."
+  description = "Optional AWS RDS CA certificate bundle PEM. When non-empty, creates a trk-rds-ca-bundle ConfigMap and wires tls.caBundle so postgres_ssl_mode = 'verify-full' validates RDS server certificates."
   type        = string
   default     = ""
 }
 
 variable "enable_keyless_irsa" {
-  description = "Omit TRK_S3_ACCESS_KEY/TRK_S3_SECRET_KEY from trk-credentials and set s3.authMode = 'irsa'. Keep false on chart v0.1.0; switch to true once Wave 2 chart + P3a-2 runtime ambient IAM support are deployed."
+  description = "Configure Helm chart v0.2.0 s3.authMode = 'irsa' (omitting TRK_S3_ACCESS_KEY/TRK_S3_SECRET_KEY from trk-credentials and mounting the projected OIDC token on server pods). Enable once your server image includes P3a-2 ambient IAM credential loading in trk-store."
   type        = bool
   default     = false
 }
@@ -155,12 +155,54 @@ variable "replica_count" {
   description = "Number of StatefulSet server replicas in cluster mode."
   type        = number
   default     = 3
+
+  validation {
+    condition     = var.replica_count >= 1 && floor(var.replica_count) == var.replica_count
+    error_message = "replica_count must be an integer >= 1."
+  }
 }
 
 variable "router_replicas" {
   description = "Number of stateless HAProxy router replicas."
   type        = number
   default     = 2
+}
+
+variable "enable_metrics" {
+  description = "Enable internal Prometheus metrics listeners on server and HAProxy router pods."
+  type        = bool
+  default     = false
+}
+
+variable "enable_service_monitor" {
+  description = "Create Prometheus Operator ServiceMonitor CRDs (requires enable_metrics = true)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_network_policy" {
+  description = "Enable Kubernetes NetworkPolicies scoping ingress and egress traffic."
+  type        = bool
+  default     = false
+}
+
+variable "backup" {
+  description = "Optional scheduled point-in-time backup CronJob configuration."
+  type = object({
+    enabled          = optional(bool, false)
+    schedule         = optional(string, "0 3 * * *")
+    command          = optional(list(string), [])
+    args             = optional(list(string), [])
+    image_repository = optional(string, "")
+    image_tag        = optional(string, "")
+    existing_claim   = optional(string, "")
+  })
+  default = {}
+
+  validation {
+    condition     = var.backup.enabled ? (trimspace(var.backup.schedule) != "" && length(var.backup.command) > 0) : true
+    error_message = "backup.enabled = true requires a non-empty schedule and non-empty command list."
+  }
 }
 
 variable "trk_token" {

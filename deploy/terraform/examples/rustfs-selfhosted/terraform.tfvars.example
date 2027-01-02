@@ -9,6 +9,10 @@ create_bucket   = false
 # export TF_VAR_rustfs_secret_key="..."
 # export TF_VAR_database_url="postgresql://trk:PASSWORD@postgres.storage.svc.cluster.local:5432/trk?sslmode=verify-full"
 
+enable_metrics         = true
+enable_service_monitor = false
+enable_network_policy  = true
+
 kubeconfig_path  = "~/.kube/config"
 namespace        = "experiments"
 image_repository = "ghcr.io/example-org/experiment-tracker"

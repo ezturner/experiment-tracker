@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - "deploy/terraform/**"
+      - "charts/experiment-tracker/**"
       - ".github/workflows/infra.yml"
   pull_request:
     paths:
       - "deploy/terraform/**"
+      - "charts/experiment-tracker/**"
       - ".github/workflows/infra.yml"
   workflow_dispatch:
 
@@ -21,9 +23,9 @@ concurrency:
 
 jobs:
   opentofu:
-    name: OpenTofu format & validate
+    name: OpenTofu format, validate, test & Helm contract
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       TF_IN_AUTOMATION: "1"
     steps:
@@ -37,6 +39,16 @@ jobs:
           tofu_wrapper: "false"
           cache: "true"
 
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+
+      - name: Ensure PyYAML and jsonschema are installed
+        run: |
+          if ! python3 -c 'import yaml, jsonschema' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml python3-jsonschema
+          fi
+
       - name: Check HCL formatting
         run: tofu fmt -check -recursive deploy/terraform
 
@@ -49,7 +61,7 @@ jobs:
           restore-keys: |
             opentofu-plugins-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Validate all OpenTofu modules and examples
+      - name: Validate and test all OpenTofu modules and examples
         shell: bash
         env:
           TF_PLUGIN_CACHE_DIR: /tmp/trk-tf-plugin-cache
@@ -68,13 +80,31 @@ jobs:
             exit 1
           fi
 
+          tested=0
           for dir in "${targets[@]}"; do
             [ -d "$dir" ] || continue
-            echo "::group::Validate ${dir}"
+            echo "::group::Validate & test ${dir}"
+            if ! compgen -G "${dir}/tests/*.tftest.hcl" > /dev/null; then
+              echo "::error::Missing required tests/*.tftest.hcl suite in ${dir}"
+              exit 1
+            fi
             tofu -chdir="$dir" init -backend=false -input=false
             tofu -chdir="$dir" validate
+            tofu -chdir="$dir" test
+            tested=$((tested + 1))
             echo "::endgroup::"
           done
+
+          if [ "$tested" -eq 0 ]; then
+            echo "::error::Expected at least one tests/*.tftest.hcl suite under deploy/terraform/"
+            exit 1
+          fi
+          echo "Validated ${#targets[@]} OpenTofu targets and passed ${tested} tofu test suites."
+
+      - name: Verify Terraform -> Helm v0.2.0 schema and template render contract
+        env:
+          TF_PLUGIN_CACHE_DIR: /tmp/trk-tf-plugin-cache
+        run: python3 deploy/terraform/scripts/verify_helm_contract.py --require-helm
 
       - name: Save OpenTofu provider plugin cache
         if: steps.tf-plugin-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))

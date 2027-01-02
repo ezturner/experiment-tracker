@@ -9,6 +9,10 @@ r2_jurisdiction       = "default"
 # export TF_VAR_r2_secret_access_key="..."
 # export TF_VAR_database_url="postgresql://trk:PASSWORD@pg.example.internal:5432/trk?sslmode=verify-full"
 
+enable_metrics         = true
+enable_service_monitor = false
+enable_network_policy  = true
+
 kubeconfig_path  = "~/.kube/config"
 namespace        = "experiments"
 image_repository = "ghcr.io/example-org/experiment-tracker"
