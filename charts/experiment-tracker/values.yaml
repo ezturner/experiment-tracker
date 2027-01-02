@@ -14,7 +14,7 @@ databaseSchema: ""
 
 serviceAccount:
   create: true
-  name: ""  # Defaults to the release name when empty.
+  name: ""  # Defaults to the truncated release fullname when empty.
   annotations: {}
   labels: {}
   # null = automatic (true when s3.authMode uses IAM/workload identity, false otherwise).
@@ -37,7 +37,8 @@ s3:
   sse: ""             # "" | "AES256" | "aws:kms"
   sseKmsKeyId: ""
 
-# Custom PEM CA bundle mounted read-only at /etc/trk/certs/ca.crt with SSL_CERT_FILE=/etc/trk/certs/ca.crt.
+# Custom PEM CA bundle mounted read-only as a directory at /etc/trk/certs (ca.crt item, no subPath
+# so Kubernetes live-rotates updated CA bundles) with SSL_CERT_FILE=/etc/trk/certs/ca.crt.
 # Configure at most one of configMapName, secretName, or pem.
 tls:
   caBundle:
@@ -203,8 +204,13 @@ gateway:
   labels: {}
   parentRefs: []
   hostnames: []
+  # Gateway API HTTPRoute `timeouts.request` (GEP-1742) is an absolute wall-clock stream limit
+  # (not an idle timeout) and terminates long-lived SSE `/v1/watch` streams even while 15s
+  # keepalives flow. Leave empty to omit `timeouts`, or set `"0s"` to explicitly disable gateway
+  # request timeouts for SSE streams.
   timeouts:
-    request: 3600s
+    request: ""
+    backendRequest: ""
   rules: []
 
 # Opt-in Kubernetes NetworkPolicies scoping L3/L4 ingress and egress.
@@ -216,6 +222,13 @@ networkPolicy:
   metricsFrom: []
   # Optional explicit DNS egress peers (empty allows UDP/TCP 53 to cluster DNS).
   dnsTo: []
+  egress:
+    # Explicit ports on s3.endpoint (e.g. :9000, :7480) are also merged automatically.
+    s3Ports:
+      - 443
+    s3To: []
+    postgresPort: 5432
+    postgresTo: []
   postgres:
     port: 5432
     to: []
@@ -226,6 +239,7 @@ networkPolicy:
   extraEgress: []
 
 # Opt-in Prometheus Operator ServiceMonitor CRDs (monitoring.coreos.com/v1).
+# Requires `metrics.enabled: true` and/or (`mode: cluster`, `router.enabled: true`, `router.metrics.enabled: true`).
 serviceMonitor:
   enabled: false
   namespace: ""
@@ -262,14 +276,18 @@ backup:
   backoffLimit: 2
   restartPolicy: OnFailure
   serviceAccountName: ""
+  # Single-node modes (file, sqlite, local) mount the StatefulSet data PVC read-only at /var/lib/trk
+  # (defaults to `data-<fullname>-0` when empty). Cluster mode uses a scratch emptyDir.
+  sourcePvcName: ""
   image:
     repository: ""  # Defaults to image.repository (use runtime-ops tag for pg_dump support).
     tag: ""
     pullPolicy: ""
+  # Explicit command is required when backup.enabled=true. Once Wave 5 (`trk store backup`) lands:
+  #   command: ["/usr/local/bin/trk"]
+  #   args: ["store", "backup", "--output", "/backup"]
   command: []
-  args:
-    - store
-    - backup
+  args: []
   persistence:
     existingClaim: ""
     mountPath: /backup

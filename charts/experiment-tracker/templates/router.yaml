@@ -1,75 +1,77 @@
-{{- if and (eq .Values.mode "cluster") .Values.router.enabled }}
-{{- $preStop := default 0 .Values.router.gracefulShutdown.preStopSeconds -}}
+{{- if eq (include "trk.routerActive" .) "true" }}
+{{- $router := default (dict) .Values.router -}}
+{{- $routerHpa := default (dict) $router.autoscaling -}}
+{{- $routerMetrics := default (dict) $router.metrics -}}
+{{- $routerShutdown := default (dict) $router.gracefulShutdown -}}
+{{- $preStop := 5 -}}
+{{- if not (kindIs "invalid" $routerShutdown.preStopSeconds) -}}
+  {{- $preStop = int $routerShutdown.preStopSeconds -}}
+{{- end -}}
+{{- $routerName := include "trk.routerName" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-router
+  name: {{ $routerName | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: router
+    {{- include "trk.routerSelectorLabels" . | nindent 4 }}
 spec:
-  {{- if not .Values.router.autoscaling.enabled }}
-  replicas: {{ .Values.router.replicaCount }}
+  {{- if not $routerHpa.enabled }}
+  replicas: {{ int (default 2 $router.replicaCount) }}
   {{- end }}
   selector:
     matchLabels:
-      {{- include "trk.labels" . | nindent 6 }}
-      app.kubernetes.io/component: router
+      {{- include "trk.routerSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "trk.labels" . | nindent 8 }}
-        app.kubernetes.io/component: router
-        {{- with .Values.router.podLabels }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- include "trk.podLabels" (dict "root" . "component" "router" "extra" $router.podLabels) | nindent 8 }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/haproxy.yaml") . | sha256sum }}
-        {{- with .Values.router.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
+        "checksum/config": {{ include (print $.Template.BasePath "/haproxy.yaml") . | sha256sum | quote }}
+        {{- with (trim (include "trk.quoteMap" $router.podAnnotations)) }}
+        {{- . | nindent 8 }}
         {{- end }}
     spec:
       automountServiceAccountToken: false
       securityContext:
-        {{- include "trk.podSecurityContext" .Values.router.podSecurityContext | nindent 8 }}
+        {{- include "trk.podSecurityContext" $router.podSecurityContext | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.router.priorityClassName }}
-      priorityClassName: {{ . | quote }}
+      {{- with $router.priorityClassName }}
+      priorityClassName: {{ . | toString | quote }}
       {{- end }}
-      {{- with .Values.router.nodeSelector }}
+      {{- with (trim (include "trk.quoteMap" $router.nodeSelector)) }}
       nodeSelector:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
-      {{- with .Values.router.affinity }}
+      {{- with $router.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.router.tolerations }}
+      {{- with $router.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.router.topologySpreadConstraints }}
+      {{- if $router.topologySpreadConstraints }}
       topologySpreadConstraints:
-        {{- toYaml .Values.router.topologySpreadConstraints | nindent 8 }}
+        {{- toYaml $router.topologySpreadConstraints | nindent 8 }}
       {{- else }}
       {{- include "trk.spread" (dict "root" . "component" "router") | nindent 6 }}
       {{- end }}
-      terminationGracePeriodSeconds: {{ default 30 .Values.router.gracefulShutdown.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ int (default 30 $routerShutdown.terminationGracePeriodSeconds) }}
       containers:
         - name: router
-          image: {{ .Values.router.image | quote }}
-          imagePullPolicy: {{ default "IfNotPresent" .Values.router.imagePullPolicy }}
+          image: {{ default "haproxy:3.2-alpine" $router.image | toString | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $router.imagePullPolicy | toString | quote }}
           securityContext:
-            {{- include "trk.containerSecurityContext" .Values.router.securityContext | nindent 12 }}
+            {{- include "trk.containerSecurityContext" $router.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
-            {{- if .Values.router.metrics.enabled }}
+            {{- if $routerMetrics.enabled }}
             - name: metrics
-              containerPort: {{ int .Values.router.metrics.port }}
+              containerPort: {{ int (default 8404 $routerMetrics.port) }}
             {{- end }}
           {{- if gt (int $preStop) 0 }}
           lifecycle:
@@ -83,8 +85,10 @@ spec:
             timeoutSeconds: 3
           livenessProbe:
             tcpSocket: {port: http}
+          {{- with $router.resources }}
           resources:
-            {{- toYaml .Values.router.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: config
               mountPath: /usr/local/etc/haproxy
@@ -92,5 +96,5 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ .Release.Name }}-router
+            name: {{ $routerName | quote }}
 {{- end }}

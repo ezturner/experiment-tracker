@@ -1,58 +1,86 @@
-{{- if .Values.backup.enabled }}
-{{- if eq (default "" .Values.backup.schedule) "" -}}
+{{- $backup := default (dict) .Values.backup -}}
+{{- if $backup.enabled }}
+{{- if eq (default "" $backup.schedule) "" -}}
   {{- fail "backup.schedule is required when backup.enabled is true" -}}
 {{- end -}}
+{{- if not $backup.command -}}
+  {{- fail "backup.command (non-empty array) is required when backup.enabled is true" -}}
+{{- end -}}
+{{- $cluster := eq .Values.mode "cluster" -}}
 {{- $needsPg := eq (include "trk.needsPg" .) "true" -}}
 {{- $hasCa := eq (include "trk.hasCaBundle" .) "true" -}}
-{{- $repo := default .Values.image.repository .Values.backup.image.repository -}}
-{{- $tag := default (default .Chart.AppVersion .Values.image.tag) .Values.backup.image.tag -}}
-{{- $pullPolicy := default .Values.image.pullPolicy .Values.backup.image.pullPolicy -}}
-{{- $saName := default (include "trk.serviceAccountName" .) .Values.backup.serviceAccountName -}}
-{{- $mountPath := default "/backup" .Values.backup.persistence.mountPath -}}
+{{- $image := default (dict) .Values.image -}}
+{{- $bImg := default (dict) $backup.image -}}
+{{- $bPersist := default (dict) $backup.persistence -}}
+{{- $sa := default (dict) .Values.serviceAccount -}}
+{{- $saCreate := eq (include "trk.serviceAccountCreate" .) "true" -}}
+{{- $repo := default $image.repository $bImg.repository -}}
+{{- $tag := default (default .Chart.AppVersion $image.tag) $bImg.tag -}}
+{{- $pullPolicy := default (default "IfNotPresent" $image.pullPolicy) $bImg.pullPolicy -}}
+{{- $saName := default (include "trk.serviceAccountName" .) $backup.serviceAccountName -}}
+{{- if ne (default "" $backup.serviceAccountName | toString) "" -}}
+  {{- $saName = trunc 63 ($backup.serviceAccountName | toString) | trimSuffix "-" -}}
+{{- end -}}
+{{- $mountPath := default "/backup" $bPersist.mountPath | toString -}}
+{{- $sourcePvc := default (printf "data-%s-0" (include "trk.fullname" .)) $backup.sourcePvcName | toString -}}
+{{- $ttl := 86400 -}}
+{{- $hasTtl := true -}}
+{{- if hasKey $backup "ttlSecondsAfterFinished" -}}
+  {{- if kindIs "invalid" $backup.ttlSecondsAfterFinished -}}
+    {{- $hasTtl = false -}}
+  {{- else -}}
+    {{- $ttl = int $backup.ttlSecondsAfterFinished -}}
+  {{- end -}}
+{{- end -}}
+{{- $activeDeadline := 3600 -}}
+{{- $hasDeadline := true -}}
+{{- if hasKey $backup "activeDeadlineSeconds" -}}
+  {{- if kindIs "invalid" $backup.activeDeadlineSeconds -}}
+    {{- $hasDeadline = false -}}
+  {{- else -}}
+    {{- $activeDeadline = int $backup.activeDeadlineSeconds -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ .Release.Name }}-backup
+  name: {{ include "trk.cronjobName" . | quote }}
   labels:
     {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: backup
+    app.kubernetes.io/component: "backup"
 spec:
-  schedule: {{ .Values.backup.schedule | quote }}
-  {{- with .Values.backup.timeZone }}
-  timeZone: {{ . | quote }}
+  schedule: {{ $backup.schedule | toString | quote }}
+  {{- with $backup.timeZone }}
+  timeZone: {{ . | toString | quote }}
   {{- end }}
-  suspend: {{ .Values.backup.suspend }}
-  concurrencyPolicy: {{ default "Forbid" .Values.backup.concurrencyPolicy }}
-  successfulJobsHistoryLimit: {{ int .Values.backup.successfulJobsHistoryLimit }}
-  failedJobsHistoryLimit: {{ int .Values.backup.failedJobsHistoryLimit }}
-  {{- if not (kindIs "invalid" .Values.backup.startingDeadlineSeconds) }}
-  startingDeadlineSeconds: {{ int .Values.backup.startingDeadlineSeconds }}
+  suspend: {{ eq (default false $backup.suspend) true }}
+  concurrencyPolicy: {{ default "Forbid" $backup.concurrencyPolicy | toString | quote }}
+  successfulJobsHistoryLimit: {{ int (ternary $backup.successfulJobsHistoryLimit 3 (not (kindIs "invalid" $backup.successfulJobsHistoryLimit))) }}
+  failedJobsHistoryLimit: {{ int (ternary $backup.failedJobsHistoryLimit 3 (not (kindIs "invalid" $backup.failedJobsHistoryLimit))) }}
+  {{- if not (kindIs "invalid" $backup.startingDeadlineSeconds) }}
+  startingDeadlineSeconds: {{ int $backup.startingDeadlineSeconds }}
   {{- end }}
   jobTemplate:
     spec:
-      {{- if not (kindIs "invalid" .Values.backup.ttlSecondsAfterFinished) }}
-      ttlSecondsAfterFinished: {{ int .Values.backup.ttlSecondsAfterFinished }}
+      {{- if $hasTtl }}
+      ttlSecondsAfterFinished: {{ $ttl }}
       {{- end }}
-      {{- if not (kindIs "invalid" .Values.backup.activeDeadlineSeconds) }}
-      activeDeadlineSeconds: {{ int .Values.backup.activeDeadlineSeconds }}
+      {{- if $hasDeadline }}
+      activeDeadlineSeconds: {{ $activeDeadline }}
       {{- end }}
-      backoffLimit: {{ int .Values.backup.backoffLimit }}
+      backoffLimit: {{ int (ternary $backup.backoffLimit 2 (not (kindIs "invalid" $backup.backoffLimit))) }}
       template:
         metadata:
           labels:
-            {{- include "trk.labels" . | nindent 12 }}
-            app.kubernetes.io/component: backup
-            {{- with .Values.backup.podLabels }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-          {{- with .Values.backup.podAnnotations }}
+            {{- include "trk.podLabels" (dict "root" . "component" "backup" "extra" $backup.podLabels) | nindent 12 }}
+          {{- with (trim (include "trk.quoteMap" $backup.podAnnotations)) }}
           annotations:
-            {{- toYaml . | nindent 12 }}
+            {{- . | nindent 12 }}
           {{- end }}
         spec:
-          restartPolicy: {{ default "OnFailure" .Values.backup.restartPolicy }}
-          {{- if or .Values.serviceAccount.create (ne (default "" .Values.serviceAccount.name) "") (ne (default "" .Values.backup.serviceAccountName) "") }}
-          serviceAccountName: {{ $saName }}
+          restartPolicy: {{ default "OnFailure" $backup.restartPolicy | toString | quote }}
+          {{- if or $saCreate (ne (default "" $sa.name) "") (ne (default "" $backup.serviceAccountName) "") }}
+          serviceAccountName: {{ $saName | quote }}
           {{- end }}
           automountServiceAccountToken: {{ include "trk.serverAutomountToken" . }}
           securityContext:
@@ -61,96 +89,112 @@ spec:
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.backup.priorityClassName }}
-          priorityClassName: {{ . | quote }}
+          {{- with $backup.priorityClassName }}
+          priorityClassName: {{ . | toString | quote }}
           {{- end }}
-          {{- with .Values.backup.nodeSelector }}
+          {{- with (trim (include "trk.quoteMap" $backup.nodeSelector)) }}
           nodeSelector:
-            {{- toYaml . | nindent 12 }}
+            {{- . | nindent 12 }}
           {{- end }}
-          {{- with .Values.backup.affinity }}
+          {{- with $backup.affinity }}
           affinity:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.backup.tolerations }}
+          {{- with $backup.tolerations }}
           tolerations:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           containers:
             - name: backup
               image: {{ printf "%s:%s" $repo $tag | quote }}
-              imagePullPolicy: {{ $pullPolicy }}
+              imagePullPolicy: {{ $pullPolicy | toString | quote }}
               securityContext:
                 {{- include "trk.containerSecurityContext" .Values.securityContext | nindent 16 }}
-              {{- with .Values.backup.command }}
               command:
-                {{- toYaml . | nindent 16 }}
-              {{- end }}
-              {{- with .Values.backup.args }}
+                {{- range $backup.command }}
+                - {{ . | toString | quote }}
+                {{- end }}
+              {{- with $backup.args }}
               args:
-                {{- toYaml . | nindent 16 }}
+                {{- range . }}
+                - {{ . | toString | quote }}
+                {{- end }}
               {{- end }}
               env:
                 - name: TRK_MODE
-                  value: {{ .Values.mode | quote }}
+                  value: {{ .Values.mode | toString | quote }}
                 - name: TRK_DATA
-                  value: /var/lib/trk
+                  value: "/var/lib/trk"
                 {{- if $hasCa }}
                 - name: SSL_CERT_FILE
-                  value: /etc/trk/certs/ca.crt
+                  value: "/etc/trk/certs/ca.crt"
                 {{- end }}
                 {{- if and $needsPg .Values.databaseSchema }}
                 - name: TRK_DATABASE_SCHEMA
-                  value: {{ .Values.databaseSchema | quote }}
+                  value: {{ .Values.databaseSchema | toString | quote }}
+                {{- end }}
+                {{- with (trim (include "trk.backendsEnv" .)) }}
+                {{- . | nindent 16 }}
                 {{- end }}
                 {{- if $needsPg }}
                 - name: TRK_DATABASE_URL
                   valueFrom:
                     secretKeyRef:
-                      name: {{ .Values.existingSecret | quote }}
-                      key: TRK_DATABASE_URL
+                      name: {{ .Values.existingSecret | toString | quote }}
+                      key: "TRK_DATABASE_URL"
                 {{- end }}
                 {{- with (trim (include "trk.s3Env" .)) }}
                 {{- . | nindent 16 }}
                 {{- end }}
-                {{- with .Values.backup.extraEnv }}
+                {{- with $backup.extraEnv }}
                 {{- toYaml . | nindent 16 }}
                 {{- end }}
-              {{- with .Values.backup.extraEnvFrom }}
+              {{- with $backup.extraEnvFrom }}
               envFrom:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
+              {{- with $backup.resources }}
               resources:
-                {{- toYaml .Values.backup.resources | nindent 16 }}
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
               volumeMounts:
                 - name: tmp
                   mountPath: /tmp
-                - name: work
+                - name: data
                   mountPath: /var/lib/trk
+                  {{- if not $cluster }}
+                  readOnly: true
+                  {{- end }}
                 - name: backup
                   mountPath: {{ $mountPath | quote }}
                 {{- if $hasCa }}
                 {{- include "trk.caBundleVolumeMount" . | nindent 16 }}
                 {{- end }}
-                {{- with .Values.backup.extraVolumeMounts }}
+                {{- with $backup.extraVolumeMounts }}
                 {{- toYaml . | nindent 16 }}
                 {{- end }}
           volumes:
             - name: tmp
               emptyDir: {}
-            - name: work
+            - name: data
+              {{- if $cluster }}
               emptyDir: {}
-            - name: backup
-              {{- if .Values.backup.persistence.existingClaim }}
+              {{- else }}
               persistentVolumeClaim:
-                claimName: {{ .Values.backup.persistence.existingClaim | quote }}
+                claimName: {{ $sourcePvc | quote }}
+                readOnly: true
+              {{- end }}
+            - name: backup
+              {{- if $bPersist.existingClaim }}
+              persistentVolumeClaim:
+                claimName: {{ $bPersist.existingClaim | toString | quote }}
               {{- else }}
               emptyDir: {}
               {{- end }}
             {{- if $hasCa }}
             {{- include "trk.caBundleVolume" . | nindent 12 }}
             {{- end }}
-            {{- with .Values.backup.extraVolumes }}
+            {{- with $backup.extraVolumes }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
 {{- end }}

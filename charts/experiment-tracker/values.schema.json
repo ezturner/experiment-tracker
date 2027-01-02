@@ -250,7 +250,7 @@
     "router": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "replicaCount", "clusterDomain"],
+      "required": ["image", "replicaCount"],
       "properties": {
         "enabled": { "type": "boolean" },
         "image": { "type": "string", "minLength": 1 },
@@ -438,6 +438,26 @@
           "type": "array",
           "items": { "type": "object" }
         },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "s3Ports": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            },
+            "s3To": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "postgresPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "postgresTo": {
+              "type": "array",
+              "items": { "type": "object" }
+            }
+          }
+        },
         "postgres": {
           "type": "object",
           "additionalProperties": false,
@@ -529,6 +549,7 @@
         "backoffLimit": { "type": "integer", "minimum": 0 },
         "restartPolicy": { "enum": ["OnFailure", "Never"] },
         "serviceAccountName": { "type": "string" },
+        "sourcePvcName": { "type": "string" },
         "image": {
           "type": "object",
           "additionalProperties": false,
@@ -540,7 +561,7 @@
         },
         "command": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": { "type": "string", "minLength": 1 }
         },
         "args": {
           "type": "array",
@@ -625,6 +646,48 @@
       }
     },
     {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["mode"],
+            "properties": {
+              "mode": { "const": "cluster" }
+            }
+          },
+          {
+            "required": ["replicaCount"],
+            "properties": {
+              "replicaCount": { "type": "integer", "minimum": 2 }
+            }
+          }
+        ]
+      },
+      "then": {
+        "not": {
+          "required": ["backends"],
+          "properties": {
+            "backends": {
+              "type": "object",
+              "anyOf": [
+                {
+                  "required": ["catalog"],
+                  "properties": {
+                    "catalog": { "enum": ["file", "sqlite"] }
+                  }
+                },
+                {
+                  "required": ["blobs"],
+                  "properties": {
+                    "blobs": { "const": "local" }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "not": {
         "required": ["disruption"],
         "properties": {
@@ -674,10 +737,60 @@
               "properties": {
                 "serviceAccount": {
                   "type": "object",
-                  "required": ["create", "name"],
+                  "required": ["create"],
                   "properties": {
                     "create": { "const": false },
-                    "name": { "const": "" }
+                    "name": { "enum": ["", null] }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": ["serviceMonitor"],
+        "properties": {
+          "serviceMonitor": {
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+              "enabled": { "const": true }
+            }
+          }
+        }
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": ["metrics"],
+            "properties": {
+              "metrics": {
+                "type": "object",
+                "required": ["enabled"],
+                "properties": {
+                  "enabled": { "const": true }
+                }
+              }
+            }
+          },
+          {
+            "required": ["mode", "router"],
+            "properties": {
+              "mode": { "const": "cluster" },
+              "router": {
+                "type": "object",
+                "required": ["metrics"],
+                "properties": {
+                  "enabled": { "not": { "const": false } },
+                  "metrics": {
+                    "type": "object",
+                    "required": ["enabled"],
+                    "properties": {
+                      "enabled": { "const": true }
+                    }
                   }
                 }
               }
@@ -704,9 +817,14 @@
         "properties": {
           "backup": {
             "type": "object",
-            "required": ["schedule"],
+            "required": ["schedule", "command"],
             "properties": {
-              "schedule": { "type": "string", "minLength": 1 }
+              "schedule": { "type": "string", "minLength": 1 },
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              }
             }
           }
         }
@@ -738,7 +856,7 @@
           "router": {
             "type": "object",
             "properties": {
-              "enabled": { "const": true }
+              "enabled": { "not": { "const": false } }
             }
           }
         }

@@ -1,29 +1,32 @@
-{{- if .Values.prometheusRule.enabled }}
+{{- $pr := default (dict) .Values.prometheusRule -}}
+{{- if $pr.enabled }}
 {{- $ns := .Release.Namespace -}}
-{{- $name := .Release.Name -}}
+{{- $name := include "trk.fullname" . -}}
+{{- $peersName := include "trk.peersName" . -}}
+{{- $defRules := default (dict) $pr.defaultRules -}}
+{{- $defEnabled := ternary $defRules.enabled true (kindIs "bool" $defRules.enabled) -}}
+{{- $router := default (dict) .Values.router -}}
+{{- $routerMetrics := default (dict) $router.metrics -}}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
-  name: {{ $name }}
-  {{- with .Values.prometheusRule.namespace }}
-  namespace: {{ . | quote }}
+  name: {{ $name | quote }}
+  {{- with $pr.namespace }}
+  namespace: {{ . | toString | quote }}
   {{- end }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    {{- with .Values.prometheusRule.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-  {{- with .Values.prometheusRule.annotations }}
+    {{- include "trk.serviceLabels" (dict "root" . "extra" $pr.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $pr.annotations)) }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
 spec:
   groups:
     - name: experiment-tracker.rules
       rules:
-        {{- if .Values.prometheusRule.defaultRules.enabled }}
+        {{- if $defEnabled }}
         - alert: TrkDown
-          expr: up{namespace={{ $ns | quote }},service={{ printf "%s-peers" $name | quote }}} == 0
+          expr: up{namespace={{ $ns | quote }},service={{ $peersName | quote }}} == 0
           for: 2m
           labels:
             severity: critical
@@ -57,7 +60,7 @@ spec:
           annotations:
             summary: "Experiment Tracker SSE watch streams lagging"
             description: "SSE control-plane watch streams in namespace {{ $ns }} are falling behind broadcast events."
-        {{- if and (eq .Values.mode "cluster") .Values.router.enabled .Values.router.metrics.enabled }}
+        {{- if and (eq (include "trk.routerActive" .) "true") $routerMetrics.enabled }}
         - alert: TrkRouterBackendDown
           expr: haproxy_backend_active_servers{namespace={{ $ns | quote }},proxy=~"trackers.*"} == 0
           for: 1m
@@ -68,7 +71,7 @@ spec:
             description: "HAProxy backend {{ "{{ $labels.proxy }}" }} in namespace {{ $ns }} has no healthy tracker peers."
         {{- end }}
         {{- end }}
-        {{- with .Values.prometheusRule.additionalRules }}
+        {{- with $pr.additionalRules }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
 {{- end }}

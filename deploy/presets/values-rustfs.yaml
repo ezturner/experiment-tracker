@@ -25,6 +25,12 @@ s3:
   allowHttp: false
   createBucket: false
 
+networkPolicy:
+  egress:
+    s3Ports:
+      - 443
+      - 9000
+
 emptyDir:
   sizeLimit: 20Gi
 

@@ -40,7 +40,9 @@ def deep_merge(base, override):
         return copy.deepcopy(override)
     merged = copy.deepcopy(base)
     for key, val in override.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(val, dict):
+        if val is None:
+            merged.pop(key, None)
+        elif key in merged and isinstance(merged[key], dict) and isinstance(val, dict):
             merged[key] = deep_merge(merged[key], val)
         else:
             merged[key] = copy.deepcopy(val)
@@ -53,8 +55,9 @@ def render(profile, *overrides):
     return {(d["kind"], d["metadata"]["name"]): d for d in docs if d}
 
 
-def render_values(*args):
-    docs = yaml.safe_load_all(subprocess.check_output([*RENDER, *args]))
+def render_values(*args, release_name="tracker"):
+    cmd = ["helm", "template", release_name, str(CHART), "--namespace", "lab", *args]
+    docs = yaml.safe_load_all(subprocess.check_output(cmd))
     return {(d["kind"], d["metadata"]["name"]): d for d in docs if d}
 
 
@@ -112,6 +115,24 @@ class SchemaTest(unittest.TestCase):
         # Preserve P3a-1 reservation: keep PR #16's backends.nvmeCacheMiB without adding backends.nvmeCache.
         self.assertEqual(self.default_values["backends"]["nvmeCacheMiB"], 0)
         self.assertNotIn("nvmeCache", self.default_values["backends"])
+        # Gateway API HTTPRoute timeouts default to empty strings (not wall-clock 3600s).
+        self.assertEqual(self.default_values["gateway"]["timeouts"]["request"], "")
+        self.assertEqual(self.default_values["gateway"]["timeouts"]["backendRequest"], "")
+        # Backup command defaults to empty array (explicitly required when backup.enabled=true).
+        self.assertEqual(self.default_values["backup"]["command"], [])
+
+    def test_stripped_v0_1_0_values_match_schema(self):
+        for mode, count in (("file", 1), ("cluster", 2)):
+            stripped = {
+                "mode": mode,
+                "replicaCount": count,
+                "image": {"repository": "experiment-tracker", "pullPolicy": "IfNotPresent"},
+                "existingSecret": "trk-credentials",
+                "persistence": {"size": "10Gi"},
+                "router": {"enabled": True, "replicaCount": 2, "image": "haproxy:3.2-alpine"},
+            }
+            with self.subTest(mode=mode):
+                self.validate_values(stripped)
 
     def test_k3s_yaml_files_and_profiles_match_schema(self):
         k3s_files = sorted(p.name for p in K3S.glob("*.yaml"))
@@ -130,7 +151,7 @@ class SchemaTest(unittest.TestCase):
                         self.assertIn("apiVersion", doc)
                         self.assertIn("kind", doc)
 
-    def test_all_eight_provider_presets_match_schema(self):
+    def test_all_eight_provider_presets_match_schema_and_s3_ports(self):
         actual = sorted(p.name for p in PRESETS.glob("*.yaml"))
         self.assertEqual(actual, sorted(EXPECTED_PRESETS))
         for name in EXPECTED_PRESETS:
@@ -139,10 +160,16 @@ class SchemaTest(unittest.TestCase):
                 self.assertIsInstance(overlay, dict)
                 merged = deep_merge(self.default_values, overlay)
                 self.validate_values(merged)
+                if name in {"values-minio.yaml", "values-rustfs.yaml"}:
+                    self.assertEqual(overlay["networkPolicy"]["egress"]["s3Ports"], [443, 9000])
+                elif name == "values-ceph-rgw.yaml":
+                    self.assertEqual(overlay["networkPolicy"]["egress"]["s3Ports"], [443, 7480])
 
     def test_valid_feature_combinations_match_schema(self):
         valid_overlays = [
             {"mode": "sqlite", "backends": {"nvmeCacheMiB": 1024}},
+            {"mode": "local", "backends": {"catalog": "sqlite"}},
+            {"mode": "cluster", "backends": {"catalog": "postgres-cluster", "blobs": "gcs"}},
             {"mode": "cluster", "replicaCount": 3, "disruption": {"minAvailable": 2}},
             {"mode": "cluster", "replicaCount": 3, "disruption": {"minAvailable": "50%"}},
             {"mode": "cluster", "replicaCount": 3, "disruption": {"maxUnavailable": 1}},
@@ -161,7 +188,20 @@ class SchemaTest(unittest.TestCase):
                 "s3": {"authMode": "anonymous", "endpoint": "http://rustfs:9000", "bucket": "trk", "region": "us-east-1"},
             },
             {"mode": "cluster", "router": {"autoscaling": {"enabled": True, "minReplicas": 2, "maxReplicas": 6}}},
-            {"backup": {"enabled": True, "schedule": "0 2 * * *"}},
+            {"metrics": {"enabled": True}, "serviceMonitor": {"enabled": True}},
+            {
+                "mode": "cluster",
+                "router": {"metrics": {"enabled": True}},
+                "serviceMonitor": {"enabled": True},
+            },
+            {
+                "backup": {
+                    "enabled": True,
+                    "schedule": "0 2 * * *",
+                    "command": ["/usr/local/bin/trk"],
+                    "args": ["store", "backup"],
+                }
+            },
             {
                 "ingress": {
                     "enabled": True,
@@ -170,6 +210,7 @@ class SchemaTest(unittest.TestCase):
                 }
             },
             {"gateway": {"enabled": True, "parentRefs": [{"name": "internal-gw"}]}},
+            {"gateway": {"enabled": True, "parentRefs": [{"name": "internal-gw"}], "timeouts": {"request": "0s"}}},
             {"tls": {"caBundle": {"secretName": "internal-ca-secret", "key": "ca.pem"}}},
         ]
         for idx, overlay in enumerate(valid_overlays):
@@ -181,6 +222,19 @@ class SchemaTest(unittest.TestCase):
             "file_multi_replica": {"mode": "file", "replicaCount": 2},
             "sqlite_multi_replica": {"mode": "sqlite", "replicaCount": 2},
             "local_multi_replica": {"mode": "local", "replicaCount": 2},
+            "cluster_with_file_catalog": {"mode": "cluster", "backends": {"catalog": "file"}},
+            "cluster_with_sqlite_catalog": {"mode": "cluster", "backends": {"catalog": "sqlite"}},
+            "cluster_with_local_blobs": {"mode": "cluster", "backends": {"blobs": "local"}},
+            "multi_replica_with_sqlite_catalog": {
+                "mode": "cluster",
+                "replicaCount": 2,
+                "backends": {"catalog": "sqlite"},
+            },
+            "multi_replica_with_local_blobs": {
+                "mode": "cluster",
+                "replicaCount": 2,
+                "backends": {"blobs": "local"},
+            },
             "zero_server_replicas": {"mode": "cluster", "replicaCount": 0},
             "zero_router_replicas": {"mode": "cluster", "router": {"replicaCount": 0}},
             "unknown_mode": {"mode": "unknown"},
@@ -210,7 +264,30 @@ class SchemaTest(unittest.TestCase):
                 "serviceAccount": {"create": False, "name": ""},
             },
             "unknown_s3_auth_mode": {"mode": "cluster", "s3": {"authMode": "kerberos"}},
-            "backup_enabled_without_schedule": {"backup": {"enabled": True, "schedule": ""}},
+            "servicemonitor_without_any_metrics_port": {
+                "mode": "cluster",
+                "metrics": {"enabled": False},
+                "router": {"metrics": {"enabled": False}},
+                "serviceMonitor": {"enabled": True},
+            },
+            "servicemonitor_router_metrics_in_file_mode": {
+                "mode": "file",
+                "metrics": {"enabled": False},
+                "router": {"metrics": {"enabled": True}},
+                "serviceMonitor": {"enabled": True},
+            },
+            "servicemonitor_when_router_disabled": {
+                "mode": "cluster",
+                "metrics": {"enabled": False},
+                "router": {"enabled": False, "metrics": {"enabled": True}},
+                "serviceMonitor": {"enabled": True},
+            },
+            "backup_enabled_without_schedule": {
+                "backup": {"enabled": True, "schedule": "", "command": ["/usr/local/bin/trk"]},
+            },
+            "backup_enabled_without_command": {
+                "backup": {"enabled": True, "schedule": "0 2 * * *", "command": []},
+            },
             "statefulset_hpa_forbidden": {"autoscaling": {"enabled": True}},
             "router_hpa_in_single_node_mode": {
                 "mode": "file",
@@ -326,6 +403,11 @@ class ChartTest(unittest.TestCase):
             "mode=file,replicaCount=2",
             "mode=sqlite,replicaCount=2",
             "mode=local,replicaCount=2",
+            "mode=cluster,backends.catalog=file",
+            "mode=cluster,backends.catalog=sqlite",
+            "mode=cluster,backends.blobs=local",
+            "mode=cluster,replicaCount=2,backends.catalog=sqlite",
+            "mode=cluster,replicaCount=2,backends.blobs=local",
             "mode=cluster,replicaCount=0",
             "mode=cluster,router.replicaCount=0",
             "mode=unknown",
@@ -334,7 +416,10 @@ class ChartTest(unittest.TestCase):
             "mode=cluster,s3.authMode=irsa,serviceAccount.automountServiceAccountToken=false",
             "mode=cluster,s3.authMode=podIdentity,serviceAccount.automountServiceAccountToken=false",
             "mode=cluster,s3.authMode=irsa,serviceAccount.create=false,serviceAccount.name=",
+            "serviceMonitor.enabled=true",
+            "mode=file,router.metrics.enabled=true,serviceMonitor.enabled=true",
             "backup.enabled=true",
+            "backup.enabled=true,backup.schedule=0 2 * * *",
             "autoscaling.enabled=true",
             "mode=file,router.autoscaling.enabled=true",
             "mode=cluster,router.enabled=false,router.autoscaling.enabled=true",
@@ -345,6 +430,65 @@ class ChartTest(unittest.TestCase):
             with self.subTest(settings=settings):
                 result = subprocess.run([*RENDER, "--set", settings], capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_reuse_values_v0_1_0_nil_safety(self):
+        # Nulling out every v0.2.0 map forces Helm's coalesceTables to strip them from .Values,
+        # reproducing `helm upgrade --reuse-values` from a pure v0.1.0 release.
+        v0_1_0_nulls = {
+            "serviceAccount": None,
+            "s3": None,
+            "tls": None,
+            "emptyDir": None,
+            "backends": None,
+            "metrics": None,
+            "gracefulShutdown": None,
+            "probes": None,
+            "service": None,
+            "disruption": None,
+            "ingress": None,
+            "gateway": None,
+            "networkPolicy": None,
+            "serviceMonitor": None,
+            "prometheusRule": None,
+            "backup": None,
+        }
+        for mode, count in (("file", 1), ("cluster", 2)):
+            with self.subTest(mode=mode):
+                payload = {
+                    **v0_1_0_nulls,
+                    "mode": mode,
+                    "replicaCount": count,
+                    "image": {"repository": "experiment-tracker", "pullPolicy": "IfNotPresent", "tag": None},
+                    "existingSecret": "trk-credentials",
+                    "persistence": {"size": "10Gi", "storageClass": None, "annotations": None},
+                    "router": {
+                        "enabled": True,
+                        "replicaCount": 2,
+                        "image": "haproxy:3.2-alpine",
+                        "clusterDomain": None,
+                        "timeouts": None,
+                        "trustedProxyCidrs": None,
+                        "metrics": None,
+                        "gracefulShutdown": None,
+                        "autoscaling": None,
+                        "resources": None,
+                    },
+                }
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", encoding="utf-8") as handle:
+                    yaml.safe_dump(payload, handle)
+                    handle.flush()
+                    objs = render_values("-f", handle.name)
+
+                server_container = objs["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]
+                self.assertIn("startupProbe", server_container)
+                self.assertIn("readinessProbe", server_container)
+                self.assertIn("livenessProbe", server_container)
+                self.assertIn(("ServiceAccount", "tracker"), objs)
+                if mode == "cluster":
+                    self.assertIn(("Deployment", "tracker-router"), objs)
+                    self.assertIn(("PodDisruptionBudget", "tracker-server"), objs)
+                    cfg = objs["ConfigMap", "tracker-router"]["data"]["haproxy.cfg"]
+                    self.assertIn("tracker-0.tracker-peers.lab.svc.cluster.local:8080", cfg)
 
     def test_helm_lint_strict_default_and_all_presets(self):
         subprocess.check_output(["helm", "lint", "--strict", str(CHART)], stderr=subprocess.STDOUT)
@@ -392,8 +536,177 @@ class ChartTest(unittest.TestCase):
                 if name in {"values-minio.yaml", "values-ceph-rgw.yaml"}:
                     self.assertEqual(env["SSL_CERT_FILE"]["value"], "/etc/trk/certs/ca.crt")
                     ca_mount = next(m for m in container["volumeMounts"] if m["name"] == "ca-bundle")
-                    self.assertEqual(ca_mount["mountPath"], "/etc/trk/certs/ca.crt")
+                    # Directory mount at /etc/trk/certs without subPath so kubelet live-rotates CA certs.
+                    self.assertEqual(ca_mount["mountPath"], "/etc/trk/certs")
+                    self.assertNotIn("subPath", ca_mount)
                     self.assertTrue(ca_mount["readOnly"])
+
+    def test_network_policy_s3_ports_presets_and_endpoint_extraction(self):
+        for preset, expected_ports in (
+            ("values-minio.yaml", [443, 9000]),
+            ("values-rustfs.yaml", [443, 9000]),
+            ("values-ceph-rgw.yaml", [443, 7480]),
+            ("values-aws-s3.yaml", [443]),
+        ):
+            with self.subTest(preset=preset):
+                objs = render_preset(preset, "--set", "networkPolicy.enabled=true")
+                egress = objs["NetworkPolicy", "tracker-server"]["spec"]["egress"]
+                s3_rule = egress[-1]
+                self.assertEqual([p["port"] for p in s3_rule["ports"]], expected_ports)
+
+        # Custom S3 endpoint port is merged automatically even without overriding s3Ports.
+        custom_objs = render(
+            "cluster",
+            "--set", "networkPolicy.enabled=true",
+            "--set", "s3.endpoint=https://s3.corp.internal:9443",
+        )
+        s3_rule = custom_objs["NetworkPolicy", "tracker-server"]["spec"]["egress"][-1]
+        self.assertEqual([p["port"] for p in s3_rule["ports"]], [443, 9443])
+
+    def test_servicemonitor_requires_and_matches_open_metrics_ports(self):
+        # Server metrics only -> only server ServiceMonitor and peers metrics port.
+        server_only = render(
+            "cluster",
+            "--set", "metrics.enabled=true",
+            "--set", "serviceMonitor.enabled=true",
+        )
+        self.assertIn(("ServiceMonitor", "tracker"), server_only)
+        self.assertNotIn(("ServiceMonitor", "tracker-router"), server_only)
+        peers_ports = [p["name"] for p in server_only["Service", "tracker-peers"]["spec"]["ports"]]
+        self.assertEqual(peers_ports, ["http", "metrics"])
+
+        # Router metrics only -> only router ServiceMonitor, NO dangling server ServiceMonitor or peers metrics port.
+        router_only = render(
+            "cluster",
+            "--set", "metrics.enabled=false",
+            "--set", "router.metrics.enabled=true",
+            "--set", "serviceMonitor.enabled=true",
+        )
+        self.assertNotIn(("ServiceMonitor", "tracker"), router_only)
+        self.assertIn(("ServiceMonitor", "tracker-router"), router_only)
+        peers_ports_router_only = [p["name"] for p in router_only["Service", "tracker-peers"]["spec"]["ports"]]
+        self.assertEqual(peers_ports_router_only, ["http"])
+
+    def test_backup_cronjob_single_node_pvc_and_backends_env(self):
+        objs = render_values(
+            "--set", "mode=sqlite",
+            "--set", "backends.catalog=sqlite",
+            "--set", "backends.blobs=local",
+            "--set", "backends.nvmeCacheMiB=512",
+            "--set", "backup.enabled=true",
+            "--set", "backup.schedule=0 4 * * *",
+            "--set", "backup.command={/usr/local/bin/trk}",
+            "--set", "backup.args={store,backup}",
+        )
+        cron_pod = objs["CronJob", "tracker-backup"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        container = cron_pod["containers"][0]
+        self.assertEqual(container["command"], ["/usr/local/bin/trk"])
+        self.assertEqual(container["args"], ["store", "backup"])
+
+        env = {item["name"]: item for item in container["env"]}
+        self.assertEqual(env["TRK_CATALOG_BACKEND"]["value"], "sqlite")
+        self.assertEqual(env["TRK_BLOB_BACKEND"]["value"], "local")
+        self.assertEqual(env["TRK_NVME_CACHE_MIB"]["value"], "512")
+
+        data_mount = next(m for m in container["volumeMounts"] if m["name"] == "data")
+        self.assertEqual(data_mount["mountPath"], "/var/lib/trk")
+        self.assertTrue(data_mount["readOnly"])
+        data_vol = next(v for v in cron_pod["volumes"] if v["name"] == "data")
+        self.assertEqual(data_vol["persistentVolumeClaim"]["claimName"], "data-tracker-0")
+        self.assertTrue(data_vol["persistentVolumeClaim"]["readOnly"])
+
+    def test_pod_labels_cannot_override_selector_labels_and_yaml11_strings_quoted(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", encoding="utf-8") as overlay:
+            yaml.safe_dump(
+                {
+                    "mode": "cluster",
+                    "replicaCount": 2,
+                    "serviceAccount": {
+                        "create": True,
+                        "name": "on",
+                        "labels": {"env": "yes", "app.kubernetes.io/component": "hijack"},
+                        "annotations": {"feature": "off"},
+                    },
+                    "tls": {
+                        "caBundle": {
+                            "pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+                            "key": "on",
+                        }
+                    },
+                    "podLabels": {
+                        "team": "on",
+                        "app.kubernetes.io/component": "hijack",
+                        "app.kubernetes.io/name": "hijack",
+                    },
+                    "podAnnotations": {"toggle": "no"},
+                    "nodeSelector": {"zone": "yes"},
+                    "router": {
+                        "podLabels": {
+                            "tier": "off",
+                            "app.kubernetes.io/component": "hijack",
+                        },
+                        "podAnnotations": {"proxy": "on"},
+                    },
+                },
+                overlay,
+            )
+            overlay.flush()
+            objs = render_values("-f", overlay.name)
+
+        # ServiceAccount name and annotations/labels must deserialize as strings, not YAML 1.1 booleans.
+        sa = objs["ServiceAccount", "on"]
+        self.assertIs(type(sa["metadata"]["name"]), str)
+        self.assertEqual(sa["metadata"]["labels"]["env"], "yes")
+        self.assertEqual(sa["metadata"]["labels"]["app.kubernetes.io/component"], "server")
+        self.assertEqual(sa["metadata"]["annotations"]["feature"], "off")
+
+        # Inline CA bundle ConfigMap key "on" must stay string "on", never boolean True.
+        ca_cm = objs["ConfigMap", "tracker-ca-bundle"]["data"]
+        self.assertIn("on", ca_cm)
+        self.assertNotIn(True, ca_cm)
+
+        # Pod labels keep custom labels while preserving immutable selector labels.
+        server_tpl = objs["StatefulSet", "tracker"]["spec"]["template"]
+        self.assertEqual(server_tpl["metadata"]["labels"]["team"], "on")
+        self.assertEqual(server_tpl["metadata"]["labels"]["app.kubernetes.io/component"], "server")
+        self.assertEqual(server_tpl["metadata"]["labels"]["app.kubernetes.io/name"], "experiment-tracker")
+        self.assertEqual(server_tpl["metadata"]["annotations"]["toggle"], "no")
+        self.assertEqual(server_tpl["spec"]["serviceAccountName"], "on")
+        self.assertEqual(server_tpl["spec"]["nodeSelector"]["zone"], "yes")
+
+        router_tpl = objs["Deployment", "tracker-router"]["spec"]["template"]
+        self.assertEqual(router_tpl["metadata"]["labels"]["tier"], "off")
+        self.assertEqual(router_tpl["metadata"]["labels"]["app.kubernetes.io/component"], "router")
+        self.assertEqual(router_tpl["metadata"]["annotations"]["proxy"], "on")
+
+    def test_long_release_name_truncates_cronjob_52_and_resources_63(self):
+        long_release = "experiment-tracker-production-us-west-2-cluster-01"
+        self.assertEqual(len(long_release), 50)
+        objs = render_values(
+            "--set", "mode=cluster",
+            "--set", "replicaCount=2",
+            "--set", "s3.endpoint=https://s3.us-west-2.amazonaws.com",
+            "--set", "tls.caBundle.pem=CERTDATA",
+            "--set", "metrics.enabled=true",
+            "--set", "router.metrics.enabled=true",
+            "--set", "router.autoscaling.enabled=true",
+            "--set", "networkPolicy.enabled=true",
+            "--set", "serviceMonitor.enabled=true",
+            "--set", "prometheusRule.enabled=true",
+            "--set", "backup.enabled=true",
+            "--set", "backup.schedule=0 2 * * *",
+            "--set", "backup.command={/usr/local/bin/trk}",
+            release_name=long_release,
+        )
+        cronjobs = [name for (kind, name) in objs if kind == "CronJob"]
+        self.assertEqual(len(cronjobs), 1)
+        self.assertLessEqual(len(cronjobs[0]), 52)
+        self.assertFalse(cronjobs[0].endswith("-"))
+
+        for kind, name in objs:
+            with self.subTest(kind=kind, name=name):
+                self.assertLessEqual(len(name), 63)
+                self.assertFalse(name.endswith("-"))
 
     def test_irsa_token_mount_asymmetry_and_legacy_secret_fallback(self):
         # IRSA preset: server mounts projected SA token and omits static S3 keys; router keeps automount=false.
@@ -452,6 +765,13 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(router_metrics_ports, [8404])
 
     def test_ingress_gateway_networkpolicy_observability_hpa_pdb_and_backup(self):
+        # First verify default Gateway HTTPRoute omits wall-clock `timeouts` so SSE streams are not killed.
+        default_gw = render_values(
+            "--set", "gateway.enabled=true",
+            "--set", "gateway.parentRefs[0].name=platform-gateway",
+        )
+        self.assertNotIn("timeouts", default_gw["HTTPRoute", "tracker"]["spec"]["rules"][0])
+
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", encoding="utf-8") as overlay:
             yaml.safe_dump(
                 {
@@ -506,7 +826,7 @@ class ChartTest(unittest.TestCase):
                         "enabled": True,
                         "parentRefs": [{"name": "platform-gateway", "namespace": "infra"}],
                         "hostnames": ["trk.internal.example"],
-                        "timeouts": {"request": "3600s"},
+                        "timeouts": {"request": "0s"},
                     },
                     "networkPolicy": {
                         "enabled": True,
@@ -518,6 +838,8 @@ class ChartTest(unittest.TestCase):
                         "enabled": True,
                         "schedule": "0 3 * * *",
                         "image": {"tag": "0.1.0-ops"},
+                        "command": ["/usr/local/bin/trk"],
+                        "args": ["store", "backup"],
                     },
                 },
                 overlay,
@@ -536,13 +858,13 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(pdb_spec["minAvailable"], "50%")
         self.assertNotIn("maxUnavailable", pdb_spec)
 
-        # Ingress & HTTPRoute target public Service tracker:8080.
+        # Ingress & HTTPRoute target public Service tracker:8080; explicit "0s" timeout renders cleanly.
         ing = objs["Ingress", "tracker"]["spec"]
         self.assertEqual(ing["ingressClassName"], "nginx")
         self.assertEqual(ing["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"], "tracker")
         route = objs["HTTPRoute", "tracker"]["spec"]
         self.assertEqual(route["rules"][0]["backendRefs"][0]["name"], "tracker")
-        self.assertEqual(route["rules"][0]["timeouts"]["request"], "3600s")
+        self.assertEqual(route["rules"][0]["timeouts"]["request"], "0s")
 
         # NetworkPolicies cover server, router, and backup pods.
         self.assertIn(("NetworkPolicy", "tracker-server"), objs)
@@ -568,6 +890,7 @@ class ChartTest(unittest.TestCase):
         self.assertTrue(job_pod["automountServiceAccountToken"])
         self.assertTrue(job_pod["securityContext"]["runAsNonRoot"])
         backup_container = job_pod["containers"][0]
+        self.assertEqual(backup_container["command"], ["/usr/local/bin/trk"])
         self.assertEqual(backup_container["args"], ["store", "backup"])
         backup_env = {item["name"]: item for item in backup_container["env"]}
         self.assertEqual(backup_env["SSL_CERT_FILE"]["value"], "/etc/trk/certs/ca.crt")
@@ -576,6 +899,9 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(backup_env["TRK_S3_SSE"]["valueFrom"]["configMapKeyRef"]["name"], "tracker-s3")
         self.assertEqual(backup_env["TRK_S3_SSE_KMS_KEY_ID"]["valueFrom"]["configMapKeyRef"]["name"], "tracker-s3")
         self.assertNotIn("TRK_S3_ACCESS_KEY", backup_env)
+        ca_mount = next(m for m in backup_container["volumeMounts"] if m["name"] == "ca-bundle")
+        self.assertEqual(ca_mount["mountPath"], "/etc/trk/certs")
+        self.assertNotIn("subPath", ca_mount)
         ca_vol = next(v for v in job_pod["volumes"] if v["name"] == "ca-bundle")
         self.assertEqual(ca_vol["secret"]["secretName"], "corp-root-ca")
         self.assertEqual(ca_vol["secret"]["items"][0]["key"], "root.pem")

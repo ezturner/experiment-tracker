@@ -1,38 +1,39 @@
-{{- if .Values.ingress.enabled }}
+{{- $ingress := default (dict) .Values.ingress -}}
+{{- if $ingress.enabled }}
+{{- $svc := default (dict) .Values.service -}}
+{{- $svcName := include "trk.fullname" . -}}
+{{- $svcPort := int (default 8080 $svc.port) -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ $svcName | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    {{- with .Values.ingress.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-  {{- with .Values.ingress.annotations }}
+    {{- include "trk.serviceLabels" (dict "root" . "extra" $ingress.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $ingress.annotations)) }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.ingress.className }}
-  ingressClassName: {{ . | quote }}
+  {{- with $ingress.className }}
+  ingressClassName: {{ . | toString | quote }}
   {{- end }}
-  {{- with .Values.ingress.tls }}
+  {{- with $ingress.tls }}
   tls:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   rules:
-    {{- range .Values.ingress.hosts }}
-    - host: {{ .host | quote }}
+    {{- range $ingress.hosts }}
+    - host: {{ .host | toString | quote }}
       http:
         paths:
           {{- range .paths }}
-          - path: {{ .path | quote }}
-            pathType: {{ .pathType }}
+          - path: {{ .path | toString | quote }}
+            pathType: {{ .pathType | toString | quote }}
             backend:
               service:
-                name: {{ $.Release.Name }}
+                name: {{ $svcName | quote }}
                 port:
-                  number: {{ int $.Values.service.port }}
+                  number: {{ $svcPort }}
           {{- end }}
     {{- end }}
 {{- end }}

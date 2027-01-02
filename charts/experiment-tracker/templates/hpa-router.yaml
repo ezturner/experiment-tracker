@@ -1,41 +1,47 @@
-{{- if and (eq .Values.mode "cluster") .Values.router.enabled .Values.router.autoscaling.enabled }}
-{{- if lt (int .Values.router.autoscaling.maxReplicas) (int .Values.router.autoscaling.minReplicas) -}}
+{{- $router := default (dict) .Values.router -}}
+{{- $hpa := default (dict) $router.autoscaling -}}
+{{- if and (eq (include "trk.routerActive" .) "true") $hpa.enabled }}
+{{- $minReplicas := int (default 2 $hpa.minReplicas) -}}
+{{- $maxReplicas := int (default 10 $hpa.maxReplicas) -}}
+{{- if lt $maxReplicas $minReplicas -}}
   {{- fail "router.autoscaling.maxReplicas must be >= router.autoscaling.minReplicas" -}}
 {{- end -}}
+{{- $routerName := include "trk.routerName" . -}}
+{{- $hasCpu := not (kindIs "invalid" $hpa.targetCPUUtilizationPercentage) -}}
+{{- $hasMem := not (kindIs "invalid" $hpa.targetMemoryUtilizationPercentage) -}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ .Release.Name }}-router
+  name: {{ $routerName | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: router
+    {{- include "trk.routerSelectorLabels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: {{ .Release.Name }}-router
-  minReplicas: {{ int .Values.router.autoscaling.minReplicas }}
-  maxReplicas: {{ int .Values.router.autoscaling.maxReplicas }}
-  {{- if or (not (kindIs "invalid" .Values.router.autoscaling.targetCPUUtilizationPercentage)) (not (kindIs "invalid" .Values.router.autoscaling.targetMemoryUtilizationPercentage)) }}
+    name: {{ $routerName | quote }}
+  minReplicas: {{ $minReplicas }}
+  maxReplicas: {{ $maxReplicas }}
+  {{- if or $hasCpu $hasMem }}
   metrics:
-    {{- if not (kindIs "invalid" .Values.router.autoscaling.targetCPUUtilizationPercentage) }}
+    {{- if $hasCpu }}
     - type: Resource
       resource:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: {{ int .Values.router.autoscaling.targetCPUUtilizationPercentage }}
+          averageUtilization: {{ int $hpa.targetCPUUtilizationPercentage }}
     {{- end }}
-    {{- if not (kindIs "invalid" .Values.router.autoscaling.targetMemoryUtilizationPercentage) }}
+    {{- if $hasMem }}
     - type: Resource
       resource:
         name: memory
         target:
           type: Utilization
-          averageUtilization: {{ int .Values.router.autoscaling.targetMemoryUtilizationPercentage }}
+          averageUtilization: {{ int $hpa.targetMemoryUtilizationPercentage }}
     {{- end }}
   {{- end }}
-  {{- with .Values.router.autoscaling.behavior }}
+  {{- with $hpa.behavior }}
   behavior:
     {{- toYaml . | nindent 4 }}
   {{- end }}

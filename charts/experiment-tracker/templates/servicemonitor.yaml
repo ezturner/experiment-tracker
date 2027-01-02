@@ -1,21 +1,29 @@
-{{- if .Values.serviceMonitor.enabled }}
-{{- $routerMetrics := and (eq .Values.mode "cluster") .Values.router.enabled .Values.router.metrics.enabled -}}
+{{- $sm := default (dict) .Values.serviceMonitor -}}
+{{- if $sm.enabled }}
+{{- $metrics := default (dict) .Values.metrics -}}
+{{- $router := default (dict) .Values.router -}}
+{{- $routerMetricsCfg := default (dict) $router.metrics -}}
+{{- $serverMetrics := eq (default false $metrics.enabled) true -}}
+{{- $routerMetrics := and (eq (include "trk.routerActive" .) "true") (eq (default false $routerMetricsCfg.enabled) true) -}}
+{{- if and (not $serverMetrics) (not $routerMetrics) -}}
+  {{- fail "serviceMonitor.enabled requires metrics.enabled=true or (mode=cluster, router.enabled=true, and router.metrics.enabled=true)" -}}
+{{- end -}}
+{{- $interval := default "30s" $sm.interval | toString -}}
+{{- $scrapeTimeout := default "10s" $sm.scrapeTimeout | toString -}}
+{{- $honorLabels := eq (default false $sm.honorLabels) true -}}
+{{- if $serverMetrics }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ .Release.Name }}
-  {{- with .Values.serviceMonitor.namespace }}
-  namespace: {{ . | quote }}
+  name: {{ include "trk.fullname" . | quote }}
+  {{- with $sm.namespace }}
+  namespace: {{ . | toString | quote }}
   {{- end }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: server
-    {{- with .Values.serviceMonitor.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-  {{- with .Values.serviceMonitor.annotations }}
+    {{- include "trk.podLabels" (dict "root" . "component" "server" "extra" $sm.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $sm.annotations)) }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
 spec:
   namespaceSelector:
@@ -24,39 +32,38 @@ spec:
   selector:
     matchLabels:
       {{- include "trk.labels" . | nindent 6 }}
-      app.kubernetes.io/component: peers
+      app.kubernetes.io/component: "peers"
   endpoints:
     - port: metrics
       path: /metrics
-      interval: {{ .Values.serviceMonitor.interval }}
-      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
-      honorLabels: {{ .Values.serviceMonitor.honorLabels }}
-      {{- with .Values.serviceMonitor.relabelings }}
+      interval: {{ $interval | quote }}
+      scrapeTimeout: {{ $scrapeTimeout | quote }}
+      honorLabels: {{ $honorLabels }}
+      {{- with $sm.relabelings }}
       relabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.serviceMonitor.metricRelabelings }}
+      {{- with $sm.metricRelabelings }}
       metricRelabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-{{- if $routerMetrics }}
+{{- end }}
+{{- if and $serverMetrics $routerMetrics }}
 ---
+{{- end }}
+{{- if $routerMetrics }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ .Release.Name }}-router
-  {{- with .Values.serviceMonitor.namespace }}
-  namespace: {{ . | quote }}
+  name: {{ include "trk.routerName" . | quote }}
+  {{- with $sm.namespace }}
+  namespace: {{ . | toString | quote }}
   {{- end }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: router
-    {{- with .Values.serviceMonitor.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-  {{- with .Values.serviceMonitor.annotations }}
+    {{- include "trk.podLabels" (dict "root" . "component" "router" "extra" $sm.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $sm.annotations)) }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
 spec:
   namespaceSelector:
@@ -65,18 +72,18 @@ spec:
   selector:
     matchLabels:
       {{- include "trk.labels" . | nindent 6 }}
-      app.kubernetes.io/component: router-metrics
+      app.kubernetes.io/component: "router-metrics"
   endpoints:
     - port: metrics
       path: /metrics
-      interval: {{ .Values.serviceMonitor.interval }}
-      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
-      honorLabels: {{ .Values.serviceMonitor.honorLabels }}
-      {{- with .Values.serviceMonitor.relabelings }}
+      interval: {{ $interval | quote }}
+      scrapeTimeout: {{ $scrapeTimeout | quote }}
+      honorLabels: {{ $honorLabels }}
+      {{- with $sm.relabelings }}
       relabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.serviceMonitor.metricRelabelings }}
+      {{- with $sm.metricRelabelings }}
       metricRelabelings:
         {{- toYaml . | nindent 8 }}
       {{- end }}

@@ -1,50 +1,66 @@
 {{- $cluster := eq .Values.mode "cluster" -}}
+{{- $backends := default (dict) .Values.backends -}}
+{{- $catalog := default "" $backends.catalog -}}
+{{- $blobs := default "" $backends.blobs -}}
+{{- if and (or $cluster (gt (int .Values.replicaCount) 1)) (or (eq $catalog "file") (eq $catalog "sqlite") (eq $blobs "local")) -}}
+  {{- fail "cluster mode and multi-replica deployments cannot use single-node file/sqlite catalog or local blob backends" -}}
+{{- end -}}
 {{- $needsPg := eq (include "trk.needsPg" .) "true" -}}
 {{- $hasS3Cm := eq (include "trk.hasS3ConfigMap" .) "true" -}}
 {{- $hasCa := eq (include "trk.hasCaBundle" .) "true" -}}
-{{- $hasInlineCa := ne (default "" .Values.tls.caBundle.pem) "" -}}
-{{- $preStop := .Values.gracefulShutdown.preStopSeconds -}}
+{{- $tls := default (dict) .Values.tls -}}
+{{- $ca := default (dict) $tls.caBundle -}}
+{{- $hasInlineCa := ne (default "" $ca.pem) "" -}}
+{{- $sa := default (dict) .Values.serviceAccount -}}
+{{- $saCreate := eq (include "trk.serviceAccountCreate" .) "true" -}}
+{{- $metrics := default (dict) .Values.metrics -}}
+{{- $shutdown := default (dict) .Values.gracefulShutdown -}}
+{{- $probes := default (dict) .Values.probes -}}
+{{- $emptyDir := default (dict) .Values.emptyDir -}}
+{{- $persistence := default (dict) .Values.persistence -}}
+{{- $image := default (dict) .Values.image -}}
+{{- $preStop := $shutdown.preStopSeconds -}}
 {{- if kindIs "invalid" $preStop -}}
   {{- $preStop = ternary 5 0 $cluster -}}
+{{- end -}}
+{{- $liveRingMiB := default 128 .Values.liveRingMiB -}}
+{{- $cacheMiB := 64 -}}
+{{- if not (kindIs "invalid" .Values.cacheMiB) -}}
+  {{- $cacheMiB = int .Values.cacheMiB -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ include "trk.fullname" . | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: server
+    {{- include "trk.serverSelectorLabels" . | nindent 4 }}
 spec:
-  serviceName: {{ .Release.Name }}-peers
-  replicas: {{ .Values.replicaCount }}
+  serviceName: {{ include "trk.peersName" . | quote }}
+  replicas: {{ int .Values.replicaCount }}
   {{- with .Values.updateStrategy }}
   updateStrategy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   selector:
     matchLabels:
-      {{- include "trk.labels" . | nindent 6 }}
-      app.kubernetes.io/component: server
+      {{- include "trk.serverSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "trk.labels" . | nindent 8 }}
-        app.kubernetes.io/component: server
-        {{- with .Values.podLabels }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
-      {{- if or $hasS3Cm $hasInlineCa .Values.podAnnotations }}
+        {{- include "trk.podLabels" (dict "root" . "component" "server" "extra" .Values.podLabels) | nindent 8 }}
+      {{- $podAnns := trim (include "trk.quoteMap" .Values.podAnnotations) -}}
+      {{- if or $hasS3Cm $hasInlineCa (ne $podAnns "") }}
       annotations:
         {{- if or $hasS3Cm $hasInlineCa }}
-        checksum/s3-config: {{ include (print $.Template.BasePath "/configmap-s3.yaml") . | sha256sum }}
+        "checksum/s3-config": {{ include (print $.Template.BasePath "/configmap-s3.yaml") . | sha256sum | quote }}
         {{- end }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
+        {{- if ne $podAnns "" }}
+        {{- $podAnns | nindent 8 }}
         {{- end }}
       {{- end }}
     spec:
-      {{- if or .Values.serviceAccount.create (ne (default "" .Values.serviceAccount.name) "") }}
-      serviceAccountName: {{ include "trk.serviceAccountName" . }}
+      {{- if or $saCreate (ne (default "" $sa.name) "") }}
+      serviceAccountName: {{ include "trk.serviceAccountName" . | quote }}
       {{- end }}
       automountServiceAccountToken: {{ include "trk.serverAutomountToken" . }}
       securityContext:
@@ -54,11 +70,11 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.priorityClassName }}
-      priorityClassName: {{ . | quote }}
+      priorityClassName: {{ . | toString | quote }}
       {{- end }}
-      {{- with .Values.nodeSelector }}
+      {{- with (trim (include "trk.quoteMap" .Values.nodeSelector)) }}
       nodeSelector:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
       {{- with .Values.affinity }}
       affinity:
@@ -74,19 +90,19 @@ spec:
       {{- else if $cluster }}
       {{- include "trk.spread" (dict "root" . "component" "server") | nindent 6 }}
       {{- end }}
-      terminationGracePeriodSeconds: {{ default 60 .Values.gracefulShutdown.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ int (default 60 $shutdown.terminationGracePeriodSeconds) }}
       containers:
         - name: server
-          image: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ printf "%s:%s" $image.repository (default .Chart.AppVersion $image.tag) | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $image.pullPolicy | toString | quote }}
           securityContext:
             {{- include "trk.containerSecurityContext" .Values.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
-            {{- if .Values.metrics.enabled }}
+            {{- if $metrics.enabled }}
             - name: metrics
-              containerPort: {{ int .Values.metrics.port }}
+              containerPort: {{ int (default 9090 $metrics.port) }}
             {{- end }}
           {{- if gt (int $preStop) 0 }}
           lifecycle:
@@ -96,54 +112,41 @@ spec:
           {{- end }}
           env:
             - name: TRK_MODE
-              value: {{ .Values.mode | quote }}
+              value: {{ .Values.mode | toString | quote }}
             - name: TRK_LISTEN
               value: "0.0.0.0:8080"
             - name: TRK_DATA
-              value: /var/lib/trk
+              value: "/var/lib/trk"
             - name: TRK_LIVE_RING_MIB
-              value: {{ .Values.liveRingMiB | quote }}
+              value: {{ $liveRingMiB | toString | quote }}
             - name: TRK_CACHE_MIB
-              value: {{ .Values.cacheMiB | quote }}
-            {{- if .Values.metrics.enabled }}
+              value: {{ $cacheMiB | toString | quote }}
+            {{- if $metrics.enabled }}
             - name: TRK_METRICS_LISTEN
-              value: {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}
+              value: {{ printf "0.0.0.0:%d" (int (default 9090 $metrics.port)) | quote }}
             {{- end }}
             {{- if $hasCa }}
             - name: SSL_CERT_FILE
-              value: /etc/trk/certs/ca.crt
+              value: "/etc/trk/certs/ca.crt"
             {{- end }}
             {{- if and $needsPg .Values.databaseSchema }}
             - name: TRK_DATABASE_SCHEMA
-              value: {{ .Values.databaseSchema | quote }}
+              value: {{ .Values.databaseSchema | toString | quote }}
             {{- end }}
-            {{- with .Values.backends }}
-            {{- if .catalog }}
-            - name: TRK_CATALOG_BACKEND
-              value: {{ .catalog | quote }}
-            {{- end }}
-            {{- if .blobs }}
-            - name: TRK_BLOB_BACKEND
-              value: {{ .blobs | quote }}
-            {{- end }}
-            {{- if gt (int (default 0 .nvmeCacheMiB)) 0 }}
-            - name: TRK_NVME_CACHE_DIR
-              value: /var/lib/trk/nvme-cache
-            - name: TRK_NVME_CACHE_MIB
-              value: {{ .nvmeCacheMiB | quote }}
-            {{- end }}
+            {{- with (trim (include "trk.backendsEnv" .)) }}
+            {{- . | nindent 12 }}
             {{- end }}
             - name: TRK_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.existingSecret | quote }}
-                  key: TRK_TOKEN
+                  name: {{ .Values.existingSecret | toString | quote }}
+                  key: "TRK_TOKEN"
             {{- if $needsPg }}
             - name: TRK_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.existingSecret | quote }}
-                  key: TRK_DATABASE_URL
+                  name: {{ .Values.existingSecret | toString | quote }}
+                  key: "TRK_DATABASE_URL"
             {{- end }}
             {{- with (trim (include "trk.s3Env" .)) }}
             {{- . | nindent 12 }}
@@ -155,20 +158,42 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.probes.startup }}
+          {{- if hasKey $probes "startup" }}
+          {{- with $probes.startup }}
           startupProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.probes.readiness }}
+          {{- else }}
+          startupProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          {{- end }}
+          {{- if hasKey $probes "readiness" }}
+          {{- with $probes.readiness }}
           readinessProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.probes.liveness }}
+          {{- else }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- end }}
+          {{- if hasKey $probes "liveness" }}
+          {{- with $probes.liveness }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- else }}
+          livenessProbe:
+            httpGet: {path: /livez, port: http}
+            timeoutSeconds: 3
+          {{- end }}
+          {{- with .Values.resources }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: data
               mountPath: /var/lib/trk
@@ -182,17 +207,21 @@ spec:
             {{- end }}
       volumes:
         - name: tmp
-          {{- if .Values.emptyDir.tmpSizeLimit }}
+          {{- if $emptyDir.tmpSizeLimit }}
           emptyDir:
-            sizeLimit: {{ .Values.emptyDir.tmpSizeLimit | quote }}
+            sizeLimit: {{ $emptyDir.tmpSizeLimit | toString | quote }}
           {{- else }}
           emptyDir: {}
           {{- end }}
         {{- if $cluster }}
         - name: data
-          {{- if .Values.emptyDir.sizeLimit }}
+          {{- $dataLimit := "20Gi" -}}
+          {{- if hasKey $emptyDir "sizeLimit" -}}
+            {{- $dataLimit = default "" $emptyDir.sizeLimit | toString -}}
+          {{- end -}}
+          {{- if ne $dataLimit "" }}
           emptyDir:
-            sizeLimit: {{ .Values.emptyDir.sizeLimit | quote }}
+            sizeLimit: {{ $dataLimit | quote }}
           {{- else }}
           emptyDir: {}
           {{- end }}
@@ -207,16 +236,16 @@ spec:
   volumeClaimTemplates:
     - metadata:
         name: data
-        {{- with .Values.persistence.annotations }}
+        {{- with (trim (include "trk.quoteMap" $persistence.annotations)) }}
         annotations:
-          {{- toYaml . | nindent 10 }}
+          {{- . | nindent 10 }}
         {{- end }}
       spec:
         accessModes: ["ReadWriteOnce"]
-        {{- with .Values.persistence.storageClass }}
-        storageClassName: {{ . | quote }}
+        {{- with $persistence.storageClass }}
+        storageClassName: {{ . | toString | quote }}
         {{- end }}
         resources:
           requests:
-            storage: {{ .Values.persistence.size | quote }}
+            storage: {{ default "10Gi" $persistence.size | toString | quote }}
   {{- end }}

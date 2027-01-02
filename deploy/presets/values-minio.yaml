@@ -28,6 +28,12 @@ tls:
     configMapName: minio-internal-ca
     key: ca.crt
 
+networkPolicy:
+  egress:
+    s3Ports:
+      - 443
+      - 9000
+
 emptyDir:
   sizeLimit: 20Gi
 

@@ -49,3 +49,12 @@ router:
       memory: 128Mi
     limits:
       memory: 256Mi
+
+# Optional scheduled backup CronJob example (once Wave 5 `runtime-ops` + `trk store backup` ships):
+# backup:
+#   enabled: true
+#   schedule: "0 2 * * *"
+#   image:
+#     tag: "0.1.0-ops"
+#   command: ["/usr/local/bin/trk"]
+#   args: ["store", "backup", "--objects", "manifest-only", "--output", "/backup"]

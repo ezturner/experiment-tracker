@@ -1,38 +1,49 @@
-{{- if .Values.gateway.enabled }}
+{{- $gateway := default (dict) .Values.gateway -}}
+{{- if $gateway.enabled }}
+{{- $svc := default (dict) .Values.service -}}
+{{- $svcName := include "trk.fullname" . -}}
+{{- $svcPort := int (default 8080 $svc.port) -}}
+{{- $timeouts := default (dict) $gateway.timeouts -}}
+{{- $reqTimeout := default "" $timeouts.request | toString -}}
+{{- $backendTimeout := default "" $timeouts.backendRequest | toString -}}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ $svcName | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    {{- with .Values.gateway.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-  {{- with .Values.gateway.annotations }}
+    {{- include "trk.serviceLabels" (dict "root" . "extra" $gateway.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $gateway.annotations)) }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
 spec:
   parentRefs:
-    {{- toYaml .Values.gateway.parentRefs | nindent 4 }}
-  {{- with .Values.gateway.hostnames }}
+    {{- toYaml $gateway.parentRefs | nindent 4 }}
+  {{- with $gateway.hostnames }}
   hostnames:
-    {{- toYaml . | nindent 4 }}
+    {{- range . }}
+    - {{ . | toString | quote }}
+    {{- end }}
   {{- end }}
   rules:
-    {{- if .Values.gateway.rules }}
-    {{- toYaml .Values.gateway.rules | nindent 4 }}
+    {{- if $gateway.rules }}
+    {{- toYaml $gateway.rules | nindent 4 }}
     {{- else }}
     - matches:
         - path:
             type: PathPrefix
-            value: /
-      {{- with .Values.gateway.timeouts }}
+            value: "/"
+      {{- if or (ne $reqTimeout "") (ne $backendTimeout "") }}
       timeouts:
-        {{- toYaml . | nindent 8 }}
+        {{- if ne $reqTimeout "" }}
+        request: {{ $reqTimeout | quote }}
+        {{- end }}
+        {{- if ne $backendTimeout "" }}
+        backendRequest: {{ $backendTimeout | quote }}
+        {{- end }}
       {{- end }}
       backendRefs:
-        - name: {{ .Release.Name }}
-          port: {{ int .Values.service.port }}
+        - name: {{ $svcName | quote }}
+          port: {{ $svcPort }}
     {{- end }}
 {{- end }}

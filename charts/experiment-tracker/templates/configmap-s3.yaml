@@ -1,41 +1,42 @@
 {{- $hasS3Cm := eq (include "trk.hasS3ConfigMap" .) "true" -}}
-{{- $ca := default (dict) .Values.tls.caBundle -}}
+{{- $s3 := default (dict) .Values.s3 -}}
+{{- $tls := default (dict) .Values.tls -}}
+{{- $ca := default (dict) $tls.caBundle -}}
 {{- $hasInlineCa := ne (default "" $ca.pem) "" -}}
 {{- if $hasS3Cm }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-s3
+  name: {{ include "trk.s3ConfigMapName" . | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: server
+    {{- include "trk.serverSelectorLabels" . | nindent 4 }}
 data:
-  {{- with .Values.s3.endpoint }}
-  TRK_S3_ENDPOINT: {{ . | quote }}
+  {{- with $s3.endpoint }}
+  TRK_S3_ENDPOINT: {{ . | toString | quote }}
   {{- end }}
-  {{- with .Values.s3.bucket }}
-  TRK_S3_BUCKET: {{ . | quote }}
+  {{- with $s3.bucket }}
+  TRK_S3_BUCKET: {{ . | toString | quote }}
   {{- end }}
-  {{- with .Values.s3.region }}
-  TRK_S3_REGION: {{ . | quote }}
+  {{- with $s3.region }}
+  TRK_S3_REGION: {{ . | toString | quote }}
   {{- end }}
-  {{- with .Values.s3.prefix }}
-  TRK_S3_PREFIX: {{ . | quote }}
+  {{- with $s3.prefix }}
+  TRK_S3_PREFIX: {{ . | toString | quote }}
   {{- end }}
-  {{- if not (kindIs "invalid" .Values.s3.virtualHostedStyle) }}
-  TRK_S3_VIRTUAL_HOSTED: {{ .Values.s3.virtualHostedStyle | toString | quote }}
+  {{- if not (kindIs "invalid" $s3.virtualHostedStyle) }}
+  TRK_S3_VIRTUAL_HOSTED: {{ $s3.virtualHostedStyle | toString | quote }}
   {{- end }}
-  {{- if not (kindIs "invalid" .Values.s3.allowHttp) }}
-  TRK_S3_ALLOW_HTTP: {{ .Values.s3.allowHttp | toString | quote }}
+  {{- if not (kindIs "invalid" $s3.allowHttp) }}
+  TRK_S3_ALLOW_HTTP: {{ $s3.allowHttp | toString | quote }}
   {{- end }}
-  {{- if not (kindIs "invalid" .Values.s3.createBucket) }}
-  TRK_S3_CREATE_BUCKET: {{ .Values.s3.createBucket | toString | quote }}
+  {{- if not (kindIs "invalid" $s3.createBucket) }}
+  TRK_S3_CREATE_BUCKET: {{ $s3.createBucket | toString | quote }}
   {{- end }}
-  {{- with .Values.s3.sse }}
-  TRK_S3_SSE: {{ . | quote }}
+  {{- with $s3.sse }}
+  TRK_S3_SSE: {{ . | toString | quote }}
   {{- end }}
-  {{- with .Values.s3.sseKmsKeyId }}
-  TRK_S3_SSE_KMS_KEY_ID: {{ . | quote }}
+  {{- with $s3.sseKmsKeyId }}
+  TRK_S3_SSE_KMS_KEY_ID: {{ . | toString | quote }}
   {{- end }}
 {{- end }}
 {{- if and $hasS3Cm $hasInlineCa }}
@@ -45,11 +46,10 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-ca-bundle
+  name: {{ include "trk.caConfigMapName" . | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: server
+    {{- include "trk.serverSelectorLabels" . | nindent 4 }}
 data:
-  {{ default "ca.crt" $ca.key }}: |
-    {{- $ca.pem | nindent 4 }}
+  {{ default "ca.crt" $ca.key | toString | quote }}: |
+    {{- $ca.pem | toString | nindent 4 }}
 {{- end }}
