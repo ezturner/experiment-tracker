@@ -34,6 +34,9 @@ pub struct RunHead {
     pub covered_rev: i64,
     /// Oldest snapshot that still reads exactly.
     pub snapshot_floor: i64,
+    /// Highest sealed revision replicated to an analytical mirror (e.g. ClickHouse).
+    #[serde(default)]
+    pub mirrored_rev: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,6 +898,15 @@ impl State {
         record.deleted_at = Some(now_ms());
         record.version += 1;
         Ok(vec![Op::Run(Box::new(record))])
+    }
+
+    pub fn plan_mirrored_rev(&self, run: RunId, rev: i64) -> Result<Vec<Op>> {
+        let entry = self.entry(run)?;
+        let next = entry.head.mirrored_rev.max(rev);
+        if next == entry.head.mirrored_rev {
+            return Ok(vec![]);
+        }
+        Ok(vec![Op::Head { run, head: RunHead { mirrored_rev: next, ..entry.head } }])
     }
 
     pub fn plan_pin(&self, parent: RunId, child: RunId, pinned_snapshot: i64) -> Result<Op> {

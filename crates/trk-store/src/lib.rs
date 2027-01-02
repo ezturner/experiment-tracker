@@ -6,6 +6,8 @@
 pub mod cache_io;
 pub mod catalog;
 pub mod check;
+#[cfg(feature = "clickhouse")]
+pub mod clickhouse;
 pub mod cluster;
 pub mod config;
 pub mod copy;
@@ -24,6 +26,11 @@ pub mod traits;
 pub mod wire;
 
 pub use cache_io::{CachedBlobStore, NvmeCacheConfig};
+#[cfg(feature = "clickhouse")]
+pub use clickhouse::{
+    ClickHouseClient, ClickHouseConfig, ClickHouseConsistency, ClickHouseEngineKind, ClickHouseMetricStore,
+    ClickHouseTableStore, ClickHouseTraceStore, MirroredMetricStore,
+};
 pub use config::{
     BackendConfig, BackendTags, BlobBackend, CatalogBackend, MetricBackend, Mode, StoreConfig, TableBackend,
     TraceBackend,

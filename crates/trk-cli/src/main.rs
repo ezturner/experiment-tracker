@@ -8,6 +8,10 @@ use trk_store::{
     cluster::{AzureConfig, GcsConfig, S3Config},
     seed,
 };
+#[cfg(feature = "clickhouse")]
+use trk_store::{
+    ClickHouseConfig, ClickHouseConsistency, ClickHouseEngineKind, MetricBackend, TableBackend, TraceBackend,
+};
 
 /// `println!` that does not panic when the reader, such as `head`, has seen enough.
 macro_rules! say {
@@ -197,7 +201,34 @@ struct StoreArgs {
     /// Memory for decoded tiles, in MiB.
     #[arg(long, env = "TRK_CACHE_MIB", default_value_t = 512, hide_short_help = true)]
     cache_mib: u64,
-    /// SQL query engine (`datafusion`).
+    /// Override metric store backend (`parquet`, `clickhouse`, `parquet-clickhouse`).
+    #[arg(long, env = "TRK_METRICS_BACKEND", hide_short_help = true)]
+    metrics_backend: Option<String>,
+    /// Override trace store backend (`parquet`, `clickhouse`).
+    #[arg(long, env = "TRK_TRACES_BACKEND", hide_short_help = true)]
+    traces_backend: Option<String>,
+    /// Override rollout/table store backend (`parquet`, `clickhouse`).
+    #[arg(long, env = "TRK_TABLES_BACKEND", hide_short_help = true)]
+    tables_backend: Option<String>,
+    /// OSS ClickHouse HTTP URL [default: http://127.0.0.1:8123].
+    #[arg(long, env = "TRK_CLICKHOUSE_URL", hide_short_help = true)]
+    clickhouse_url: Option<String>,
+    /// OSS ClickHouse database name [default: trk].
+    #[arg(long, env = "TRK_CLICKHOUSE_DATABASE", hide_short_help = true)]
+    clickhouse_database: Option<String>,
+    /// OSS ClickHouse engine (`merge-tree`, `replicated-merge-tree`).
+    #[arg(long, env = "TRK_CLICKHOUSE_ENGINE", hide_short_help = true)]
+    clickhouse_engine: Option<String>,
+    /// OSS ClickHouse replication consistency (`eventual`, `quorum-sequential`).
+    #[arg(long, env = "TRK_CLICKHOUSE_CONSISTENCY", hide_short_help = true)]
+    clickhouse_consistency: Option<String>,
+    /// Optional OSS ClickHouse `ON CLUSTER` cluster name (enables `Distributed` overlays).
+    #[arg(long, env = "TRK_CLICKHOUSE_CLUSTER", hide_short_help = true)]
+    clickhouse_cluster: Option<String>,
+    /// Optional OSS ClickHouse `storage_policy` (e.g. NVMe + S3 cold tier).
+    #[arg(long, env = "TRK_CLICKHOUSE_STORAGE_POLICY", hide_short_help = true)]
+    clickhouse_storage_policy: Option<String>,
+    /// SQL query engine (`datafusion`, `clickhouse`, `hybrid`).
     #[arg(long, env = "TRK_SQL_BACKEND", hide_short_help = true)]
     sql_backend: Option<String>,
 }
@@ -245,12 +276,73 @@ impl StoreArgs {
         if let Some(dir) = &self.nvme_cache_dir {
             cfg.backends.nvme_cache = Some(NvmeCacheConfig { dir: dir.clone(), max_bytes: self.nvme_cache_mib << 20 });
         }
+        #[cfg(feature = "clickhouse")]
+        {
+            let ch = self.clickhouse_config();
+            if let Some(m) = &self.metrics_backend {
+                cfg.backends.metrics = match m.as_str() {
+                    "parquet" => MetricBackend::NativeParquet,
+                    "clickhouse" => MetricBackend::ClickHouse(ch.clone()),
+                    "parquet-clickhouse" | "mirrored" | "mirror" => {
+                        MetricBackend::ParquetMirroredToClickHouse(ch.clone())
+                    }
+                    _ => cfg.backends.metrics,
+                };
+            }
+            if let Some(t) = &self.traces_backend {
+                cfg.backends.traces = match t.as_str() {
+                    "parquet" => TraceBackend::Parquet,
+                    "clickhouse" => TraceBackend::ClickHouse(ch.clone()),
+                    _ => cfg.backends.traces,
+                };
+            }
+            if let Some(t) = &self.tables_backend {
+                cfg.backends.tables = match t.as_str() {
+                    "parquet" => TableBackend::Parquet,
+                    "clickhouse" => TableBackend::ClickHouse(ch),
+                    _ => cfg.backends.tables,
+                };
+            }
+        }
         cfg.engine.live_ring_bytes = self.live_ring_mib << 20;
         cfg.engine.tile_cache_bytes = self.cache_mib << 20;
         cfg
     }
 
+    #[cfg(feature = "clickhouse")]
+    fn clickhouse_config(&self) -> ClickHouseConfig {
+        let mut ch = ClickHouseConfig::from_env();
+        if let Some(u) = &self.clickhouse_url {
+            ch.url = u.clone();
+        }
+        if let Some(d) = &self.clickhouse_database {
+            ch.database = d.clone();
+        }
+        if let Some(e) = self.clickhouse_engine.as_deref().and_then(ClickHouseEngineKind::parse) {
+            ch.engine = e;
+        }
+        if let Some(c) = self.clickhouse_consistency.as_deref().and_then(ClickHouseConsistency::parse) {
+            ch.consistency = c;
+        }
+        if let Some(c) = &self.clickhouse_cluster {
+            ch.cluster = Some(c.clone());
+        }
+        if let Some(p) = &self.clickhouse_storage_policy {
+            ch.storage_policy = Some(p.clone());
+        }
+        ch
+    }
+
     pub(crate) fn sql_config(&self) -> trk_sql::SqlConfig {
+        #[cfg(feature = "clickhouse")]
+        if let Some(b) = &self.sql_backend {
+            let backend = match b.as_str() {
+                "clickhouse" => trk_sql::SqlBackend::ClickHouse(self.clickhouse_config()),
+                "hybrid" => trk_sql::SqlBackend::Hybrid(self.clickhouse_config()),
+                _ => trk_sql::SqlBackend::DataFusion,
+            };
+            return trk_sql::SqlConfig { backend, ..trk_sql::SqlConfig::default() };
+        }
         let _ = &self.sql_backend;
         trk_sql::SqlConfig::default()
     }

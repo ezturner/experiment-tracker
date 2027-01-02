@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+clickhouse = ["trk-store/clickhouse"]
+
 [dependencies]
 trk-core.workspace = true
 trk-store.workspace = true

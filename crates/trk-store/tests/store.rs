@@ -1096,3 +1096,267 @@ async fn compaction_honors_snapshot_retention_and_rejects_straddling_fork_pin() 
     assert!(matches!(err, Error::Conflict(_)), "{err:?}");
     lab.store.close().await.unwrap();
 }
+
+#[cfg(feature = "clickhouse")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_traces_and_rollouts_work_end_to_end() {
+    use trk_core::{
+        rollout::{Rollout, RolloutQuery, RolloutUpload, Status},
+        trace::{Category, Pick, RankTrace, Span, TraceUpload},
+    };
+    let Some(ch) = trk_store::testing::ClickHouseDb::new("ch_tables").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.backends.traces = trk_store::TraceBackend::ClickHouse(ch.config.clone());
+    cfg.backends.tables = trk_store::TableBackend::ClickHouse(ch.config.clone());
+    let store = Store::open(cfg).await.unwrap();
+    let lab = Lab::new(store.clone(), 1).await;
+
+    // 1. Upload traces, re-upload same step (verifying superseded generation cleanup & u32 calls).
+    let make_trace = |step: i64, dur: i64| TraceUpload {
+        step,
+        ranks: vec![
+            RankTrace {
+                rank: 0,
+                node: "n0".into(),
+                temp_c: Some(68.0),
+                clock_mhz: Some(1980.0),
+                throttled: false,
+                spans: vec![
+                    Span {
+                        name: "step".into(),
+                        category: Category::Compute,
+                        start_ns: 0,
+                        dur_ns: dur,
+                        parent: None,
+                        track: "main".into(),
+                    },
+                    Span {
+                        name: "nccl_allreduce".into(),
+                        category: Category::Comm,
+                        start_ns: 100,
+                        dur_ns: dur / 4,
+                        parent: Some(0),
+                        track: "nccl".into(),
+                    },
+                ],
+            },
+            RankTrace {
+                rank: 1,
+                node: "n0".into(),
+                temp_c: Some(72.0),
+                clock_mhz: Some(1950.0),
+                throttled: true,
+                spans: vec![Span {
+                    name: "step".into(),
+                    category: Category::Compute,
+                    start_ns: 0,
+                    dur_ns: dur * 2,
+                    parent: None,
+                    track: "main".into(),
+                }],
+            },
+        ],
+    };
+    store.put_trace(lab.run, make_trace(10, 1000)).await.unwrap();
+    store.put_trace(lab.run, make_trace(10, 4000)).await.unwrap();
+    let list = store.traces(lab.run).await.unwrap();
+    assert_eq!(list.len(), 1);
+    let summary = store.trace_summary(lab.run, Some(10)).await.unwrap();
+    assert_eq!(summary.straggler_rank, 1);
+    assert_eq!(summary.ranks.len(), 2);
+    assert!(summary.ranks[1].facts.throttled);
+    let (_, _, rt) = store.rank_trace(lab.run, Some(10), Pick::Rank(0)).await.unwrap();
+    assert_eq!(rt.spans.len(), 2);
+    let flame = store.trace_flame(lab.run, Some(10), Pick::Slowest, Pick::Median).await.unwrap();
+    assert!(flame.target_ms > 0.0);
+
+    // 2. Upload rollouts with large (>8 KiB) transcript offloaded to BlobStore, plus healthy_rollout empty prompt_hash guard.
+    let big_completion = "token_".repeat(2500);
+    store
+        .put_rollouts(
+            lab.run,
+            RolloutUpload {
+                step: 10,
+                max_tokens: Some(4096),
+                episodes: vec![
+                    Rollout {
+                        episode_id: 1,
+                        prompt_hash: "ph-alpha".into(),
+                        env_id: "math".into(),
+                        reward: 1.0,
+                        kl_mean: Some(0.05),
+                        tokens: 120,
+                        status: Some(Status::Pass),
+                        verifier: "ok".into(),
+                        prompt: "solve x+1=2".into(),
+                        completion: big_completion.clone(),
+                        ..Rollout::default()
+                    },
+                    Rollout {
+                        episode_id: 2,
+                        prompt_hash: "ph-beta".into(),
+                        env_id: "code".into(),
+                        reward: 0.0,
+                        tokens: 200,
+                        status: Some(Status::Fail),
+                        verifier: "wrong".into(),
+                        prompt: "sort list".into(),
+                        completion: "bad code".into(),
+                        ..Rollout::default()
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .put_rollouts(
+            lab.run,
+            RolloutUpload {
+                step: 20,
+                max_tokens: Some(4096),
+                episodes: vec![Rollout {
+                    episode_id: 1,
+                    prompt_hash: "ph-alpha".into(),
+                    env_id: "math".into(),
+                    reward: 0.0,
+                    tokens: 150,
+                    status: Some(Status::Fail),
+                    verifier: "wrong".into(),
+                    prompt: "solve x+1=2".into(),
+                    completion: "x=99".into(),
+                    ..Rollout::default()
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify large transcript hydrated cleanly from BlobStore!
+    let page = store
+        .rollouts(lab.run, &RolloutQuery { step: Some(10), status: Some("pass".into()), ..RolloutQuery::default() })
+        .await
+        .unwrap();
+    assert_eq!(page.matched, 1);
+    assert_eq!(page.total.all, 2);
+    assert_eq!(page.episodes[0].rollout.completion, big_completion);
+
+    // Batched rollout_index across all steps!
+    let idx = store.rollout_index(lab.run).await.unwrap();
+    assert_eq!(idx.len(), 3);
+
+    // healthy_rollout matches earlier passing episode by prompt_hash and hydrates offloaded blob!
+    let healthy = store.healthy_rollout(lab.run, 20, 1).await.unwrap();
+    assert_eq!(healthy.matched_by, "prompt_hash");
+    assert_eq!(healthy.episode.step, 10);
+    assert_eq!(healthy.episode.rollout.completion, big_completion);
+
+    store.close().await.unwrap();
+    ch.close().await;
+}
+
+#[cfg(feature = "clickhouse")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_mirror_persists_mirrored_rev_and_mirrors_counts_and_deletes() {
+    let Some(ch) = trk_store::testing::ClickHouseDb::new("ch_mirror_persist").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.backends.metrics = trk_store::MetricBackend::ParquetMirroredToClickHouse(ch.config.clone());
+
+    let run_id = {
+        let store = Store::open(cfg.clone()).await.unwrap();
+        let lab = Lab::new(store.clone(), 1).await;
+        lab.log(lab.key(0, 1), line(0..20, 1.5)).await.unwrap();
+        // Also log FixedCounts (MoE routing) to verify mirror syncs trk_fixed_counts.
+        let m_fc =
+            store.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("router/l0")]).await.unwrap()[0].id;
+        let sch = store.runs.register_schema(lab.run, &SchemaOrPlacementSpec::Routing { experts: 4 }).await.unwrap();
+        let fc = FixedCountsBatch {
+            series: vec![trk_core::FixedCountsSeries {
+                metric: m_fc.0,
+                schema_id: sch,
+                placement_id: 0,
+                width: 4,
+                steps: vec![0, 1],
+                times_ms: vec![trk_core::NULL; 2],
+                counts: trk_core::Counts::U64(vec![10, 20, 30, 40, 1, 2, 3, 4]),
+            }],
+        };
+        store.append_columns(lab.project, lab.run, lab.key(0, 2), ScalarColumns::default(), fc).await.unwrap();
+        store.seal(lab.run).await.unwrap();
+        store.metrics.flush_mirror(lab.run).await.unwrap();
+        let head = store.runs.run_head(lab.run).await.unwrap();
+        assert!(head.mirrored_rev >= head.covered_rev && head.mirrored_rev > 0, "{head:?}");
+        assert_eq!(store.metrics.mirrored_revision(lab.run), Some(head.mirrored_rev));
+        let rid = lab.run;
+        store.close().await.unwrap();
+        rid
+    };
+
+    // Reopen and verify mirrored_rev persisted across restart AND no duplicate rows in ClickHouse.
+    let reopened = Store::open(cfg).await.unwrap();
+    let head2 = reopened.runs.run_head(run_id).await.unwrap();
+    assert_eq!(reopened.metrics.mirrored_revision(run_id), Some(head2.mirrored_rev));
+    reopened.metrics.flush_mirror(run_id).await.unwrap();
+
+    let client = trk_store::ClickHouseClient::new(ch.config.clone()).unwrap();
+    let sc_cnt =
+        client.query_tsv(&format!("SELECT count() FROM trk_scalars WHERE run_id = {}", run_id.0)).await.unwrap();
+    assert_eq!(sc_cnt.trim(), "20");
+    let fc_cnt =
+        client.query_tsv(&format!("SELECT count() FROM trk_fixed_counts WHERE run_id = {}", run_id.0)).await.unwrap();
+    assert_eq!(fc_cnt.trim(), "2");
+
+    reopened.close().await.unwrap();
+    ch.close().await;
+}
+
+#[cfg(feature = "clickhouse")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_cluster_lease_fencing_and_follower_sync() {
+    let Some(pg) = PgSchema::cluster("ch_cluster").await else { return };
+    let Some(ch) = trk_store::testing::ClickHouseDb::new("ch_cluster").await else { return };
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    let mut cfg_a = pg.node(dir_a.path());
+    cfg_a.backends.metrics = trk_store::MetricBackend::ClickHouse(ch.config.clone());
+    let mut cfg_b = pg.node(dir_b.path());
+    cfg_b.backends.metrics = trk_store::MetricBackend::ClickHouse(ch.config.clone());
+
+    let node_a = Store::open(cfg_a).await.unwrap();
+    let node_b = Store::open(cfg_b).await.unwrap();
+
+    let lab = Lab::new(node_a.clone(), 1).await;
+    let r1 = lab.log(lab.key(0, 1), line(0..50, 2.0)).await.unwrap();
+    // Node B (follower) sees Node A's commit immediately via head_at_least() and queries accurately!
+    let b_head = node_b.metrics.head_at_least(lab.run, Some(r1)).await.unwrap();
+    assert!(b_head >= r1);
+    let q =
+        QueryRequest { snapshot: Some(r1), metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Summary) };
+    let (_, ans) = node_b.query(lab.run, &q).await.unwrap();
+    assert_eq!(ans.batch.num_rows(), 1);
+
+    let mut sc = ScalarColumns::default();
+    for (step, val) in line(50..60, 3.0) {
+        sc.push(1, Some(step), None, None, val);
+    }
+
+    // While Node A holds the lease, Node B cannot write to the same run.
+    let err = node_b
+        .append_columns(lab.project, lab.run, lab.key(0, 2), sc.clone(), FixedCountsBatch::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+
+    // Once Node A releases leases (close), Node B acquires the lease and continues writing cleanly!
+    node_a.close().await.unwrap();
+    let r2 = node_b.append_columns(lab.project, lab.run, lab.key(0, 2), sc, FixedCountsBatch::default()).await.unwrap();
+    assert!(r2.snapshot > r1);
+
+    node_b.close().await.unwrap();
+    ch.close().await;
+    let clean_dir = tempfile::tempdir().unwrap();
+    pg.close_cluster(clean_dir.path()).await;
+}

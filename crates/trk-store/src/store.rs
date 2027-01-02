@@ -3,6 +3,11 @@
 
 #[cfg(feature = "sqlite")]
 use crate::catalog::sqlite;
+#[cfg(feature = "clickhouse")]
+use crate::clickhouse::{
+    ClickHouseClient, ClickHouseConfig, ClickHouseMetricStore, ClickHouseTableStore, ClickHouseTraceStore,
+    MirroredMetricStore, ensure_schema,
+};
 pub use crate::config::{Mode, StoreConfig};
 use crate::{
     blocking,
@@ -90,6 +95,8 @@ pub struct Store {
     pub listed: AtomicU64,
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     node: Option<Arc<Node>>,
+    #[cfg(feature = "clickhouse")]
+    clickhouse: Option<ClickHouseClient>,
     tail: Option<Arc<tokio::sync::Mutex<TailState>>>,
     read_only: bool,
     _lock: Option<File>,
@@ -224,7 +231,17 @@ impl Store {
             log::replace(&data.join("store.json"), &text)?;
         }
         let blobs = open_blobs(&cfg, &id, false).await?;
-        let metrics = open_metrics(&cfg, runs.clone(), blobs.clone(), None).await?;
+        #[cfg(feature = "clickhouse")]
+        let mut ch_pool = ClickHousePool::default();
+        let metrics = open_metrics(
+            &cfg,
+            runs.clone(),
+            blobs.clone(),
+            None,
+            #[cfg(feature = "clickhouse")]
+            &mut ch_pool,
+        )
+        .await?;
         let tail = cfg.read_only.then(|| {
             Arc::new(tokio::sync::Mutex::new(TailState {
                 catalog_gen: catalog_cursor.0,
@@ -234,7 +251,19 @@ impl Store {
                 pending_evict_all: false,
             }))
         });
-        Ok(Self::start(cfg, id, runs, metrics, blobs, None, tail, guard))
+        Self::start(
+            cfg,
+            id,
+            runs,
+            metrics,
+            blobs,
+            None,
+            #[cfg(feature = "clickhouse")]
+            ch_pool,
+            tail,
+            guard,
+        )
+        .await
     }
 
     /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
@@ -277,11 +306,33 @@ impl Store {
             log::replace(&cfg.data.join("store.json"), &text)?;
         }
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
-        let metrics = open_metrics(&cfg, runs.clone(), blobs.clone(), Some(node.clone())).await?;
+        #[cfg(feature = "clickhouse")]
+        let mut ch_pool = ClickHousePool::default();
+        let metrics = open_metrics(
+            &cfg,
+            runs.clone(),
+            blobs.clone(),
+            Some(node.clone()),
+            #[cfg(feature = "clickhouse")]
+            &mut ch_pool,
+        )
+        .await?;
         let listen = cfg.background || cfg.read_only;
         let start_notifier = !cfg.read_only;
         let node_weak = Arc::downgrade(&node);
-        let store = Self::start(cfg, id, runs, metrics, blobs, Some(node), None, None);
+        let store = Self::start(
+            cfg,
+            id,
+            runs,
+            metrics,
+            blobs,
+            Some(node),
+            #[cfg(feature = "clickhouse")]
+            ch_pool,
+            None,
+            None,
+        )
+        .await?;
         if start_notifier {
             store.background.lock().push(tokio::spawn(cluster::notify_live_loop(node_weak)));
         }
@@ -294,16 +345,17 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start(
+    async fn start(
         cfg: StoreConfig,
         store_id: String,
         runs: Arc<dyn RunStoreV4>,
         metrics: Arc<dyn MetricStoreV4>,
         blobs: Arc<dyn BlobStore>,
         node: Option<Arc<Node>>,
+        #[cfg(feature = "clickhouse")] mut ch_pool: ClickHousePool,
         tail: Option<Arc<tokio::sync::Mutex<TailState>>>,
         guard: Option<File>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
         let events = metrics.events().unwrap_or_else(|| Arc::new(EventBus::new()));
         runs.attach_events(events.clone());
         let table_cache = crate::tables::cache();
@@ -311,12 +363,24 @@ impl Store {
             TraceBackend::Parquet => {
                 Arc::new(ParquetTraceStore::new(runs.clone(), blobs.clone(), table_cache.clone(), cfg.read_only))
             }
+            #[cfg(feature = "clickhouse")]
+            TraceBackend::ClickHouse(ch) => {
+                let client = ch_pool.get_or_init(ch, !cfg.read_only).await?;
+                Arc::new(ClickHouseTraceStore::new(runs.clone(), client, cfg.read_only))
+            }
         };
         let tables: Arc<dyn TableStoreV4> = match &cfg.backends.tables {
             TableBackend::Parquet => {
                 Arc::new(ParquetTableStore::new(runs.clone(), blobs.clone(), table_cache, cfg.read_only))
             }
+            #[cfg(feature = "clickhouse")]
+            TableBackend::ClickHouse(ch) => {
+                let client = ch_pool.get_or_init(ch, !cfg.read_only).await?;
+                Arc::new(ClickHouseTableStore::new(runs.clone(), blobs.clone(), client, cfg.read_only))
+            }
         };
+        #[cfg(feature = "clickhouse")]
+        let clickhouse = ch_pool.primary();
         let store = Arc::new(Self {
             mode: cfg.mode,
             store_id,
@@ -337,6 +401,8 @@ impl Store {
             listed: AtomicU64::new(0),
             background: Mutex::default(),
             node,
+            #[cfg(feature = "clickhouse")]
+            clickhouse,
             tail,
             read_only: cfg.read_only,
             _lock: guard,
@@ -348,7 +414,13 @@ impl Store {
             bg.push(tokio::spawn(renew_leases_loop(store.metrics.clone(), ttl)));
             bg.push(tokio::spawn(maintain(Arc::downgrade(&store), store.metrics.clone(), store.runs.clone())));
         }
-        store
+        Ok(store)
+    }
+
+    /// Reuses the shared ClickHouse client initialized when the store opened, if any backend uses ClickHouse.
+    #[cfg(feature = "clickhouse")]
+    pub fn clickhouse_client(&self) -> Option<&ClickHouseClient> {
+        self.clickhouse.as_ref()
     }
 
     /// This process as a member of a cluster.
@@ -376,6 +448,15 @@ impl Store {
         }
         for run in self.metrics.unsealed() {
             self.seal(run).await?;
+        }
+        if !self.read_only
+            && let Ok(heads) = self.runs.all_heads().await
+        {
+            for (run, h) in heads {
+                if h.covered_rev > h.mirrored_rev {
+                    let _ = self.metrics.flush_mirror(run).await;
+                }
+            }
         }
         self.metrics.leave().await
     }
@@ -836,6 +917,13 @@ impl Store {
         }
         links.reverse();
         Ok(Lineage { links })
+    }
+
+    /// Resolves a [`QueryScope`] for `run` at `snapshot` without requiring `QueryRequest::metrics`.
+    pub async fn scope_for(&self, run: RunId, snapshot: i64, view: ViewMode) -> Result<QueryScope> {
+        let graph = self.runs.graph(run).await?;
+        let lineage = self.lineage(run, snapshot).await?;
+        self.scope(graph.project, run, snapshot, view, &lineage)
     }
 
     fn scope(&self, project: ProjectId, run: RunId, snapshot: i64, view: ViewMode, l: &Lineage) -> Result<QueryScope> {
@@ -1313,11 +1401,39 @@ fn check_db_identity(
     }
 }
 
+/// Deduplicates `ClickHouseClient` instances and runs `ensure_schema()` once per distinct config
+/// during `Store::open` / `Store::join`.
+#[cfg(feature = "clickhouse")]
+#[derive(Default)]
+struct ClickHousePool {
+    clients: Vec<(ClickHouseConfig, ClickHouseClient)>,
+}
+
+#[cfg(feature = "clickhouse")]
+impl ClickHousePool {
+    async fn get_or_init(&mut self, cfg: &ClickHouseConfig, init_schema: bool) -> Result<ClickHouseClient> {
+        if let Some((_, existing)) = self.clients.iter().find(|(c, _)| c == cfg) {
+            return Ok(existing.clone());
+        }
+        let client = ClickHouseClient::new(cfg.clone())?;
+        if init_schema {
+            ensure_schema(&client).await?;
+        }
+        self.clients.push((cfg.clone(), client.clone()));
+        Ok(client)
+    }
+
+    fn primary(&self) -> Option<ClickHouseClient> {
+        self.clients.first().map(|(_, c)| c.clone())
+    }
+}
+
 async fn open_metrics(
     cfg: &StoreConfig,
     runs: Arc<dyn RunStoreV4>,
     blobs: Arc<dyn BlobStore>,
     node: Option<Arc<Node>>,
+    #[cfg(feature = "clickhouse")] ch_pool: &mut ClickHousePool,
 ) -> Result<Arc<dyn MetricStoreV4>> {
     match &cfg.backends.metrics {
         MetricBackend::NativeParquet => {
@@ -1326,6 +1442,22 @@ async fn open_metrics(
                 None => Engine::open(runs, blobs, cfg.data.join("wal"), cfg.engine.clone(), cfg.read_only).await?,
             };
             Ok(engine)
+        }
+        #[cfg(feature = "clickhouse")]
+        MetricBackend::ClickHouse(ch) => {
+            let client = ch_pool.get_or_init(ch, !cfg.read_only).await?;
+            Ok(Arc::new(ClickHouseMetricStore::new(runs, client, node, cfg.read_only)))
+        }
+        #[cfg(feature = "clickhouse")]
+        MetricBackend::ParquetMirroredToClickHouse(ch) => {
+            let client = ch_pool.get_or_init(ch, !cfg.read_only).await?;
+            let primary: Arc<dyn MetricStoreV4> = match node {
+                Some(node) => Engine::join(runs.clone(), blobs, node, cfg.engine.clone(), cfg.read_only),
+                None => {
+                    Engine::open(runs.clone(), blobs, cfg.data.join("wal"), cfg.engine.clone(), cfg.read_only).await?
+                }
+            };
+            Ok(Arc::new(MirroredMetricStore::open(primary, runs, client).await?))
         }
     }
 }

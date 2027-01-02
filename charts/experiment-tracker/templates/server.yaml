@@ -65,11 +65,53 @@ spec:
             - name: TRK_BLOB_BACKEND
               value: {{ .blobs | quote }}
             {{- end }}
+            {{- if .metrics }}
+            - name: TRK_METRICS_BACKEND
+              value: {{ .metrics | quote }}
+            {{- end }}
+            {{- if .traces }}
+            - name: TRK_TRACES_BACKEND
+              value: {{ .traces | quote }}
+            {{- end }}
+            {{- if .tables }}
+            - name: TRK_TABLES_BACKEND
+              value: {{ .tables | quote }}
+            {{- end }}
+            {{- if .sql }}
+            - name: TRK_SQL_BACKEND
+              value: {{ .sql | quote }}
+            {{- end }}
             {{- if gt (int (default 0 .nvmeCacheMiB)) 0 }}
             - name: TRK_NVME_CACHE_DIR
               value: /var/lib/trk/nvme-cache
             - name: TRK_NVME_CACHE_MIB
               value: {{ .nvmeCacheMiB | quote }}
+            {{- end }}
+            {{- with .clickhouse }}
+            {{- if .url }}
+            - name: TRK_CLICKHOUSE_URL
+              value: {{ .url | quote }}
+            {{- end }}
+            {{- if .database }}
+            - name: TRK_CLICKHOUSE_DATABASE
+              value: {{ .database | quote }}
+            {{- end }}
+            {{- if .engine }}
+            - name: TRK_CLICKHOUSE_ENGINE
+              value: {{ .engine | quote }}
+            {{- end }}
+            {{- if .consistency }}
+            - name: TRK_CLICKHOUSE_CONSISTENCY
+              value: {{ .consistency | quote }}
+            {{- end }}
+            {{- if .cluster }}
+            - name: TRK_CLICKHOUSE_CLUSTER
+              value: {{ .cluster | quote }}
+            {{- end }}
+            {{- if .storagePolicy }}
+            - name: TRK_CLICKHOUSE_STORAGE_POLICY
+              value: {{ .storagePolicy | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- range $keys }}

@@ -12,9 +12,13 @@ share runs. A single run always has one writer node.
 | [external](../deploy/k3s/external.yaml) | 3 | 2 | Your PostgreSQL primary | Your S3-compatible bucket |
 
 The [storage engine](../spec/architecture.md#storage-and-ownership) writes Parquet
-segments and precomputes summaries at multiple resolutions for charts. Arrow IPC
-carries query results. DataFusion handles read-only SQL inside the server.
-ClickHouse appears in the storage research and has no role in deployment.
+segments and precomputes summaries at multiple resolutions for charts by default. Arrow IPC
+carries query results, and embedded DataFusion handles read-only SQL inside the server.
+When built with `--features clickhouse`, self-hosted OSS ClickHouse (`MergeTree` or
+`ReplicatedMergeTree` + Keeper, with optional `Distributed` overlays) can be enabled via
+`backends.metrics`, `backends.traces`, `backends.tables`, and `backends.sql` (`hybrid` or
+`clickhouse`) as an analytical mirror (`parquet-clickhouse`) or primary OLAP store.
+See `docker compose --profile clickhouse up -d` and [deploy/k3s/clickhouse.yaml](../deploy/k3s/clickhouse.yaml).
 
 ## Docker
 

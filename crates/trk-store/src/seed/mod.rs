@@ -987,7 +987,7 @@ impl Big {
             ops.extend((SCHEMA..).zip(specs).map(|(id, spec)| Op::Schema { run: self.run, id, spec }));
         }
         let rev = self.head();
-        ops.push(Op::Head { run: self.run, head: RunHead { head: rev, covered_rev: rev, snapshot_floor: 0 } });
+        ops.push(Op::Head { run: self.run, head: RunHead { head: rev, covered_rev: rev, ..RunHead::default() } });
         ops
     }
 }

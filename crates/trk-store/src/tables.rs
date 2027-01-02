@@ -278,7 +278,7 @@ pub(crate) struct Rollouts {
     pub step: i64,
     pub max_tokens: Option<i64>,
     pub rows: Vec<Rollout>,
-    bytes: usize,
+    pub bytes: usize,
 }
 
 const MAX_TOKENS: &str = "trk.max_tokens";
@@ -906,6 +906,11 @@ impl Store {
     /// Changes whenever the rollouts a run shows do.
     pub async fn rollout_version(&self, run: RunId) -> Result<i64> {
         self.tables.rollout_version(run).await
+    }
+
+    /// Live non-retired table files visible to `run` (including fork ancestors up to `fork_step`).
+    pub async fn live_table_files(&self, run: RunId, kind: TableKind) -> Result<Vec<(String, TableFile)>> {
+        Ok(table_files(&*self.runs, run, kind).await?.into_iter().map(|f| (f.run, f.file)).collect())
     }
 }
 

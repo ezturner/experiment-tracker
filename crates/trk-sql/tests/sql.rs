@@ -212,3 +212,204 @@ async fn sql_engine_trait_dispatches_to_datafusion() {
     let ans = engine.query(&ask("SELECT count(*) AS n FROM runs")).await.unwrap();
     assert_eq!(number(&ans.batch, "n", 0), (RUNS + 6) as f64);
 }
+
+#[cfg(feature = "clickhouse")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_and_hybrid_sql_engines() {
+    use trk_core::{
+        AttemptSpec, FixedCountsBatch, MetricSpec, ScalarColumns, WriterSpec,
+        api::CreateRun,
+        frame::Key,
+        rollout::{Rollout, RolloutUpload, Status},
+        trace::{Category, RankTrace, Span, TraceUpload},
+    };
+    let Some(ch) = trk_store::testing::ClickHouseDb::new("ch_sql").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.backends.metrics = trk_store::MetricBackend::ClickHouse(ch.config.clone());
+    cfg.backends.traces = trk_store::TraceBackend::ClickHouse(ch.config.clone());
+    cfg.backends.tables = trk_store::TableBackend::ClickHouse(ch.config.clone());
+    let store = Store::open(cfg).await.unwrap();
+
+    let proj = store.runs.ensure_project("org", "p").await.unwrap();
+    let m_loss = store.runs.intern_metrics(proj.id, &[MetricSpec::scalar("train/loss")]).await.unwrap()[0].id;
+
+    // Create two runs with distinct data, plus a deleted attempt on run-a to verify lineage filtering.
+    let run_a = store.create_run(proj.id, CreateRun { name: "run-a".into(), ..CreateRun::default() }).await.unwrap();
+    let run_a_id = trk_core::RunId(run_a.run_id);
+    let w_a = store
+        .runs
+        .register_writer(run_a_id, &WriterSpec { label: "rank_0".into(), rank: Some(0), ..WriterSpec::default() })
+        .await
+        .unwrap();
+    let a1 = store.create_attempt(run_a_id, AttemptSpec::default()).await.unwrap();
+    let a2 = store.create_attempt(run_a_id, AttemptSpec::default()).await.unwrap();
+    let mut sc1 = ScalarColumns::default();
+    for step in 0..5 {
+        sc1.push(m_loss.0, Some(step), None, None, 1.0 + step as f64);
+    }
+    store
+        .append_columns(
+            proj.id,
+            run_a_id,
+            Key { attempt: a1.attempt_id, writer: w_a.id.0, seq: 1 },
+            sc1,
+            FixedCountsBatch::default(),
+        )
+        .await
+        .unwrap();
+    let mut sc_del = ScalarColumns::default();
+    sc_del.push(m_loss.0, Some(99), None, None, 999.0);
+    store
+        .append_columns(
+            proj.id,
+            run_a_id,
+            Key { attempt: a2.attempt_id, writer: w_a.id.0, seq: 1 },
+            sc_del,
+            FixedCountsBatch::default(),
+        )
+        .await
+        .unwrap();
+    store.metrics.delete_attempt(run_a_id, trk_core::GlobalAttemptId(a2.attempt_id)).await.unwrap();
+
+    let run_b = store.create_run(proj.id, CreateRun { name: "run-b".into(), ..CreateRun::default() }).await.unwrap();
+    let run_b_id = trk_core::RunId(run_b.run_id);
+    let w_b = store
+        .runs
+        .register_writer(run_b_id, &WriterSpec { label: "rank_0".into(), rank: Some(0), ..WriterSpec::default() })
+        .await
+        .unwrap();
+    let b1 = store.create_attempt(run_b_id, AttemptSpec::default()).await.unwrap();
+    let mut sc2 = ScalarColumns::default();
+    for step in 0..3 {
+        sc2.push(m_loss.0, Some(step), None, None, 2.0 + step as f64);
+    }
+    store
+        .append_columns(
+            proj.id,
+            run_b_id,
+            Key { attempt: b1.attempt_id, writer: w_b.id.0, seq: 1 },
+            sc2,
+            FixedCountsBatch::default(),
+        )
+        .await
+        .unwrap();
+
+    // Upload trace twice for run-a step 10 (verifies live-generation dedup in traces CTE).
+    for dur in [1000, 5000] {
+        store
+            .put_trace(
+                run_a_id,
+                TraceUpload {
+                    step: 10,
+                    ranks: vec![RankTrace {
+                        rank: 0,
+                        node: "n0".into(),
+                        spans: vec![Span {
+                            name: "step".into(),
+                            category: Category::Compute,
+                            start_ns: 0,
+                            dur_ns: dur,
+                            parent: None,
+                            track: "main".into(),
+                        }],
+                        ..RankTrace::default()
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Upload rollout twice for run-a step 10 (verifies live-generation dedup in rollouts CTE).
+    for reward in [0.0, 1.0] {
+        store
+            .put_rollouts(
+                run_a_id,
+                RolloutUpload {
+                    step: 10,
+                    max_tokens: Some(128),
+                    episodes: vec![Rollout {
+                        episode_id: 1,
+                        prompt_hash: "h1".into(),
+                        env_id: "math".into(),
+                        reward,
+                        tokens: 42,
+                        status: Some(Status::Pass),
+                        verifier: "ok".into(),
+                        ..Rollout::default()
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let hybrid = trk_sql::open(
+        store.clone(),
+        trk_sql::SqlConfig { backend: trk_sql::SqlBackend::Hybrid(ch.config.clone()), ..trk_sql::SqlConfig::default() },
+    )
+    .unwrap();
+    assert_eq!(hybrid.name(), "hybrid");
+
+    // 1. Cross-run scalars with leading SQL comments before WITH + deleted attempt excluded!
+    let q_cross = SqlRequest {
+        project: Some("p".into()),
+        run: None,
+        snapshot: None,
+        sql: "-- leading line comment\n/* block comment */\nWITH s AS (SELECT run, metric, writer, attempt, step, value FROM scalars WHERE metric = 'train/loss') \
+              SELECT run, count(*) AS n, max(value) AS hi FROM s GROUP BY run ORDER BY run".into(),
+    };
+    let ans = hybrid.query(&q_cross).await.unwrap();
+    assert_eq!(ans.batch.num_rows(), 2);
+    assert_eq!(number(&ans.batch, "n", 0), 5.0);
+    assert_eq!(number(&ans.batch, "hi", 0), 5.0);
+    assert_eq!(number(&ans.batch, "n", 1), 3.0);
+
+    // 2. Hybrid single-run scalars with project: None (default-project resolution)!
+    let q_default_proj = SqlRequest {
+        project: None,
+        run: Some("run-a".into()),
+        snapshot: None,
+        sql: "SELECT writer, attempt, count(*) AS n FROM scalars WHERE step >= 2 GROUP BY writer, attempt".into(),
+    };
+    let ans_dp = hybrid.query(&q_default_proj).await.unwrap();
+    assert_eq!(ans_dp.batch.num_rows(), 1);
+    assert_eq!(number(&ans_dp.batch, "attempt", 0), 1.0);
+    assert_eq!(number(&ans_dp.batch, "n", 0), 3.0);
+
+    // 3. Hybrid traces JOIN runs (must route to ClickHouse, and return only live generation = 1 row)!
+    let q_trace_join = SqlRequest {
+        project: Some("p".into()),
+        run: None,
+        snapshot: None,
+        sql: "SELECT t.run, t.dur_ns, r.state FROM traces t JOIN runs r ON t.run = r.name".into(),
+    };
+    let ans_tj = hybrid.query(&q_trace_join).await.unwrap();
+    assert_eq!(ans_tj.batch.num_rows(), 1);
+    assert_eq!(number(&ans_tj.batch, "dur_ns", 0), 5000.0);
+
+    // 4. ClickHouse direct rollouts query (live generation only -> 1 row with reward 1.0)!
+    let ch_only = trk_sql::open(
+        store.clone(),
+        trk_sql::SqlConfig {
+            backend: trk_sql::SqlBackend::ClickHouse(ch.config.clone()),
+            ..trk_sql::SqlConfig::default()
+        },
+    )
+    .unwrap();
+    let ans_ro = ch_only
+        .query(&SqlRequest {
+            project: Some("p".into()),
+            run: Some("run-a".into()),
+            snapshot: None,
+            sql: "SELECT step, episode_id, reward, status FROM rollouts".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ans_ro.batch.num_rows(), 1);
+    assert_eq!(number(&ans_ro.batch, "reward", 0), 1.0);
+
+    store.close().await.unwrap();
+    ch.close().await;
+}

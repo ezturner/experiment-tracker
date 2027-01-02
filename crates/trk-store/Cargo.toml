@@ -10,12 +10,14 @@ publish.workspace = true
 [features]
 default = []
 sqlite = ["sqlx/sqlite"]
+clickhouse = ["dep:arrow-ipc"]
 cloud-storage = ["object_store/gcp-base", "object_store/azure-base"]
 
 [dependencies]
 trk-core = { workspace = true, features = ["zstd"] }
 arrow-array.workspace = true
 arrow-buffer.workspace = true
+arrow-ipc = { workspace = true, optional = true }
 arrow-schema.workspace = true
 arrow-select.workspace = true
 async-trait.workspace = true

@@ -42,7 +42,8 @@ class ChartTest(unittest.TestCase):
             objects = render("cluster", "--set", f"replicaCount={count}")
             config = objects["ConfigMap", "tracker-router"]["data"]["haproxy.cfg"]
             template = objects["Deployment", "tracker-router"]["spec"]["template"]
-            self.assertEqual(config.count(".tracker-peers.lab.svc.cluster.local:8080"), count)
+            # Both `trackers` and `trackers_watch` pools list every replica.
+            self.assertEqual(config.count(".tracker-peers.lab.svc.cluster.local:8080"), count * 2)
             for i in range(count):
                 self.assertIn(f"tracker-{i}.tracker-peers.lab.svc.cluster.local:8080", config)
             return template["metadata"]["annotations"]["checksum/config"]
@@ -62,6 +63,31 @@ class ChartTest(unittest.TestCase):
         self.assertNotIn("TRK_DATABASE_URL", env)
         self.assertEqual(env["TRK_NVME_CACHE_MIB"]["value"], "1024")
         self.assertIn("volumeClaimTemplates", server)
+
+    def test_clickhouse_overrides(self):
+        objects = yaml.safe_load_all(subprocess.check_output([
+            *RENDER,
+            "-f", DEPLOY / "k3s" / "cluster.yaml",
+            "--set", "backends.metrics=parquet-clickhouse",
+            "--set", "backends.traces=clickhouse",
+            "--set", "backends.tables=clickhouse",
+            "--set", "backends.sql=hybrid",
+            "--set", "backends.clickhouse.url=http://clickhouse:8123",
+            "--set", "backends.clickhouse.engine=replicated-merge-tree",
+            "--set", "backends.clickhouse.consistency=quorum-sequential",
+            "--set", "backends.clickhouse.cluster=trk_cluster",
+        ]))
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in objects if d}
+        server = by_key["StatefulSet", "tracker"]["spec"]
+        env = {item["name"]: item for item in server["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["TRK_METRICS_BACKEND"]["value"], "parquet-clickhouse")
+        self.assertEqual(env["TRK_TRACES_BACKEND"]["value"], "clickhouse")
+        self.assertEqual(env["TRK_TABLES_BACKEND"]["value"], "clickhouse")
+        self.assertEqual(env["TRK_SQL_BACKEND"]["value"], "hybrid")
+        self.assertEqual(env["TRK_CLICKHOUSE_URL"]["value"], "http://clickhouse:8123")
+        self.assertEqual(env["TRK_CLICKHOUSE_ENGINE"]["value"], "replicated-merge-tree")
+        self.assertEqual(env["TRK_CLICKHOUSE_CONSISTENCY"]["value"], "quorum-sequential")
+        self.assertEqual(env["TRK_CLICKHOUSE_CLUSTER"]["value"], "trk_cluster")
 
     def test_unsafe_settings_are_rejected(self):
         for settings in ("mode=file,replicaCount=2", "mode=sqlite,replicaCount=2",

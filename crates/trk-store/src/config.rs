@@ -4,6 +4,8 @@
 //! [`BackendConfig`]. Callers may override individual subsystems (`catalog`, `blobs`, `metrics`,
 //! `traces`, `tables`) independently via CLI flags or environment variables.
 
+#[cfg(feature = "clickhouse")]
+use crate::clickhouse::ClickHouseConfig;
 use crate::{
     cache_io::NvmeCacheConfig,
     cluster::{AzureConfig, GcsConfig, S3Config},
@@ -94,43 +96,64 @@ impl BlobBackend {
 
 /// Metric history (`MetricStoreV4`) backend selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MetricBackend {
     /// Native WAL + metric-clustered Parquet (`BSS+Delta+Zstd1`) + `.trkp` dyadic pyramids.
     NativeParquet,
+    /// Self-hosted OSS ClickHouse (`MergeTree` / `ReplicatedMergeTree` + Keeper) as primary store.
+    #[cfg(feature = "clickhouse")]
+    ClickHouse(ClickHouseConfig),
+    /// Native Parquet primary with asynchronous ClickHouse analytical mirror.
+    #[cfg(feature = "clickhouse")]
+    ParquetMirroredToClickHouse(ClickHouseConfig),
 }
 
 impl MetricBackend {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::NativeParquet => "parquet",
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(_) => "clickhouse",
+            #[cfg(feature = "clickhouse")]
+            Self::ParquetMirroredToClickHouse(_) => "parquet_clickhouse",
         }
     }
 }
 
 /// Profiler trace (`TraceStoreV4`) backend selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TraceBackend {
     Parquet,
+    #[cfg(feature = "clickhouse")]
+    ClickHouse(ClickHouseConfig),
 }
 
 impl TraceBackend {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Parquet => "parquet",
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(_) => "clickhouse",
         }
     }
 }
 
 /// Columnar auxiliary table / RL rollout (`TableStoreV4`) backend selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TableBackend {
     Parquet,
+    #[cfg(feature = "clickhouse")]
+    ClickHouse(ClickHouseConfig),
 }
 
 impl TableBackend {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Parquet => "parquet",
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(_) => "clickhouse",
         }
     }
 }

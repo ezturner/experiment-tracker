@@ -21,7 +21,22 @@
       "properties": {
         "catalog": { "enum": ["", "file", "sqlite", "postgres"] },
         "blobs": { "enum": ["", "local", "s3", "gcs", "azure"] },
-        "nvmeCacheMiB": { "type": "integer", "minimum": 0 }
+        "metrics": { "enum": ["", "parquet", "clickhouse", "parquet-clickhouse"] },
+        "traces": { "enum": ["", "parquet", "clickhouse"] },
+        "tables": { "enum": ["", "parquet", "clickhouse"] },
+        "sql": { "enum": ["", "datafusion", "clickhouse", "hybrid"] },
+        "nvmeCacheMiB": { "type": "integer", "minimum": 0 },
+        "clickhouse": {
+          "type": "object",
+          "properties": {
+            "url": { "type": "string" },
+            "database": { "type": "string" },
+            "engine": { "enum": ["", "merge-tree", "replicated-merge-tree"] },
+            "consistency": { "enum": ["", "eventual", "quorum-sequential"] },
+            "cluster": { "type": "string" },
+            "storagePolicy": { "type": "string" }
+          }
+        }
       }
     },
     "router": {

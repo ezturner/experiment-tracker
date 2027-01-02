@@ -54,7 +54,26 @@ services:
     ports: ["127.0.0.1:${TRK_S3_PORT:-9000}:9000"]
     volumes: ["objects:/data"]
 
+  clickhouse:
+    profiles: ["clickhouse"]
+    image: clickhouse/clickhouse-server:26.12
+    environment:
+      CLICKHOUSE_DB: ${TRK_CLICKHOUSE_DATABASE:-trk}
+      CLICKHOUSE_USER: ${TRK_CLICKHOUSE_USER:-trk}
+      CLICKHOUSE_PASSWORD: ${TRK_CLICKHOUSE_PASSWORD:-trk-local-only}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${TRK_CLICKHOUSE_PORT:-8123}:8123"
+      - "127.0.0.1:${TRK_CLICKHOUSE_NATIVE_PORT:-9001}:9000"
+    volumes: ["clickhouse:/var/lib/clickhouse"]
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "trk", "--password", "trk-local-only", "--query", "SELECT 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
 volumes:
   postgres:
   objects:
+  clickhouse:
   tracker-data:

@@ -74,3 +74,47 @@ impl PgSchema {
         }
     }
 }
+
+/// An empty ClickHouse database for one test. Without a reachable ClickHouse server the test is
+/// skipped with a note, unless `TRK_REQUIRE_CLICKHOUSE=1`.
+#[cfg(feature = "clickhouse")]
+pub struct ClickHouseDb {
+    pub config: crate::ClickHouseConfig,
+}
+
+#[cfg(feature = "clickhouse")]
+impl ClickHouseDb {
+    pub async fn new(name: &str) -> Option<Self> {
+        let required = std::env::var_os("TRK_REQUIRE_CLICKHOUSE").is_some();
+        static DBS: AtomicU32 = AtomicU32::new(0);
+        let n = DBS.fetch_add(1, Relaxed);
+        let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(20).collect();
+        let db = format!("trk_test_{}_{:x}_{n}_{clean}", std::process::id(), now_ms());
+        let mut config = crate::ClickHouseConfig::from_env();
+        config.database = db;
+        let client = match crate::ClickHouseClient::new(config.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                assert!(!required, "ClickHouse config invalid: {e}");
+                return None;
+            }
+        };
+        match client.ping().await {
+            Ok(()) => Some(Self { config }),
+            Err(e) => {
+                assert!(!required, "ClickHouse is required at {}: {e}", config.url);
+                eprintln!("SKIPPED {name}: ClickHouse is not reachable at {}", config.url);
+                None
+            }
+        }
+    }
+
+    pub async fn close(self) {
+        if let Ok(client) = crate::ClickHouseClient::new(self.config.clone()) {
+            let sql = format!("DROP DATABASE IF EXISTS {}", self.config.database);
+            if let Err(e) = client.exec(&sql, false).await {
+                eprintln!("could not drop test ClickHouse database {}: {e}", self.config.database);
+            }
+        }
+    }
+}

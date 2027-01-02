@@ -445,6 +445,10 @@ impl RunStoreV4 for Catalog {
         self.read(|s| s.head(run))
     }
 
+    async fn set_mirrored_rev(&self, run: RunId, rev: i64) -> Result<()> {
+        self.write(|s| Ok(((), s.plan_mirrored_rev(run, rev)?))).await
+    }
+
     async fn list_parts(&self, run: RunId) -> Result<Vec<SegmentPart>> {
         self.read(|s| s.parts(run))
     }

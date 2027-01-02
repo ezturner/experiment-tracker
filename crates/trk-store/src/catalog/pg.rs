@@ -26,7 +26,11 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 2] = [(1, include_str!("schema.sql")), (2, include_str!("schema2.sql"))];
+const MIGRATIONS: [(i32, &str); 3] = [
+    (1, include_str!("schema.sql")),
+    (2, include_str!("schema2.sql")),
+    (3, "ALTER TABLE trk_heads ADD COLUMN IF NOT EXISTS mirrored_rev BIGINT NOT NULL DEFAULT 0;"),
+];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
 pub(crate) fn db(e: sqlx::Error) -> Error {
@@ -361,6 +365,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "head": "bigint" => |h| h.1.head,
         "covered_rev": "bigint" => |h| h.1.covered_rev,
         "snapshot_floor": "bigint" => |h| h.1.snapshot_floor,
+        "mirrored_rev": "bigint" => |h| h.1.mirrored_rev,
     });
     // Batch all receipt upserts and trims across every writer into 2 queries instead of 2*N.
     let flat_receipts: Vec<(i32, i32, i64, i64, &[u8])> = pick!(ops, Receipts)
@@ -512,6 +517,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             head: col(r, "head")?,
             covered_rev: col(r, "covered_rev")?,
             snapshot_floor: col(r, "snapshot_floor")?,
+            mirrored_rev: col::<i64>(r, "mirrored_rev").unwrap_or(0),
         };
         s.apply(Op::Head { run: RunId(col(r, "run_id")?), head });
         Ok(())

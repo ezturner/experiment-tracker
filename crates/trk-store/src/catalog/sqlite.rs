@@ -25,7 +25,10 @@ use trk_core::{
     RunId, RunRecordV4, RunState, WriterId, WriterRecord, WriterRole, WriterSpec,
 };
 
-const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("schema_sqlite.sql"))];
+const MIGRATIONS: [(i32, &str); 2] = [
+    (1, include_str!("schema_sqlite.sql")),
+    (2, "ALTER TABLE trk_heads ADD COLUMN mirrored_rev INTEGER NOT NULL DEFAULT 0;"),
+];
 
 fn db(e: sqlx::Error) -> Error {
     tracing::error!("sqlite: {e}");
@@ -454,15 +457,19 @@ async fn write_ops(tx: &mut SqliteConnection, ops: &[Op]) -> Result<()> {
     let heads: Vec<_> =
         ops.iter().filter_map(|op| if let Op::Head { run, head } = op { Some((*run, *head)) } else { None }).collect();
     let heads = latest(heads.iter(), |h| h.0);
-    for chunk in heads.chunks((MAX_BIND_VARS / 4).max(1)) {
+    for chunk in heads.chunks((MAX_BIND_VARS / 5).max(1)) {
         let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new("INSERT INTO trk_heads (run_id, head, covered_rev, snapshot_floor) ");
+            QueryBuilder::new("INSERT INTO trk_heads (run_id, head, covered_rev, snapshot_floor, mirrored_rev) ");
         qb.push_values(chunk, |mut b, h| {
-            b.push_bind(h.0.0).push_bind(h.1.head).push_bind(h.1.covered_rev).push_bind(h.1.snapshot_floor);
+            b.push_bind(h.0.0)
+                .push_bind(h.1.head)
+                .push_bind(h.1.covered_rev)
+                .push_bind(h.1.snapshot_floor)
+                .push_bind(h.1.mirrored_rev);
         });
         qb.push(
             " ON CONFLICT(run_id) DO UPDATE SET head=excluded.head, covered_rev=excluded.covered_rev, \
-             snapshot_floor=excluded.snapshot_floor",
+             snapshot_floor=excluded.snapshot_floor, mirrored_rev=excluded.mirrored_rev",
         );
         qb.build().execute(&mut *tx).await.map_err(db)?;
     }
@@ -749,6 +756,7 @@ async fn read_state(conn: &mut SqliteConnection) -> Result<State> {
                 head: col(r, "head")?,
                 covered_rev: col(r, "covered_rev")?,
                 snapshot_floor: col(r, "snapshot_floor")?,
+                mirrored_rev: col::<i64>(r, "mirrored_rev").unwrap_or(0),
             },
         });
         Ok(())

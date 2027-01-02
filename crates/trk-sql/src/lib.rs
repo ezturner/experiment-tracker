@@ -10,11 +10,15 @@
 //! not hold up the server's workers. [`deadline`] ends it from within. The caller gets an answer in
 //! time even if one operator should compute for longer than that; until it ends it keeps its slot.
 
+#[cfg(feature = "clickhouse")]
+pub mod clickhouse_engine;
 mod deadline;
 pub mod engine;
 pub mod guard;
 pub mod tables;
 
+#[cfg(feature = "clickhouse")]
+pub use clickhouse_engine::{ClickHouseSqlEngine, HybridSqlEngine};
 pub use engine::{SqlBackend, SqlCapabilities, SqlConfig, SqlEngine, open};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
@@ -214,7 +218,7 @@ fn late(limits: &Limits) -> Error {
 }
 
 /// Runs `f` on a thread with a deep stack. A panic in there stays there.
-async fn apart<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn apart<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     let (send, receive) = oneshot::channel();
     let started = std::thread::Builder::new().name("trk-sql".into()).stack_size(STACK).spawn(move || {
         let _ = send.send(f());
@@ -275,7 +279,7 @@ async fn execute(
 }
 
 /// Brings every column down to the few types clients can read. Text stands in for the rest.
-fn simplify(b: &RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn simplify(b: &RecordBatch) -> Result<RecordBatch> {
     use DataType::*;
     let mut fields = vec![];
     let mut columns: Vec<ArrayRef> = vec![];

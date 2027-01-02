@@ -58,6 +58,7 @@ pub enum ReadPath {
     #[default]
     ByteRangeExact,
     Mixed,
+    ClickHouse,
 }
 
 impl ReadPath {
@@ -68,6 +69,7 @@ impl ReadPath {
             Self::PyramidWriter => "pyramid_writer",
             Self::ByteRangeExact => "byte_range_exact",
             Self::Mixed => "mixed",
+            Self::ClickHouse => "clickhouse",
         }
     }
 }
@@ -250,6 +252,14 @@ pub trait MetricStoreV4: Send + Sync {
     async fn notify_remote(&self, _runs: &[RunId]) {}
     fn initial_wal_offsets(&self) -> BTreeMap<u64, u64> {
         BTreeMap::new()
+    }
+    /// Highest revision mirrored to an analytical replica (e.g. ClickHouse), if mirroring is active.
+    fn mirrored_revision(&self, _run: RunId) -> Option<i64> {
+        None
+    }
+    /// Waits for any queued asynchronous analytical mirror work for `run` to finish.
+    async fn flush_mirror(&self, _run: RunId) -> Result<()> {
+        Ok(())
     }
     async fn tail_wal(
         &self,
@@ -504,6 +514,10 @@ pub trait RunStoreV4: Send + Sync {
     async fn acquire_or_renew_lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<i64>;
     async fn release_lease(&self, run: RunId, owner: &str, epoch: i64) -> Result<()>;
     async fn run_head(&self, run: RunId) -> Result<RunHead>;
+    /// Persists the highest revision mirrored to an analytical replica for `run`.
+    async fn set_mirrored_rev(&self, _run: RunId, _rev: i64) -> Result<()> {
+        Ok(())
+    }
     /// Segments that are not retired.
     async fn list_parts(&self, run: RunId) -> Result<Vec<SegmentPart>>;
     async fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>>;

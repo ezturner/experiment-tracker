@@ -72,3 +72,30 @@ async fn postgres_mode_matches_the_reference() {
     suite(cfg, 11).await;
     pg.close().await;
 }
+
+#[cfg(feature = "clickhouse")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_primary_matches_the_reference() {
+    let Some(ch) = trk_store::testing::ClickHouseDb::new("ch_primary").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(Mode::File, dir.path());
+    cfg.backends.metrics = trk_store::MetricBackend::ClickHouse(ch.config.clone());
+    let store = Store::open(cfg).await.unwrap();
+    let compared = check::conformance(&store, 19, ROUNDS).await.unwrap();
+    assert!(compared > ROUNDS * 10);
+    store.close().await.unwrap();
+    let report = check::integrity(&store).await.unwrap();
+    assert!(report.problems.is_empty(), "{report:?}");
+    ch.close().await;
+}
+
+#[cfg(feature = "clickhouse")]
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_mirror_matches_the_reference() {
+    let Some(ch) = trk_store::testing::ClickHouseDb::new("ch_mirror").await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(Mode::File, dir.path());
+    cfg.backends.metrics = trk_store::MetricBackend::ParquetMirroredToClickHouse(ch.config.clone());
+    suite(cfg, 23).await;
+    ch.close().await;
+}

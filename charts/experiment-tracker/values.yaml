@@ -22,7 +22,18 @@ cacheMiB: 64
 backends:
   catalog: ""
   blobs: ""
+  metrics: ""
+  traces: ""
+  tables: ""
+  sql: ""
   nvmeCacheMiB: 0
+  clickhouse:
+    url: ""
+    database: "trk"
+    engine: "merge-tree"
+    consistency: "eventual"
+    cluster: ""
+    storagePolicy: ""
 resources:
   requests:
     cpu: 250m
