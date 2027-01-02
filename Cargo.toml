@@ -78,3 +78,16 @@ debug = 0
 [profile.dev]
 opt-level = 1
 debug = 0
+
+# Fast CI test profile: third-party crates (arrow, parquet, datafusion, zstd, wgpu) compile at
+# opt-level 2 and are cached across runs, while workspace crates rebuild quickly at opt-level 1
+# with debug assertions enabled.
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug = 0
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 2
+debug-assertions = false

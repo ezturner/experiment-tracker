@@ -2,38 +2,59 @@
 
 FROM rust:1.99-slim-trixie AS build-base
 WORKDIR /src
+ENV CARGO_INCREMENTAL=0
 
-# Build the native `trk` server/CLI binary.
-FROM build-base AS build-server
+# Install pinned cargo-chef once in a dedicated stage cached across all source changes.
+FROM build-base AS chef
+RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    cargo install --locked cargo-chef --version 0.1.79
+
+# Compute the workspace dependency recipe; recipe.json only changes when manifests or Cargo.lock change.
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
-RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=experiment-tracker-target-server,target=/src/target,sharing=locked \
-    cargo build --locked --release -p trk-cli --bin trk && \
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Pre-compile native server dependencies into a cacheable layer. BuildKit does not export
+# --mount=type=cache to remote/GHA caches, so both the Cargo registry and target/ live in this
+# layer to keep dependency fingerprints and mtimes intact in `build-server`.
+FROM chef AS cook-server
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --package trk-cli --bin trk --recipe-path recipe.json
+
+# Build the native `trk` server/CLI binary.
+FROM cook-server AS build-server
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY compat/ compat/
+RUN cargo build --locked --release -p trk-cli --bin trk && \
     install -s target/release/trk /usr/local/bin/trk
 
-# Install wasm32 target and trunk in a dedicated layer cached across source changes.
+# Install wasm32 target and pinned trunk in a dedicated layer cached across source changes.
 FROM build-base AS web-toolchain
 RUN --mount=type=cache,id=experiment-tracker-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=experiment-tracker-apt-lib,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     apt-get install -y --no-install-recommends pkg-config libssl-dev
 RUN rustup target add wasm32-unknown-unknown
+COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    cargo install --locked trunk
+    cargo install --locked trunk --version 0.22.3
+
+# Pre-compile WebAssembly UI dependencies into a cacheable layer.
+FROM web-toolchain AS cook-web
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --target wasm32-unknown-unknown --package trk-ui --bin trk-ui --recipe-path recipe.json
 
 # Build the WebAssembly browser UI bundle with trunk.
-FROM web-toolchain AS build-web
+FROM cook-web AS build-web
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
-RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=experiment-tracker-target-web,target=/src/target,sharing=locked \
-    --mount=type=cache,id=experiment-tracker-trunk,target=/root/.cache/trunk \
+RUN --mount=type=cache,id=experiment-tracker-trunk,target=/root/.cache/trunk \
     cd crates/trk-ui && trunk build --release --dist /usr/share/trk/web
 
 # Minimal API-only runtime image (build with `--target runtime-api`).
