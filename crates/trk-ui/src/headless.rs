@@ -115,6 +115,7 @@ impl Headless {
             client: Box::new(move |_| Client::open(&root, || ()).unwrap()),
             link: Link::parse(link),
             direct: true,
+            data_dir: Some(dir.display().to_string()),
             provenance: false,
             copy: Box::new(Link::write),
             visit: Box::new(move |s| *visited.borrow_mut() = s.to_owned()),
@@ -137,7 +138,8 @@ impl Headless {
     fn draw(&mut self, events: Vec<Event>) {
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.size));
         let input = RawInput { screen_rect, events, ..RawInput::default() };
-        let out = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut self.frame));
+        let mut out = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut self.frame));
+        out.textures_delta.clear();
         let text = |s: &Shape| match s {
             Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
             _ => None,
@@ -342,10 +344,10 @@ fn whatever_pins_the_eval_matrix_pins_its_columns() {
     link(&mut ui, false);
     // In the settings, and back in the header.
     ui.click(ui.at("Settings"));
-    ui.wait(|s| s == "Snapshot");
-    ui.click(ui.at("Live · Pin"));
-    link(&mut ui, true);
+    ui.wait(|s| s == "Snapshot Pinning");
+    ui.click(ui.at("Pin"));
     ui.key(K::Escape, Modifiers::NONE);
+    link(&mut ui, true);
     ui.click(ui.at("pinned ×"));
     link(&mut ui, false);
     ui.palette("toggle: pin snapshot");

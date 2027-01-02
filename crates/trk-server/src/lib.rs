@@ -82,8 +82,9 @@ pub fn app(store: Arc<Store>, options: Options) -> Router {
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let web = options.web_dir.clone();
     let cors = cors(&options);
+    let result_cache_bytes = if store.cache_enabled() { options.result_cache_bytes } else { 0 };
     let state: Shared = Arc::new(App {
-        queries: query::Queries::new(options.result_cache_bytes, cores.max(4)),
+        queries: query::Queries::new(result_cache_bytes, cores.max(4)),
         sql: trk_sql::Sql::new(store.clone()),
         ingest: Semaphore::new(1024),
         instance: format!("{}-{:x}", std::process::id(), trk_store::now_ms()),

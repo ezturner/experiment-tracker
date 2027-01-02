@@ -1,12 +1,13 @@
 //! Small pieces of the wireframe: hairlines, mixed-style text, and one-row bars that never wrap.
 
-use crate::theme::{WireframeTheme, font};
+use crate::theme::{WireframeTheme, font, radius};
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
-    Vec2, pos2,
+    self, Align, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    Ui, Vec2, pos2,
     text::{LayoutJob, TextFormat},
     vec2,
 };
+use trk_viz_scene::{heat, link::Colormap};
 
 /// One line of text in several fonts and colors.
 #[derive(Clone, Default)]
@@ -143,6 +144,101 @@ pub fn diamond(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
+/// Crisp vector gear icon for the top-bar Settings button (bundled fonts omit `⚙`).
+pub fn gear(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let inner = r * 0.36;
+    let mid = r * 0.72;
+    let outer = r;
+    painter.circle_stroke(center, mid, Stroke::new(1.25, color));
+    painter.circle_stroke(center, inner, Stroke::new(1.1, color));
+    for i in 0..8 {
+        let a = std::f32::consts::TAU * (i as f32 / 8.0);
+        let dir = vec2(a.cos(), a.sin());
+        painter.line_segment([center + dir * (mid - 0.3), center + dir * outer], Stroke::new(1.4, color));
+    }
+}
+
+/// Crisp vector counter-clockwise reset arrow (bundled fonts omit `↺` U+21BA).
+pub fn reset_arrow(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    const SEGMENTS: usize = 12;
+    let start = 0.65 * std::f32::consts::PI;
+    let end = -0.85 * std::f32::consts::PI;
+    let mut pts = Vec::with_capacity(SEGMENTS + 1);
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let a = start + (end - start) * t;
+        pts.push(center + r * vec2(a.cos(), a.sin()));
+    }
+    painter.add(Shape::line(pts, Stroke::new(1.25, color)));
+    // Counter-clockwise tangent at `end` (decreasing angle in Y-down screen coordinates).
+    let rad = vec2(end.cos(), end.sin());
+    let fwd = vec2(end.sin(), -end.cos());
+    let tip = center + rad * r;
+    let head = vec![
+        tip + fwd * (r * 0.50),
+        tip - fwd * (r * 0.30) + rad * (r * 0.52),
+        tip - fwd * (r * 0.30) - rad * (r * 0.48),
+    ];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+}
+
+/// Inline gradient swatch showing the exact shader LUT for `map`.
+pub fn colormap_swatch(painter: &Painter, rect: Rect, map: Colormap, hairline: Color32) {
+    const N: usize = 12;
+    let ramp = heat::ramp(map, N);
+    let mut mesh = Mesh::default();
+    let step = rect.width() / N as f32;
+    for (i, c) in ramp.iter().enumerate() {
+        let [r, g, b, _] = c.to_le_bytes();
+        let x = rect.left() + i as f32 * step;
+        let cell = Rect::from_min_max(pos2(x, rect.top()), pos2((x + step).min(rect.right()), rect.bottom()));
+        mesh.add_colored_rect(cell, Color32::from_rgb(r, g, b));
+    }
+    painter.add(mesh);
+    if map == Colormap::LogRatio {
+        // Subtle center tick denotes symmetric 1.0x zero-log midpoint.
+        vline(
+            painter,
+            rect.center().x,
+            rect.top()..=rect.bottom(),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+        );
+    }
+    painter.rect_stroke(rect, 1.0, Stroke::new(1.0, hairline), StrokeKind::Outside);
+}
+
+/// Flat Zed-inspired toggle switch (`40x24` hit target, `12 px` pill radius).
+pub fn toggle_switch(ui: &mut Ui, t: &WireframeTheme, rect: Rect, id: Id, on: bool) -> Response {
+    let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let track = Rect::from_center_size(rect.center(), vec2(36.0, 20.0));
+    let (fill, border, knob_color) = if on {
+        (t.accent_tint, t.accent_active, t.accent_active)
+    } else if response.hovered() {
+        (t.bg_hover, t.hairline_strong, t.ink_primary)
+    } else {
+        (t.bg_input, t.hairline_strong, t.ink_secondary)
+    };
+    p.rect_filled(track, radius::PILL, fill);
+    p.rect_stroke(track, radius::PILL, Stroke::new(1.0, border), StrokeKind::Inside);
+    let knob_x = if on { track.right() - 10.0 } else { track.left() + 10.0 };
+    p.circle_filled(pos2(knob_x, track.center().y), 6.0, knob_color);
+    response
+}
+
+/// Flat monospace keycap pill (`4 px` radius), returning its rendered width.
+pub fn keycap(painter: &Painter, pos: Pos2, text: &str, t: &WireframeTheme) -> f32 {
+    let galley = Spans::new(text, font::tick(), t.ink_secondary).galley(painter);
+    let w = (galley.size().x + 10.0).max(20.0).ceil();
+    let h = 18.0;
+    let r = Rect::from_min_size(pos2(pos.x, (pos.y - h * 0.5).round()), vec2(w, h));
+    painter.rect_filled(r, radius::CONTROL, t.bg_input);
+    painter.rect_stroke(r, radius::CONTROL, Stroke::new(1.0, t.hairline_strong), StrokeKind::Inside);
+    let at = r.center() - galley.size() * 0.5;
+    painter.galley(snap(painter, at), galley, Color32::PLACEHOLDER);
+    w
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
@@ -235,16 +331,59 @@ impl<'a> Bar<'a> {
         );
         Some(response)
     }
+    /// Bordered flat action chip (`4 px` radius); active chips carry `accent_tint` fill and a `2 px` bottom accent bar.
+    pub fn chip(
+        &mut self,
+        side: Side,
+        id: impl std::hash::Hash + std::fmt::Debug,
+        spans: Spans,
+        active: bool,
+    ) -> Option<Response> {
+        let galley = spans.galley(self.ui.painter());
+        let r = self.take(side, galley.size().x.ceil() + 14.0)?;
+        let face = r.shrink2(vec2(0.0, 3.0));
+        let id = self.ui.scope_id().with(id);
+        let response = self.ui.interact(r, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let painter = self.ui.painter();
+        let (fill, border) = if active {
+            (self.t.accent_tint, self.t.accent_active)
+        } else if response.hovered() {
+            (self.t.bg_hover, self.t.hairline_strong)
+        } else {
+            (self.t.bg_canvas, self.t.hairline_strong)
+        };
+        painter.rect_filled(face, radius::CONTROL, fill);
+        painter.rect_stroke(face, radius::CONTROL, Stroke::new(1.0, border), StrokeKind::Inside);
+        if active {
+            let line = Rect::from_min_max(
+                pos2(face.left() + 2.0, face.bottom() - 2.0),
+                pos2(face.right() - 2.0, face.bottom()),
+            );
+            painter.rect_filled(line, 0.0, self.t.accent_active);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(face, radius::CONTROL, Stroke::new(1.0, self.t.accent_active), StrokeKind::Inside);
+        }
+        let at = face.center() - galley.size() * 0.5;
+        painter.galley(snap(painter, at), galley, Color32::PLACEHOLDER);
+        Some(response)
+    }
+
     /// The hit area and hover fill of a button.
     pub fn click(&mut self, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
         let id = self.ui.scope_id().with(id);
         let response = self.ui.interact(r, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let face = r.shrink2(vec2(0.0, 3.0));
         if response.hovered() {
-            self.ui.painter().rect_filled(face, 2.0, self.t.bg_hover);
+            self.ui.painter().rect_filled(face, radius::CONTROL, self.t.bg_hover);
         }
         if response.has_focus() {
-            self.ui.painter().rect_stroke(face, 2.0, Stroke::new(1.0, self.t.accent_active), StrokeKind::Inside);
+            self.ui.painter().rect_stroke(
+                face,
+                radius::CONTROL,
+                Stroke::new(1.0, self.t.accent_active),
+                StrokeKind::Inside,
+            );
         }
         response
     }
@@ -258,9 +397,10 @@ impl<'a> Bar<'a> {
         active: impl Fn(T) -> bool,
     ) -> Option<T> {
         let galleys: Vec<_> = items.iter().map(|(_, s)| s.clone().galley(self.ui.painter())).collect();
-        let widths: Vec<f32> = galleys.iter().map(|g| g.size().x.ceil() + 12.0).collect();
+        let widths: Vec<f32> = galleys.iter().map(|g| g.size().x.ceil() + 14.0).collect();
         let r = self.take(side, widths.iter().sum())?;
-        let frame = r.shrink2(vec2(0.0, 4.0));
+        let frame = r.shrink2(vec2(0.0, 3.0));
+        self.ui.painter().rect_filled(frame, radius::CONTROL, self.t.bg_canvas);
         let (mut x, mut clicked) = (r.left(), None);
         for (i, ((value, _), (galley, width))) in items.iter().zip(galleys.into_iter().zip(widths)).enumerate() {
             let cell = Rect::from_min_size(pos2(x, frame.top()), vec2(width, frame.height()));
@@ -268,9 +408,14 @@ impl<'a> Bar<'a> {
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let painter = self.ui.painter();
             if active(*value) {
-                painter.rect_filled(cell, 2.0, self.t.bg_selected);
+                painter.rect_filled(cell, radius::COMPACT, self.t.accent_tint);
+                let line = Rect::from_min_max(
+                    pos2(cell.left() + 1.0, cell.bottom() - 2.0),
+                    pos2(cell.right() - 1.0, cell.bottom()),
+                );
+                painter.rect_filled(line, 0.0, self.t.accent_active);
             } else if response.hovered() {
-                painter.rect_filled(cell, 2.0, self.t.bg_hover);
+                painter.rect_filled(cell, radius::COMPACT, self.t.bg_hover);
             }
             if i > 0 {
                 vline(painter, x, frame.top()..=frame.bottom(), self.t.hairline);
@@ -282,7 +427,12 @@ impl<'a> Bar<'a> {
             }
             x += width;
         }
-        self.ui.painter().rect_stroke(frame, 2.0, Stroke::new(1.0, self.t.hairline), StrokeKind::Inside);
+        self.ui.painter().rect_stroke(
+            frame,
+            radius::CONTROL,
+            Stroke::new(1.0, self.t.hairline_strong),
+            StrokeKind::Inside,
+        );
         clicked
     }
 
@@ -310,13 +460,13 @@ pub fn input(ui: &mut Ui, t: &WireframeTheme, r: Rect, id: Id, text: &mut String
         .align(Align2::LEFT_CENTER)
         .hint_text(egui::RichText::new(hint).font(font::mono()).color(t.ink_muted))
         .desired_width(r.width() - 12.0);
-    ui.painter().rect_filled(r, 2.0, t.bg_input);
+    ui.painter().rect_filled(r, radius::CONTROL, t.bg_input);
     let response = ui.put(r.shrink2(vec2(6.0, 0.0)), edit);
     if focus {
         response.request_focus();
     }
-    let line = if response.has_focus() { t.accent_active } else { t.hairline };
-    ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, line), StrokeKind::Inside);
+    let line = if response.has_focus() { t.accent_active } else { t.hairline_strong };
+    ui.painter().rect_stroke(r, radius::CONTROL, Stroke::new(1.0, line), StrokeKind::Inside);
     response
 }
 
@@ -340,6 +490,6 @@ pub fn whole_rows(height: f32) -> f32 {
 }
 
 pub fn box_(painter: &Painter, t: &WireframeTheme, r: Rect) {
-    painter.rect_filled(r, 0.0, t.bg_panel);
-    painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.hairline_strong), StrokeKind::Inside);
+    painter.rect_filled(r, radius::CONTROL, t.bg_panel);
+    painter.rect_stroke(r, radius::CONTROL, Stroke::new(1.0, t.hairline_strong), StrokeKind::Inside);
 }

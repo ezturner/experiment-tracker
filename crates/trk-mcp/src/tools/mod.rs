@@ -407,4 +407,19 @@ mod tests {
         let ok_eval = check(7, json!({ "runs": ["a", "b@390000"], "baseline": "a" })).unwrap();
         assert_eq!(ok_eval.texts("runs"), ["a", "b@390000"]);
     }
+
+    #[test]
+    fn settings_env_mcp_snippets_use_registered_tools() {
+        let registered: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+        for tool in trk_viz_scene::ledger::ENV_MCP_TOOLS {
+            assert!(registered.contains(&tool), "Settings MCP snippet references unregistered tool {tool}");
+        }
+        for call in [
+            trk_viz_scene::ledger::env_mcp_call("east", Some("hero"), Some(5)),
+            trk_viz_scene::ledger::env_mcp_call("east", None, None),
+        ] {
+            let name = call.split('(').next().unwrap();
+            assert!(registered.contains(&name), "generated MCP snippet `{call}` uses unregistered tool `{name}`");
+        }
+    }
 }

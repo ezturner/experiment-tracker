@@ -5,7 +5,7 @@ use rune::tok::{Family, TextStyle};
 use trk_viz_scene::link::Theme;
 use trk_viz_scene::theme::{Palette, Rgba};
 
-pub use trk_viz_scene::theme::size;
+pub use trk_viz_scene::theme::{radius, size};
 
 /// Converts an sRGB `[r, g, b, a]` byte tuple from [`Palette`] into Rune's linear sRGB [`Color`].
 #[inline]
@@ -39,6 +39,7 @@ pub struct Colors {
     pub ink_muted: Color,
 
     pub accent_active: Color,
+    pub accent_tint: Color,
     pub spike_amber: Color,
     pub nan_vermilion: Color,
     pub annotation_cyan: Color,
@@ -69,6 +70,7 @@ impl Colors {
             ink_muted: color(p.ink_muted),
 
             accent_active: color(p.accent_active),
+            accent_tint: color(p.accent_tint),
             spike_amber: color(p.spike_amber),
             nan_vermilion: color(p.nan_vermilion),
             annotation_cyan: color(p.annotation_cyan),

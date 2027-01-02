@@ -55,7 +55,10 @@ pub(crate) enum Table {
     Rollouts(Arc<Rollouts>),
 }
 
-pub(crate) fn cache() -> TableCache {
+/// Default decoded table cache budget (128 MiB).
+pub(crate) const CACHE_BYTES: u64 = 128 << 20;
+
+pub(crate) fn cache(max_bytes: u64) -> TableCache {
     let weigh = |_: &(String, bool), t: &Table| {
         let bytes = match t {
             Table::Profile(p) => p.self_ns.len() * 12 + p.frames.len() * 64 + p.ranks.len() * 64,
@@ -63,7 +66,7 @@ pub(crate) fn cache() -> TableCache {
         };
         u32::try_from(bytes).unwrap_or(u32::MAX)
     };
-    moka::sync::Cache::builder().max_capacity(128 << 20).weigher(weigh).build()
+    moka::sync::Cache::builder().max_capacity(max_bytes).weigher(weigh).build()
 }
 
 fn props(kind: TableKind) -> Result<WriterPropertiesBuilder> {
@@ -663,12 +666,16 @@ impl Store {
     async fn profile(&self, run: RunId, step: Option<i64>) -> Result<(String, Arc<Profile>)> {
         let f = self.table_at(run, TableKind::Trace, step).await?;
         let key = (f.file.path.clone(), true);
-        if let Some(Table::Profile(p)) = self.tables.get(&key) {
+        if self.cache
+            && let Some(Table::Profile(p)) = self.tables.get(&key)
+        {
             return Ok((f.run, p));
         }
         let io = self.engine().io().clone();
         let p = Arc::new(blocking(move || read_profile(&*io, &f.file)).await?);
-        self.tables.insert(key, Table::Profile(p.clone()));
+        if self.cache {
+            self.tables.insert(key, Table::Profile(p.clone()));
+        }
         Ok((f.run, p))
     }
 
@@ -707,14 +714,18 @@ impl Store {
 
     async fn episodes(&self, file: TableFile, full: bool) -> Result<Arc<Rollouts>> {
         let key = |full| (file.path.clone(), full);
-        for full in [true, full] {
-            if let Some(Table::Rollouts(t)) = self.tables.get(&key(full)) {
-                return Ok(t);
+        if self.cache {
+            for full in [true, full] {
+                if let Some(Table::Rollouts(t)) = self.tables.get(&key(full)) {
+                    return Ok(t);
+                }
             }
         }
         let (io, key) = (self.engine().io().clone(), key(full));
         let t = Arc::new(blocking(move || read_rollouts(&*io, &file, full)).await?);
-        self.tables.insert(key, Table::Rollouts(t.clone()));
+        if self.cache {
+            self.tables.insert(key, Table::Rollouts(t.clone()));
+        }
         Ok(t)
     }
 

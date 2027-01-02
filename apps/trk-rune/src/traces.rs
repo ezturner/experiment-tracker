@@ -1,7 +1,8 @@
 //! Screen 5: Cross-GPU rank latency bars (highlighting slowest/straggler rank) and flame diff call tree.
 
+use crate::chrome::chip_btn;
 use crate::state::AppState;
-use crate::theme::{Colors, font, size, with_alpha};
+use crate::theme::{Colors, font, radius, size, with_alpha};
 use rune::{Align, Color, El, ScrollSpec, col, el, row, text};
 use trk_core::trace::{Flame, Pick, TraceSummary};
 use trk_viz_scene::{
@@ -90,26 +91,16 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
     for t in &detail.traces {
         let step = t.step;
         let active = s.derived.traces.step == Some(step);
-        left = left.child(
-            row()
-                .key(format!("trace-step-{step}"))
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if active { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.traces.open(step);
-                    s.mark_dirty();
-                })
-                .child(text(format!("step {}", format::steps(step))).font(font::TICK).color(if active {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
+        left = left.child(chip_btn(
+            format!("trace-step-{step}"),
+            format!("step {}", format::steps(step)),
+            active,
+            c,
+            move |s: &mut AppState| {
+                s.scene.traces.open(step);
+                s.mark_dirty();
+            },
+        ));
     }
 
     if let Some(diag) = &s.derived.traces.diagnosis {
@@ -125,46 +116,26 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
     let right = row()
         .items_center()
         .gap(6.0)
-        .child(
-            row()
-                .key("btn-trace-sort")
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(if s.scene.traces.slowest_first { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, c.hairline)
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.traces.slowest_first = !s.scene.traces.slowest_first;
-                    s.mark_dirty();
-                })
-                .child(
-                    text(if s.scene.traces.slowest_first { "[Slowest first]" } else { "[By rank]" })
-                        .font(font::SMALL)
-                        .color(c.ink_primary),
-                ),
-        )
-        .child(
-            row()
-                .key("btn-trace-mode")
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(c.bg_canvas)
-                .border(1.0, c.hairline)
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.traces.absolute = !s.scene.traces.absolute;
-                    s.mark_dirty();
-                })
-                .child(
-                    text(if s.scene.traces.absolute { "[Category]" } else { "[Diff Heat]" })
-                        .font(font::SMALL)
-                        .color(c.ink_primary),
-                ),
-        );
+        .child(chip_btn(
+            "btn-trace-sort",
+            if s.scene.traces.slowest_first { "Slowest first" } else { "By rank" },
+            s.scene.traces.slowest_first,
+            c,
+            |s: &mut AppState| {
+                s.scene.traces.slowest_first = !s.scene.traces.slowest_first;
+                s.mark_dirty();
+            },
+        ))
+        .child(chip_btn(
+            "btn-trace-mode",
+            if s.scene.traces.absolute { "Category" } else { "Diff Heat" },
+            s.scene.traces.absolute,
+            c,
+            |s: &mut AppState| {
+                s.scene.traces.absolute = !s.scene.traces.absolute;
+                s.mark_dirty();
+            },
+        ));
 
     row()
         .key("traces-toolbar")
@@ -321,13 +292,18 @@ fn flame_panel(s: &AppState, flame: &Flame, c: &Colors) -> El {
             row()
                 .key("btn-flame-reset")
                 .role("button")
-                .px(6.0)
+                .px(7.0)
+                .h(18.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
                     s.scene.traces.zoom = None;
                     s.mark_dirty();
                 })
-                .child(text("[Reset Flame Zoom]").font(font::READOUT).color(c.ink_secondary)),
+                .child(text("Reset Flame Zoom").font(font::READOUT).color(c.ink_secondary)),
         );
 
     // Render flame levels top-down using proportional width blocks.

@@ -77,11 +77,14 @@ impl Rollouts {
     }
 
     async fn read(self, file: TableFile) -> trk_core::Result<RecordBatch> {
-        if let Some(b) = self.known.get(&file.path) {
+        let use_cache = self.store.cache_enabled();
+        if use_cache && let Some(b) = self.known.get(&file.path) {
             return Ok(b);
         }
         let b = table(file.step, &self.store.rollout_outlines(&file).await?)?;
-        self.known.insert(file.path, b.clone());
+        if use_cache {
+            self.known.insert(file.path, b.clone());
+        }
         Ok(b)
     }
 

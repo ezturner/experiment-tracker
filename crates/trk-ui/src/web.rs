@@ -49,6 +49,7 @@ async fn run() -> Result<(), JsValue> {
     let launch = Launch {
         client: Box::new(move |ctx| Client::http(&base, token, move || ctx.request_repaint())),
         direct: false,
+        data_dir: None,
         provenance: param("provenance").as_deref() == Some("1"),
         link,
         copy: Box::new(move |l| format!("{page}?{}", l.write())),

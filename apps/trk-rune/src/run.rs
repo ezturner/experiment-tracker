@@ -3,7 +3,7 @@
 
 use crate::chart;
 use crate::state::{AppState, PanelSnapshot};
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ImageFilter, LineCap, ScrollSpec, Shape, canvas, col, el, row, text, text_input};
 use trk_core::api::{RunDetail, Verdict, ViewName};
 use trk_viz_scene::{
@@ -90,16 +90,22 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             row()
                 .key("btn-toggle-tree")
                 .role("button")
-                .px(5.0)
-                .h(16.0)
+                .px(6.0)
+                .h(18.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .fill(if s.scene.tree { c.accent_tint } else { c.bg_canvas })
+                .border(1.0, if s.scene.tree { c.accent_active } else { c.hairline_strong })
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
                     s.scene.tree = !s.scene.tree;
                     s.mark_dirty();
                 })
-                .child(text(if s.scene.tree { "◧ Tree" } else { "▢ Tree" }).font(font::TICK).color(c.ink_secondary)),
+                .child(text(if s.scene.tree { "◧ Tree" } else { "▢ Tree" }).font(font::TICK).color(if s.scene.tree {
+                    c.ink_primary
+                } else {
+                    c.ink_secondary
+                })),
         )
         .child(text(start_lbl).font(font::TICK).color(c.ink_muted))
         .child(
@@ -122,10 +128,12 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             row()
                 .key("btn-zoom-out")
                 .role("button")
-                .px(5.0)
+                .px(6.0)
                 .h(18.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(move |s: &mut AppState| {
                     let v = s.scene.viewport(&d_out);
@@ -139,10 +147,12 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             row()
                 .key("btn-zoom-in")
                 .role("button")
-                .px(5.0)
+                .px(6.0)
                 .h(18.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(move |s: &mut AppState| {
                     let v = s.scene.viewport(&d_in);
@@ -158,10 +168,11 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             row()
                 .key("btn-reset-zoom")
                 .role("button")
-                .px(6.0)
+                .px(7.0)
                 .h(20.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .border(1.0, c.hairline_strong)
                 .fill(c.bg_canvas)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
@@ -297,8 +308,9 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             .h(20.0)
             .px(8.0)
             .items_center()
-            .fill(if s.scene.ledger { c.bg_selected } else { c.bg_canvas })
-            .border(1.0, if s.scene.ledger { c.accent_active } else { c.hairline })
+            .radius(radius::CONTROL)
+            .fill(if s.scene.ledger { c.accent_tint } else { c.bg_canvas })
+            .border(1.0, if s.scene.ledger { c.accent_active } else { c.hairline_strong })
             .hover(c.bg_hover)
             .on_press(|s: &mut AppState| {
                 s.scene.ledger = !s.scene.ledger;
@@ -317,19 +329,27 @@ fn metric_tree_sidebar(s: &AppState, c: &Colors) -> El {
         .fill(c.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(
-            row().w_full().h(20.0).px(5.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.tree_search_edit, font::TICK)
-                    .key("tree-search")
-                    .label("Search metrics")
-                    .placeholder("Filter metrics…", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.tree_search_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.tree_search = s.tree_search_edit.text.clone();
-                        s.mark_dirty();
-                    }),
-            ),
+            row()
+                .w_full()
+                .h(20.0)
+                .px(5.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
+                .child(
+                    text_input(&s.tree_search_edit, font::TICK)
+                        .key("tree-search")
+                        .label("Search metrics")
+                        .placeholder("Filter metrics…", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.tree_search_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.tree_search = s.tree_search_edit.text.clone();
+                            s.mark_dirty();
+                        }),
+                ),
         );
 
     let mut list =
@@ -692,7 +712,7 @@ fn ledger_drawer(l: &Ledger, c: &Colors) -> El {
                             s.scene.ledger = false;
                             s.mark_dirty();
                         })
-                        .child(text("[×]").font(font::MONO).color(c.ink_secondary)),
+                        .child(text("×").font(font::MONO).color(c.ink_secondary)),
                 ),
         );
 
@@ -735,7 +755,7 @@ fn ledger_drawer(l: &Ledger, c: &Colors) -> El {
                             s.scene.ledger = false;
                             s.go(trk_viz_scene::link::Screen::Routing);
                         })
-                        .child(text("[→]").font(font::TICK).color(c.accent_active)),
+                        .child(text("→").font(font::TICK).color(c.accent_active)),
                 );
             }
             list = list.child(r);
@@ -765,13 +785,18 @@ fn ledger_drawer(l: &Ledger, c: &Colors) -> El {
                     row()
                         .key("btn-copy-ledger-cli")
                         .role("button")
-                        .px(5.0)
+                        .px(7.0)
+                        .h(18.0)
+                        .items_center()
+                        .radius(radius::CONTROL)
+                        .fill(c.bg_canvas)
+                        .border(1.0, c.hairline_strong)
                         .hover(c.bg_hover)
                         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                             tx.copy(cli_copy.clone());
                             s.set_toast("Copied CLI health command");
                         })
-                        .child(text("[Copy CLI]").font(font::READOUT).color(c.ink_primary)),
+                        .child(text("Copy CLI").font(font::READOUT).color(c.ink_primary)),
                 ),
         )
         .child(text(l.cli.as_str()).font(font::READOUT).color(c.ink_secondary).wrap());

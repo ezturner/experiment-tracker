@@ -96,6 +96,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Connection<T> {
         self.open(cx)?.poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        self.open(cx)?.poll_shutdown(cx)
     }
 }

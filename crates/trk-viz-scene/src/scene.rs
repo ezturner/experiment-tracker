@@ -93,8 +93,12 @@ pub struct Scene {
     /// Where the last frame that had anything to compute did so, and why.
     pub routed: Decision,
     pub profiler: bool,
-    /// Settings modal (`Ctrl+,` or `,` when not typing).
+    /// Full-page Settings mode (`Ctrl+,` or `,` when not typing). Keeps `screen` intact for Back/Esc.
     pub settings: bool,
+    /// Active pane in the full-page Option A Settings workspace.
+    pub settings_pane: SettingsPane,
+    /// Live filter query in the Settings sidebar search bar.
+    pub settings_search: String,
     /// Contextual `Display` popover in the top bar.
     pub display_menu: bool,
     /// Developer render telemetry footer (hidden by default; toggled in Settings → Developer).
@@ -113,6 +117,15 @@ pub struct Scene {
     /// Viewport of the sweep frame being drawn.
     swaying: Option<Viewport>,
     webgl: bool,
+}
+
+/// Active pane in the Option A full-page Settings view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsPane {
+    #[default]
+    General,
+    Shortcuts,
+    Environment,
 }
 
 /// A run and what was shown of it, to go back to.
@@ -193,6 +206,8 @@ impl Default for Scene {
             routed: Decision::default(),
             profiler: false,
             settings: false,
+            settings_pane: SettingsPane::General,
+            settings_search: String::new(),
             display_menu: false,
             show_telemetry: false,
             palette: false,
@@ -608,6 +623,50 @@ impl Scene {
         self.screen = screen;
         self.ledger &= screen == Screen::Run;
         self.display_menu = false;
+        self.close_settings();
+    }
+    /// Opens full-page Settings mode while preserving `self.screen` as the return destination.
+    pub fn open_settings(&mut self) {
+        self.end_sweep();
+        self.settings = true;
+        self.display_menu = false;
+    }
+    /// Exits full-page Settings mode back to `self.screen`.
+    pub fn close_settings(&mut self) {
+        self.settings = false;
+        self.settings_search.clear();
+    }
+    /// Toggles full-page Settings mode (`Ctrl+,`, `,`, or top-bar Settings button).
+    pub fn toggle_settings(&mut self) {
+        if self.settings {
+            self.close_settings();
+        } else {
+            self.open_settings();
+        }
+    }
+    /// Whether any user-facing Settings preference differs from its default value.
+    pub fn has_modified_settings(&self) -> bool {
+        let compute_modified = self.gpu_available && self.chosen_compute() != ComputePolicy::Auto;
+        let snap_modified = !matches!(self.screen, Screen::Compare | Screen::Evals) && self.snap.is_some();
+        self.theme != Theme::Dark
+            || self.colormap != Colormap::Inferno
+            || compute_modified
+            || self.show_telemetry
+            || self.help
+            || snap_modified
+    }
+    /// Resets Settings preferences back to their factory defaults.
+    ///
+    /// Returns `true` if a pinned snapshot was cleared so callers can refresh the open run.
+    pub fn reset_settings_defaults(&mut self) -> bool {
+        self.theme = Theme::Dark;
+        self.colormap = Colormap::Inferno;
+        if self.gpu_available {
+            self.choose_compute(ComputePolicy::Auto);
+        }
+        self.show_telemetry = false;
+        self.help = false;
+        !matches!(self.screen, Screen::Compare | Screen::Evals) && self.snap.take().is_some()
     }
     /// Whether the screen stays at what it shows. Each column of the eval matrix has a pin of its own.
     pub fn is_pinned(&self) -> bool {
@@ -617,18 +676,21 @@ impl Scene {
     pub fn open_trace(&mut self, step: i64) {
         self.screen = Screen::Traces;
         self.ledger = false;
+        self.close_settings();
         self.traces.open(step);
     }
     /// From a step where the reward fell to the episodes that failed there.
     pub fn open_rollouts(&mut self, step: i64, status: Option<Status>) {
         self.screen = Screen::Rollouts;
         self.ledger = false;
+        self.close_settings();
         self.rollouts.open(step);
         self.rollouts.filter_by(status);
         self.rollouts.filter.clear();
     }
     pub fn open_run(&mut self, name: &str) {
         self.select_run(name);
+        self.close_settings();
         self.screen = Screen::Run;
     }
     pub fn open_anomalies(&mut self, name: &str, kinds: Kinds) {
@@ -636,6 +698,7 @@ impl Scene {
         self.kinds = kinds;
         self.anomaly_filter.clear();
         self.ledger = false;
+        self.close_settings();
         self.screen = Screen::Routing;
     }
 
@@ -657,6 +720,7 @@ impl Scene {
     /// From a row of the anomaly table to the steps, rank, attempt and layer behind it.
     pub fn jump(&mut self, row: &Row, d: &RunDetail) {
         self.screen = Screen::Run;
+        self.close_settings();
         if row.rewound {
             self.view = ViewName::AllAttempts;
         } else if self.view == ViewName::Execution
@@ -1387,5 +1451,80 @@ mod tests {
         let s = Scene::open(Link::parse("sweep=1"));
         assert_eq!((s.screen, s.profiler), (Screen::Run, true));
         assert!(!s.link().sweep && s.link().profiler, "the address then shows the view, not another sweep");
+    }
+
+    #[test]
+    fn settings_mode_preserves_screen_and_resets_defaults() {
+        let mut s = Scene::open(Link::parse("screen=run&run=hero"));
+        s.display_menu = true;
+        s.open_settings();
+        assert!(s.settings && !s.display_menu && s.screen == Screen::Run);
+        assert!(!s.has_modified_settings());
+
+        s.theme = Theme::Light;
+        s.colormap = Colormap::Viridis;
+        s.show_telemetry = true;
+        s.snap = Some(42);
+        s.settings_search = "snap".into();
+        assert!(s.has_modified_settings());
+
+        assert!(s.reset_settings_defaults(), "pinned snapshot is cleared on reset");
+        assert!(!s.has_modified_settings());
+        assert_eq!(
+            (s.theme, s.colormap, s.compute, s.show_telemetry, s.help, s.snap),
+            (Theme::Dark, Colormap::Inferno, ComputePolicy::Auto, false, false, None)
+        );
+
+        // Pinning snapshot alone marks Settings as modified on single-run screens, but not on Compare/Evals.
+        s.snap = Some(99);
+        assert!(s.has_modified_settings());
+        s.screen = Screen::Compare;
+        assert!(!s.has_modified_settings());
+        assert!(!s.reset_settings_defaults(), "per-column Compare screen does not clear single-run snap");
+        assert_eq!(s.snap, Some(99));
+        s.screen = Screen::Run;
+        s.snap = None;
+
+        // CPU-only hosts (like Rune or WebGL) must not report compute=gpu from a link as modified.
+        let mut cpu_only = Scene::open(Link::parse("compute=gpu"));
+        cpu_only.gpu_available = false;
+        assert!(!cpu_only.has_modified_settings());
+
+        // Opening Settings mid-sweep ends the sweep cleanly and restores the chosen compute policy.
+        let mut sweeping = Scene::open(Link::parse("screen=run&run=hero"));
+        sweeping.start_sweep(Viewport::new(0.0, 100.0));
+        assert!(sweeping.sweep_frame(1).is_some());
+        assert!(!sweeping.has_modified_settings(), "temporary sweep backend does not count as modified");
+        sweeping.open_settings();
+        assert!(sweeping.sweep_progress().is_none(), "opening Settings ends an active sweep");
+        assert_eq!(sweeping.chosen_compute(), ComputePolicy::Auto);
+        sweeping.choose_compute(ComputePolicy::Cpu);
+        assert_eq!(sweeping.chosen_compute(), ComputePolicy::Cpu);
+
+        // Navigation methods leaving Settings must clear settings_search.
+        s.open_settings();
+        s.settings_search = "stale".into();
+        s.go(Screen::Routing);
+        assert!(!s.settings && s.settings_search.is_empty() && s.screen == Screen::Routing);
+
+        s.open_settings();
+        s.settings_search = "stale".into();
+        s.open_run("other");
+        assert!(!s.settings && s.settings_search.is_empty() && s.screen == Screen::Run);
+
+        s.open_settings();
+        s.settings_search = "stale".into();
+        s.open_trace(100);
+        assert!(!s.settings && s.settings_search.is_empty() && s.screen == Screen::Traces);
+
+        s.open_settings();
+        s.settings_search = "stale".into();
+        s.open_rollouts(100, None);
+        assert!(!s.settings && s.settings_search.is_empty() && s.screen == Screen::Rollouts);
+
+        s.open_settings();
+        s.settings_search = "stale".into();
+        s.open_anomalies("other", Kinds::All);
+        assert!(!s.settings && s.settings_search.is_empty() && s.screen == Screen::Routing);
     }
 }

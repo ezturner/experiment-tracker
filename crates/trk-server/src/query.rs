@@ -50,6 +50,7 @@ pub struct Finished {
 }
 
 pub struct Queries {
+    enabled: bool,
     results: moka::sync::Cache<Key, Arc<Finished>>,
     flights: Arc<Mutex<HashMap<Key, Flight>>>,
     slots: Arc<Semaphore>,
@@ -62,6 +63,7 @@ impl Queries {
     pub fn new(cache_bytes: u64, slots: usize) -> Self {
         let weigh = |_: &Key, f: &Arc<Finished>| u32::try_from(f.body.len() + 256).unwrap_or(u32::MAX);
         Self {
+            enabled: cache_bytes > 0,
             results: moka::sync::Cache::builder().max_capacity(cache_bytes).weigher(weigh).build(),
             flights: Arc::default(),
             slots: Arc::new(Semaphore::new(slots)),
@@ -84,7 +86,9 @@ impl Queries {
         q: QueryRequest,
         compression: Compression,
     ) -> Result<(Arc<Finished>, bool)> {
-        if let Some(found) = self.results.get(&key) {
+        if self.enabled
+            && let Some(found) = self.results.get(&key)
+        {
             self.hits.fetch_add(1, Relaxed);
             return Ok((found, true));
         }
@@ -99,12 +103,12 @@ impl Queries {
                     self.computed.fetch_add(1, Relaxed);
                     let (store, resolved, slots) = (store.clone(), resolved.clone(), self.slots.clone());
                     let task = tokio::spawn(async move { compute(&store, &resolved, q, compression, &slots).await });
-                    let (results, open) = (self.results.clone(), self.flights.clone());
+                    let (enabled, results, open) = (self.enabled, self.results.clone(), self.flights.clone());
                     // The task runs to completion even if every waiter hangs up; this wrapper only
                     // passes its result on, and whoever polls it first files it.
                     let f = async move {
                         let done = task.await.unwrap_or_else(|_| Err(Error::Unavailable("the query failed".into())));
-                        if let Ok(f) = &done {
+                        if enabled && let Ok(f) = &done {
                             results.insert(key, f.clone());
                         }
                         open.lock().remove(&key);

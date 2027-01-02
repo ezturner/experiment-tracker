@@ -159,6 +159,7 @@ pub struct ObjectIo {
     scratch: Scratch,
     /// `(path, block number)`. Objects never change, so a block is good for as long as it is here.
     blocks: Cache<(Arc<str>, u64), Bytes>,
+    cache_enabled: bool,
 }
 
 impl Drop for ObjectIo {
@@ -186,6 +187,7 @@ impl ObjectIo {
             runtime: Some(runtime),
             scratch: Scratch::new(scratch)?,
             blocks: Cache::builder().max_capacity(cache).weigher(|_, b: &Bytes| b.len() as u32 + 64).build(),
+            cache_enabled: cache > 0,
         };
         let (store, endpoint, bucket) = (io.store(), cfg.endpoint.clone(), cfg.bucket.clone());
         io.wait(async move {
@@ -234,18 +236,25 @@ impl ObjectIo {
     /// request.
     fn blocks(&self, path: &str, numbers: &[u64]) -> Result<Vec<Bytes>> {
         let path: Arc<str> = path.into();
-        let known = numbers.iter().map(|n| self.blocks.get(&(path.clone(), *n)).now_or_never().flatten());
-        if let Some(all) = known.collect() {
-            return Ok(all);
+        if self.cache_enabled {
+            let known = numbers.iter().map(|n| self.blocks.get(&(path.clone(), *n)).now_or_never().flatten());
+            if let Some(all) = known.collect() {
+                return Ok(all);
+            }
         }
-        let (bucket, cache, key) = (self.bucket.clone(), self.blocks.clone(), self.key(&path));
+        let (bucket, cache, cache_enabled, key) =
+            (self.bucket.clone(), self.blocks.clone(), self.cache_enabled, self.key(&path));
         let numbers = numbers.to_vec();
         self.wait(async move {
             let one = |n: u64| {
                 let (bucket, cache, key, id) = (&bucket, &cache, &key, (path.clone(), n));
                 async move {
                     let fetch = async { Ok(bucket.read(key, &[n * BLOCK..(n + 1) * BLOCK]).await?.remove(0)) };
-                    cache.try_get_with(id, fetch).await.map_err(|e: Arc<Error>| (*e).clone())
+                    if cache_enabled {
+                        cache.try_get_with(id, fetch).await.map_err(|e: Arc<Error>| (*e).clone())
+                    } else {
+                        fetch.await
+                    }
                 }
             };
             futures::stream::iter(numbers).map(one).buffered(READS).try_collect().await
@@ -254,6 +263,9 @@ impl ObjectIo {
 
     /// Drops the blocks of objects that have changed or are gone.
     fn forget<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        if !self.cache_enabled {
+            return Ok(());
+        }
         let gone: std::collections::HashSet<&str> = paths.into_iter().collect();
         let keys: Vec<_> = self.blocks.iter().map(|(k, _)| (*k).clone()).filter(|k| gone.contains(&*k.0)).collect();
         if keys.is_empty() {

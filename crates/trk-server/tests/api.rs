@@ -899,3 +899,46 @@ async fn a_stop_that_cuts_off_a_request_says_so() {
     assert_eq!(store.metrics.head(run).await.unwrap(), head);
     store.close().await.unwrap();
 }
+
+both_modes!(no_cache_recomputes_every_query, env, {
+    let mut cfg = env.config();
+    cfg.cache = false;
+    let api = env.serve_with(cfg, Options::default()).await;
+
+    let ids = api.register(1, &["loss"]).await;
+    let c = series(ids.metrics[0], 0..200, |s| 2.0 - s as f64 * 0.001);
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    api.frame(RUN, key, &c, &FixedCountsBatch::default()).await.ok();
+    api.post(&format!("{RUN}/seal"), json!({})).await.ok();
+
+    let req = json!({ "kind": "bands", "metric": "loss", "max_buckets": 16 });
+    let r1 = api.query(RUN, req.clone()).await;
+    assert_ne!(r1.header(headers::PATH), "cache");
+    let r2 = api.query(RUN, req).await;
+    assert_ne!(r2.header(headers::PATH), "cache");
+
+    // Repeated run-detail requests re-list metrics when the contents cache is disabled.
+    api.get(RUN).await.ok();
+    let listed_after_first = api.server.store.listed.load(std::sync::atomic::Ordering::Relaxed);
+    api.get(RUN).await.ok();
+    assert!(
+        api.server.store.listed.load(std::sync::atomic::Ordering::Relaxed) > listed_after_first,
+        "contents cache should not retain entries when cache=false"
+    );
+
+    // Repeated SQL queries against run tables also recompute instead of hitting the SQL table cache.
+    let sql_req = json!({ "project": "demo", "run": "r1", "sql": "SELECT name FROM metrics" });
+    api.post("/v1/query/sql", sql_req.clone()).await.ok();
+    let listed_after_sql = api.server.store.listed.load(std::sync::atomic::Ordering::Relaxed);
+    api.post("/v1/query/sql", sql_req).await.ok();
+    assert!(
+        api.server.store.listed.load(std::sync::atomic::Ordering::Relaxed) > listed_after_sql,
+        "SQL table cache should not retain entries when cache=false"
+    );
+
+    let stats = api.get("/v1/stats").await.ok().json();
+    assert_eq!(stats["queries"]["cached"], 0);
+    assert_eq!(stats["queries"]["cache_bytes"], 0);
+    assert_eq!(stats["engine"]["tile_cache_bytes"], 0);
+    assert!(stats["queries"]["computed"].as_u64().unwrap() >= 2);
+});

@@ -37,17 +37,25 @@ type Key = (RunId, i64, i64, u64, &'static str);
 /// itself changes all the time and is built each time.
 #[derive(Clone)]
 pub struct Tables {
+    enabled: bool,
     of_runs: moka::sync::Cache<Key, RecordBatch>,
     pub(crate) of_files: Files,
 }
 
+impl Tables {
+    pub fn new(enabled: bool) -> Self {
+        fn cache<K: std::hash::Hash + Eq + Send + Sync + 'static>(enabled: bool) -> moka::sync::Cache<K, RecordBatch> {
+            let weigh = |_: &K, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
+            let cap = if enabled { 64 << 20 } else { 0 };
+            moka::sync::Cache::builder().max_capacity(cap).weigher(weigh).build()
+        }
+        Self { enabled, of_runs: cache(enabled), of_files: cache(enabled) }
+    }
+}
+
 impl Default for Tables {
     fn default() -> Self {
-        fn cache<K: std::hash::Hash + Eq + Send + Sync + 'static>() -> moka::sync::Cache<K, RecordBatch> {
-            let weigh = |_: &K, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
-            moka::sync::Cache::builder().max_capacity(64 << 20).weigher(weigh).build()
-        }
-        Self { of_runs: cache(), of_files: cache() }
+        Self::new(true)
     }
 }
 
@@ -104,9 +112,10 @@ impl Tables {
         let Some(d) = detail else { return Ok(out) };
         out.snapshot = Some(d.snapshot);
         let named = names(&d);
+        let use_cache = self.enabled && store.cache_enabled();
         for name in NAMES[1..4].iter().copied().filter(|n| wanted.contains(*n)) {
             let key = (d.run.id, d.snapshot, d.lineage_epoch, named, name);
-            let batch = match self.of_runs.get(&key) {
+            let batch = match use_cache.then(|| self.of_runs.get(&key)).flatten() {
                 Some(b) => b,
                 None => {
                     let b = match name {
@@ -114,7 +123,9 @@ impl Tables {
                         "routing" => routing(store, &d).await?,
                         _ => metrics(&d)?,
                     };
-                    self.of_runs.insert(key, b.clone());
+                    if use_cache {
+                        self.of_runs.insert(key, b.clone());
+                    }
                     b
                 }
             };

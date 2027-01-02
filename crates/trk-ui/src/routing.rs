@@ -444,6 +444,6 @@ fn cells(cx: &Cx<'_>, row: &mut egui_extras::TableRow<'_, '_>, a: &Row) {
         let over = ui
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| p.y >= ui.max_rect().top() && p.y < ui.max_rect().bottom());
-        cell(ui, true, mono("[Jump →]", if over { t.accent_active } else { t.ink_muted }));
+        cell(ui, true, mono("Jump →", if over { t.accent_active } else { t.ink_muted }));
     });
 }
