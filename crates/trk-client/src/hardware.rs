@@ -71,6 +71,40 @@ pub fn detect_cgroup_v2_dir(proc_self_cgroup: &Path, cgroup_root: &Path) -> Path
     cgroup_root.to_path_buf()
 }
 
+/// Walks `cgroup_dir` up through ancestor cgroup directories (stopping once `cpu.max`/`memory.max`
+/// disappears or after 16 levels) and returns the tightest finite CPU core limit.
+fn effective_cgroup_cpu_max(cgroup_dir: &Path) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    let mut cur = Some(cgroup_dir);
+    for _ in 0..16 {
+        let Some(dir) = cur else { break };
+        let Ok(text) = std::fs::read_to_string(dir.join("cpu.max")) else { break };
+        if let Some(cores) = parse_cgroup_v2_cpu_max(&text) {
+            best = Some(best.map_or(cores, |b| b.min(cores)));
+        }
+        cur = dir.parent();
+    }
+    best
+}
+
+/// Walks `cgroup_dir` up through ancestor cgroup directories and returns the tightest finite memory limit.
+fn effective_cgroup_mem_max(cgroup_dir: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let mut cur = Some(cgroup_dir);
+    for _ in 0..16 {
+        let Some(dir) = cur else { break };
+        let Ok(text) = std::fs::read_to_string(dir.join("memory.max")) else { break };
+        let t = text.trim();
+        if t != "max"
+            && let Ok(bytes) = t.parse::<u64>()
+        {
+            best = Some(best.map_or(bytes, |b| b.min(bytes)));
+        }
+        cur = dir.parent();
+    }
+    best
+}
+
 impl HostProbe {
     pub fn new(cgroup_root: impl Into<PathBuf>, proc_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -92,19 +126,14 @@ impl HostProbe {
     pub fn sample_with_elapsed(&mut self, elapsed_secs: Option<f64>) -> Vec<(String, f64)> {
         let mut out = Vec::with_capacity(8);
 
-        // 1) CPU utilization: prefer cgroup v2 `cpu.stat` + `cpu.max`, fallback to `/proc/stat`.
+        // 1) CPU utilization: prefer cgroup v2 `cpu.stat` + min ancestor `cpu.max`, fallback to `/proc/stat`.
         let cg_cpu_stat = std::fs::read_to_string(self.cgroup_root.join("cpu.stat")).ok();
-        let cg_cpu_max = std::fs::read_to_string(self.cgroup_root.join("cpu.max")).ok();
         if let Some(usage_usec) = cg_cpu_stat.as_deref().and_then(parse_cgroup_v2_cpu_stat) {
             if let (Some(prev), Some(dt)) = (self.prev_cg_cpu_usec, elapsed_secs)
                 && dt > 1e-6
                 && usage_usec >= prev
             {
-                let cores = cg_cpu_max
-                    .as_deref()
-                    .and_then(parse_cgroup_v2_cpu_max)
-                    .unwrap_or_else(|| self.host_cores())
-                    .max(1e-6);
+                let cores = effective_cgroup_cpu_max(&self.cgroup_root).unwrap_or_else(|| self.host_cores()).max(1e-6);
                 let delta_secs = (usage_usec - prev) as f64 / 1_000_000.0;
                 let pct = ((delta_secs / (dt * cores)) * 100.0).clamp(0.0, 100.0);
                 out.push(("sys/cpu_util_pct".into(), pct));
@@ -123,15 +152,15 @@ impl HostProbe {
             self.prev_proc_cpu = Some((busy, total));
         }
 
-        // 2) Memory usage: prefer cgroup v2 `memory.current` / `memory.max`, fallback to `/proc/meminfo`.
+        // 2) Memory usage: prefer cgroup v2 `memory.current` + min ancestor `memory.max`, fallback to `/proc/meminfo`.
         let cg_mem_cur = std::fs::read_to_string(self.cgroup_root.join("memory.current")).ok();
-        let cg_mem_max = std::fs::read_to_string(self.cgroup_root.join("memory.max")).ok();
         let proc_mem = std::fs::read_to_string(self.proc_root.join("meminfo")).ok();
         let proc_total = proc_mem.as_deref().and_then(parse_proc_meminfo).map(|(_, t)| t);
 
         if let Some(cur_s) = cg_mem_cur.as_deref()
-            && let Some((used, limit)) = parse_cgroup_v2_memory(cur_s, cg_mem_max.as_deref())
+            && let Some((used, _)) = parse_cgroup_v2_memory(cur_s, None)
         {
+            let limit = effective_cgroup_mem_max(&self.cgroup_root);
             let gib = used as f64 / (1024.0 * 1024.0 * 1024.0);
             out.push(("sys/ram_used_gib".into(), gib));
             if let Some(cap) = limit.or(proc_total)

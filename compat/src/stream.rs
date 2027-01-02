@@ -302,10 +302,23 @@ impl Adapter {
         // Leave headroom below the 1 MiB ingest cap for redaction expansion & newline separators.
         let byte_budget = MAX_CONSOLE_CHUNK_BYTES / 2;
 
-        // Expand any embedded newlines up front so line offsets stay exact.
+        // Keep 1 stored line per client line so `chunk_seq` offsets stay aligned with the client's
+        // line counter, and cap individual line lengths so one huge line never drops the rest.
+        let max_line = trk_core::console::MAX_CONSOLE_LINE_BYTES;
         let flat: Vec<String> = lines
             .into_iter()
-            .flat_map(|l| l.split('\n').map(|p| p.trim_end_matches('\r').to_owned()).collect::<Vec<_>>())
+            .map(|l| {
+                let single = l.replace(['\r', '\n'], " ");
+                if single.len() <= max_line {
+                    single
+                } else {
+                    let mut end = max_line.saturating_sub(12);
+                    while end > 0 && !single.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{} [truncated]", &single[..end])
+                }
+            })
             .collect();
 
         let mut cursor_offset = offset;

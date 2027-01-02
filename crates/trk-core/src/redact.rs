@@ -100,22 +100,30 @@ pub fn document(s: &str) -> String {
     }
 }
 
-/// Masks multi-line PEM private key blocks across a slice of lines (including unified-diff `+`/`-` prefixes).
+/// Masks multi-line PEM private key blocks across a slice of lines (including embedded markers,
+/// unified-diff prefixes, and trailing key halves whose `BEGIN` fell in an earlier chunk).
 pub fn pem_lines(lines: &mut [String]) {
     let mut in_pem = false;
-    for line in lines {
-        let s = line.trim_start();
-        let trimmed = if s.starts_with("+-----") || s.starts_with("------") { &s[1..] } else { s };
-        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
-            in_pem = true;
-            *line = MASK.to_owned();
+    for i in 0..lines.len() {
+        let is_begin = lines[i].contains("-----BEGIN ") && lines[i].contains("PRIVATE KEY");
+        let is_end = lines[i].contains("-----END ") && lines[i].contains("PRIVATE KEY");
+        if is_begin {
+            lines[i] = MASK.to_owned();
+            in_pem = !is_end;
             continue;
         }
         if in_pem {
-            let is_end = trimmed.starts_with("-----END ") && trimmed.contains("PRIVATE KEY");
-            *line = MASK.to_owned();
+            lines[i] = MASK.to_owned();
             if is_end {
                 in_pem = false;
+            }
+            continue;
+        }
+        if is_end {
+            // An `END` without a preceding `BEGIN` in this slice means a key split across chunks:
+            // mask backwards to the start of the slice so the second half cannot leak.
+            for prev in &mut lines[..=i] {
+                *prev = MASK.to_owned();
             }
         }
     }

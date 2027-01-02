@@ -161,9 +161,13 @@ impl Store {
                 false
             }
             Err(e) => {
-                let io_rm = self.engine().io().clone();
-                let orphan = path;
-                let _ = blocking(move || io_rm.remove(&[orphan])).await;
+                // Only remove the blob on definite rejections; on ambiguous DB/network errors the
+                // commit may have landed, and `Store::garbage` collects any genuine orphans under `logs/`.
+                if matches!(e, Error::Conflict(_) | Error::NotFound(_) | Error::Invalid(_)) {
+                    let io_rm = self.engine().io().clone();
+                    let orphan = path;
+                    let _ = blocking(move || io_rm.remove(&[orphan])).await;
+                }
                 return Err(e);
             }
         };

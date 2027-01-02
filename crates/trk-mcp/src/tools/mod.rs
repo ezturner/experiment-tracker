@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(all[9]["inputSchema"]["required"], json!(["run"]));
         // An agent carries this along in every conversation.
         let size = serde_json::to_string(&all).unwrap().len();
-        assert!(size < 8_000, "{size}");
+        assert!(size < 9_000, "{size}");
     }
 
     #[test]

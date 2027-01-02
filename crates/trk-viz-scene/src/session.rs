@@ -472,7 +472,7 @@ impl Session {
             let period = 2.0;
             let tick = (now / period).floor();
             let next_wake = (tick + 1.0) * period;
-            *wake = wake.min(next_wake);
+            *wake = wake.min((next_wake - now).max(0.0));
             tick as u64
         } else {
             0
@@ -484,7 +484,8 @@ impl Session {
             refresh: scene.logs_refresh.wrapping_add(live_tick),
             ..Key::default()
         };
-        let filter_changed = self.logs.want.as_ref().is_some_and(|w| w.0.more != key.more);
+        let filter_changed = self.logs.have.as_ref().is_some_and(|h| h.key.more != key.more)
+            || self.logs.want.as_ref().is_some_and(|w| w.0.more != key.more);
         let pace = if filter_changed || (!q.is_empty() && self.logs.have.is_none()) { Pace::Settle } else { Pace::Now };
         if self.logs.due(&key, pace, now, wake) {
             let seq = self.next();

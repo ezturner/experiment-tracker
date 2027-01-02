@@ -95,7 +95,7 @@ pub fn capture_repro_in(dir: Option<&Path>, args: &[String], env: &[(String, Str
             }
         }
         if snap.git_dirty
-            && let Some(raw_diff) = run_git(dir, &["diff", "HEAD"])
+            && let Some(raw_diff) = run_git(dir, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"])
             && !raw_diff.trim().is_empty()
         {
             // Redact whole lines (including PEM blocks and `+SECRET=...` diff lines) BEFORE truncating
@@ -174,10 +174,11 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.by_ref().take((MAX_GIT_STDOUT_BYTES + 1) as u64).read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
     let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
@@ -196,7 +197,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
             }
         }
     };
-    let buf = reader.join().ok()?;
+    let buf = rx.recv_timeout(Duration::from_millis(200)).ok()?;
     if !status.is_some_and(|s| s.success()) && buf.len() <= MAX_GIT_STDOUT_BYTES {
         return None;
     }

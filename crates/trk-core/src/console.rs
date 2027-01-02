@@ -91,7 +91,8 @@ impl ConsoleChunkUpload {
         }
 
         // Split embedded `\n` so stored line count always equals `\n`-split lines on read, strip
-        // `\r`, `\0`, and ANSI escape/control sequences, and cap individual line length.
+        // `\0` and ANSI escape/control sequences (replacing `\r` with `' '` so progress-bar updates
+        // cannot glue words into unredacted tokens), redact BEFORE truncating, then cap line length.
         let mut normalized = Vec::with_capacity(self.lines.len());
         for raw in std::mem::take(&mut self.lines) {
             for part in raw.split('\n') {
@@ -100,15 +101,14 @@ impl ConsoleChunkUpload {
                         "console log chunk exceeds max {MAX_CONSOLE_LINES_PER_CHUNK} lines"
                     )));
                 }
-                let cleaned = sanitize_line(part);
-                normalized.push(truncate_line(&cleaned, MAX_CONSOLE_LINE_BYTES));
+                normalized.push(sanitize_line(part));
             }
         }
         if normalized.is_empty() {
             return Err(Error::invalid("console log chunk must contain at least one line"));
         }
 
-        // Redact multi-line PEM private keys first, then per-line tokens/credentials.
+        // Redact multi-line PEM private keys first, then per-line tokens/credentials, then cap line length.
         redact::pem_lines(&mut normalized);
         let mut total_bytes = 0usize;
         for line in &mut normalized {
@@ -154,7 +154,11 @@ fn sanitize_line(s: &str) -> String {
         }
         let ch = s[i..].chars().next().unwrap();
         i += ch.len_utf8();
-        if ch == '\r' || ch == '\0' {
+        if ch == '\r' {
+            out.push(' ');
+            continue;
+        }
+        if ch == '\0' {
             continue;
         }
         if ch.is_control() && ch != '\t' {

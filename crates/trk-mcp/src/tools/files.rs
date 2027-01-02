@@ -282,8 +282,11 @@ pub async fn console_logs(s: &Scope<'_>) -> Result<String> {
         .iter()
         .map(|l| vec![json!(l.line_no), json!(l.stream.as_str()), json!(l.writer.as_str()), json!(clip(&l.text, 160))])
         .collect();
-    let table_total =
-        if q_str.as_deref().is_some_and(|s| !s.trim().is_empty()) { page.matched_lines } else { page.total_lines };
+    let table_total = if q_str.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        if page.truncated { page.matched_lines.max(rows.len()).saturating_add(1) } else { page.matched_lines }
+    } else {
+        page.total_lines
+    };
     out.table(&["line", "stream", "writer", "text"], rows, table_total);
     let already_error = q_str.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("error"));
     let hint = if page.lines.is_empty() {
