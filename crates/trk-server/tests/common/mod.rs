@@ -50,6 +50,8 @@ impl Env {
     }
 
     pub async fn serve_with(&self, cfg: StoreConfig, options: Options) -> Api {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let options = Options { listen: SocketAddr::from(([127, 0, 0, 1], 0)), ..options };
         let server = start(cfg, options).await.unwrap();
         Api { base: format!("http://{}", server.addr), server, http: reqwest::Client::new() }
