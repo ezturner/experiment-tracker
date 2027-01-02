@@ -53,6 +53,68 @@ fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
     out
 }
 
+/// Maximum error body bytes read from server responses on trace upload.
+const MAX_UPLOAD_ERROR_BYTES: usize = 64 << 10;
+
+/// Uploads a [`trk_core::trace::TraceUpload`] to `POST /v1/projects/{project}/runs/{run}/traces`
+/// using the client's `rustls + ring` HTTPS-capable HTTP stack with bounded timeouts.
+pub async fn upload_trace_async_inner(
+    server: &str,
+    token: Option<String>,
+    project: &str,
+    run: &str,
+    upload: &trk_core::trace::TraceUpload,
+) -> Result<trk_core::trace::TraceInfo> {
+    trk_core::check_slug("project", project).map_err(|e| ClientError::Invalid(e.to_string()))?;
+    trk_core::check_slug("run", run).map_err(|e| ClientError::Invalid(e.to_string()))?;
+    let client = TrkHttp::new(server, token)?;
+    let mut url =
+        url::Url::parse(&client.base).map_err(|e| ClientError::Invalid(format!("invalid server URL: {e}")))?;
+    {
+        let mut segs =
+            url.path_segments_mut().map_err(|()| ClientError::Invalid("server URL cannot be a base URL".into()))?;
+        segs.extend(["v1", "projects", project, "runs", run, "traces"]);
+    }
+    let body = serde_json::to_vec(upload)?;
+    let mut req = client
+        .http
+        .post(url)
+        .timeout(Duration::from_secs(120))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(tok) = &client.token {
+        req = req.bearer_auth(tok);
+    }
+    let mut resp = req.send().await.map_err(|e| ClientError::Uploader(format_error_chain(&e)))?;
+    let status = resp.status();
+    let mut buf = Vec::new();
+    let cap = if status.is_success() { 4 << 20 } else { MAX_UPLOAD_ERROR_BYTES };
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ClientError::Uploader(format_error_chain(&e)))? {
+        let take = cap.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..chunk.len().min(take)]);
+        if buf.len() >= cap {
+            break;
+        }
+    }
+    if !status.is_success() {
+        let raw = String::from_utf8_lossy(&buf);
+        let (code, message) = serde_json::from_slice::<serde_json::Value>(&buf)
+            .ok()
+            .and_then(|v| {
+                let code = v.get("error").and_then(|e| e.as_str()).map(str::to_owned);
+                let msg = v.get("message").and_then(|m| m.as_str()).map(str::to_owned);
+                Some((code.unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned()), msg?))
+            })
+            .unwrap_or_else(|| {
+                let c = status.canonical_reason().unwrap_or("error").to_owned();
+                let m = if raw.trim().is_empty() { format!("HTTP {status}") } else { raw.into_owned() };
+                (c, m)
+            });
+        return Err(ClientError::Server { status: status.as_u16(), code, message, retry_after: None });
+    }
+    serde_json::from_slice(&buf).map_err(ClientError::Json)
+}
+
 /// Lock-free O(1) progress counters shared between [`crate::RunHandle`] and its background worker.
 /// Allows `stats()`, `flush()`, and `finish()` to report live progress without rescanning `spool.wal`.
 pub struct SharedProgress {

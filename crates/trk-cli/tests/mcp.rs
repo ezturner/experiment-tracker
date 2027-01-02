@@ -172,6 +172,22 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     assert!(v["slowest"]["over_p50_pct"].as_f64().unwrap() > 20.0 && v["rows"].as_array().unwrap().len() == 5);
     assert_eq!((&v["rows"][0][0], &v["rows"][1][0]), (&json!("ncclKernel_AllToAll"), &json!("H2D_prefetch")));
 
+    // Cross-step diff via `ref_step`: compare the incident step against the calm latest step.
+    let calm_step = a.tool("straggler_summary", json!({ "run": HERO }))["step"].clone();
+    let v_cross = a.tool("straggler_summary", json!({ "run": HERO, "step": step, "ref_step": calm_step }));
+    assert_eq!((&v_cross["step"], &v_cross["ref_step"]), (&step, &calm_step));
+    assert!(v_cross["against"].as_str().unwrap().contains("@step_"), "{v_cross}");
+    assert_eq!(v_cross["columns"][3], "ref_ms", "{v_cross}");
+
+    // Custom target + ref rank + cross-run diff (`ref_run`) expose `target` object and `ref_ms` column.
+    let v_rank = a.tool("straggler_summary", json!({ "run": HERO, "step": step, "target": "0", "ref": "1" }));
+    assert_eq!(v_rank["target"]["gpu"], "gpu_00", "{v_rank}");
+    assert_eq!(v_rank["against"], "gpu_01", "{v_rank}");
+    assert_eq!(v_rank["columns"][3], "ref_ms", "{v_rank}");
+    let v_run = a.tool("straggler_summary", json!({ "run": HERO, "step": step, "ref_run": FORK }));
+    assert_eq!(v_run["ref_run"], FORK, "{v_run}");
+    assert_eq!(v_run["columns"][3], "ref_ms", "{v_run}");
+
     let grpo = "prime-rl-grpo-32b";
     let v = a.tool("rollout_failures", json!({ "run": grpo, "step": 12_400 }));
     assert_eq!(v["episodes"], json!({ "all": 512, "pass": 184, "fail": 241, "trunc": 87 }));

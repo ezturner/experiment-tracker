@@ -23,6 +23,7 @@ trk-sql.workspace = true
 trk-store.workspace = true
 arrow-array.workspace = true
 clap.workspace = true
+flate2.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

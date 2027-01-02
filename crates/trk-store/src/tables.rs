@@ -656,6 +656,44 @@ impl Store {
         self.profile(run, step).await?.1.flame(target, reference)
     }
 
+    /// Compares `target` in `(run, step)` against `reference` in `(ref_run, ref_step)`.
+    /// Falls back to the same run/step when `ref_run` / `ref_step` are omitted.
+    pub async fn trace_flame_against(
+        &self,
+        run: RunId,
+        step: Option<i64>,
+        target: Pick,
+        ref_run: Option<(RunId, String)>,
+        ref_step: Option<i64>,
+        reference: Pick,
+    ) -> Result<Flame> {
+        if ref_run.is_none() && ref_step.is_none() {
+            return self.trace_flame(run, step, target, reference).await;
+        }
+        let (_, target_profile) = self.profile(run, step).await?;
+        let (other_run_id, other_run_name) = match &ref_run {
+            Some((id, name)) => (*id, Some(name.as_str())),
+            None => (run, None),
+        };
+        // When comparing against another run without an explicit `ref_step`, pick the reference run's
+        // nearest profile at or before `target_profile.step` (falling back to its newest profile).
+        let other_step = match ref_step {
+            Some(s) => Some(s),
+            None if ref_run.is_some() => {
+                let files = self.table_files(other_run_id, TableKind::Trace).await?;
+                files
+                    .iter()
+                    .rev()
+                    .find(|f| f.file.step <= target_profile.step)
+                    .or_else(|| files.last())
+                    .map(|f| f.file.step)
+            }
+            None => Some(target_profile.step),
+        };
+        let (_, ref_profile) = self.profile(other_run_id, other_step).await?;
+        target_profile.flame_against(target, &ref_profile, reference, other_run_name)
+    }
+
     /// Every call of one rank, and the name of the run that recorded them.
     pub async fn rank_trace(&self, run: RunId, step: Option<i64>, rank: Pick) -> Result<(String, i64, RankTrace)> {
         let rank = match rank {
