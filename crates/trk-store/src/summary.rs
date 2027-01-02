@@ -222,6 +222,37 @@ impl SummaryCache {
         }
     }
 
+    /// Compact in-place patch for one active run, matching the resolved headline columns of `/runs/columns`.
+    pub fn row_patch(&self, run: RunId) -> Option<trk_core::watch::RunRowPatch> {
+        let &row = self.row_of.get(&run)?;
+        let i = row as usize;
+        if !self.live[i] {
+            return None;
+        }
+        let num = |col: &str| match self.column(col)? {
+            Column::Num(c) => {
+                let v = c.get(row);
+                (!is_missing(v)).then_some(v)
+            }
+            _ => None,
+        };
+        Some(trk_core::watch::RunRowPatch {
+            run_id: self.id[i],
+            name: self.name[i].to_string(),
+            state: self.state[i],
+            step: not_null(self.step[i]),
+            spike_count: self.spikes[i],
+            nan_count: self.nans[i],
+            last_visible_ms: not_null(self.seen[i]),
+            updated_at: self.updated[i],
+            loss_lst: num("loss_lst"),
+            bpb_ckpt: num("bpb_ckpt"),
+            grad_max: num("grad_max"),
+            mfu: num("mfu"),
+            mfu_max: num("mfu_max"),
+        })
+    }
+
     fn column<'a>(&'a self, name: &str) -> Option<Column<'a>> {
         let exact = |name: &str| {
             Some(match name {

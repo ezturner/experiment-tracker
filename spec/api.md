@@ -48,7 +48,8 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | Method & Path | Content-Type (Req / Resp) | Purpose |
 | --- | --- | --- |
 | `POST /v1/projects/{project}/runs/{run}/query` | `json` / `application/vnd.apache.arrow.file` | Unified metric query: `kind: bands \| chart \| scan \| summary \| heatmap \| find \| routing_sum`, with `view: lineage \| execution \| all_attempts`, optional `snapshot`, `since_snapshot`, `precision: exact \| f32_display`, `metrics`/`groups`, `writers`, `step_range`, `time_range_ms`, `max_buckets`. |
-| `GET /v1/projects/{project}/runs/{run}/stream` | — / `text/event-stream` | Live SSE feed (consumed via `fetch()` streaming in WASM so `Authorization: Bearer` headers work cleanly; routed to owner pod with PG poll fallback) emitting `{ snapshot, lineage_epoch, truncate_from_step, watermarks, changed_metrics }`. |
+| `POST /v1/watch` | `json` / `text/event-stream` | Multiplexed SSE control-plane stream (HTTP/2 and HTTP/1.1; consumed via `fetch()` streaming in WASM so `Authorization: Bearer` works cleanly). Subscribes to active fleet patches (`fleet: true`), trace/rollout uploads (`tables: true`), and up to 64 runs (`runs: [...]`), emitting `hello`, `run_tick`, `fleet_patch`, `tables_changed`, and `draining` events; clients pull snapshot-pinned Arrow IPC deltas over `/query`. |
+| `GET /v1/projects/{project}/runs/{run}/stream` | — / `text/event-stream` | Single-run SSE control-plane stream (consistent-hashed to the owner pod under HAProxy; PG `LISTEN`/`NOTIFY` cross-node fan-out in Mode 3) emitting `hello`, `run_tick`, and `draining` events. |
 | `POST /v1/projects/{project}/runs/{run}/traces/{trace}/query` | `json` / `arrow` | `kind: flame_graph \| diff_gpu \| timeline` (13.5M-event GPU traces) |
 | `POST /v1/projects/{project}/runs/{run}/tables/{table}/query` | `json` / `arrow` | Filter/paginate or random `take_rows` over typed tables or RL rollout datasets |
 

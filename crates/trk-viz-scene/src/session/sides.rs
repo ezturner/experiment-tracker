@@ -1,6 +1,6 @@
 //! Loads the runs that Screen 4 compares, each with slots of its own.
 
-use super::{Key, Memo, Pace, Session, Slot, WINDOW_BUCKETS, patience, window};
+use super::{Key, Memo, Pace, REFRESH, Session, Slot, WINDOW_BUCKETS, patience, window};
 use crate::{
     anomaly,
     axis::Viewport,
@@ -35,6 +35,8 @@ struct Side {
     window: Slot<Bands>,
     round: u64,
     polled: f64,
+    dirty: bool,
+    force_refresh: bool,
     strips: Memo<Arc<Strip>>,
 }
 
@@ -59,6 +61,14 @@ pub struct Sides {
 const KINDS: [Part; 3] = [Part::Window, Part::Near, Part::Whole];
 
 impl Side {
+    fn is_busy(&self) -> bool {
+        self.run.sent.is_some()
+            || self.hits.sent.is_some()
+            || self.whole.sent.is_some()
+            || self.near.sent.is_some()
+            || self.window.sent.is_some()
+    }
+
     fn bands(&self, part: Part) -> &Slot<Bands> {
         match part {
             Part::Near => &self.near,
@@ -148,6 +158,20 @@ impl Sides {
         for s in &mut self.all {
             (s.run.failed, s.hits.failed, s.whole.failed, s.near.failed, s.window.failed) =
                 (None, None, None, None, None);
+        }
+    }
+
+    pub fn on_tick(&mut self, tick: &trk_core::watch::RunTick) {
+        if let Some(side) = self.all.iter_mut().find(|s| s.name == tick.run)
+            && let Some(d) = side.run.value()
+        {
+            let state_changed = d.run.state != tick.state || tick.deleted;
+            if tick.snapshot > d.snapshot || tick.dirty.detail || state_changed {
+                side.dirty = true;
+                if state_changed {
+                    side.force_refresh = true;
+                }
+            }
         }
     }
     pub fn failure(&self) -> Option<(&Failure, f64)> {
@@ -259,8 +283,19 @@ impl Session {
 
     fn ask_side(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
         let side = &mut self.sides.all[i];
-        if let Some(patience) = side.run.value().map(|d| patience(d))
-            && side.run.sent.is_none()
+        let busy = side.is_busy();
+        if side.dirty && !busy {
+            let due = side.polled + REFRESH;
+            if side.force_refresh || now >= due {
+                side.dirty = false;
+                side.force_refresh = false;
+                side.round += 1;
+                side.polled = now;
+            } else {
+                *wake = wake.min((due - now).max(0.0));
+            }
+        } else if let Some(patience) = side.run.value().map(|d| patience(d))
+            && !busy
         {
             if now >= side.polled + patience {
                 side.round += 1;
@@ -272,6 +307,8 @@ impl Session {
         if side.run.due(&key, Pace::Now, now, wake) {
             self.seq += 1;
             side.polled = now;
+            side.dirty = false;
+            side.force_refresh = false;
             side.run.send(self.seq, key.clone(), now);
             self.send(Part::Run, Ask::Run { project: key.project, run: key.run, snapshot: None });
         }

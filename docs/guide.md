@@ -118,6 +118,7 @@ Other clients take the same as JSON:
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
 | `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
+| `watch_run(run, since_snapshot, timeout_s)` | waits until a live run advances past `since_snapshot` or reaches a terminal state (using incremental WAL tailing), returning updated step and health verdict |
 
 Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of at most
 1,500 bytes of UTF-8, unless `limit` asks for more. To fit, it first shortens the `example`, then leaves out rows, but never the
@@ -219,10 +220,7 @@ In between it stays where it was, so zooming does not flicker. The opt-in render
 profiler (`Shift+P`) the reason, as in `Auto→GPU (47,830 pts >= 4k)`. Its A/B sweep times both on the screen you are on: one
 run, or a comparison. Without WebGPU everything runs on the CPU and Settings says so.
 
-The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
-follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
-at the latest after five minutes. An open run that is not running is looked at again every 30 seconds, in
-case it starts or is taken up again.
+The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live, `trk-ui` and `trk-rune` subscribe to the server's multiplexed SSE control plane (`POST /v1/watch`, or incremental WAL tailing in `--dir` mode) and pull snapshot-pinned Arrow IPC deltas immediately on each tick, updating the runs table in place (with `trk-ui` showing a `[Live →]` button whenever new points arrive while zoomed). An open run that is not running is looked at again every 30 seconds, in case it starts or is taken up again. From a terminal or Slurm/CI job, run `trk watch --project <p> --run <r> --until-done --fail-on-anomaly` to stream live ticks in text or `--format jsonl`.
 
 <details><summary>Screenshots without a display</summary>
 

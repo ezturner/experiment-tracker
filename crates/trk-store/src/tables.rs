@@ -598,6 +598,9 @@ impl Store {
         })
         .await?;
         self.runs.put_table(&file).await?;
+        if let Ok(graph) = self.runs.graph(run).await {
+            self.events.emit(crate::events::StoreEvent::RunTable { project: graph.project, run, kind, step });
+        }
         Ok(revision(&file.path))
     }
 

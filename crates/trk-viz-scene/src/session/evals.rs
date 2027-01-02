@@ -1,6 +1,6 @@
 //! Loads runs, eval bands, and selected-benchmark progression curves for Screen 7 (`7:Evals`).
 
-use super::{BUCKETS, Key, Memo, Pace, Session, Slot, patience};
+use super::{BUCKETS, Key, Memo, Pace, REFRESH, Session, Slot, patience};
 use crate::{
     anomaly,
     evals::{self, EvalMatrix, RunRef},
@@ -39,10 +39,16 @@ struct EvalSide {
     focus: Slot<Bands>,
     round: u64,
     polled: f64,
+    dirty: bool,
+    force_refresh: bool,
     strips: Memo<Arc<Strip>>,
 }
 
 impl EvalSide {
+    fn is_busy(&self) -> bool {
+        self.run.sent.is_some() || self.bands.sent.is_some() || self.ends.sent.is_some() || self.focus.sent.is_some()
+    }
+
     fn metric_id(&self, name: &str) -> Option<i32> {
         self.run.value()?.metrics.iter().find(|m| m.name == name).map(|m| m.id.0)
     }
@@ -150,6 +156,23 @@ impl Evals {
         }
     }
 
+    pub fn on_tick(&mut self, tick: &trk_core::watch::RunTick) {
+        for side in &mut self.sides {
+            if side.key.name == tick.run
+                && side.key.at_step.is_none()
+                && let Some(d) = side.run.value()
+            {
+                let state_changed = d.run.state != tick.state || tick.deleted;
+                if tick.snapshot > d.snapshot || tick.dirty.detail || state_changed {
+                    side.dirty = true;
+                    if state_changed {
+                        side.force_refresh = true;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn failure(&self) -> Option<(&Failure, f64)> {
         self.sides.iter().find_map(|s| {
             s.run
@@ -236,8 +259,19 @@ impl Session {
     fn ask_eval_run(&mut self, i: usize, project: &str, now: f64, wake: &mut f64) {
         let side = &mut self.evals.sides[i];
         let live = side.run.value().filter(|_| side.key.snapshot.is_none());
-        if let Some(patience) = live.map(|d| patience(d))
-            && side.run.sent.is_none()
+        let busy = side.is_busy();
+        if side.dirty && !busy {
+            let due = side.polled + REFRESH;
+            if side.force_refresh || now >= due {
+                side.dirty = false;
+                side.force_refresh = false;
+                side.round += 1;
+                side.polled = now;
+            } else {
+                *wake = wake.min((due - now).max(0.0));
+            }
+        } else if let Some(patience) = live.map(|d| patience(d))
+            && !busy
         {
             if now >= side.polled + patience {
                 side.round += 1;
@@ -255,6 +289,8 @@ impl Session {
         if side.run.due(&key, Pace::Now, now, wake) {
             self.seq += 1;
             side.polled = now;
+            side.dirty = false;
+            side.force_refresh = false;
             side.run.send(self.seq, key.clone(), now);
             self.send_eval(Part::Run, Ask::Run { project: key.project, run: key.run, snapshot: key.snapshot });
         }

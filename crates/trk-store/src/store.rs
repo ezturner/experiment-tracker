@@ -3,9 +3,10 @@
 
 use crate::{
     blocking,
-    catalog::{Catalog, ReadOnly, file, pg},
+    catalog::{Catalog, Op, ReadOnly, file, pg},
     cluster::{self, Node, ObjectIo, S3Config},
     engine::{Engine, EngineOptions, Unsealed, io::LocalIo, io::SegmentIo},
+    events::{EventBus, StoreEvent},
     io_err,
     lineage::Lineage,
     log, now_ms,
@@ -34,12 +35,13 @@ use std::{
 };
 use tokio::sync::Notify;
 use trk_core::{
-    AttemptSpec, BatchV4, Error, FixedCountsBatch, GlobalAttemptId, HistoryParent, MetricId, MetricKind, MetricSpec,
-    ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, ScalarColumns, ViewMode, WriterId,
+    AttemptSpec, BatchV4, Error, Event, FixedCountsBatch, GlobalAttemptId, HistoryParent, MetricId, MetricKind,
+    MetricSpec, ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, ScalarColumns, ViewMode, WriterId,
     api::*,
     fold::{Group, GroupKind, fold},
     frame,
     ingest::{JsonBatch, MetricRef},
+    watch::{Dirty, FleetPatch, RunTick},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,12 +113,23 @@ struct Identity {
     mode: Mode,
 }
 
+/// Cursor for incremental read-only file tailing (`--dir` mode and `trk-mcp`).
+struct TailState {
+    catalog_gen: u64,
+    catalog_offset: u64,
+    wal_offsets: BTreeMap<u64, u64>,
+    /// Retained across transient `tail_wal` errors so unsealed batches are still replayed on retry.
+    pending_evicted: rustc_hash::FxHashSet<RunId>,
+    pending_evict_all: bool,
+}
+
 pub struct Store {
     pub mode: Mode,
     pub store_id: String,
     pub data: PathBuf,
     pub runs: Arc<dyn RunStoreV4>,
     pub metrics: Arc<dyn MetricStoreV4>,
+    pub events: Arc<EventBus>,
     engine: Arc<Engine>,
     /// Serializes attempt creation per run, so 64 ranks with one token create one attempt.
     creating: Mutex<HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
@@ -129,6 +142,7 @@ pub struct Store {
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     node: Option<Arc<Node>>,
     pub(crate) cache: bool,
+    tail: Option<Arc<tokio::sync::Mutex<TailState>>>,
     read_only: bool,
 }
 
@@ -211,6 +225,7 @@ impl Store {
         }
         let id = known.as_ref().map_or_else(|| new_store_id(&data), |i| i.store_id.clone());
         let wal = data.join("wal");
+        let mut catalog_cursor = (0u64, 0u64);
         // Everything is read and checked before anything is written, so a start that is refused
         // leaves the files as they were.
         let (runs, unsealed): (Arc<dyn RunStoreV4>, _) = match cfg.mode {
@@ -225,6 +240,7 @@ impl Store {
                         data.display()
                     )));
                 }
+                catalog_cursor = (found.generation(), found.log_valid());
                 let unsealed = Unsealed::read(wal.clone(), found.state.heads()).await?;
                 let runs = if cfg.read_only {
                     Catalog::new(found.state, Box::new(ReadOnly))
@@ -275,7 +291,16 @@ impl Store {
         }
         let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
         let engine = Engine::open(runs.clone(), io, wal, unsealed, cfg.engine.clone(), cfg.read_only).await?;
-        Ok(Self::start(cfg, id, runs, engine, None))
+        let tail = cfg.read_only.then(|| {
+            Arc::new(tokio::sync::Mutex::new(TailState {
+                catalog_gen: catalog_cursor.0,
+                catalog_offset: catalog_cursor.1,
+                wal_offsets: engine.initial_wal_offsets(),
+                pending_evicted: rustc_hash::FxHashSet::default(),
+                pending_evict_all: false,
+            }))
+        });
+        Ok(Self::start(cfg, id, runs, engine, None, tail))
     }
 
     /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
@@ -330,10 +355,16 @@ impl Store {
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
         let engine = Engine::join(runs.clone(), io, node.clone(), cfg.engine.clone(), cfg.read_only);
         let listen = cfg.background || cfg.read_only;
-        let store = Self::start(cfg, id, runs, engine, Some(node));
+        let start_notifier = !cfg.read_only;
+        let node_weak = Arc::downgrade(&node);
+        let store = Self::start(cfg, id, runs, engine, Some(node), None);
+        if start_notifier {
+            store.background.lock().push(tokio::spawn(cluster::notify_live_loop(node_weak)));
+        }
         if listen {
             let runs = Arc::downgrade(&store.runs);
-            store.background.lock().push(tokio::spawn(cluster::listen(runs, pool)));
+            let engine = Arc::downgrade(&store.engine);
+            store.background.lock().push(tokio::spawn(cluster::listen(runs, engine, pool)));
         }
         Ok(store)
     }
@@ -344,13 +375,17 @@ impl Store {
         runs: Arc<dyn RunStoreV4>,
         engine: Arc<Engine>,
         node: Option<Arc<Node>>,
+        tail: Option<Arc<tokio::sync::Mutex<TailState>>>,
     ) -> Arc<Self> {
+        let events = engine.events().clone();
+        runs.attach_events(events.clone());
         let store = Arc::new(Self {
             mode: cfg.mode,
             store_id,
             data: cfg.data,
             runs,
             metrics: engine.clone(),
+            events,
             engine,
             creating: Mutex::default(),
             folds: Mutex::default(),
@@ -364,6 +399,7 @@ impl Store {
             background: Mutex::default(),
             node,
             cache: cfg.cache,
+            tail,
             read_only: cfg.read_only,
         });
         if cfg.background && !cfg.read_only {
@@ -391,6 +427,11 @@ impl Store {
 
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
+    }
+
+    /// True when [`Self::sync_tail`] observes both catalog and WAL changes incrementally on disk.
+    pub fn supports_local_tail(&self) -> bool {
+        self.mode == Mode::File
     }
 
     /// Seals every live tail, so the next start has nothing to replay.
@@ -462,7 +503,17 @@ impl Store {
             ..RunRecordV4::default()
         };
         match self.runs.put_run(&record, None).await {
-            Ok((id, _)) => Ok(reply(self.runs.get_run_by_id(id).await?, true)),
+            Ok((id, _)) => {
+                let created = self.runs.get_run_by_id(id).await?;
+                self.events.emit(StoreEvent::RunDetail {
+                    project,
+                    run: id,
+                    lineage_changed: false,
+                    state: created.state,
+                    deleted: false,
+                });
+                Ok(reply(created, true))
+            }
             // Another rank created it in between.
             Err(Error::Conflict(m)) => match self.runs.get_run(project, &record.name).await {
                 Ok((found, _)) => Ok(reply(found, false)),
@@ -483,6 +534,13 @@ impl Store {
         if new.state.is_terminal() && !was.is_terminal() {
             self.archive(run);
         }
+        self.events.emit(StoreEvent::RunDetail {
+            project: new.project,
+            run,
+            lineage_changed: false,
+            state: new.state,
+            deleted: false,
+        });
         Ok(new)
     }
 
@@ -525,7 +583,214 @@ impl Store {
         let new = NewAttempt { spec, created_rev, previous_last_step: last };
         let a = self.runs.create_or_join_attempt(run, &new).await?;
         self.engine.lineage_changed(run);
+        let state = self.runs.get_run_by_id(run).await.map_or(trk_core::RunState::Running, |r| r.state);
+        self.events.emit(StoreEvent::RunDetail {
+            project: graph.project,
+            run,
+            lineage_changed: true,
+            state,
+            deleted: false,
+        });
         Ok(AttemptCreated { attempt_id: a.id.0, attempt_number: a.number, snapshot: created_rev })
+    }
+
+    pub async fn delete_run(&self, run: RunId, force_detach: bool) -> Result<()> {
+        let r = self.runs.get_run_by_id(run).await?;
+        self.runs.soft_delete_run(run, force_detach).await?;
+        self.events.emit(StoreEvent::RunDetail {
+            project: r.project,
+            run,
+            lineage_changed: false,
+            state: r.state,
+            deleted: true,
+        });
+        Ok(())
+    }
+
+    pub async fn heartbeat(&self, run: RunId, writer: WriterId, step_finalized: Option<i64>) -> Result<()> {
+        self.runs.heartbeat(run, writer, step_finalized).await?;
+        if let Ok(g) = self.runs.graph(run).await {
+            self.events.emit(StoreEvent::RunHeartbeat { project: g.project, run, at_ms: now_ms() });
+        }
+        Ok(())
+    }
+
+    pub async fn add_event(&self, run: RunId, event: &Event) -> Result<Event> {
+        let added = self.runs.add_event(run, event).await?;
+        if let Ok(g) = self.runs.graph(run).await {
+            self.events.emit(StoreEvent::RunEvent { project: g.project, run });
+        }
+        Ok(added)
+    }
+
+    /// Subscribes to non-blocking live store mutation events.
+    pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<StoreEvent> {
+        self.events.subscribe()
+    }
+
+    /// Builds a control-plane [`RunTick`] for `run` as of its current head.
+    pub async fn run_tick(&self, run: RunId, dirty: Dirty) -> Result<RunTick> {
+        let r = self.runs.get_run_by_id(run).await?;
+        let project = self.runs.project_slug(r.project).await?.unwrap_or_default();
+        let snapshot = self.metrics.head(run).await?;
+        let lineage = self.lineage(run, snapshot).await?;
+        let watermarks = self.metrics.watermarks(run).await?;
+        Ok(RunTick {
+            project,
+            run: r.name,
+            run_id: r.id.0,
+            snapshot,
+            lineage_epoch: lineage.epoch(),
+            truncate_from_step: None,
+            state: r.state,
+            watermarks,
+            last_visible_ms: r.last_visible_ms,
+            dirty,
+            deleted: r.deleted_at.is_some(),
+        })
+    }
+
+    /// Builds a compact [`FleetPatch`] for `runs` in `project`.
+    pub async fn fleet_patch(
+        &self,
+        project: ProjectId,
+        slug: &str,
+        runs: &[RunId],
+        deleted: Vec<i64>,
+        resync_required: bool,
+    ) -> Result<FleetPatch> {
+        if resync_required {
+            return Ok(FleetPatch { project: slug.to_owned(), upserts: vec![], deleted, resync_required: true });
+        }
+        if !runs.is_empty() {
+            // Rate-limited across concurrent fleet viewers so 100 watchers share one live summary pass.
+            let _ = self.engine.refresh_live_throttled(100).await;
+        }
+        let mut upserts = Vec::with_capacity(runs.len());
+        for &run in runs {
+            if let Some(patch) = self.runs.run_row_patch(run).await? {
+                upserts.push(patch);
+            }
+        }
+        let _ = project;
+        Ok(FleetPatch { project: slug.to_owned(), upserts, deleted, resync_required: false })
+    }
+
+    /// Incrementally tails newly appended catalog and WAL frames on disk for a read-only `--dir` store.
+    /// Returns any [`StoreEvent`]s observed (and also broadcasts them on [`Self::events`]).
+    pub async fn sync_tail(&self) -> Result<Vec<StoreEvent>> {
+        let Some(tail) = &self.tail else {
+            return Ok(vec![]);
+        };
+        let mut cursor = tail.lock().await;
+        let mut events = vec![];
+        if self.mode == Mode::File {
+            let dir = self.data.join("catalog");
+            let generation = blocking({
+                let dir = dir.clone();
+                move || file::generation(&dir)
+            })
+            .await?;
+            if generation != cursor.catalog_gen {
+                let found = blocking(move || file::load(&dir)).await?;
+                let new_gen = found.generation();
+                let new_off = found.log_valid();
+                self.runs.replace_catalog_state(found.state).await?;
+                cursor.catalog_gen = new_gen;
+                cursor.catalog_offset = new_off;
+                cursor.pending_evict_all = true;
+                cursor.pending_evicted.clear();
+                if let Ok(projects) = self.runs.list_projects().await {
+                    for (p, _) in projects {
+                        let ev = StoreEvent::FleetReset { project: p.id };
+                        self.events.emit(ev.clone());
+                        events.push(ev);
+                    }
+                }
+            } else if generation > 0 {
+                let offset = cursor.catalog_offset;
+                let (ops, next_offset) = blocking(move || file::tail_ops(&dir, generation, offset)).await?;
+                cursor.catalog_offset = next_offset;
+                if !ops.is_empty() {
+                    let mut touched_runs: Vec<(RunId, bool, bool)> = vec![];
+                    let mut sealed_runs: Vec<RunId> = vec![];
+                    let mut tables: Vec<(RunId, TableKind, i64)> = vec![];
+                    let mut run_events: Vec<RunId> = vec![];
+                    let mut heartbeats: Vec<RunId> = vec![];
+                    let mut purged = false;
+                    for op in &ops {
+                        match op {
+                            Op::Run(r) => touched_runs.push((r.id, false, r.deleted_at.is_some())),
+                            Op::Attempt(a) => touched_runs.push((a.run, true, false)),
+                            Op::Writer(w) => heartbeats.push(w.run),
+                            Op::Event { run, .. } => run_events.push(*run),
+                            Op::Table(t) => tables.push((t.run, t.kind, t.step)),
+                            Op::Head { run, .. } | Op::Part(SegmentPart { run, .. }) => sealed_runs.push(*run),
+                            Op::Purge { .. } => purged = true,
+                            _ => {}
+                        }
+                    }
+                    self.runs.apply_tail_ops(ops).await?;
+                    sealed_runs.sort_unstable();
+                    sealed_runs.dedup();
+                    for run in sealed_runs {
+                        self.engine.evict_run(run);
+                        cursor.pending_evicted.insert(run);
+                        touched_runs.push((run, false, false));
+                    }
+                    if purged && let Ok(projects) = self.runs.list_projects().await {
+                        for (p, _) in projects {
+                            let ev = StoreEvent::FleetReset { project: p.id };
+                            self.events.emit(ev.clone());
+                            events.push(ev);
+                        }
+                    }
+                    for (run, lineage_changed, deleted) in touched_runs {
+                        if let Ok(r) = self.runs.get_run_by_id(run).await {
+                            let ev = StoreEvent::RunDetail {
+                                project: r.project,
+                                run,
+                                lineage_changed,
+                                state: r.state,
+                                deleted: deleted || r.deleted_at.is_some(),
+                            };
+                            self.events.emit(ev.clone());
+                            events.push(ev);
+                        }
+                    }
+                    let now = now_ms();
+                    for run in heartbeats {
+                        if let Ok(g) = self.runs.graph(run).await {
+                            let ev = StoreEvent::RunHeartbeat { project: g.project, run, at_ms: now };
+                            self.events.emit(ev.clone());
+                            events.push(ev);
+                        }
+                    }
+                    for run in run_events {
+                        if let Ok(g) = self.runs.graph(run).await {
+                            let ev = StoreEvent::RunEvent { project: g.project, run };
+                            self.events.emit(ev.clone());
+                            events.push(ev);
+                        }
+                    }
+                    for (run, kind, step) in tables {
+                        if let Ok(g) = self.runs.graph(run).await {
+                            let ev = StoreEvent::RunTable { project: g.project, run, kind, step };
+                            self.events.emit(ev.clone());
+                            events.push(ev);
+                        }
+                    }
+                }
+            }
+        }
+        let evicted = cursor.pending_evicted.clone();
+        let evict_all = cursor.pending_evict_all;
+        let wal_events =
+            self.engine.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets, &evicted, evict_all).await?;
+        cursor.pending_evicted.clear();
+        cursor.pending_evict_all = false;
+        events.extend(wal_events);
+        Ok(events)
     }
 
     // --------------------------------------------------------------------------------- ingest
@@ -910,7 +1175,17 @@ impl Store {
             ..LiveSummary::default()
         };
         let counted = SealCommit { run, live, counted_rev: Some(counted_rev), ..SealCommit::default() };
-        self.runs.commit_seal(&counted).await
+        self.runs.commit_seal(&counted).await?;
+        if let Ok(r) = self.runs.get_run_by_id(run).await {
+            self.events.emit(StoreEvent::RunDetail {
+                project: r.project,
+                run,
+                lineage_changed: false,
+                state: r.state,
+                deleted: r.deleted_at.is_some(),
+            });
+        }
+        Ok(())
     }
 
     /// Keeps a file that belongs to a run, such as its console log. A later upload replaces it.
