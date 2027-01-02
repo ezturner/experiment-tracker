@@ -362,6 +362,7 @@ class Run:
         self._leader: bool = bool(leader)
         self._writer_label: str = writer_label
         self._lock = threading.RLock()
+        self._shutdown_lock = threading.Lock()
         self._watched_model_count: int = 0
 
         # Resolve mode: explicit arg > settings > TRK_SDK_MODE / WANDB_MODE > online
@@ -582,6 +583,7 @@ class Run:
 
     def _reset_after_fork_in_child(self) -> None:
         self._lock = threading.RLock()
+        self._shutdown_lock = threading.Lock()
         self._pending_scalars = {}
         self._pending_media = {}
         self._pending_step = None
@@ -720,6 +722,62 @@ class Run:
             if self._finished:
                 raise InvalidArgumentError("Cannot call log() on a finished run")
 
+            if step is None:
+                effective_commit = True if commit is None else bool(commit)
+                target_step = self._step
+                self._pending_step = target_step
+                self._pending_scalars.update(scalars)
+                self._pending_media.update(media)
+                for k, v in other.items():
+                    self.summary._set_auto(k, v)
+                if effective_commit:
+                    self._commit_pending(time_ms=time_ms)
+                    self._last_committed_step = max(self._last_committed_step, target_step)
+                    self._step = target_step + 1
+            else:
+                step_int = int(step)
+                if step_int < 0:
+                    raise InvalidArgumentError(f"step must be non-negative, got {step_int}")
+                # Check monotonicity against BOTH committed step and buffered pending step
+                # BEFORE modifying buffers or routing custom step_metrics.
+                min_allowed = max(
+                    self._last_committed_step,
+                    self._pending_step if self._pending_step is not None else -1,
+                )
+                if step_int < min_allowed:
+                    warnings.warn(
+                        f"Step {step_int} is less than previous step {min_allowed}; ignoring out-of-order log.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    return
+                if self._pending_step is not None and step_int > self._pending_step:
+                    prev_step = self._pending_step
+                    self._commit_pending(time_ms=time_ms)
+                    self._last_committed_step = max(self._last_committed_step, prev_step)
+
+                self._pending_step = step_int
+                self._pending_scalars.update(scalars)
+                self._pending_media.update(media)
+                for k, v in other.items():
+                    self.summary._set_auto(k, v)
+
+                if commit is False:
+                    self._step = step_int
+                else:
+                    self._commit_pending(time_ms=time_ms)
+                    self._last_committed_step = max(self._last_committed_step, step_int)
+                    self._step = step_int + 1
+
+    def _commit_pending(self, *, time_ms: int | None = None) -> None:
+        step = self._pending_step if self._pending_step is not None else self._step
+        scalars = self._pending_scalars
+        media = self._pending_media
+        self._pending_scalars = {}
+        self._pending_media = {}
+        self._pending_step = None
+
+        if scalars:
             # Record integer custom step metric values; if any fractional value is observed for a
             # step metric (e.g. epoch=0.1), permanently disable custom-step routing for it so later
             # logs never collapse onto a stale cached integer step.
@@ -747,63 +805,8 @@ class Run:
 
             for custom_step, group_metrics in custom_step_groups.items():
                 self._emit_scalars(custom_step, group_metrics, time_ms=time_ms)
-
-            if step is None:
-                effective_commit = True if commit is None else bool(commit)
-                target_step = self._step
-                self._pending_step = target_step
-                self._pending_scalars.update(default_scalars)
-                self._pending_media.update(media)
-                for k, v in other.items():
-                    self.summary._set_auto(k, v)
-                if effective_commit:
-                    self._commit_pending(time_ms=time_ms)
-                    self._last_committed_step = max(self._last_committed_step, target_step)
-                    self._step = target_step + 1
-            else:
-                step_int = int(step)
-                if step_int < 0:
-                    raise InvalidArgumentError(f"step must be non-negative, got {step_int}")
-                # Check monotonicity against BOTH committed step and buffered pending step.
-                min_allowed = max(
-                    self._last_committed_step,
-                    self._pending_step if self._pending_step is not None else -1,
-                )
-                if step_int < min_allowed:
-                    warnings.warn(
-                        f"Step {step_int} is less than previous step {min_allowed}; ignoring out-of-order log.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                    return
-                if self._pending_step is not None and step_int > self._pending_step:
-                    prev_step = self._pending_step
-                    self._commit_pending(time_ms=time_ms)
-                    self._last_committed_step = max(self._last_committed_step, prev_step)
-
-                self._pending_step = step_int
-                self._pending_scalars.update(default_scalars)
-                self._pending_media.update(media)
-                for k, v in other.items():
-                    self.summary._set_auto(k, v)
-
-                if commit is False:
-                    self._step = step_int
-                else:
-                    self._commit_pending(time_ms=time_ms)
-                    self._last_committed_step = max(self._last_committed_step, step_int)
-                    self._step = step_int + 1
-
-    def _commit_pending(self, *, time_ms: int | None = None) -> None:
-        step = self._pending_step if self._pending_step is not None else self._step
-        scalars = self._pending_scalars
-        media = self._pending_media
-        self._pending_scalars = {}
-        self._pending_media = {}
-        self._pending_step = None
-
-        if scalars:
-            self._emit_scalars(step, scalars, time_ms=time_ms)
+            if default_scalars:
+                self._emit_scalars(step, default_scalars, time_ms=time_ms)
         if media:
             for key, obj in media.items():
                 self._handle_media(step, key, obj)
@@ -1078,8 +1081,8 @@ class Run:
 
     # ------------------------------------------------------------------ artifacts
 
-    def _project_artifact_store(self) -> Path:
-        return self._root_dir / "artifacts" / self.project
+    def _project_artifact_store(self, project: str | None = None) -> Path:
+        return self._root_dir / "artifacts" / (project or self.project)
 
     def log_artifact(
         self,
@@ -1257,15 +1260,29 @@ class Run:
 
         spec = str(artifact_or_name)
         if ":" in spec:
-            art_name, ver_or_alias = spec.rsplit(":", 1)
+            path_part, ver_or_alias = spec.rsplit(":", 1)
         else:
-            art_name, ver_or_alias = spec, "latest"
+            path_part, ver_or_alias = spec, "latest"
+
+        # Support `[entity/]project/name[:alias]` as well as bare `name[:alias]`.
+        slash_parts = path_part.split("/")
+        if len(slash_parts) == 1:
+            target_project = self.project
+            art_name = slash_parts[0]
+        elif len(slash_parts) == 2:
+            target_project = resolve_project_slug(slash_parts[0], self.entity)
+            art_name = slash_parts[1]
+        elif len(slash_parts) == 3:
+            target_project = resolve_project_slug(slash_parts[1], slash_parts[0])
+            art_name = slash_parts[2]
+        else:
+            raise InvalidArgumentError(f"Invalid artifact specification: {artifact_or_name!r}")
         check_slug("artifact", art_name)
 
         # 1. Try remote GET /v1/projects/{p}/artifacts/{name}/{version_or_alias}
         if self._http is not None:
             try:
-                remote = self._http.get_artifact(self.project, art_name, ver_or_alias)
+                remote = self._http.get_artifact(target_project, art_name, ver_or_alias)
                 if isinstance(remote, dict):
                     resolved_ver = str(remote.get("version", ver_or_alias))
                     check_slug("artifact version", resolved_ver)
@@ -1278,9 +1295,9 @@ class Run:
                         version=resolved_ver,
                         use_as=use_as,
                     )
-                    art._project = self.project
+                    art._project = target_project
                     art._client = self._http
-                    art._local_store_dir = self._project_artifact_store()
+                    art._local_store_dir = self._project_artifact_store(target_project)
                     art._state = "COMMITTED"
                     raw_files = remote.get("files") or remote.get("contents") or []
                     if isinstance(raw_files, dict):
@@ -1305,7 +1322,7 @@ class Run:
                 pass
 
         # 2. Fall back to local content-addressed artifact cache
-        store_dir = self._project_artifact_store()
+        store_dir = self._project_artifact_store(target_project)
         index_path = store_dir / "index.json"
         if index_path.is_file():
             index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -1325,7 +1342,7 @@ class Run:
                         version=str(manifest.get("version_label", resolved_ver)),
                         use_as=use_as,
                     )
-                    art._project = self.project
+                    art._project = target_project
                     art._client = self._http
                     art._local_store_dir = store_dir
                     art._state = "COMMITTED"
@@ -1342,7 +1359,7 @@ class Run:
                     self._record_artifact_use_event(art)
                     return art
 
-        raise FileNotFoundError(f"Artifact {artifact_or_name!r} not found in project {self.project!r}")
+        raise FileNotFoundError(f"Artifact {artifact_or_name!r} not found in project {target_project!r}")
 
     def _record_artifact_use_event(self, art: Artifact) -> None:
         if self._http is None:
@@ -1573,7 +1590,8 @@ class Run:
         exit_code: int,
         mark_finished: bool,
     ) -> SyncStats | None:
-        # Validate timeout BEFORE mutating _finished so invalid args never wedge the handle open.
+        # Validate timeout BEFORE taking shutdown lock or mutating _finished so invalid args never
+        # wedge the handle open.
         budget = self._finish_timeout if timeout is None else _validate_timeout(timeout, "timeout")
         is_owner = os.getpid() == self._owner_pid
         can_manage_run = is_owner and self._leader
@@ -1581,71 +1599,90 @@ class Run:
             # Forked children and non-leader ranks must never finish or overwrite leader run metadata.
             mark_finished = False
 
-        with self._lock:
-            if self._finished:
-                return self._final_stats
-            if self._pending_scalars or self._pending_media:
-                prev_step = self._pending_step if self._pending_step is not None else self._step
-                self._commit_pending()
-                self._last_committed_step = max(self._last_committed_step, prev_step)
-                self._step = max(self._step, prev_step + 1)
-            self.unwatch()
-            self._finished = True
+        # Serialize concurrent finish()/close()/atexit callers so a second caller waits for the
+        # in-flight shutdown to complete and observes the real final SyncStats.
+        with self._shutdown_lock:
+            with self._lock:
+                if self._finished:
+                    return self._final_stats
+                if self._pending_scalars or self._pending_media:
+                    prev_step = self._pending_step if self._pending_step is not None else self._step
+                    self._commit_pending()
+                    self._last_committed_step = max(self._last_committed_step, prev_step)
+                    self._step = max(self._step, prev_step + 1)
+                self.unwatch()
+                self._finished = True
 
-        # Persist local snapshot of summary & step state in spool directory
-        if not self.disabled and is_owner:
+            # Persist local snapshot of config, summary & step state in spool directory
+            if not self.disabled and is_owner:
+                try:
+                    self.spool_dir.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_text(
+                        self.spool_dir / "config.json",
+                        json.dumps(self.config.as_dict(), indent=2, allow_nan=False),
+                    )
+                    _atomic_write_text(
+                        self.spool_dir / "summary.json",
+                        json.dumps(self.summary.as_dict(), indent=2, allow_nan=False),
+                    )
+                    _atomic_write_text(
+                        self.spool_dir / "summary_trk.json",
+                        json.dumps(self.summary.to_trk_summary(), indent=2, allow_nan=False),
+                    )
+                    _atomic_write_text(
+                        self.spool_dir / "step.json",
+                        json.dumps({"last_committed_step": self._last_committed_step, "step": self._step}),
+                    )
+                except Exception:
+                    pass
+
+            stats: SyncStats | None = None
+            deadline = time.monotonic() + budget
             try:
-                self.spool_dir.mkdir(parents=True, exist_ok=True)
-                _atomic_write_text(
-                    self.spool_dir / "summary.json",
-                    json.dumps(self.summary.as_dict(), indent=2, allow_nan=False),
-                )
-                _atomic_write_text(
-                    self.spool_dir / "step.json",
-                    json.dumps({"last_committed_step": self._last_committed_step, "step": self._step}),
-                )
-            except Exception:
-                pass
+                if self._handle is not None:
+                    if self.mode == "online" and can_manage_run:
+                        # Reserve a bounded slice of `budget` for the final metadata PATCH, and
+                        # drain/stop BOTH workers BEFORE patching final state/config/summary so
+                        # neither `_aux_thread` (e.g. Histogram -> POST /attempts) nor the Rust
+                        # uploader can flip a terminal `failed` state back to `running`.
+                        patch_reserve = min(budget * 0.25, 2.0) if budget > 0.1 else 0.0
+                        worker_deadline = deadline - patch_reserve
 
-        stats: SyncStats | None = None
-        deadline = time.monotonic() + budget
-        try:
-            if self._handle is not None:
-                if self.mode == "online" and can_manage_run:
-                    # Allocate bounded slices so an aux media/histogram backlog can never starve
-                    # the final config/summary/state metadata PATCH.
-                    flush_budget = max(0.0, budget * 0.5) if budget > 0.2 else budget
-                    stats = self._handle.flush(flush_budget)
-                    rem_after_flush = max(0.0, deadline - time.monotonic())
-                    patch_timeout = min(rem_after_flush * 0.5, 5.0) if rem_after_flush > 0 else min(budget, 1.0)
-                    if exit_code != 0:
-                        self._sync_metadata_remote(state="failed", timeout=patch_timeout)
+                        aux_rem = max(0.0, worker_deadline - time.monotonic())
+                        aux_deadline = time.monotonic() + aux_rem * 0.4
+                        self._drain_aux(aux_deadline, stop=True)
+
+                        handle_rem = max(0.0, worker_deadline - time.monotonic())
+                        if exit_code != 0 or not mark_finished:
+                            stats = self._handle.close(handle_rem)
+                        else:
+                            stats = self._handle.finish(handle_rem)
+
+                        # Strictly respect `deadline` — never issue HTTP calls past `finish_timeout`.
+                        patch_rem = max(0.0, deadline - time.monotonic())
+                        if patch_rem > 0.0:
+                            self._sync_metadata_remote(
+                                state="failed" if exit_code != 0 else None,
+                                timeout=patch_rem,
+                            )
                     else:
-                        self._sync_metadata_remote(timeout=patch_timeout)
-                    rem_for_aux = max(0.0, deadline - time.monotonic())
-                    aux_deadline = time.monotonic() + rem_for_aux * 0.5
-                    self._drain_aux(aux_deadline, stop=True)
-                    remaining = max(0.0, deadline - time.monotonic())
-                    if exit_code != 0 or not mark_finished:
-                        stats = self._handle.close(remaining)
-                    else:
-                        stats = self._handle.finish(remaining)
-                else:
-                    self._drain_aux(deadline, stop=True)
-                    remaining = max(0.0, deadline - time.monotonic())
-                    stats = self._handle.finish(remaining) if mark_finished else self._handle.close(remaining)
-        finally:
-            if self._handle is not None and not self._handle.is_closed:
-                with contextlib.suppress(Exception):
-                    self._handle.close(0.1)
-            self._final_stats = stats
-            with _OPEN_RUNS_LOCK:
-                if self in _OPEN_RUNS:
-                    _OPEN_RUNS.remove(self)
-            if self._on_finish is not None and is_owner:
-                with contextlib.suppress(Exception):
-                    self._on_finish(self)
-        return stats
+                        aux_rem = max(0.0, deadline - time.monotonic())
+                        aux_deadline = time.monotonic() + aux_rem * 0.4
+                        self._drain_aux(aux_deadline, stop=True)
+                        remaining = max(0.0, deadline - time.monotonic())
+                        stats = self._handle.finish(remaining) if mark_finished else self._handle.close(remaining)
+            finally:
+                if self._handle is not None and not self._handle.is_closed:
+                    with contextlib.suppress(Exception):
+                        self._handle.close(0.0)
+                self._final_stats = stats
+                with _OPEN_RUNS_LOCK:
+                    if self in _OPEN_RUNS:
+                        _OPEN_RUNS.remove(self)
+                if self._on_finish is not None and is_owner:
+                    with contextlib.suppress(Exception):
+                        self._on_finish(self)
+            return stats
 
     def __enter__(self) -> Run:
         return self
@@ -1724,28 +1761,65 @@ def sync(
     retry_rejected: bool = False,
     max_retries: int = 3,
 ) -> SyncStats:
-    """Replays all unacknowledged records from a local spool directory to a `trk` server."""
+    """Replays all unacknowledged records (and saved config/summary) from a local spool directory."""
     spool_path = Path(spool_dir)
-    # Resolve target server from meta.json before picking a server-scoped token so we never send
-    # credentials meant for another server.
-    effective_server = server
-    if effective_server is None:
-        meta_file = spool_path / "meta.json"
-        if meta_file.is_file():
-            try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                if isinstance(meta, dict) and isinstance(meta.get("server"), str):
-                    effective_server = meta["server"]
-            except Exception:
-                pass
+    meta: dict[str, Any] = {}
+    meta_file = spool_path / "meta.json"
+    if meta_file.is_file():
+        try:
+            parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            pass
+
+    meta_server = meta.get("server") if isinstance(meta.get("server"), str) else None
+    env_or_login_server = (
+        _LOGIN_STATE.server
+        or os.environ.get("TRK_SERVER")
+        or os.environ.get("WANDB_BASE_URL")
+    )
+    # Let explicit `server` or login/env override the placeholder `http://127.0.0.1:8080` stored in
+    # offline `meta.json`, while preserving an explicit non-default server recorded in `meta.json`.
+    server_override = server
+    if server_override is None and env_or_login_server and (
+        meta_server is None or _normalize_server_url(meta_server) == DEFAULT_SERVER
+    ):
+        server_override = _normalize_server_url(env_or_login_server)
+
+    effective_server = server_override or meta_server
     resolved_token = token
     if resolved_token is None and effective_server is not None:
         _, resolved_token = resolve_server_and_token(server=effective_server, token=None)
-    return sync_spool(
+
+    stats = sync_spool(
         spool_path,
-        server,
+        server_override,
         resolved_token,
         max_retries=max_retries,
         mark_finished=finish,
         retry_rejected_metrics=retry_rejected,
     )
+
+    # Also replay post-init config & summary snapshots written on offline finish().
+    if effective_server and isinstance(meta.get("project"), str) and isinstance(meta.get("run_name"), str):
+        cfg_file = spool_path / "config.json"
+        sum_file = spool_path / "summary_trk.json"
+        cfg_payload: dict[str, Any] | None = None
+        sum_payload: dict[str, Any] | None = None
+        try:
+            if cfg_file.is_file():
+                parsed_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_cfg, dict) and parsed_cfg:
+                    cfg_payload = parsed_cfg
+            if sum_file.is_file():
+                parsed_sum = json.loads(sum_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_sum, dict) and parsed_sum:
+                    sum_payload = parsed_sum
+            if cfg_payload is not None or sum_payload is not None:
+                http = TrkHttpClient(effective_server, resolved_token, timeout=10.0)
+                http.patch_run(meta["project"], meta["run_name"], config=cfg_payload, summary=sum_payload)
+        except Exception:
+            pass
+
+    return stats
