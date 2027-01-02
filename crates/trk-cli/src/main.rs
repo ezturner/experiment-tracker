@@ -17,6 +17,7 @@ macro_rules! say {
     }};
 }
 
+mod backup;
 mod import;
 mod query;
 mod wandb;
@@ -191,6 +192,12 @@ enum StoreCommand {
         #[arg(long)]
         to_blobs: Option<String>,
     },
+    /// Create a point-in-time, BLAKE3-verified backup archive of a store.
+    Backup(backup::BackupArgs),
+    /// Offline-verify a backup directory's manifest, path safety, and BLAKE3 checksums.
+    VerifyBackup(backup::VerifyBackupArgs),
+    /// Restore a verified backup archive into an empty target store and verify segment integrity.
+    Restore(backup::RestoreArgs),
 }
 
 #[derive(Args)]
@@ -388,6 +395,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Store { what: StoreCommand::Check { store, rounds } } => {
             return Ok(if check_store(&store, rounds).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
+        Command::Store { what: StoreCommand::Backup(args) } => return backup::run_backup(args).await,
+        Command::Store { what: StoreCommand::VerifyBackup(args) } => return backup::run_verify(args).await,
+        Command::Store { what: StoreCommand::Restore(args) } => return backup::run_restore(args).await,
         Command::Store { what: StoreCommand::Gc { store, dry_run, grace } } => {
             if !dry_run {
                 return Err(trk_core::Error::Unsupported("only `trk store gc --dry-run` exists so far".into()));
