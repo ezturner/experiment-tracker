@@ -24,9 +24,28 @@ pub fn check_rel_path(kind: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// True when `alias` has the shape of a version number (`0`, `1`, `v0`, `v1`, ...).
+pub fn is_reserved_version_alias(alias: &str) -> bool {
+    let digits = alias.strip_prefix(['v', 'V']).unwrap_or(alias);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Validates an artifact alias (e.g. `latest`, `best`, `prod-v2`).
 pub fn check_alias(alias: &str) -> Result<()> {
-    check_slug("alias", alias)
+    check_slug("alias", alias)?;
+    if is_reserved_version_alias(alias) {
+        return Err(Error::Invalid(format!("alias '{alias}' is reserved for immutable version numbers (e.g. v1, v2)")));
+    }
+    Ok(())
+}
+
+/// Validates an HTTP `Content-Type` header value stored on a blob or artifact file.
+pub fn check_content_type(ct: &str) -> Result<()> {
+    check_text("content_type", ct, 256)?;
+    if ct.is_empty() || !ct.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b)) {
+        return Err(Error::Invalid("content_type must be visible ASCII".into()));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -155,7 +174,7 @@ impl ArtifactFile {
             self.blake3 = Some(check_blake3(h)?);
         }
         if let Some(ct) = &self.content_type {
-            check_text("content_type", ct, 256)?;
+            check_content_type(ct)?;
         }
         if let Some(uri) = &self.uri {
             check_text("uri", uri, 2048)?;
@@ -396,5 +415,19 @@ mod tests {
         let a = ArtifactFile { path: "a.bin".into(), blake3: Some("0".repeat(64)), size: 10, ..Default::default() };
         let b = ArtifactFile { path: "b.bin".into(), blake3: Some("1".repeat(64)), size: 20, ..Default::default() };
         assert_eq!(manifest_digest(&[a.clone(), b.clone()]), manifest_digest(&[b, a]));
+    }
+
+    #[test]
+    fn aliases_reject_version_labels_and_accept_named_tags() {
+        for ok in ["latest", "best", "prod-v2", "v1-rc1", "v2.0"] {
+            assert!(check_alias(ok).is_ok(), "{ok}");
+        }
+        for bad in ["v0", "v1", "v42", "V1", "0", "12", "", "a/b"] {
+            assert!(check_alias(bad).is_err(), "{bad}");
+        }
+        assert!(check_content_type("application/octet-stream").is_ok());
+        assert!(check_content_type("text/plain; charset=utf-8").is_ok());
+        assert!(check_content_type("").is_err());
+        assert!(check_content_type("text/plain; name=é").is_err());
     }
 }

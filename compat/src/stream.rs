@@ -7,7 +7,7 @@
 
 use crate::rows::{HistogramValue, InlineTable, MediaValue};
 use crate::wire;
-use crate::{Adapter, Failure, MAX_BODY, Shared, history_writer_for, rows, slug, system_writer_for};
+use crate::{Adapter, Failure, MAX_BODY, Shared, history_writer_for, rows, system_writer_for, table_slug};
 use axum::{
     Json,
     body::Bytes,
@@ -265,11 +265,13 @@ impl Adapter {
                     fresh.push(MetricSpec { clock, ..MetricSpec::scalar(name) });
                 }
             }
-            for h in &l.histograms {
-                if seen.insert((h.key.clone(), MetricKind::FixedCounts))
-                    && let Found::New(name) = metric(&dict, &h.key, MetricKind::FixedCounts, Clock::Step)
-                {
-                    fresh.push(MetricSpec { clock: Clock::Step, ..MetricSpec::fixed_counts(name) });
+            if l.step.is_some() {
+                for h in &l.histograms {
+                    if seen.insert((h.key.clone(), MetricKind::FixedCounts))
+                        && let Found::New(name) = metric(&dict, &h.key, MetricKind::FixedCounts, Clock::Step)
+                    {
+                        fresh.push(MetricSpec { clock: Clock::Step, ..MetricSpec::fixed_counts(name) });
+                    }
                 }
             }
         }
@@ -281,6 +283,9 @@ impl Adapter {
         // Register any histogram bin-edge schemas needed by this batch.
         let mut schema_ids: HashMap<Vec<u64>, u32> = HashMap::new();
         for l in &lines {
+            if l.step.is_none() {
+                continue;
+            }
             for h in &l.histograms {
                 let key: Vec<u64> = h.edges.iter().map(|e| e.to_bits()).collect();
                 if let std::collections::hash_map::Entry::Vacant(e) = schema_ids.entry(key) {
@@ -373,7 +378,7 @@ impl Adapter {
             let ts = time_ms.unwrap_or_else(trk_store::now_ms);
             for t in tables {
                 if let Ok(batch) = trk_store::json_table_to_batch(&t.columns, &t.rows) {
-                    let table_name = slug(&t.key);
+                    let table_name = table_slug(&t.key);
                     let _ = self.store.put_custom_table(run.id, &table_name, step.unwrap_or(0), batch).await;
                     let detail = json!({
                         "key": t.key, "table": table_name, "columns": t.columns, "rows": t.rows.len(),
@@ -381,7 +386,6 @@ impl Adapter {
                     });
                     let _ = self
                         .store
-                        .runs
                         .add_event(
                             run.id,
                             &Event {
@@ -403,7 +407,6 @@ impl Adapter {
                 });
                 let _ = self
                     .store
-                    .runs
                     .add_event(
                         run.id,
                         &Event {
@@ -421,7 +424,6 @@ impl Adapter {
                 let detail = json!({ "key": k, "values": vals, "_seq": seq, "_writer": writer_label });
                 let _ = self
                     .store
-                    .runs
                     .add_event(
                         run.id,
                         &Event {
@@ -442,7 +444,6 @@ impl Adapter {
                 });
                 let _ = self
                     .store
-                    .runs
                     .add_event(
                         run.id,
                         &Event {
@@ -499,20 +500,16 @@ impl Adapter {
             self.store.heartbeat(run.id, writer, None).await?;
         }
 
-        // Shared-mode completion: a non-primary writer (e.g. sampler/evaluator) finishing does not
-        // close the run while primary writers remain active.
+        // Shared-mode completion: a non-primary writer (`primary == false`) never terminates the
+        // run, and a primary writer only finishes the run once no other registered primary writers
+        // remain active on this attempt.
         let mut should_finish = p.ended.is_some();
-        if let Some(code) = p.ended
-            && let Some(lbl) = label.as_deref()
-        {
-            {
+        if let Some(code) = p.ended {
+            if !primary {
+                should_finish = false;
+            } else if let Some(lbl) = label.as_deref() {
                 let mut map = self.primary_writers.lock();
-                if !primary {
-                    let has_primary = map.get(&(run.id, attempt)).is_some_and(|s| !s.is_empty());
-                    if has_primary {
-                        should_finish = false;
-                    }
-                } else if let Some(set) = map.get_mut(&(run.id, attempt)) {
+                if let Some(set) = map.get_mut(&(run.id, attempt)) {
                     set.remove(lbl);
                     if !set.is_empty() {
                         should_finish = false;
@@ -520,10 +517,9 @@ impl Adapter {
                 }
             }
             if !should_finish {
-                let detail = json!({ "writer": lbl, "primary": primary, "exitcode": code });
+                let detail = json!({ "writer": label, "primary": primary, "exitcode": code });
                 let _ = self
                     .store
-                    .runs
                     .add_event(
                         run.id,
                         &Event {

@@ -64,7 +64,7 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `GET /v1/projects/{project}/artifacts` · `POST /v1/projects/{project}/artifacts` | List project artifacts or register a new immutable artifact version (`v1`, `v2`, …), update mutable aliases (`latest`, `best`), and record producer/consumer run DAG edges |
 | `GET /v1/projects/{project}/artifacts/{name}/{version_or_alias}` · `PATCH ...` | Inspect an artifact version (by version or alias) with files and run DAG edges; `PATCH` moves/removes aliases, records `used_by_runs`, updates metadata, or commits a pending version |
 | `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON. `anomalies`, `routing` and `metrics` are pinned to `snapshot`; `runs` and `rollouts` have no history, and an answer that read them as they are now says so in `x-trk-live-tables` / `live_tables` |
-| `POST /v1/mcp` | Compact JSON-RPC 2.0 MCP tool surface over HTTP (`initialize`, `tools/list`, `tools/call`: `list_runs`, `run_health`, `find_anomalies`, `compare_runs`, `straggler_summary`, `rollout_failures`, `query_sql`, `eval_matrix`) |
+| `POST /v1/mcp` | Compact JSON-RPC 2.0 MCP tool surface over HTTP (`initialize`, `tools/list`, `tools/call`: `list_runs`, `run_health`, `find_anomalies`, `compare_runs`, `straggler_summary`, `rollout_failures`, `query_sql`, `eval_matrix`, `watch_run`) |
 | `GET /livez` · `GET /readyz` · `GET /v1/stats` | Unauthenticated liveness/readiness probes + storage mode & telemetry counters |
 
 ## 3. Binary Columnar Ingest Frame (`application/vnd.trk.batch.v1`)

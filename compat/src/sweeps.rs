@@ -28,6 +28,11 @@ fn parse_scalar(s: &str) -> Value {
         }
         return Value::String(s[1..s.len() - 1].to_owned());
     }
+    // Strip trailing unquoted YAML inline comments (`key: value # note`).
+    let s = s.split_once(" #").map_or(s, |(head, _)| head.trim());
+    if s.is_empty() || s == "null" || s == "~" {
+        return Value::Null;
+    }
     if s == "true" {
         return Value::Bool(true);
     }
@@ -180,25 +185,31 @@ pub fn next_params(sweep_name: &str, config: &Value, run_index: u64) -> Option<M
             arr[idx].clone()
         } else if let (Some(min), Some(max)) =
             (spec.get("min").and_then(Value::as_f64), spec.get("max").and_then(Value::as_f64))
+            && min.is_finite()
+            && max.is_finite()
         {
+            let (min, max) = if min <= max { (min, max) } else { (max, min) };
             let dist = spec.get("distribution").and_then(Value::as_str).unwrap_or("");
             let is_int = dist == "int_uniform"
                 || (dist.is_empty()
                     && spec.get("min").is_some_and(Value::is_i64)
                     && spec.get("max").is_some_and(Value::is_i64));
             if is_int {
-                let lo = min.ceil() as i64;
-                let hi = max.floor() as i64;
-                let span = (hi - lo).max(0) as u64 + 1;
-                json!(lo + ((u * span as f64) as i64).min(span as i64 - 1))
+                let lo = min.ceil().clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                let hi = max.floor().clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                let span = (i128::from(hi) - i128::from(lo)).max(0) + 1;
+                let offset = ((u * span as f64) as i128).clamp(0, span - 1);
+                let sampled = (i128::from(lo) + offset).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                json!(sampled)
             } else if dist == "log_uniform_values" && min > 0.0 && max > 0.0 {
                 let v = (min.ln() + u * (max.ln() - min.ln())).exp();
-                json!(v)
+                if v.is_finite() { json!(v) } else { Value::Null }
             } else if dist == "log_uniform" {
                 let v = (min + u * (max - min)).exp();
-                json!(v)
+                if v.is_finite() { json!(v) } else { Value::Null }
             } else {
-                json!(min + u * (max - min))
+                let v = min + u * (max - min);
+                if v.is_finite() { json!(v) } else { Value::Null }
             }
         } else {
             Value::Null
@@ -261,5 +272,12 @@ parameters:
             assert!((4..=8).contains(&layers), "{layers}");
             assert!(["adam", "sgd"].contains(&opt));
         }
+
+        // Wide int_uniform spans and YAML inline comments never overflow or corrupt values.
+        let wide = parse_config(
+            "method: random # inline comment\nparameters:\n  seed:\n    distribution: int_uniform\n    min: -5000000000000000000\n    max: 5000000000000000000\n",
+        );
+        assert_eq!(wide["method"], "random");
+        assert!(next_params("wide", &wide, 0).unwrap()["seed"]["value"].as_i64().is_some());
     }
 }

@@ -12,8 +12,11 @@ use axum::{
         DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State, rejection::BytesRejection,
     },
     http::{
-        HeaderMap, StatusCode,
-        header::{ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, IF_MATCH},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{
+            ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_MATCH,
+            X_CONTENT_TYPE_OPTIONS,
+        },
         request::Parts,
     },
     response::{IntoResponse, Response},
@@ -72,7 +75,10 @@ pub fn router() -> Router<Shared> {
         .route("/perfetto", get(perfetto_page))
         .route("/v1/projects/{project}/blobs/presign", post(blob_presign))
         .route("/v1/projects/{project}/blobs/{blake3}", get(blob_download))
-        .route("/v1/blobs/upload/{token}", put(blob_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD)))
+        .route(
+            "/v1/blobs/upload/{token}",
+            put(blob_upload).layer(DefaultBodyLimit::max(trk_store::blobs::MAX_BLOB_SIZE as usize)),
+        )
         .route("/v1/projects/{project}/artifacts", get(list_artifacts).post(create_artifact))
         .route("/v1/projects/{project}/artifacts/{name}/{version_or_alias}", get(get_artifact).patch(patch_artifact))
         .route("/v1/query/sql", post(sql))
@@ -765,30 +771,40 @@ async fn add_table(
     let kind = content_type(&headers);
     DefaultBodyLimit::max(MAX_UPLOAD).apply(&mut req);
     let data = body(Bytes::from_request(req, &app).await, MAX_UPLOAD)?;
-    let (step, batch) = match kind.as_str() {
-        "application/json" => {
-            let up: TableUpload = parse(&data)?;
-            let step = p.step.unwrap_or(up.step);
-            let batch = trk_store::json_table_to_batch(&up.columns, &up.rows)?;
-            (step, batch)
+    let step_override = p.step;
+    let decode = move |buf: &[u8]| -> ApiResult<_> {
+        match kind.as_str() {
+            "application/json" => {
+                let up: TableUpload = parse(buf)?;
+                let step = step_override.unwrap_or(up.step);
+                let batch = trk_store::json_table_to_batch(&up.columns, &up.rows)?;
+                Ok((step, batch))
+            }
+            ipc::FILE_TYPE => {
+                let (batch, _) = ipc::read_file(buf)?;
+                Ok((step_override.unwrap_or(0), batch))
+            }
+            ipc::STREAM_TYPE => {
+                let parts = ipc::read_stream(buf)?;
+                let batch = match &parts[..] {
+                    [] => return Err(Error::invalid("the Arrow stream holds no batch").into()),
+                    [one] => one.clone(),
+                    many => arrow_select::concat::concat_batches(&many[0].schema(), many).map_err(Error::from)?,
+                };
+                Ok((step_override.unwrap_or(0), batch))
+            }
+            other => {
+                let message = format!("expected application/json or Arrow IPC, not '{other}'");
+                Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message))
+            }
         }
-        ipc::FILE_TYPE => {
-            let (batch, _) = ipc::read_file(&data)?;
-            (p.step.unwrap_or(0), batch)
-        }
-        ipc::STREAM_TYPE => {
-            let parts = ipc::read_stream(&data)?;
-            let batch = match &parts[..] {
-                [] => return Err(Error::invalid("the Arrow stream holds no batch").into()),
-                [one] => one.clone(),
-                many => arrow_select::concat::concat_batches(&many[0].schema(), many).map_err(Error::from)?,
-            };
-            (p.step.unwrap_or(0), batch)
-        }
-        other => {
-            let message = format!("expected application/json or Arrow IPC, not '{other}'");
-            return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
-        }
+    };
+    let (step, batch) = if data.len() <= MAX_BODY {
+        decode(&data)?
+    } else {
+        tokio::task::spawn_blocking(move || decode(&data))
+            .await
+            .map_err(|e| Error::Unavailable(format!("table body: {e}")))??
     };
     Ok(Json(app.store.put_custom_table(run, &table, step, batch).await?))
 }
@@ -829,6 +845,17 @@ async fn table_query(
     Ok(response)
 }
 
+fn raw_file_response(content_type: &str, bytes: Bytes) -> Response {
+    let ct =
+        HeaderValue::from_str(content_type).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, ct);
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    resp
+}
+
 async fn get_run_file(
     State(app): State<Shared>,
     Named((project, run, name)): Named<(String, String, String)>,
@@ -842,15 +869,19 @@ async fn get_run_file(
     } else {
         "application/octet-stream"
     };
-    Ok(([(CONTENT_TYPE, kind)], bytes).into_response())
+    Ok(raw_file_response(kind, bytes))
 }
 
 // ------------------------------------------------------------------------ blobs, artifacts & MCP
 
 fn request_base_url(headers: &HeaderMap) -> String {
     let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
-    let scheme = get("x-forwarded-proto").unwrap_or("http");
-    let host = get("host").unwrap_or("127.0.0.1:8080");
+    let scheme = match get("x-forwarded-proto").and_then(|v| v.split(',').next()).map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
+    };
+    let valid_host = |h: &str| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    let host = get("host").map(str::trim).filter(|h| valid_host(h)).unwrap_or("127.0.0.1:8080");
     format!("{scheme}://{host}")
 }
 
@@ -875,7 +906,7 @@ async fn blob_upload(
     Named(token): Named<String>,
     data: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<BlobUploaded>> {
-    let data = body(data, MAX_UPLOAD)?;
+    let data = body(data, trk_store::blobs::MAX_BLOB_SIZE as usize)?;
     let uploaded = app.store.upload_blob_with_token(&token, data, upload_secret(&app)).await?;
     Ok(Json(uploaded))
 }
@@ -887,10 +918,10 @@ async fn blob_download(
     let project = app.store.project(&project).await?;
     let (rec, bytes) = app.store.get_blob(&project, &blake3).await?;
     let ct = rec.content_type.as_deref().unwrap_or("application/octet-stream");
-    let mut resp = ([(CONTENT_TYPE, ct.to_owned())], bytes).into_response();
+    let mut resp = raw_file_response(ct, bytes);
     let h = resp.headers_mut();
     h.insert(ETAG, header(format!("\"{}\"", rec.blake3)));
-    h.insert(CACHE_CONTROL, header("public, max-age=31536000, immutable"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
     Ok(resp)
 }
 

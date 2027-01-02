@@ -15,8 +15,9 @@ pub mod wire;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::DefaultBodyLimit,
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get, post, put},
 };
@@ -40,12 +41,6 @@ const TAKEN: &str = "this name is taken: ";
 /// `host_meta.client` of the runs made here.
 const CLIENT: &str = "compat";
 
-struct SweepAgent {
-    entity: String,
-    project: String,
-    sweep: String,
-}
-
 struct Adapter {
     store: Arc<Store>,
     /// Warnings already given, so a skipped value is mentioned once and not at every step.
@@ -54,8 +49,6 @@ struct Adapter {
     primary_writers: Mutex<HashMap<(RunId, GlobalAttemptId), HashSet<String>>>,
     /// Structured events/tables already recorded for `(run, attempt, writer, seq)` (dedup across retries).
     recorded_structured: Mutex<HashSet<(RunId, GlobalAttemptId, String, i64)>>,
-    /// Registered sweep agents by agent id.
-    agents: Mutex<HashMap<String, SweepAgent>>,
 }
 
 type Shared = Arc<Adapter>;
@@ -83,7 +76,6 @@ pub fn router(store: Arc<Store>) -> Router {
             warned: Mutex::default(),
             primary_writers: Mutex::default(),
             recorded_structured: Mutex::default(),
-            agents: Mutex::default(),
         }))
 }
 
@@ -121,6 +113,33 @@ fn slug(raw: &str) -> String {
     let safe = |c: char| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' };
     let readable: String = raw.chars().take(100).map(safe).collect();
     format!("{readable}-{}", &blake3::hash(raw.as_bytes()).to_hex()[..6])
+}
+
+pub(crate) fn table_slug(raw: &str) -> String {
+    let s = slug(raw);
+    if s == "rollouts" { "wandb-rollouts".to_owned() } else { s }
+}
+
+pub(crate) fn base_url(headers: &HeaderMap) -> String {
+    let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let scheme = match h("x-forwarded-proto").and_then(|v| v.split(',').next()).map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
+    };
+    let valid_host = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    let host = h("host").map(str::trim).filter(|s| valid_host(s)).unwrap_or("localhost:8080");
+    format!("{scheme}://{host}")
+}
+
+pub(crate) fn raw_download_response(content_type: &str, bytes: Bytes) -> Response {
+    let ct =
+        HeaderValue::from_str(content_type).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, ct);
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    resp
 }
 
 fn project_slug(entity: &str, project: &str) -> String {

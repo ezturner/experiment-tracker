@@ -190,7 +190,7 @@ fn identity(data: &Path) -> Result<Option<Identity>> {
 }
 
 fn holds_data(data: &Path) -> bool {
-    ["wal", "segments", "tables", "files"]
+    ["wal", "segments", "tables", "files", "blobs"]
         .iter()
         .any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
 }
@@ -1261,12 +1261,15 @@ impl Store {
 
     /// Files under the data directory that no manifest row needs any more.
     pub async fn garbage(&self, grace: Duration) -> Result<Garbage> {
+        let now = now_ms();
         let parts = self.runs.all_parts().await?;
-        let io = self.engine.io().clone();
-        let cutoff = now_ms() - grace.as_millis() as i64;
-        let files = blocking(move || Ok([io.list("segments")?, io.list("tables")?].concat())).await?;
         let tables = self.runs.all_tables().await?;
-        let mut known: HashMap<&str, Option<i64>> = HashMap::new();
+        let blobs = self.runs.blob_gc_status(now).await?;
+        let io = self.engine.io().clone();
+        let cutoff = now - grace.as_millis() as i64;
+        let files =
+            blocking(move || Ok([io.list("segments")?, io.list("tables")?, io.list("blobs")?].concat())).await?;
+        let mut known: HashMap<&str, Option<i64>> = blobs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         for p in &parts {
             known.insert(&p.path, p.retired_at);
             if let Some(s) = &p.sidecar {

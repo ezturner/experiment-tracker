@@ -506,6 +506,9 @@ pub trait RunStoreV4: Send + Sync {
     async fn put_blob(&self, blob: &BlobRecord) -> Result<BlobRecord>;
     async fn get_blob(&self, org: &str, blake3: &str) -> Result<Option<BlobRecord>>;
     async fn pin_blob(&self, org: &str, blake3: &str, pending_until_ms: i64) -> Result<Option<BlobRecord>>;
+    /// Maps each cataloged blob's storage path to `None` while live (referenced by an artifact
+    /// version or pinned via `pending_until_ms > now_ms`), or `Some(retired_at_ms)` once reclaimable.
+    async fn blob_gc_status(&self, now_ms: i64) -> Result<HashMap<String, Option<i64>>>;
 
     // Artifacts, immutable versions, mutable aliases, and producer/consumer run DAG edges.
     async fn create_artifact_version(&self, project: ProjectId, req: &CreateArtifact) -> Result<ArtifactDetail>;

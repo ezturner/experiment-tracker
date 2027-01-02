@@ -1,28 +1,26 @@
 //! Artifact GraphQL mutations/queries and artifact file upload/download endpoints.
 
-use crate::{Adapter, Failure, LOCAL, Shared, files, full_name, graphql::Field, project_slug, slug};
+use crate::{
+    Adapter, Failure, LOCAL, Shared, base_url, files, full_name, graphql::Field, project_slug, raw_download_response,
+    slug,
+};
 use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde_json::{Value, json};
 use trk_core::{
     Error, ProjectRecord, Result,
     artifact::{
         ArtifactDetail, ArtifactFile, ArtifactKind, ArtifactVersionId, CreateArtifact, PatchArtifact, check_rel_path,
-        manifest_digest,
+        is_reserved_version_alias, manifest_digest,
     },
 };
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
-fn base_url(headers: &HeaderMap) -> String {
-    let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    format!("{}://{}", h("x-forwarded-proto").unwrap_or("http"), h("host").unwrap_or("localhost:8080"))
 }
 
 fn auth_headers(headers: &HeaderMap) -> Vec<String> {
@@ -40,11 +38,18 @@ fn parse_artifact_id(raw: &str) -> Result<ArtifactVersionId> {
     Ok(ArtifactVersionId(id))
 }
 
-/// Splits `"entity/project/name:alias"` or `"name:alias"` into `(name, version_or_alias)`.
+/// Splits `"entity/project/name:alias"` or `"name:alias"` into `(name, native_version_or_alias)`.
+/// `wandb` uses 0-based version labels (`:v0`, `:v1`, ...), which map to native 1-based (`v1`, `v2`, ...).
 fn split_artifact_ref(raw: &str) -> (String, String) {
     let tail = raw.rsplit('/').next().unwrap_or(raw);
     match tail.rsplit_once(':') {
-        Some((name, ver)) => (name.to_owned(), ver.to_owned()),
+        Some((name, ver)) => {
+            let native_ver = match ver.strip_prefix(['v', 'V']).and_then(|d| d.parse::<i32>().ok()) {
+                Some(idx) if idx >= 0 => format!("v{}", idx.saturating_add(1)),
+                _ => ver.to_owned(),
+            };
+            (name.to_owned(), native_ver)
+        }
         None => (tail.to_owned(), "latest".to_owned()),
     }
 }
@@ -194,6 +199,7 @@ impl Adapter {
             .filter_map(|a| a.get("alias").and_then(Value::as_str).or_else(|| a.as_str()))
             .filter(|a| !a.is_empty())
             .map(slug)
+            .filter(|a| !is_reserved_version_alias(a))
             .collect();
         let digest = text(input, "digest").filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()));
         let req = CreateArtifact {
@@ -212,15 +218,6 @@ impl Adapter {
             state: Some("pending".into()),
         };
         let detail = self.store.create_artifact(&project, &req).await?;
-        // Also bind wandb's 0-based `v{i}` alias (`v0` -> version 1, `v1` -> version 2, ...) if not taken.
-        let v0_alias = format!("v{}", detail.version.version_num - 1);
-        let detail = self
-            .store
-            .patch_artifact_by_id(
-                detail.version.id,
-                &PatchArtifact { aliases_add: vec![v0_alias], ..PatchArtifact::default() },
-            )
-            .await?;
         let base = base_url(headers);
         Ok(json!({ "artifact": artifact_json(&detail, entity, project_name, &base) }))
     }
@@ -346,6 +343,7 @@ impl Adapter {
             .filter_map(|a| a.get("alias").and_then(Value::as_str).or_else(|| a.as_str()))
             .filter(|a| !a.is_empty())
             .map(slug)
+            .filter(|a| !is_reserved_version_alias(a))
             .collect();
         let patch = if add {
             PatchArtifact { aliases_add: aliases, ..PatchArtifact::default() }
@@ -426,7 +424,14 @@ pub async fn upload_artifact_file(
     if detail.artifact.project != proj.id {
         return Err(Error::NotFound("artifact not found in this project".into()).into());
     }
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    if detail.version.state != "pending" {
+        return Err(Error::Conflict("committed artifact version files are immutable".into()).into());
+    }
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| trk_core::artifact::check_content_type(s).is_ok())
+        .map(str::to_owned);
     let blob = app.store.put_blob_direct(&proj.org, body, ct.clone()).await?;
     let mut patch = PatchArtifact::default();
     if name == "wandb_manifest.json" {
@@ -443,9 +448,7 @@ pub async fn upload_artifact_file(
         });
         patch.files = Some(files);
     }
-    if detail.version.state == "pending" {
-        app.store.patch_artifact_by_id(vid, &patch).await?;
-    }
+    app.store.patch_artifact_by_id(vid, &patch).await?;
     Ok(StatusCode::OK)
 }
 
@@ -472,6 +475,6 @@ pub async fn download_artifact_file(
             .ok_or_else(|| Error::NotFound(format!("artifact file '{name}' not found")))?
     };
     let (rec, bytes) = app.store.get_blob(&proj, &blake3).await?;
-    let ct = rec.content_type.unwrap_or_else(|| "application/octet-stream".into());
-    Ok(([(header::CONTENT_TYPE, ct)], bytes).into_response())
+    let ct = rec.content_type.as_deref().unwrap_or("application/octet-stream");
+    Ok(raw_download_response(ct, bytes))
 }

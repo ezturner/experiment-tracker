@@ -1018,11 +1018,29 @@ both_modes!(content_addressed_blobs_and_artifacts_dag, env, {
         .json();
     assert_eq!((&again["exists"], &again["upload_url"]), (&json!(true), &Value::Null));
 
-    // Download returns exact bytes + immutable caching headers.
+    // Download returns exact bytes + immutable caching + sandbox/nosniff headers.
     let dl = api.get(&format!("/v1/projects/demo/blobs/{digest}")).await.ok();
     assert_eq!(dl.body.as_ref(), payload.as_slice());
     assert_eq!(dl.header("etag"), format!("\"{digest}\""));
     assert!(dl.header("cache-control").contains("immutable"));
+    assert!(dl.header("cache-control").contains("private"));
+    assert_eq!(dl.header("x-content-type-options"), "nosniff");
+    assert!(dl.header("content-security-policy").contains("sandbox"));
+
+    // Org-scoping: a project in another org cannot download or presign-hit `local`'s blob.
+    api.server.store.runs.ensure_project("other-org", "other-proj").await.unwrap();
+    api.get(&format!("/v1/projects/other-proj/blobs/{digest}")).await.error(404, "NotFound");
+    let other_presign = api
+        .post("/v1/projects/other-proj/blobs/presign", json!({ "blake3": digest, "size": payload.len() }))
+        .await
+        .ok()
+        .json();
+    assert_eq!(other_presign["exists"], false);
+
+    // Pinned blob is protected from GC (`pending_until_ms` in future -> live_bytes > 0, 0 retired/orphans).
+    let gc = api.server.store.garbage(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!((gc.retired.len(), gc.orphans.len()), (0, 0));
+    assert!(gc.live_bytes >= payload.len() as u64);
 
     // Referencing an un-uploaded blob fails.
     let missing_blob = "f".repeat(64);
@@ -1036,6 +1054,32 @@ both_modes!(content_addressed_blobs_and_artifacts_dag, env, {
     )
     .await
     .error(404, "NotFound");
+
+    // Reserved version-like aliases and duplicate file paths are rejected.
+    api.post(
+        "/v1/projects/demo/artifacts",
+        json!({
+            "name": "ckpt",
+            "kind": "checkpoint",
+            "files": [{ "path": "weights.bin", "blake3": digest, "size": payload.len() }],
+            "aliases": ["v0"]
+        }),
+    )
+    .await
+    .error(400, "Invalid");
+    api.post(
+        "/v1/projects/demo/artifacts",
+        json!({
+            "name": "ckpt",
+            "kind": "checkpoint",
+            "files": [
+                { "path": "weights.bin", "blake3": digest, "size": payload.len() },
+                { "path": "weights.bin", "blake3": digest, "size": payload.len() }
+            ]
+        }),
+    )
+    .await
+    .error(400, "Invalid");
 
     // Create v1 with producer run, files, and aliases (`latest` auto-set + `best`).
     let v1 = api
@@ -1097,6 +1141,33 @@ both_modes!(content_addressed_blobs_and_artifacts_dag, env, {
 
     let list = api.get("/v1/projects/demo/artifacts").await.ok().json();
     assert_eq!((&list[0]["artifact"]["name"], &list[0]["version_count"]), (&json!("ckpt"), &json!(2)));
+
+    // Pending -> committed lifecycle via PATCH enforces blob existence/size and updates manifest digest.
+    let pending_v =
+        api.post("/v1/projects/demo/artifacts", json!({ "name": "staged", "state": "pending" })).await.ok().json();
+    let empty_digest = pending_v["version"]["digest_blake3"].as_str().unwrap().to_owned();
+    api.send(api.request(Method::PATCH, "/v1/projects/demo/artifacts/staged/v1").json(&json!({
+        "files": [{ "path": "missing.bin", "blake3": missing_blob, "size": 10 }],
+        "state": "committed"
+    })))
+    .await
+    .error(404, "NotFound");
+    api.send(api.request(Method::PATCH, "/v1/projects/demo/artifacts/staged/v1").json(&json!({
+        "files": [{ "path": "weights.bin", "blake3": digest, "size": payload.len() + 1 }],
+        "state": "committed"
+    })))
+    .await
+    .error(409, "Conflict");
+    let committed_v = api
+        .send(api.request(Method::PATCH, "/v1/projects/demo/artifacts/staged/v1").json(&json!({
+            "files": [{ "path": "weights.bin", "blake3": digest, "size": payload.len() }],
+            "state": "committed"
+        })))
+        .await
+        .ok()
+        .json();
+    assert_eq!(committed_v["version"]["state"], "committed");
+    assert_ne!(committed_v["version"]["digest_blake3"], empty_digest);
 
     // Survives server restart.
     api.server.stop().await.unwrap();
@@ -1161,6 +1232,21 @@ both_modes!(general_table_and_trace_query_endpoints, env, {
     let info = api.post(&format!("{RUN}/tables/evals"), upload).await.ok().json();
     assert_eq!((&info["name"], &info["latest_rows"]), (&json!("evals"), &json!(4)));
 
+    // Duplicate column names and `status` filter on a table without `status` are rejected cleanly.
+    api.post(&format!("{RUN}/tables/bad"), json!({ "step": 1, "columns": ["x", "x"], "rows": [[1, 2]] }))
+        .await
+        .error(400, "Invalid");
+    api.post(&format!("{RUN}/tables/evals/query"), json!({ "status": "fail" })).await.error(400, "Invalid");
+
+    // 64-bit integer precision above 2^53 is preserved during filtering & sorting.
+    let big_a = i64::MAX - 2;
+    let big_b = i64::MAX - 1;
+    api.post(&format!("{RUN}/tables/ids64"), json!({ "step": 1, "columns": ["k"], "rows": [[big_b], [big_a]] }))
+        .await
+        .ok();
+    let sorted64 = api.post(&format!("{RUN}/tables/ids64/query"), json!({ "sort": "k:asc" })).await.table();
+    assert_eq!(ints::<Int64Type>(&sorted64, "k"), [big_a, big_b]);
+
     // Upload rollouts too so we can query both `rollouts` and custom tables uniformly.
     let rollouts = json!({
         "step": 50,
@@ -1174,7 +1260,7 @@ both_modes!(general_table_and_trace_query_endpoints, env, {
 
     let listed = api.get(&format!("{RUN}/tables")).await.ok().json();
     let table_names: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(table_names, ["evals", "rollouts"]);
+    assert_eq!(table_names, ["evals", "ids64", "rollouts"]);
 
     // Filter + sort + project custom table as Arrow IPC.
     let r = api
@@ -1311,7 +1397,9 @@ both_modes!(mcp_over_http_serves_json_rpc, env, {
     let text = health["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("\"ANOMALY\"") && text.contains("\"count\":1"), "{text}");
 
-    // Batch JSON-RPC array works too.
+    // Batch JSON-RPC array works too, while an empty batch `[]` returns Invalid Request (-32600).
+    let empty_batch = api.post("/v1/mcp", json!([])).await.ok().json();
+    assert_eq!(empty_batch["error"]["code"], -32600);
     let batch = api
         .post(
             "/v1/mcp",

@@ -1,11 +1,11 @@
 //! Files the client saves with a run: its config, requirements, summary, tables and console log.
 
-use crate::{Adapter, Failure, Shared, slug};
+use crate::{Adapter, Failure, Shared, base_url, raw_download_response, table_slug};
 use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde_json::{Value, json};
 use trk_core::Result;
@@ -29,11 +29,9 @@ impl Adapter {
         let (entity, project, run) = (text("entityName"), text("projectName"), text("runName"));
         let found = self.run(entity, project, run).await?;
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let scheme = header("x-forwarded-proto").unwrap_or("http");
-        let host = header("host").unwrap_or("localhost:8080");
         let entity = if entity.is_empty() { crate::LOCAL } else { entity };
         let part = |s: &str| encode(s).replace('/', "%2F");
-        let base = format!("{scheme}://{host}/files/{}/{}/{}/upload", part(entity), part(project), part(run));
+        let base = format!("{}/files/{}/{}/{}/upload", base_url(headers), part(entity), part(project), part(run));
         let names = input.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         let files: Vec<Value> = names
             .map(|n| json!({ "id": n, "name": n, "displayName": n, "uploadUrl": format!("{base}/{}", encode(n)) }))
@@ -81,7 +79,7 @@ fn parse_wandb_table_file(name: &str, body: &[u8]) -> Option<ParsedTableFile> {
     } else {
         (stem, 0)
     };
-    Some(ParsedTableFile { name: slug(table_key), step, columns, rows })
+    Some(ParsedTableFile { name: table_slug(table_key), step, columns, rows })
 }
 
 pub async fn upload(
@@ -108,12 +106,12 @@ pub async fn download(
     let bytes = app.store.read_file(run.id, &name).await?;
     let kind = if name.ends_with(".json") || name.ends_with(".jsonl") {
         "application/json"
-    } else if name.ends_with(".log") || name.ends_with(".txt") || name.ends_with(".yaml") {
+    } else if name.ends_with(".log") || name.ends_with(".txt") || name.ends_with(".yaml") || name.ends_with(".yml") {
         "text/plain; charset=utf-8"
     } else {
         "application/octet-stream"
     };
-    Ok(([(header::CONTENT_TYPE, kind)], bytes).into_response())
+    Ok(raw_download_response(kind, bytes))
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ mod rpc;
 mod source;
 mod tools;
 
+use futures::StreamExt;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -31,9 +32,13 @@ impl HttpMcp {
     /// Evaluates one JSON-RPC 2.0 request object or batch array. Returns `None` for notifications.
     pub async fn handle(&self, message: Value) -> Option<Value> {
         match message {
+            Value::Array(all) if all.is_empty() => Some(rpc::bad_request("a batch request must not be empty")),
+            Value::Array(all) if all.len() > rpc::MAX_BATCH => {
+                Some(rpc::bad_request(&format!("a batch holds at most {} requests", rpc::MAX_BATCH)))
+            }
             Value::Array(all) => {
-                let answers =
-                    futures::future::join_all(all.into_iter().map(|m| rpc::answer(self.tools.clone(), m))).await;
+                let answers: Vec<Option<Value>> =
+                    futures::stream::iter(all).map(|m| rpc::answer(self.tools.clone(), m)).buffered(8).collect().await;
                 let answers: Vec<Value> = answers.into_iter().flatten().collect();
                 (!answers.is_empty()).then_some(answers.into())
             }

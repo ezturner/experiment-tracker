@@ -26,9 +26,9 @@ use trk_core::{
     WriterSpec,
     api::PatchRun,
     artifact::{
-        ArtifactAlias, ArtifactDetail, ArtifactEdge, ArtifactEdgeDirection, ArtifactEdgeInfo, ArtifactId,
+        ArtifactAlias, ArtifactDetail, ArtifactEdge, ArtifactEdgeDirection, ArtifactEdgeInfo, ArtifactFile, ArtifactId,
         ArtifactRecord, ArtifactSummary, ArtifactVersionId, ArtifactVersionRecord, BlobRecord, CreateArtifact,
-        PatchArtifact, SweepRecord, check_alias, check_blake3, manifest_digest,
+        PatchArtifact, SweepRecord, check_alias, check_blake3, check_content_type, manifest_digest,
     },
     check_slug, check_step, check_text,
 };
@@ -443,6 +443,11 @@ impl State {
                     }
                 });
                 self.artifact_edges.retain(|(run, _, _), _| !gone.contains(run));
+                for v in self.artifact_versions.values_mut() {
+                    if v.producer_run.is_some_and(|r| gone.contains(&r)) {
+                        v.producer_run = None;
+                    }
+                }
             }
             Op::Sample { runs, ours } => {
                 for run in runs {
@@ -1189,7 +1194,7 @@ impl State {
         check_slug("organization", &blob.org)?;
         let blake3 = check_blake3(&blob.blake3)?;
         if let Some(ct) = &blob.content_type {
-            check_text("content_type", ct, 256)?;
+            check_content_type(ct)?;
         }
         let mut rec = blob.clone();
         rec.blake3 = blake3;
@@ -1226,6 +1231,72 @@ impl State {
         let mut updated = existing.clone();
         updated.pending_until_ms = updated.pending_until_ms.max(Some(pending_until_ms));
         Ok((Some(updated.clone()), vec![Op::Blob(updated)]))
+    }
+
+    pub fn blob_gc_status(&self, now_ms: i64) -> HashMap<String, Option<i64>> {
+        let mut referenced: HashSet<(&str, &str)> = HashSet::new();
+        for v in self.artifact_versions.values() {
+            let Some((proj, _)) = self.projects.get(&v.project) else { continue };
+            let org = proj.org.as_str();
+            if let Some(mb) = &v.manifest_blob {
+                referenced.insert((org, mb.as_str()));
+            }
+            for f in &v.files {
+                if f.uri.is_none()
+                    && let Some(h) = &f.blake3
+                {
+                    referenced.insert((org, h.as_str()));
+                }
+            }
+        }
+        let mut out = HashMap::with_capacity(self.blobs.len());
+        for b in self.blobs.values() {
+            let path = crate::blobs::blob_path(&b.org, &b.blake3);
+            let live = referenced.contains(&(b.org.as_str(), b.blake3.as_str()))
+                || b.pending_until_ms.is_some_and(|until| until > now_ms);
+            let status = if live { None } else { Some(b.pending_until_ms.unwrap_or(b.created_at)) };
+            out.insert(path, status);
+        }
+        out
+    }
+
+    fn check_artifact_files(
+        &self,
+        org: &str,
+        files: &mut [ArtifactFile],
+        manifest_blob: Option<&str>,
+        committed: bool,
+    ) -> Result<()> {
+        let mut seen_paths = HashSet::with_capacity(files.len());
+        for f in files.iter_mut() {
+            f.check()?;
+            if !seen_paths.insert(f.path.clone()) {
+                return Err(Error::Invalid(format!("duplicate artifact file path '{}'", f.path)));
+            }
+            if committed
+                && f.uri.is_none()
+                && let Some(h) = &f.blake3
+            {
+                let Some(blob) = self.blobs.get(&(org.to_owned(), h.clone())) else {
+                    return Err(Error::NotFound(format!("blob {h} referenced by '{}' has not been uploaded", f.path)));
+                };
+                if f.size == 0 {
+                    f.size = blob.size;
+                } else if f.size != blob.size {
+                    return Err(Error::Conflict(format!(
+                        "file '{}' declares size {}, but blob {h} has size {}",
+                        f.path, f.size, blob.size
+                    )));
+                }
+            }
+        }
+        if committed
+            && let Some(mb) = manifest_blob
+            && !self.blobs.contains_key(&(org.to_owned(), mb.to_owned()))
+        {
+            return Err(Error::NotFound(format!("manifest blob {mb} has not been uploaded")));
+        }
+        Ok(())
     }
 
     fn resolve_version(&self, artifact: ArtifactId, version_or_alias: &str) -> Result<ArtifactVersionId> {
@@ -1326,9 +1397,10 @@ impl State {
         project: ProjectId,
         req: &CreateArtifact,
     ) -> Result<(ArtifactVersionId, Vec<Op>)> {
-        if !self.projects.contains_key(&project) {
+        let Some((proj_rec, _)) = self.projects.get(&project) else {
             return Err(Error::NotFound(format!("project {project} not found")));
-        }
+        };
+        let org = proj_rec.org.clone();
         check_slug("artifact", &req.name)?;
         check_text("artifact kind", req.kind.as_str(), 64)?;
         if let Some(d) = &req.description {
@@ -1337,21 +1409,6 @@ impl State {
         if let Some(step) = req.producer_step {
             check_step(step)?;
         }
-        let mut files = req.files.clone();
-        for f in &mut files {
-            f.check()?;
-        }
-        let digest_blake3 = match &req.digest_blake3 {
-            Some(d) => check_blake3(d)?,
-            None => manifest_digest(&files),
-        };
-        let manifest_blob = match &req.manifest_blob {
-            Some(b) => Some(check_blake3(b)?),
-            None => None,
-        };
-        for alias in &req.aliases {
-            check_alias(alias)?;
-        }
         let state = match req.state.as_deref() {
             None | Some("committed") => "committed".to_owned(),
             Some("pending") => "pending".to_owned(),
@@ -1359,6 +1416,19 @@ impl State {
                 return Err(Error::Invalid(format!("artifact state must be committed or pending, not '{other}'")));
             }
         };
+        let manifest_blob = match &req.manifest_blob {
+            Some(b) => Some(check_blake3(b)?),
+            None => None,
+        };
+        let mut files = req.files.clone();
+        self.check_artifact_files(&org, &mut files, manifest_blob.as_deref(), state == "committed")?;
+        let digest_blake3 = match &req.digest_blake3 {
+            Some(d) => check_blake3(d)?,
+            None => manifest_digest(&files),
+        };
+        for alias in &req.aliases {
+            check_alias(alias)?;
+        }
         let producer_run = match &req.producer_run {
             Some(name) => Some(self.run_named(project, name)?.id),
             None => None,
@@ -1444,6 +1514,7 @@ impl State {
             }));
         }
         if let Some(run) = producer_run {
+            ops.extend(self.plan_claim(run));
             ops.push(Op::ArtifactEdge(ArtifactEdge {
                 run,
                 version: vid,
@@ -1452,6 +1523,7 @@ impl State {
             }));
         }
         for run in consumer_runs {
+            ops.extend(self.plan_claim(run));
             ops.push(Op::ArtifactEdge(ArtifactEdge {
                 run,
                 version: vid,
@@ -1477,6 +1549,11 @@ impl State {
             .get(&version.artifact)
             .ok_or_else(|| Error::NotFound(format!("artifact {} not found", version.artifact)))?
             .clone();
+        let org = self
+            .projects
+            .get(&artifact.project)
+            .map(|(p, _)| p.org.clone())
+            .ok_or_else(|| Error::NotFound(format!("project {} not found", artifact.project)))?;
         for alias in patch.aliases_add.iter().chain(&patch.aliases_remove) {
             check_alias(alias)?;
         }
@@ -1486,12 +1563,10 @@ impl State {
         let mut ops = vec![];
         let mut version_changed = false;
         let is_pending = version.state == "pending";
-        if let Some(mut files) = patch.files.clone() {
+        let files_replaced = patch.files.is_some();
+        if let Some(files) = patch.files.clone() {
             if !is_pending {
                 return Err(Error::Conflict("committed artifact version files are immutable".into()));
-            }
-            for f in &mut files {
-                f.check()?;
             }
             version.files = files;
             version_changed = true;
@@ -1502,6 +1577,8 @@ impl State {
             }
             version.digest_blake3 = check_blake3(digest)?;
             version_changed = true;
+        } else if files_replaced {
+            version.digest_blake3 = manifest_digest(&version.files);
         }
         if let Some(mb) = &patch.manifest_blob {
             if !is_pending {
@@ -1538,6 +1615,18 @@ impl State {
                 }
             }
         }
+        if files_replaced || patch.manifest_blob.is_some() || version.state == "committed" {
+            let manifest_blob = version.manifest_blob.clone();
+            self.check_artifact_files(
+                &org,
+                &mut version.files,
+                manifest_blob.as_deref(),
+                version.state == "committed",
+            )?;
+            if files_replaced && patch.digest_blake3.is_none() {
+                version.digest_blake3 = manifest_digest(&version.files);
+            }
+        }
         let now = now_ms();
         if let Some(run_name) = &patch.logged_by_run {
             let run = self.run_named(artifact.project, run_name)?.id;
@@ -1545,6 +1634,7 @@ impl State {
                 version.producer_run = Some(run);
                 version_changed = true;
             }
+            ops.extend(self.plan_claim(run));
             ops.push(Op::ArtifactEdge(ArtifactEdge {
                 run,
                 version: vid,
@@ -1554,6 +1644,7 @@ impl State {
         }
         for run_name in &patch.used_by_runs {
             let run = self.run_named(artifact.project, run_name)?.id;
+            ops.extend(self.plan_claim(run));
             ops.push(Op::ArtifactEdge(ArtifactEdge {
                 run,
                 version: vid,

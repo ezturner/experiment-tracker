@@ -596,6 +596,11 @@ impl RunStoreV4 for Catalog {
         self.write(|s| s.plan_pin_blob(&org, &blake3, pending_until_ms)).await
     }
 
+    async fn blob_gc_status(&self, now_ms: i64) -> Result<HashMap<String, Option<i64>>> {
+        self.sync().await?;
+        self.read(|s| Ok(s.blob_gc_status(now_ms)))
+    }
+
     async fn create_artifact_version(&self, project: ProjectId, req: &CreateArtifact) -> Result<ArtifactDetail> {
         let req = req.clone();
         let vid = self.write(|s| s.plan_create_artifact_version(project, &req)).await?;

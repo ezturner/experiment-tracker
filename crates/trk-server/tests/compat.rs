@@ -618,11 +618,56 @@ both_modes!(compat_artifacts_and_sweeps_graphql, env, {
     let dl_url = art["files"]["edges"][0]["node"]["directUrl"].as_str().unwrap();
     assert_eq!(api.send(api.http.get(dl_url)).await.ok().body.as_ref(), b"hello");
 
-    // Native `/v1/projects/team--demo/artifacts/my-ckpt/best` sees the exact same artifact & DAG edges!
+    // Native `/v1/projects/team--demo/artifacts/my-ckpt/best` and `/v1` see the exact same artifact & DAG edges!
     let native = api.get("/v1/projects/team--demo/artifacts/my-ckpt/best").await.ok().json();
+    assert_eq!(native["version_label"], "v1");
     let edges = native["edges"].as_array().unwrap();
     assert!(edges.iter().any(|e| e["run_name"] == "abc" && e["direction"] == "logged"), "{edges:?}");
     assert!(edges.iter().any(|e| e["run_name"] == "eval-1" && e["direction"] == "used"), "{edges:?}");
+
+    // Creating a second wandb artifact version (`v1` in wandb 0-based = native `v2`) keeps both `:v0`/`:v1`
+    // in compat and `v1`/`v2` in native `/v1` completely distinct without alias shadowing.
+    let created2 = gql(
+        &api,
+        r#"mutation CreateArt($in: CreateArtifactInput!) {
+            createArtifact(input: $in) { artifact { id versionIndex state } }
+        }"#,
+        json!({
+            "in": {
+                "entityName": "team",
+                "projectName": "demo",
+                "artifactTypeName": "model",
+                "artifactCollectionName": "my-ckpt",
+                "runName": "abc"
+            }
+        }),
+    )
+    .await;
+    let art_id2 = created2["createArtifact"]["artifact"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created2["createArtifact"]["artifact"]["versionIndex"], 1);
+    gql(
+        &api,
+        r#"mutation C($in: CommitArtifactInput!) { commitArtifact(input: $in) { artifact { id state } } }"#,
+        json!({ "in": { "artifactID": art_id2 } }),
+    )
+    .await;
+    let col = gql(
+        &api,
+        r#"query Col {
+            project(name: "demo", entityName: "team") {
+                v0: artifact(name: "my-ckpt:v0") { id versionIndex }
+                v1: artifact(name: "my-ckpt:v1") { id versionIndex }
+                artifactCollection(name: "my-ckpt") { artifacts { edges { node { id versionIndex } } } }
+            }
+        }"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!((&col["project"]["v0"]["id"], &col["project"]["v0"]["versionIndex"]), (&json!(art_id), &json!(0)));
+    assert_eq!((&col["project"]["v1"]["id"], &col["project"]["v1"]["versionIndex"]), (&json!(art_id2), &json!(1)));
+    assert_eq!(col["project"]["artifactCollection"]["artifacts"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(api.get("/v1/projects/team--demo/artifacts/my-ckpt/v1").await.ok().json()["version_label"], "v1");
+    assert_eq!(api.get("/v1/projects/team--demo/artifacts/my-ckpt/v2").await.ok().json()["version_label"], "v2");
 
     // 2. Sweep GraphQL lifecycle: upsertSweep (YAML grid) -> createAgent -> agentHeartbeat until exit -> query sweep.
     let yaml_cfg = "method: grid\nparameters:\n  lr:\n    values: [0.001, 0.01]\n";
@@ -734,6 +779,20 @@ both_modes!(compat_shared_mode_multi_writer, env, {
     assert_eq!(d["run"]["state"], "running");
     assert_eq!(d["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(d["writers"].as_array().unwrap().len(), 2);
+
+    // Per-writer resume status reflects each labeled writer's own line count (2 for trainer-0, 1 for evaluator-0, 0 for new).
+    let resume_q = RESUME.replace("CONFIG_FIELD", wire::CONFIG);
+    for (lbl, want_lines) in [("trainer-0", 2), ("evaluator-0", 1), ("sampler-0", 0)] {
+        let resp = api
+            .send(api.request(Method::POST, "/graphql").header("x-wandb-label", lbl).json(&json!({
+                "query": resume_q,
+                "variables": { "project": "demo", "entity": "team", "name": "shared-run" }
+            })))
+            .await
+            .ok()
+            .json();
+        assert_eq!(resp["data"]["model"]["bucket"]["historyLineCount"], want_lines, "{lbl}");
+    }
 
     // Primary trainer finishes -> run transitions to `finished`.
     let finish = api

@@ -19,6 +19,7 @@ pub struct Field {
 }
 
 impl Field {
+    #[cfg(test)]
     pub fn child(&self, names: &[&str]) -> Option<&Field> {
         self.fields.iter().find(|f| names.contains(&f.name.as_str()))
     }
@@ -322,7 +323,8 @@ pub fn select(value: &Value, fields: &[Field], missing: &mut Vec<String>) -> Val
         Value::Object(map) if !fields.is_empty() => {
             let mut out = Map::new();
             for f in fields {
-                let v = match map.get(&f.name) {
+                let entry = (f.key != f.name).then(|| map.get(&f.key)).flatten().or_else(|| map.get(&f.name));
+                let v = match entry {
                     Some(v) => select(v, &f.fields, missing),
                     None => {
                         if !f.fields.is_empty() {

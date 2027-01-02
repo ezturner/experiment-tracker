@@ -798,10 +798,13 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
     })
     .await?;
     // Migration 6 tables: absent only when opening an older catalog read-only.
-    let has_v6: bool = sqlx::query_scalar("SELECT to_regclass('trk_artifacts') IS NOT NULL")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db)?;
+    let has_v6: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'trk_artifacts')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)?;
     if has_v6 {
         each(conn, "SELECT * FROM trk_blobs", |r| {
             s.apply(Op::Blob(BlobRecord {

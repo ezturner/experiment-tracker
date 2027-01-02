@@ -42,7 +42,7 @@ use trk_core::{
     api::{
         ColumnFilter, FilterOp, RunSteps, RunTableInfo, TableList, TableQueryRequest, TraceQueryKind, TraceQueryRequest,
     },
-    check_slug,
+    check_slug, check_text,
     rollout::{
         Episode, Filter, Healthy, Rollout, RolloutInfo, RolloutPage, RolloutQuery, RolloutUpload, Sort, Status,
         StatusCounts,
@@ -1037,6 +1037,8 @@ fn compare_cell(c: Cell<'_>, v: &serde_json::Value) -> Option<std::cmp::Ordering
         (Cell::Null, _) | (_, serde_json::Value::Null) => None,
         (Cell::Bool(a), serde_json::Value::Bool(b)) => Some(a.cmp(b)),
         (Cell::Text(a), serde_json::Value::String(b)) => Some(a.cmp(b.as_str())),
+        (Cell::Int(a), serde_json::Value::Number(n)) if n.is_i64() => n.as_i64().map(|b| a.cmp(&b)),
+        (Cell::Big(a), serde_json::Value::Number(n)) if n.is_u64() => n.as_u64().map(|b| a.cmp(&b)),
         (c, serde_json::Value::Number(n)) => {
             let a = c.number()?;
             let b = n.as_f64()?;
@@ -1052,15 +1054,21 @@ fn compare_cells(a: Cell<'_>, b: Cell<'_>, desc: bool) -> std::cmp::Ordering {
         (Cell::Null, _) => std::cmp::Ordering::Greater,
         (_, Cell::Null) => std::cmp::Ordering::Less,
         _ => {
-            let ord = if let (Some(fa), Some(fb)) = (a.number(), b.number()) {
-                match (fa.is_nan(), fb.is_nan()) {
-                    (true, true) => std::cmp::Ordering::Equal,
-                    (true, false) => return std::cmp::Ordering::Greater,
-                    (false, true) => return std::cmp::Ordering::Less,
-                    (false, false) => fa.total_cmp(&fb),
+            let ord = match (a, b) {
+                (Cell::Int(ia), Cell::Int(ib)) => ia.cmp(&ib),
+                (Cell::Big(ua), Cell::Big(ub)) => ua.cmp(&ub),
+                (Cell::Bool(ba), Cell::Bool(bb)) => ba.cmp(&bb),
+                (Cell::Text(sa), Cell::Text(sb)) => sa.cmp(sb),
+                _ if a.number().is_some() && b.number().is_some() => {
+                    let (fa, fb) = (a.number().unwrap_or(f64::NAN), b.number().unwrap_or(f64::NAN));
+                    match (fa.is_nan(), fb.is_nan()) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => return std::cmp::Ordering::Greater,
+                        (false, true) => return std::cmp::Ordering::Less,
+                        (false, false) => fa.total_cmp(&fb),
+                    }
                 }
-            } else {
-                a.to_string().cmp(&b.to_string())
+                _ => a.to_string().cmp(&b.to_string()),
             };
             if desc { ord.reverse() } else { ord }
         }
@@ -1098,9 +1106,8 @@ fn apply_table_query(batch: &RecordBatch, req: &TableQueryRequest) -> Result<(Re
     if let Some(status) = req.status.as_deref().filter(|s| !matches!(*s, "" | "all")) {
         Status::parse(status)
             .ok_or_else(|| Error::Invalid(format!("status '{status}' is not all, pass, fail or trunc")))?;
-        if let Ok(idx) = schema.index_of("status") {
-            filters.push((idx, ColumnFilter { column: "status".into(), op: FilterOp::Eq, value: status.into() }));
-        }
+        let idx = schema.index_of("status").map_err(|_| Error::Invalid("column 'status' not found in table".into()))?;
+        filters.push((idx, ColumnFilter { column: "status".into(), op: FilterOp::Eq, value: status.into() }));
     }
     let needle = req.q.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let text_cols: Vec<usize> = schema
@@ -1299,19 +1306,37 @@ impl Store {
         if table_name == "rollouts" {
             return Err(Error::invalid("'rollouts' is reserved for RL rollout tables; use POST .../rollouts"));
         }
+        let schema = batch.schema();
+        if schema.fields().is_empty() {
+            return Err(Error::invalid("a table needs at least one column"));
+        }
+        if schema.fields().len() > 2048 {
+            return Err(Error::TooLarge("a table holds at most 2,048 columns".into()));
+        }
+        let mut seen_cols = std::collections::HashSet::with_capacity(schema.fields().len());
+        for f in schema.fields() {
+            if f.name().is_empty() {
+                return Err(Error::invalid("a table column needs a name"));
+            }
+            check_text("column name", f.name(), 256)?;
+            if !seen_cols.insert(f.name().as_str()) {
+                return Err(Error::Invalid(format!("duplicate column '{}' in table", f.name())));
+            }
+        }
         self.runs.get_run_by_id(run).await?;
         let rows = batch.num_rows() as i64;
-        let columns: Vec<String> = batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+        let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let data = blocking(move || encode_custom_table(&batch)).await?;
         let bytes = data.len() as i64;
         let facts = serde_json::json!({ "name": table_name, "columns": columns });
         self.put_file(run, TableKind::Custom, Some(table_name.to_owned()), step, data, rows, facts).await?;
         let files = self.custom_table_files(run, table_name).await?;
+        let latest = files.last();
         Ok(RunTableInfo {
             name: table_name.to_owned(),
             steps: files.iter().map(|f| f.file.step).collect(),
-            latest_rows: rows,
-            latest_bytes: bytes,
+            latest_rows: latest.map_or(rows, |f| f.file.rows),
+            latest_bytes: latest.map_or(bytes, |f| f.file.bytes),
         })
     }
 
@@ -1414,7 +1439,7 @@ impl Store {
                     Some(name) => {
                         check_slug("ref_run", name)?;
                         let (r, _) = self.runs.get_run(project, name).await?;
-                        Some((r.id, name.to_owned()))
+                        (r.id != run).then(|| (r.id, name.to_owned()))
                     }
                     None => None,
                 };

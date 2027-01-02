@@ -1,14 +1,17 @@
 //! `POST /graphql`: runs, artifacts, sweeps, alerts and file uploads.
 
 use crate::{
-    Adapter, CLIENT, Failure, LOCAL, Shared, SweepAgent, TAKEN, check_name, full_name,
+    Adapter, CLIENT, Failure, LOCAL, Shared, TAKEN, check_name, full_name,
     graphql::{self, Field},
-    history_writer, history_writer_for, project_slug, rows, slug, sweeps, system_writer, wire,
+    history_writer_for, project_slug, rows, slug, sweeps, system_writer_for, wire,
 };
 use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
     api::{CreateRun, PatchRun},
@@ -44,6 +47,36 @@ fn config(input: &Value) -> Option<Value> {
 
 fn now_running(state: RunState) -> Option<RunState> {
     (state != RunState::Running).then_some(RunState::Running)
+}
+
+fn header_writer_label(headers: &HeaderMap) -> Option<&str> {
+    let hdr = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
+    hdr("x-wandb-label").or_else(|| hdr("x-trk-writer-label"))
+}
+
+fn sign_agent_token(store_id: &str, entity: &str, project: &str, sweep: &str) -> String {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let payload = json!([entity, project, sweep, NONCE.fetch_add(1, Relaxed)]).to_string();
+    let hex_payload: String = payload.bytes().map(|b| format!("{b:02x}")).collect();
+    let key = blake3::derive_key("trk-compat-sweep-agent-v1", store_id.as_bytes());
+    let mac = &blake3::keyed_hash(&key, hex_payload.as_bytes()).to_hex()[..16];
+    format!("agent-{hex_payload}.{mac}")
+}
+
+fn verify_agent_token(store_id: &str, id: &str) -> Option<(String, String, String)> {
+    let rest = id.strip_prefix("agent-")?;
+    let (hex_payload, sig) = rest.split_once('.')?;
+    let key = blake3::derive_key("trk-compat-sweep-agent-v1", store_id.as_bytes());
+    let expected = &blake3::keyed_hash(&key, hex_payload.as_bytes()).to_hex()[..16];
+    if blake3::hash(sig.as_bytes()) != blake3::hash(expected.as_bytes()) || !hex_payload.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex_payload.len() / 2);
+    for i in (0..hex_payload.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&hex_payload[i..i + 2], 16).ok()?);
+    }
+    let arr: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    Some((arr.first()?.as_str()?.to_owned(), arr.get(1)?.as_str()?.to_owned(), arr.get(2)?.as_str()?.to_owned()))
 }
 
 fn sweep_json(sw: &SweepRecord, entity: &str, project: &str, runs: Vec<Value>) -> Value {
@@ -169,7 +202,7 @@ impl Adapter {
             patch.config = config.filter(|c| c.as_object().is_some_and(|c| !c.is_empty()));
         }
         let run = self.store.patch_run(id, patch, None).await?;
-        let mut bucket = self.bucket(&run, &raw).await?;
+        let mut bucket = self.bucket(&run, &raw, shared_label).await?;
         bucket["project"] = project_json(entity, project);
         Ok(json!({ "bucket": bucket, "inserted": made.created }))
     }
@@ -194,16 +227,23 @@ impl Adapter {
 
     /// Whether an attempt has lines of its own, or has ended and takes no more.
     async fn is_used(&self, a: &AttemptRecord) -> Result<bool> {
-        Ok(a.ended_at.is_some()
-            || self.lines(a.run, &history_writer()).await?.contains_key(&a.id)
-            || self.lines(a.run, &system_writer()).await?.contains_key(&a.id))
+        if a.ended_at.is_some() {
+            return Ok(true);
+        }
+        let graph = self.store.runs.graph(a.run).await?;
+        for w in &graph.writers {
+            if self.store.metrics.seqs(a.run, w.id).await?.iter().any(|(att, _)| *att == a.id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A run in the client's terms, with what it needs to resume: line counts, the last step, the
     /// config and the summary.
-    async fn bucket(&self, r: &RunRecordV4, name: &str) -> Result<Value> {
-        let history = self.line_count(r.id, &history_writer()).await?;
-        let events = self.line_count(r.id, &system_writer()).await?;
+    async fn bucket(&self, r: &RunRecordV4, name: &str, label: Option<&str>) -> Result<Value> {
+        let history = self.line_count(r.id, &history_writer_for(label)).await?;
+        let events = self.line_count(r.id, &system_writer_for(label)).await?;
         let log_lines = self.store.log_line_count(r.id).await?;
         let runtime = r.summary.get("_runtime").and_then(|s| s.sum).unwrap_or(0.0);
         let mut summary: Map<String, Value> =
@@ -237,39 +277,51 @@ impl Adapter {
         let entity = f.text("entityName").filter(|e| !e.is_empty()).unwrap_or(LOCAL);
         let project = f.text("name").unwrap_or("uncategorized");
         let mut out = project_json(entity, project);
-        if let Some(b) = f.child(&["bucket", "run"]) {
-            let name = b.text("name").unwrap_or("");
-            let found = match self.run(entity, project, name).await {
-                Ok(r) => self.bucket(&r, name).await?,
-                Err(Error::NotFound(_)) => Value::Null,
-                Err(e) => return Err(e),
-            };
-            out[b.name.as_str()] = found;
-        }
-        if let Some(a) = f.child(&["artifact"]) {
-            let name = a.text("name").unwrap_or("");
-            out["artifact"] = self.query_artifact_by_name(entity, project, name, headers).await?;
-        }
-        if let Some(at) = f.child(&["artifactType"]) {
-            let type_name = at.text("name").unwrap_or("model");
-            let mut at_json = json!({ "id": format!("atype-{type_name}"), "name": type_name });
-            if let Some(art_f) = at.child(&["artifact"]) {
-                let name = art_f.text("name").unwrap_or("");
-                at_json["artifact"] = self.query_artifact_by_name(entity, project, name, headers).await?;
+        for child in &f.fields {
+            match child.name.as_str() {
+                "bucket" | "run" => {
+                    let name = child.text("name").unwrap_or("");
+                    let found = match self.run(entity, project, name).await {
+                        Ok(r) => self.bucket(&r, name, header_writer_label(headers)).await?,
+                        Err(Error::NotFound(_)) => Value::Null,
+                        Err(e) => return Err(e),
+                    };
+                    out[child.key.as_str()] = found;
+                }
+                "artifact" => {
+                    let name = child.text("name").unwrap_or("");
+                    out[child.key.as_str()] = self.query_artifact_by_name(entity, project, name, headers).await?;
+                }
+                "artifactType" => {
+                    let type_name = child.text("name").unwrap_or("model");
+                    let mut at_json = json!({ "id": format!("atype-{type_name}"), "name": type_name });
+                    for sub in &child.fields {
+                        match sub.name.as_str() {
+                            "artifact" => {
+                                let name = sub.text("name").unwrap_or("");
+                                at_json[sub.key.as_str()] =
+                                    self.query_artifact_by_name(entity, project, name, headers).await?;
+                            }
+                            "artifactCollection" => {
+                                let cname = sub.text("name").unwrap_or("");
+                                at_json[sub.key.as_str()] =
+                                    self.query_artifact_collection(entity, project, cname, headers).await?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    out[child.key.as_str()] = at_json;
+                }
+                "artifactCollection" => {
+                    let cname = child.text("name").unwrap_or("");
+                    out[child.key.as_str()] = self.query_artifact_collection(entity, project, cname, headers).await?;
+                }
+                "sweep" => {
+                    let sname = child.text("sweepName").or_else(|| child.text("name")).unwrap_or("");
+                    out[child.key.as_str()] = self.query_sweep(entity, project, sname).await?;
+                }
+                _ => {}
             }
-            if let Some(col_f) = at.child(&["artifactCollection"]) {
-                let cname = col_f.text("name").unwrap_or("");
-                at_json["artifactCollection"] = self.query_artifact_collection(entity, project, cname, headers).await?;
-            }
-            out["artifactType"] = at_json;
-        }
-        if let Some(col_f) = f.child(&["artifactCollection"]) {
-            let cname = col_f.text("name").unwrap_or("");
-            out["artifactCollection"] = self.query_artifact_collection(entity, project, cname, headers).await?;
-        }
-        if let Some(sw) = f.child(&["sweep"]) {
-            let sname = sw.text("sweepName").or_else(|| sw.text("name")).unwrap_or("");
-            out["sweep"] = self.query_sweep(entity, project, sname).await?;
         }
         Ok(out)
     }
@@ -293,9 +345,9 @@ impl Adapter {
         };
         let mut edges = vec![];
         if let Some(latest) = summary.latest_version {
-            for v in 1..=latest {
+            for idx in 0..latest {
                 if let Ok(node) =
-                    self.query_artifact_by_name(entity, project_name, &format!("{collection}:v{v}"), headers).await
+                    self.query_artifact_by_name(entity, project_name, &format!("{collection}:v{idx}"), headers).await
                     && !node.is_null()
                 {
                     edges.push(json!({ "node": node }));
@@ -347,7 +399,7 @@ impl Adapter {
             r.deleted_at.is_none() && r.host_meta.get("sweep").and_then(Value::as_str) == Some(sw.name.as_str())
         }) {
             let ext = r.external_name.clone().unwrap_or_else(|| r.name.clone());
-            run_nodes.push(self.bucket(&r, &ext).await?);
+            run_nodes.push(self.bucket(&r, &ext, None).await?);
         }
         Ok(sweep_json(&sw, entity, project_name, run_nodes))
     }
@@ -359,11 +411,7 @@ impl Adapter {
         let proj = self.store.project(&project_slug(entity, project)).await?;
         let _sw = self.store.runs.get_sweep(proj.id, sweep_name).await?;
         let host = text(input, "host").unwrap_or("localhost").to_owned();
-        let seed =
-            format!("{entity}/{project}/{sweep_name}/{host}/{}/{}", trk_store::now_ms(), self.agents.lock().len());
-        let id = format!("agent-{}", &blake3::hash(seed.as_bytes()).to_hex()[..12]);
-        let agent = SweepAgent { entity: entity.to_owned(), project: project.to_owned(), sweep: sweep_name.to_owned() };
-        self.agents.lock().insert(id.clone(), agent);
+        let id = sign_agent_token(&self.store.store_id, entity, project, sweep_name);
         Ok(json!({
             "agent": { "id": id, "name": id, "state": "RUNNING", "host": host }
         }))
@@ -371,11 +419,8 @@ impl Adapter {
 
     async fn agent_heartbeat(&self, input: &Value) -> Result<Value> {
         let id = text(input, "id").ok_or_else(|| Error::invalid("agentHeartbeat needs id"))?;
-        let (entity, project, sweep_name) = {
-            let agents = self.agents.lock();
-            let a = agents.get(id).ok_or_else(|| Error::NotFound(format!("agent '{id}' not found")))?;
-            (a.entity.clone(), a.project.clone(), a.sweep.clone())
-        };
+        let (entity, project, sweep_name) = verify_agent_token(&self.store.store_id, id)
+            .ok_or_else(|| Error::NotFound(format!("agent '{id}' not found")))?;
         let proj = self.store.project(&project_slug(&entity, &project)).await?;
         let sw = self.store.runs.get_sweep(proj.id, &sweep_name).await?;
         let commands = if sw.state != "RUNNING" {
@@ -420,7 +465,6 @@ impl Adapter {
         let detail =
             json!({ "title": text(input, "title"), "text": text(input, "text"), "severity": text(input, "severity") });
         self.store
-            .runs
             .add_event(run.id, &Event { kind: "alert".into(), step: run.last_step, detail, ..Event::default() })
             .await?;
         Ok(json!({ "success": true }))

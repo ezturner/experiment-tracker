@@ -9,7 +9,7 @@ use trk_core::{
     Error, ProjectRecord, Result, RunId,
     artifact::{
         ArtifactDetail, ArtifactSummary, ArtifactVersionId, BlobPresignRequest, BlobPresignResponse, BlobRecord,
-        BlobUploaded, CreateArtifact, PatchArtifact, check_blake3, check_rel_path,
+        BlobUploaded, CreateArtifact, PatchArtifact, check_blake3, check_content_type, check_rel_path,
     },
 };
 
@@ -80,6 +80,9 @@ impl Store {
     ) -> Result<BlobPresignResponse> {
         self.check_writable()?;
         let blake3 = check_blake3(&req.blake3)?;
+        if let Some(ct) = &req.content_type {
+            check_content_type(ct)?;
+        }
         if req.size > MAX_BLOB_SIZE {
             return Err(Error::TooLarge(format!("a blob holds at most {} MiB", MAX_BLOB_SIZE >> 20)));
         }
@@ -102,18 +105,31 @@ impl Store {
                 expires_at_ms: None,
             });
         }
-        // Also check storage directly in case an out-of-band upload already placed the object.
+        // Also check storage directly in case an out-of-band upload already placed the object,
+        // verifying both byte length and BLAKE3 digest before registering in the catalog.
         let path = blob_path(&project.org, &blake3);
         let io = self.engine().io().clone();
-        let on_disk = blocking(move || Ok(io.size(&path).ok())).await?;
-        if let Some(actual_size) = on_disk
-            && actual_size == req.size
-        {
+        let expected_size = req.size;
+        let expected_hash = blake3.clone();
+        let verified_on_disk = blocking(move || {
+            let Ok(actual_size) = io.size(&path) else { return Ok(false) };
+            if actual_size != expected_size {
+                return Ok(false);
+            }
+            if actual_size == 0 {
+                return Ok(blake3::hash(&[]).to_hex().as_str() == expected_hash);
+            }
+            let mut ranges = io.get_ranges(&path, &[0..actual_size])?;
+            let data = ranges.pop().unwrap_or_default();
+            Ok(blake3::hash(&data).to_hex().as_str() == expected_hash)
+        })
+        .await?;
+        if verified_on_disk {
             self.runs
                 .put_blob(&BlobRecord {
                     org: project.org.clone(),
                     blake3: blake3.clone(),
-                    size: actual_size,
+                    size: req.size,
                     content_type: req.content_type.clone(),
                     created_at: now_ms(),
                     pending_until_ms: Some(pin_until),
@@ -193,6 +209,7 @@ impl Store {
     /// Stores raw bytes directly as a content-addressed blob under `org`.
     pub async fn put_blob_direct(&self, org: &str, data: Bytes, content_type: Option<String>) -> Result<BlobRecord> {
         self.check_writable()?;
+        let content_type = content_type.filter(|ct| check_content_type(ct).is_ok());
         let size = data.len() as u64;
         if size > MAX_BLOB_SIZE {
             return Err(Error::TooLarge(format!("a blob holds at most {} MiB", MAX_BLOB_SIZE >> 20)));
@@ -326,9 +343,19 @@ impl Store {
     /// 0-based line `offset`. Overlapping retries overwrite the same line indices without duplicating.
     /// Returns the total number of lines now stored.
     pub async fn append_log_lines(&self, run: RunId, offset: i64, lines: &[String]) -> Result<i64> {
+        const MAX_LOG_LINES: usize = 1_000_000;
+        const MAX_CHUNK_LINES: usize = 100_000;
+        const MAX_OFFSET_GAP: usize = 65_536;
         self.check_writable()?;
-        if !(0..=10_000_000).contains(&offset) {
-            return Err(Error::invalid("log line offset must be between 0 and 10,000,000"));
+        if !(0..=MAX_LOG_LINES as i64).contains(&offset) {
+            return Err(Error::invalid("log line offset must be between 0 and 1,000,000"));
+        }
+        if lines.len() > MAX_CHUNK_LINES {
+            return Err(Error::TooLarge("a log chunk holds at most 100,000 lines".into()));
+        }
+        let base = offset as usize;
+        if base.saturating_add(lines.len()) > MAX_LOG_LINES {
+            return Err(Error::TooLarge("console log holds at most 1,000,000 lines".into()));
         }
         self.runs.get_run_by_id(run).await?;
         self.runs.claim(run).await?;
@@ -346,9 +373,17 @@ impl Store {
         if stored.last().is_some_and(String::is_empty) {
             stored.pop();
         }
-        let base = offset as usize;
+        if base > stored.len() + MAX_OFFSET_GAP {
+            return Err(Error::invalid("log line offset jumps too far ahead of stored log"));
+        }
         for (i, raw) in lines.iter().enumerate() {
-            let clean = trk_core::redact::text(raw.trim_end_matches(['\r', '\n']));
+            let single = raw.trim_end_matches(['\r', '\n']);
+            let single = if single.contains(['\r', '\n']) {
+                std::borrow::Cow::Owned(single.replace(['\r', '\n'], " "))
+            } else {
+                std::borrow::Cow::Borrowed(single)
+            };
+            let clean = trk_core::redact::text(&single);
             let idx = base + i;
             if idx < stored.len() {
                 stored[idx] = clean;
