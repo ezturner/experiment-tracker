@@ -29,7 +29,7 @@ arrow-schema = "60.3"
 arrow-select = "60.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http2"] }
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 bytemuck = { version = "1.25", features = ["derive"] }
 bytes = "1"
@@ -42,8 +42,6 @@ datafusion = { version = "56.1", default-features = false, features = [
 ] }
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "wgpu", "wayland", "x11"] }
 egui_extras = { version = "0.38.1", default-features = false }
-# `ring` spares native builds the C toolchain that `aws-lc` needs.
-ehttp = { version = "0.8", default-features = false, features = ["rustls-ring"] }
 flate2 = "1"
 futures = "0.3"
 libc = "0.2"
@@ -54,7 +52,8 @@ object_store = { version = "0.14.3", default-features = false, features = ["aws-
 parking_lot = "0.12"
 parquet = { version = "60.3", default-features = false, features = ["arrow", "zstd"] }
 rayon = "1.12"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# Uses `rustls-no-provider` with the workspace's `ring` crypto provider (zero OpenSSL / `aws-lc`).
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
 rustc-hash = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -62,7 +61,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio-rustls"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 tower-http = { version = "0.7", features = ["cors", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

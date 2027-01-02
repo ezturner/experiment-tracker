@@ -11,7 +11,7 @@ publish.workspace = true
 trk-core.workspace = true
 blake3.workspace = true
 # Shares the workspace's rustls + ring stack so `https://` servers work without OpenSSL/C toolchains.
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
