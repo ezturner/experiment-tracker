@@ -104,9 +104,9 @@ spec:
 
         - alert: TrkLiveRingNearCapacity
           expr: >-
-            trk_engine_live_ring_capacity_bytes > 0
-            and
             (trk_engine_live_bytes / trk_engine_live_ring_capacity_bytes) > 0.85
+            and
+            (trk_engine_live_ring_capacity_bytes > 0)
           for: 5m
           labels:
             severity: warning
@@ -126,7 +126,7 @@ spec:
           expr: >-
             haproxy_backend_active_servers{proxy=~"trackers|trackers_watch"} == 0
             or
-            haproxy_backend_up{proxy=~"trackers|trackers_watch"} == 0
+            max without (state) (haproxy_backend_status{proxy=~"trackers|trackers_watch",state="UP"}) == 0
           for: 2m
           labels:
             severity: critical

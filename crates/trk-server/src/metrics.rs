@@ -32,8 +32,10 @@ pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=ut
 /// Defensive upper bound on distinct route templates tracked before collapsing to `"overflow"`.
 const MAX_ROUTES: usize = 256;
 
-/// Defensive upper bound on distinct HTTP status codes per `(route, method)`.
+/// Defensive upper bound on distinct HTTP status series per `(route, method)` (`63` exact numeric
+/// status codes plus `1` explicit `status="other"` overflow series, keeping total series `<= 64`).
 const MAX_STATUSES_PER_METHOD: usize = 64;
+const MAX_REAL_STATUSES_PER_METHOD: usize = MAX_STATUSES_PER_METHOD - 1;
 
 /// Fixed latency histogram upper bounds in nanoseconds (`0.005s` through `10.0s`).
 const BUCKET_BOUNDS_NS: [u64; 11] = [
@@ -108,23 +110,34 @@ impl LatencyHistogram {
 #[derive(Default)]
 struct MethodMetrics {
     statuses: RwLock<BTreeMap<u16, Arc<AtomicU64>>>,
+    overflow_status: AtomicU64,
     histogram: LatencyHistogram,
 }
 
 impl MethodMetrics {
     fn record(&self, status: u16, duration: Duration) {
         self.histogram.observe(duration);
-        if let Some(counter) = self.statuses.read().get(&status) {
-            counter.fetch_add(1, Relaxed);
-            return;
+        {
+            let read = self.statuses.read();
+            if let Some(counter) = read.get(&status) {
+                counter.fetch_add(1, Relaxed);
+                return;
+            }
+            if read.len() >= MAX_REAL_STATUSES_PER_METHOD {
+                self.overflow_status.fetch_add(1, Relaxed);
+                return;
+            }
         }
         let mut map = self.statuses.write();
         if let Some(counter) = map.get(&status) {
             counter.fetch_add(1, Relaxed);
             return;
         }
-        let key = if map.len() < MAX_STATUSES_PER_METHOD { status } else { (status / 100) * 100 };
-        map.entry(key).or_insert_with(|| Arc::new(AtomicU64::new(0))).fetch_add(1, Relaxed);
+        if map.len() < MAX_REAL_STATUSES_PER_METHOD {
+            map.insert(status, Arc::new(AtomicU64::new(1)));
+        } else {
+            self.overflow_status.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -249,6 +262,92 @@ fn write_u64_metric(out: &mut String, name: &str, kind: &str, help: &str, value:
     let _ = writeln!(out, "{name} {value}");
 }
 
+fn render_http_metrics(out: &mut String, http_metrics: &HttpMetrics) {
+    let route_snapshot: Vec<(String, Arc<RouteMetrics>)> = {
+        let guard = http_metrics.routes.read();
+        let mut list: Vec<(String, Arc<RouteMetrics>)> =
+            guard.iter().map(|(k, v)| (k.as_ref().to_owned(), v.clone())).collect();
+        // Include overflow bucket in deterministic alphabetical position if it was ever hit.
+        let overflow_used = http_metrics
+            .overflow_route
+            .methods
+            .iter()
+            .any(|m| !m.statuses.read().is_empty() || m.overflow_status.load(Relaxed) > 0);
+        if overflow_used {
+            list.push(("overflow".to_owned(), http_metrics.overflow_route.clone()));
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        list
+    };
+
+    write_header(
+        out,
+        "trk_http_requests_total",
+        "counter",
+        "Total HTTP requests handled, labeled by normalized method, matched route template, and status code.",
+    );
+    for (m_idx, method) in METHODS.iter().enumerate() {
+        for (route, rm) in &route_snapshot {
+            let statuses: Vec<(u16, u64)> = rm.methods[m_idx]
+                .statuses
+                .read()
+                .iter()
+                .map(|(&code, cnt)| (code, cnt.load(Relaxed)))
+                .filter(|&(_, cnt)| cnt > 0)
+                .collect();
+            for (status, count) in statuses {
+                out.push_str("trk_http_requests_total{method=\"");
+                push_escaped_label(out, method);
+                out.push_str("\",route=\"");
+                push_escaped_label(out, route);
+                let _ = writeln!(out, "\",status=\"{status}\"}} {count}");
+            }
+            let overflow_count = rm.methods[m_idx].overflow_status.load(Relaxed);
+            if overflow_count > 0 {
+                out.push_str("trk_http_requests_total{method=\"");
+                push_escaped_label(out, method);
+                out.push_str("\",route=\"");
+                push_escaped_label(out, route);
+                let _ = writeln!(out, "\",status=\"other\"}} {overflow_count}");
+            }
+        }
+    }
+
+    write_header(
+        out,
+        "trk_http_request_duration_seconds",
+        "histogram",
+        "HTTP request latency distribution in seconds by normalized method and matched route template.",
+    );
+    for (m_idx, method) in METHODS.iter().enumerate() {
+        for (route, rm) in &route_snapshot {
+            let Some((buckets, sum)) = rm.methods[m_idx].histogram.snapshot() else {
+                continue;
+            };
+            for (le, &cum_count) in BUCKET_LABELS.iter().zip(&buckets) {
+                out.push_str("trk_http_request_duration_seconds_bucket{method=\"");
+                push_escaped_label(out, method);
+                out.push_str("\",route=\"");
+                push_escaped_label(out, route);
+                let _ = writeln!(out, "\",le=\"{le}\"}} {cum_count}");
+            }
+            out.push_str("trk_http_request_duration_seconds_sum{method=\"");
+            push_escaped_label(out, method);
+            out.push_str("\",route=\"");
+            push_escaped_label(out, route);
+            out.push_str("\"} ");
+            push_f64(out, sum);
+            out.push('\n');
+
+            out.push_str("trk_http_request_duration_seconds_count{method=\"");
+            push_escaped_label(out, method);
+            out.push_str("\",route=\"");
+            push_escaped_label(out, route);
+            let _ = writeln!(out, "\"}} {}", buckets[11]);
+        }
+    }
+}
+
 /// Renders all server, query, SSE watch, semaphore, and storage engine metrics in Prometheus
 /// Text Exposition Format `0.0.4`.
 pub fn render(app: &Shared) -> String {
@@ -274,77 +373,7 @@ pub fn render(app: &Shared) -> String {
     out.push('\n');
 
     // 2. HTTP request counters & latency histograms (snapshot route map once for deterministic output)
-    let route_snapshot: Vec<(String, Arc<RouteMetrics>)> = {
-        let guard = app.http_metrics.routes.read();
-        let mut list: Vec<(String, Arc<RouteMetrics>)> =
-            guard.iter().map(|(k, v)| (k.as_ref().to_owned(), v.clone())).collect();
-        // Include overflow bucket in deterministic alphabetical position if it was ever hit.
-        let overflow_used = app.http_metrics.overflow_route.methods.iter().any(|m| !m.statuses.read().is_empty());
-        if overflow_used {
-            list.push(("overflow".to_owned(), app.http_metrics.overflow_route.clone()));
-            list.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        list
-    };
-
-    write_header(
-        &mut out,
-        "trk_http_requests_total",
-        "counter",
-        "Total HTTP requests handled, labeled by normalized method, matched route template, and status code.",
-    );
-    for (m_idx, method) in METHODS.iter().enumerate() {
-        for (route, rm) in &route_snapshot {
-            let statuses: Vec<(u16, u64)> = rm.methods[m_idx]
-                .statuses
-                .read()
-                .iter()
-                .map(|(&code, cnt)| (code, cnt.load(Relaxed)))
-                .filter(|&(_, cnt)| cnt > 0)
-                .collect();
-            for (status, count) in statuses {
-                out.push_str("trk_http_requests_total{method=\"");
-                push_escaped_label(&mut out, method);
-                out.push_str("\",route=\"");
-                push_escaped_label(&mut out, route);
-                let _ = writeln!(out, "\",status=\"{status}\"}} {count}");
-            }
-        }
-    }
-
-    write_header(
-        &mut out,
-        "trk_http_request_duration_seconds",
-        "histogram",
-        "HTTP request latency distribution in seconds by normalized method and matched route template.",
-    );
-    for (m_idx, method) in METHODS.iter().enumerate() {
-        for (route, rm) in &route_snapshot {
-            let Some((buckets, sum)) = rm.methods[m_idx].histogram.snapshot() else {
-                continue;
-            };
-            for (le, &cum_count) in BUCKET_LABELS.iter().zip(&buckets) {
-                out.push_str("trk_http_request_duration_seconds_bucket{method=\"");
-                push_escaped_label(&mut out, method);
-                out.push_str("\",route=\"");
-                push_escaped_label(&mut out, route);
-                let _ = writeln!(out, "\",le=\"{le}\"}} {cum_count}");
-            }
-            out.push_str("trk_http_request_duration_seconds_sum{method=\"");
-            push_escaped_label(&mut out, method);
-            out.push_str("\",route=\"");
-            push_escaped_label(&mut out, route);
-            out.push_str("\"} ");
-            push_f64(&mut out, sum);
-            out.push('\n');
-
-            out.push_str("trk_http_request_duration_seconds_count{method=\"");
-            push_escaped_label(&mut out, method);
-            out.push_str("\",route=\"");
-            push_escaped_label(&mut out, route);
-            let _ = writeln!(out, "\"}} {}", buckets[11]);
-        }
-    }
+    render_http_metrics(&mut out, &app.http_metrics);
 
     // 3. Query singleflight & result cache metrics
     let q = &app.queries;
@@ -470,7 +499,7 @@ pub fn render(app: &Shared) -> String {
         &mut out,
         "trk_engine_points_total",
         "counter",
-        "Total scalar and routing data points appended to the storage engine.",
+        "Total scalar data points appended to the storage engine.",
         e.points,
     );
     write_u64_metric(
@@ -587,5 +616,39 @@ mod tests {
         m.observe(&custom, "/v1/route-0", 200, Duration::from_micros(50));
         let rm = m.routes.read().get("/v1/route-0").cloned().unwrap();
         assert_eq!(rm.methods[4].statuses.read().get(&200).unwrap().load(Relaxed), 1);
+    }
+
+    #[test]
+    fn status_codes_cap_strictly_at_64_series_and_route_overflow_to_other() {
+        let m = HttpMetrics::new();
+        // Record 120 distinct status codes on the same (method, route).
+        for code in 100..220u16 {
+            m.observe(&Method::POST, "/v1/projects/{project}/runs", code, Duration::from_micros(25));
+        }
+        // Repeat both an in-cap status and an overflow status to verify steady-state increments.
+        m.observe(&Method::POST, "/v1/projects/{project}/runs", 100, Duration::from_micros(25));
+        m.observe(&Method::POST, "/v1/projects/{project}/runs", 599, Duration::from_micros(25));
+
+        let rm = m.routes.read().get("/v1/projects/{project}/runs").cloned().unwrap();
+        let post = &rm.methods[6]; // POST
+        let real_len = post.statuses.read().len();
+        assert_eq!(real_len, MAX_REAL_STATUSES_PER_METHOD, "expected 63 exact status entries");
+        assert!(real_len < MAX_STATUSES_PER_METHOD, "real status slots must leave room for overflow series");
+        assert_eq!(post.statuses.read().get(&100).unwrap().load(Relaxed), 2);
+        // Codes 100..163 (63 codes) take the real slots; codes 163..220 (57 codes) + 599 (1) go to `other` (58).
+        assert!(!post.statuses.read().contains_key(&163));
+        assert!(!post.statuses.read().contains_key(&599));
+        assert_eq!(post.overflow_status.load(Relaxed), 58);
+
+        let mut rendered = String::new();
+        render_http_metrics(&mut rendered, &m);
+        let total_status_lines = rendered.lines().filter(|l| l.starts_with("trk_http_requests_total{")).count();
+        assert_eq!(total_status_lines, MAX_STATUSES_PER_METHOD, "emitted status lines must cap strictly at 64");
+        assert!(
+            rendered.contains(
+                "trk_http_requests_total{method=\"POST\",route=\"/v1/projects/{project}/runs\",status=\"other\"} 58\n"
+            ),
+            "missing status=\"other\" overflow line:\n{rendered}"
+        );
     }
 }

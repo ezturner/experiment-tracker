@@ -234,6 +234,10 @@ pub trait MetricStoreV4: Send + Sync {
     /// Publishes finished segments that never went through the WAL (seeders, importers).
     async fn import_segments(&self, seal: SealCommit) -> Result<()>;
     fn stats(&self) -> EngineStats;
+    /// Configured capacity of the unsealed in-memory live ring, in bytes (`0` when unbounded/absent).
+    fn live_ring_bytes(&self) -> usize {
+        0
+    }
 
     /// Like [`Self::head`], bypassing follower tail-refresh throttling when `min_snapshot` is
     /// ahead of the locally cached head (guaranteeing read-your-writes across replicas).

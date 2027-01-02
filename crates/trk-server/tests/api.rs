@@ -1855,4 +1855,35 @@ async fn main_listener_metrics_obey_expose_flag_and_bearer_auth() {
         "{text}"
     );
     guarded.server.stop().await.unwrap();
+
+    // 3. Standalone `trk_server::app(store, ...)` reads custom `live_ring_bytes` from `store` directly.
+    let custom_dir = tempfile::tempdir().unwrap();
+    let mut cfg = trk_store::StoreConfig::new(trk_store::Mode::File, custom_dir.path().join("data"));
+    cfg.engine.live_ring_bytes = 32 << 20;
+    let store = trk_store::Store::open(cfg).await.unwrap();
+    let router = trk_server::app(store.clone(), Options { expose_metrics_on_main: true, ..Options::default() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let client =
+        trk_core::http::build_client(&format!("http://{addr}"), std::time::Duration::from_secs(5), None).unwrap();
+    let resp = client.get(format!("http://{addr}/metrics")).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    let custom_samples = parse_prometheus_text(&body);
+    assert!(
+        custom_samples.contains(&("trk_engine_live_ring_capacity_bytes".to_owned(), (32 << 20) as f64)),
+        "expected custom 32 MiB live_ring_capacity_bytes in app():\n{body}"
+    );
+    let _ = tx.send(());
+    serve_task.await.unwrap();
+    store.close().await.unwrap();
 }

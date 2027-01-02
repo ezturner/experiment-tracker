@@ -98,21 +98,16 @@ type Shared = Arc<App>;
 
 /// The complete service for an open store.
 pub fn app(store: Arc<Store>, options: Options) -> Router {
-    let default_ring = StoreConfig::new(store.mode, store.data.clone()).engine.live_ring_bytes as u64;
-    build_app(store, options, tokio::sync::watch::channel(false).0, default_ring).0
+    build_app(store, options, tokio::sync::watch::channel(false).0).0
 }
 
-fn build_app(
-    store: Arc<Store>,
-    options: Options,
-    draining: tokio::sync::watch::Sender<bool>,
-    live_ring_capacity_bytes: u64,
-) -> (Router, Shared) {
+fn build_app(store: Arc<Store>, options: Options, draining: tokio::sync::watch::Sender<bool>) -> (Router, Shared) {
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let web = options.web_dir.clone();
     let expose_metrics = options.expose_metrics_on_main;
     let cors = cors(&options);
     let result_cache_bytes = if store.cache_enabled() { options.result_cache_bytes } else { 0 };
+    let live_ring_capacity_bytes = store.metrics.live_ring_bytes() as u64;
     let sql_engine = trk_sql::open(store.clone(), options.sql.clone()).unwrap_or_else(|e| {
         tracing::error!("falling back to DataFusion SQL engine: {e}");
         Arc::new(trk_sql::Sql::new(store.clone()))
@@ -241,8 +236,9 @@ impl Running {
     /// an error as well if something still uses the store, for then the directory stays locked.
     pub async fn stop(self) -> Result<()> {
         let Self { store, draining, main, metrics, .. } = self;
-        // Tell open SSE watch streams to emit `draining` and close cleanly before shutdown.
-        let _ = draining.send(true);
+        // Tell open and late-arriving SSE watch streams to emit `draining` and close cleanly before
+        // shutdown (`send_replace` updates the stored state even when 0 receivers exist yet).
+        let _ = draining.send_replace(true);
         let late = match metrics {
             Some(m) => {
                 let (late_main, late_metrics) = tokio::join!(finish_listener(main), finish_listener(m));
@@ -298,11 +294,10 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         None => None,
     };
     let metrics_addr = metrics_listener.as_ref().map(|(_, a)| *a);
-    let live_ring_capacity_bytes = cfg.engine.live_ring_bytes as u64;
     let store = Store::open(cfg).await?;
     let (draining, _) = tokio::sync::watch::channel(false);
     let resolved_options = Options { listen: addr, metrics_listen: metrics_addr, ..options };
-    let (service, state) = build_app(store.clone(), resolved_options, draining.clone(), live_ring_capacity_bytes);
+    let (service, state) = build_app(store.clone(), resolved_options, draining.clone());
     let metrics = metrics_listener.map(|(m_listener, _)| spawn_listener(m_listener, metrics::router(state.clone())));
     drop(state);
     let main = spawn_listener(listener, service);

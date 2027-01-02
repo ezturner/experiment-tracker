@@ -108,7 +108,7 @@ trk serve --mode file --listen 127.0.0.1:8080 --expose-metrics
 | `trk_engine_wal_bytes` | `gauge` | — | Total on-disk size of active local write-ahead log segment files, in bytes. |
 | `trk_engine_wal_files` | `gauge` | — | Number of active local write-ahead log segment files on disk. |
 | `trk_engine_batches_total` | `counter` | — | Total metric batches appended to the storage engine. |
-| `trk_engine_points_total` | `counter` | — | Total scalar and MoE routing data points appended to the storage engine. |
+| `trk_engine_points_total` | `counter` | — | Total scalar data points appended to the storage engine. |
 | `trk_engine_group_commits_total` | `counter` | — | Total WAL group-commit flushes completed. |
 | `trk_engine_seals_total` | `counter` | — | Total live-tail seal operations producing immutable Parquet segments. |
 | `trk_engine_compactions_total` | `counter` | — | Total background segment compactions completed. |
@@ -144,7 +144,7 @@ frontend metrics
 Key HAProxy metrics used by the bundled dashboard and alerts:
 
 - `haproxy_backend_active_servers{proxy=~"trackers|trackers_watch"}` — healthy tracker replicas passing `GET /readyz`.
-- `haproxy_backend_up{proxy=~"trackers|trackers_watch"}` — `1` when the backend pool has at least one healthy replica, `0` when completely down.
+- `haproxy_backend_status{proxy=~"trackers|trackers_watch",state="UP"}` — `1` when the backend pool is `UP`, `0` otherwise.
 - `haproxy_backend_current_sessions{proxy=~"trackers|trackers_watch"}` — active connections (isolating SSE watch fan-out from ingest budgets).
 - `haproxy_backend_current_queue{proxy=~"trackers|trackers_watch"}` — requests queued waiting for a `maxconn` slot.
 - `haproxy_backend_http_responses_total{proxy=~"trackers|trackers_watch",code="..."}` — response rate by HTTP status class (`2xx`, `4xx`, `5xx`).
@@ -285,14 +285,14 @@ Alert definitions live in [`deploy/monitoring/prometheus-alerts.yaml`](../deploy
   2. Ensure reverse proxies / Ingress controllers disable response buffering (`X-Accel-Buffering: no`, `proxy-buffering: "off"`).
 
 ### `TrkLiveRingNearCapacity`
-- **Condition:** `trk_engine_live_bytes / trk_engine_live_ring_capacity_bytes > 0.85` for `5m` (`warning`).
+- **Condition:** `(trk_engine_live_bytes / trk_engine_live_ring_capacity_bytes) > 0.85 and (trk_engine_live_ring_capacity_bytes > 0)` for `5m` (`warning`).
 - **Impact:** Unsealed batches are accumulating faster than background seal workers write Parquet segments. Reaching `100%` triggers `429 Busy` backpressure until sealing frees ring space.
 - **Remediation:**
   1. Check whether `rate(trk_engine_seals_total[5m])` dropped to zero—this usually indicates object storage (`S3`) or segment disk write failures (`503` on seal).
   2. If `trk_engine_seals_total` is advancing normally under heavy write concurrency, increase `--live-ring-mib` (`TRK_LIVE_RING_MIB`) together with container memory limits, or add cluster replicas.
 
 ### `TrkRouterBackendDown`
-- **Condition:** `haproxy_backend_active_servers == 0` or `haproxy_backend_up == 0` on `trackers` or `trackers_watch` for `2m` (`critical`).
+- **Condition:** `haproxy_backend_active_servers == 0` or `haproxy_backend_status{state="UP"} == 0` on `trackers` or `trackers_watch` for `2m` (`critical`).
 - **Impact:** Cluster router has zero healthy `trk-server` backends passing `GET /readyz`; all client traffic fails with `503`.
 - **Remediation:**
   1. Because `/readyz` checks `runs.ping()` against PostgreSQL, a cluster-wide drop to zero active backends almost always indicates PostgreSQL unavailability, exhausted PG `max_connections`, or failed schema/credential rotation.

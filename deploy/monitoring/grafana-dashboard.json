@@ -821,9 +821,15 @@
           "expr": "haproxy_backend_active_servers{proxy=~\"trackers|trackers_watch\"}",
           "legendFormat": "{{instance}} {{proxy}} active",
           "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "haproxy_backend_status{proxy=~\"trackers|trackers_watch\",state=\"UP\"}",
+          "legendFormat": "{{instance}} {{proxy}} UP",
+          "refId": "B"
         }
       ],
-      "title": "HAProxy Active Backend Replicas",
+      "title": "HAProxy Active Backend Replicas & UP Status",
       "type": "timeseries"
     },
     {
