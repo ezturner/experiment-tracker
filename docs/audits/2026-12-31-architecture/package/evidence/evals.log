@@ -1,0 +1,87 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== evals ==
+
+running 12 tests
+test absent_holdout ... 
+thread 'absent_holdout' (4162056) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:255:5:
+assertion `left == right` failed
+  left: (Some("failed"), Some(1))
+ right: (Some("missing"), Some(0))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test clipped_bucket ... 
+thread 'clipped_bucket' (4162702) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:142:5:
+assertion `left == right` failed
+  left: (80.0, 80.0)
+ right: (60.0, 60.0)
+FAILED
+test copy_summary ... 
+thread 'copy_summary' (4163397) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:179:5:
+assertion `left == right` failed: eval_matrix(project="lab", runs=["base@1000", "summary@1000"], baseline="base@1000") -> {"baseline":{"provenance":"ckpt","run":"base","snapshot":2,"step":1000},"cols":["run","bench","val","delta","z"],"compared":[{"provenance":"ckpt","run":"summary","snapshot":3,"step":1000,"summary":{"hash_drifts":0,"heldout":"missing","losses":1,"mean_z_delta":-10,"missing":0,"ties":0,"wins":0}}],"evals":1,"next_hint":"compare_runs(run_a=\"base\", run_b=\"summary\")","project":"lab","snapshot":2,"top_gains":[],"top_regressions":[["summary@1k","accuracy",60,-10,-40]]}
+  left: 1
+ right: 0
+FAILED
+test full_bucket_distinct_writers ... 
+thread 'full_bucket_distinct_writers' (4164091) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:147:5:
+assertion `left == right` failed
+  left: (60.0, 60.0)
+ right: (80.0, 80.0)
+FAILED
+test goal ... 
+thread 'goal' (4164771) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:155:5:
+assertion `left == right` failed
+  left: (Maximize, 1, 1, Some(1), Some(0))
+ right: (Minimize, 2, 0, Some(0), Some(2))
+FAILED
+test hash_order ... 
+thread 'hash_order' (4165469) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:186:5:
+assertion `left == right` failed
+  left: Object {"hash_drifts": Number(0), "heldout": String("ok"), "losses": Number(0), "mean_z_delta": Number(0), "missing": Number(0), "ties": Number(1), "wins": Number(0)}
+ right: Object {"hash_drifts": Number(1), "heldout": String("failed"), "losses": Number(0), "mean_z_delta": Number(0), "missing": Number(0), "ties": Number(1), "wins": Number(0)}
+FAILED
+test inherited_hash ... 
+thread 'inherited_hash' (4166278) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:193:5:
+assertion `left == right` failed: {"baseline":{"provenance":"ckpt","run":"one","snapshot":2,"step":1000},"cols":["run","bench","val","delta","z"],"compared":[{"provenance":"ckpt","run":"child","snapshot":2,"step":1000,"summary":{"hash_drifts":1,"heldout":"failed","losses":0,"mean_z_delta":0,"missing":0,"ties":1,"wins":0}}],"evals":1,"next_hint":"compare_runs(run_a=\"one\", run_b=\"child\")","project":"lab","snapshot":2,"top_gains":[],"top_regressions":[]}
+  left: (1, Some(1))
+ right: (0, Some(0))
+FAILED
+test pin ... 
+thread 'pin' (4166978) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:166:5:
+assertion `left == right` failed
+  left: (Some(80.0), None, Some(1200))
+ right: (Some(60.0), Some(2), Some(1000))
+FAILED
+test previous_run_snapshot ... 
+thread 'previous_run_snapshot' (4167650) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:270:5:
+eval_matrix(project="lab", runs=["base@1000", "history@1200"], baseline="base@1000", snapshot=4) for heads [2, 3]
+FAILED
+test same_step_lowest_writer ... 
+thread 'same_step_lowest_writer' (4168245) panicked at target/architecture-review-0af86bf/reviewers/evals/probe.rs:247:5:
+assertion `left == right` failed
+  left: (60.0, 60.0)
+ right: (80.0, 80.0)
+FAILED
+test single_writer_and_explicit_hash_controls ... ok
+test store_controls ... edge width=2 last={"bucket":3000,"count":1,"max":60.0,"max_step":3000,"max_writer":2,"median":60.0,"metric":1,"min":60.0,"nan_count":0}
+ranks width=2 last={"bucket":3000,"count":2,"max":80.0,"max_step":3001,"max_writer":4,"median":60.0,"metric":1,"min":60.0,"nan_count":0}
+tie width=1 last={"bucket":1000,"count":2,"max":80.0,"max_step":1000,"max_writer":5,"median":60.0,"metric":1,"min":60.0,"nan_count":0}
+dense width=2 last={"bucket":3000,"count":2,"max":80.0,"max_step":3001,"max_writer":7,"median":80.0,"metric":1,"min":60.0,"nan_count":0}
+ok
+
+failures:
+
+failures:
+    absent_holdout
+    clipped_bucket
+    copy_summary
+    full_bucket_distinct_writers
+    goal
+    hash_order
+    inherited_hash
+    pin
+    previous_run_snapshot
+    same_step_lowest_writer
+
+test result: FAILED. 2 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.89s
+
+Suites with failing assertions: evals

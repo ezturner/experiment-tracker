@@ -170,7 +170,7 @@ pub struct ColumnarScanRequest {
     pub scope: QueryScope,
     pub projection: Vec<ColumnId>,               // only requested columns fetched via byte-range GETs
     pub ordered: bool,
-    pub memory_budget_bytes: usize,
+    pub memory_budget_bytes: usize,              // charged per row returned, so the same live and sealed; `TooLarge` past it
     pub deadline: Duration,
 }
 
@@ -196,6 +196,8 @@ pub trait RunStoreV4: Send + Sync {
     // Projects, Runs, Attempts, Writers & Dictionaries
     async fn ensure_project(&self, org: &str, slug: &str) -> Result<ProjectRecord>;
     async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<Version>;
+    /// Merges the fields in `patch` in the transaction that checks the version.
+    async fn patch_run(&self, run: RunId, patch: &PatchRun, expected: Option<Version>) -> Result<(RunState, RunRecordV4)>;
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)>;
     async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<ArrowRecordBatch>;
     async fn create_or_join_attempt(&self, run: RunId, spec: &AttemptSpec) -> Result<AttemptRecord>;

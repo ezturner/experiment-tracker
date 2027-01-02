@@ -1,4 +1,4 @@
-//! Screen 5: every rank's step time in one strip, and what the slowest one did differently.
+//! Screen 5: how long every rank took for a step, in one strip, and what the slowest one did differently.
 
 use crate::{
     app::{Cx, Menu},
@@ -45,7 +45,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         let row = |y: f32, h: f32| Rect::from_min_size(all.min + vec2(0.0, y), vec2(all.width(), h));
         let s = cx.session.profile().cloned();
         let f = cx.session.flame().cloned();
-        selectors(cx, ui, s.as_deref(), f.as_deref(), row(0.0, SELECTORS));
+        selectors(cx, ui, s.as_deref(), row(0.0, SELECTORS));
         paint::hline(ui.painter(), all.x_range().into(), top.bottom() - 1.0, t.hairline);
         let (Some(s), Some(f)) = (s, f) else {
             return chrome::missing_files(cx, ui, Rect::from_min_max(row(SELECTORS, 0.0).min, all.max));
@@ -55,7 +55,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         let start = Instant::now();
         let height = (0.24 * all.height()).clamp(130.0, 180.0).round();
         let strip_area = row(top.height(), height);
-        strip(cx, ui, &s, &f, strip_area);
+        strip(cx, ui, &s, strip_area);
         paint::hline(ui.painter(), all.x_range().into(), strip_area.bottom() - 1.0, t.hairline);
         let below = Rect::from_min_max(pos2(all.left(), strip_area.bottom()), all.max);
         let side = if cx.scene.traces.table { (0.28 * all.width()).clamp(260.0, 360.0).round() } else { 0.0 };
@@ -78,10 +78,6 @@ pub fn keys(cx: &mut Cx<'_>, ctx: &egui::Context) {
     }
     if pressed(egui::Key::CloseBracket) {
         s.table = !s.table;
-    }
-    if pressed(egui::Key::Num0) {
-        s.zoom = None;
-        s.pinned = None;
     }
     if pressed(egui::Key::P) {
         perfetto(cx);
@@ -114,7 +110,7 @@ pub fn save(cx: &mut Cx<'_>) {
 
 // ------------------------------------------------------------------------------------ the top rows
 
-fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&Flame>, r: Rect) {
+fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, r: Rect) {
     let t = cx.t;
     let Some(d) = cx.session.detail().cloned() else { return };
     let mut bar = Bar::new(ui, t, r);
@@ -144,13 +140,26 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
         (Pick::Slowest, None) => "slowest".into(),
         (Pick::Median, _) => "median".into(),
     };
-    let ref_label = match step.and_then(|st| cx.scene.traces.effective_ref_step(st)) {
-        Some(rs) => format!("{}@{}", label(cx.scene.traces.reference), format::steps(rs)),
-        None => label(cx.scene.traces.reference),
+    let took = |p: Pick| {
+        let s = s?;
+        let Some(rank) = traces::rank_of(p, s) else { return Some(s.p50_ms) };
+        s.ranks.iter().find(|r| r.facts.rank == rank).map(|r| r.took_ms())
+    };
+    let eff_ref_step = step.and_then(|st| cx.scene.traces.effective_ref_step(st));
+    let (ref_label, ref_value) = match eff_ref_step {
+        Some(rs) => {
+            let v = if cx.scene.traces.reference == Pick::Median {
+                d.traces.iter().find(|t| t.step == rs).map(|t| t.p50_ms)
+            } else {
+                cx.session.flame().map(|f| f.ref_ms)
+            };
+            (format!("{}@{}", label(cx.scene.traces.reference), format::steps(rs)), v)
+        }
+        None => (label(cx.scene.traces.reference), took(cx.scene.traces.reference)),
     };
     for (name, id, text_label, value, menu) in [
-        ("Tgt: ", "target", label(cx.scene.traces.target), f.map(|f| f.target_ms), Menu::Target),
-        ("Ref: ", "ref", ref_label, f.map(|f| f.ref_ms), Menu::Reference),
+        ("Tgt: ", "target", label(cx.scene.traces.target), took(cx.scene.traces.target), Menu::Target),
+        ("Ref: ", "ref", ref_label, ref_value, Menu::Reference),
     ] {
         bar.gap(Side::Left, 10.0);
         bar.text(Side::Left, word(name));
@@ -167,7 +176,7 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
     // The list below whichever of the three is open.
     let Some((menu, at)) = cx.local.menu else { return };
     let row = |r: &trk_core::trace::RankTime, p50: f64| {
-        (format!("{}  {:.1}ms", r.label, r.total_ms), format!("{:+.1}%", 100.0 * (r.total_ms / p50 - 1.0)))
+        (format!("{}  {:.1}ms", r.label, r.took_ms()), format!("{:+.1}%", 100.0 * (r.took_ms() / p50 - 1.0)))
     };
     type MenuRow = (String, String);
     type RefChoice = (Pick, Option<i64>);
@@ -253,13 +262,16 @@ fn diagnosis(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, f: &Flame, r: Rect)
     let d = traces::diagnose(f);
     bar.text(
         Side::Left,
-        mono("Δ ", t.ink_muted).then(&d.delta, font::mono(), if d.slow { t.spike_amber } else { t.ink_primary }),
+        mono("Δ work ", t.ink_muted).then(&d.delta, font::mono(), if d.slow { t.spike_amber } else { t.ink_primary }),
     );
     bar.separator(Side::Left);
+    let target = traces::rank_of(cx.scene.traces.target, s).and_then(|r| s.ranks.iter().find(|x| x.facts.rank == r));
     if d.causes.is_empty() {
         let calm = (s.p99_ms - s.p50_ms).abs();
         let text = if d.slow {
             "spread over many calls".into()
+        } else if target.is_some_and(|r| traces::outlier(r.took_ms(), s.p50_ms) != Outlier::No) {
+            "slow without more work: it waited, or did less at once".into()
         } else {
             format!("balanced: p99 is {calm:.1}ms from the median")
         };
@@ -267,7 +279,6 @@ fn diagnosis(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, f: &Flame, r: Rect)
     } else {
         bar.text(Side::Left, mono(&d.causes.join(" · "), t.spike_amber));
     }
-    let target = traces::rank_of(cx.scene.traces.target, s).and_then(|r| s.ranks.iter().find(|x| x.facts.rank == r));
     if let Some(heat) = target.and_then(traces::heat) {
         bar.separator(Side::Left);
         bar.text(Side::Left, mono(&heat, t.nan_vermilion));
@@ -302,7 +313,7 @@ fn cap(t: &WireframeTheme, o: Outlier) -> Option<Color32> {
     }
 }
 
-fn strip(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, f: &Flame, r: Rect) {
+fn strip(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, r: Rect) {
     let t = cx.t;
     let head = Rect::from_min_size(r.min, vec2(r.width(), TITLE));
     let slowest = s.ranks.iter().find(|x| x.facts.rank == s.straggler_rank);
@@ -319,10 +330,12 @@ fn strip(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, f: &Flame, r: Rect) {
     let mut bar = Bar::new(ui, t, Rect::from_min_max(head.min, pos2(head.right() - 160.0, head.bottom())));
     bar.text(Side::Left, Spans::new("RANK DURATION STRIP", font::small(), t.ink_primary));
     bar.gap(Side::Left, 6.0);
+    bar.text(Side::Left, Spans::new(traces::measure(s.ranked_by), font::tick(), t.ink_secondary));
+    bar.gap(Side::Left, 8.0);
     let facts = [("p50=", s.p50_ms, None), ("p99=", s.p99_ms, None), ("max=", 0.0, slowest)];
     for (name, ms, rank) in facts {
         let value = rank.map_or(format!("{ms:.0}ms"), |r| r.label.clone());
-        let ink = rank.and_then(|r| cap(t, traces::outlier(r.total_ms, s.p50_ms))).unwrap_or(t.ink_primary);
+        let ink = rank.and_then(|r| cap(t, traces::outlier(r.took_ms(), s.p50_ms))).unwrap_or(t.ink_primary);
         bar.text(Side::Left, Spans::new(name, font::tick(), t.ink_muted).then(value, font::tick(), ink));
         bar.gap(Side::Left, 8.0);
     }
@@ -343,7 +356,7 @@ fn strip(cx: &mut Cx<'_>, ui: &mut Ui, s: &TraceSummary, f: &Flame, r: Rect) {
     let at = |p: Pick| traces::rank_of(p, s).and_then(|r| s.ranks.iter().position(|x| x.facts.rank == r));
     let chosen = [at(cx.scene.traces.target), at(cx.scene.traces.reference)];
     let wanted: Vec<usize> = chosen.into_iter().flatten().collect();
-    let max = s.ranks.iter().map(|x| x.total_ms).fold(f.target_ms, f64::max).max(1e-9);
+    let max = s.ranks.iter().map(|x| x.took_ms()).fold(1e-9, f64::max);
     let hover = match traces::bars(&order, s, &wanted, area.height()) {
         Some(lanes) => bars(cx, ui, s, &lanes, chosen, area, x, max),
         None => columns(cx, ui, s, &traces::columns(&order, s, !by, area.width() - 70.0), chosen, area, max),
@@ -402,11 +415,11 @@ fn bars(
             mesh.add_colored_rect(rect(r.left(), r.right()).expand2(vec2(0.0, 1.0)), t.bg_selected);
         }
         let mut from = 0.0;
-        for (c, ms) in Category::ALL.into_iter().zip(rank.parts()) {
+        for (c, ms) in Category::ALL.into_iter().zip(rank.bar()) {
             mesh.add_colored_rect(rect(x(from), x(from + ms)), t.alpha(color(t, c), shade));
             from += ms;
         }
-        if let Some(c) = cap(t, traces::outlier(rank.total_ms, s.p50_ms)) {
+        if let Some(c) = cap(t, traces::outlier(rank.took_ms(), s.p50_ms)) {
             mesh.add_colored_rect(rect(x(from), x(from) + 2.0), c);
         }
     }
@@ -440,7 +453,7 @@ fn bars(
     };
     let first = |l: &&Lane| {
         let rank = s.ranks[l.rank].facts.rank;
-        let slow = traces::outlier(s.ranks[l.rank].total_ms, s.p50_ms) != Outlier::No;
+        let slow = traces::outlier(s.ranks[l.rank].took_ms(), s.p50_ms) != Outlier::No;
         match chosen.iter().position(|c| *c == Some(l.rank)) {
             Some(i) => i,
             None if hover == Some(l.rank) => 2,
@@ -458,7 +471,7 @@ fn bars(
             continue;
         }
         let role = chosen.iter().position(|c| *c == Some(l.rank));
-        let slow = cap(t, traces::outlier(rank.total_ms, s.p50_ms));
+        let slow = cap(t, traces::outlier(rank.took_ms(), s.p50_ms));
         let ink = slow.unwrap_or(if role.is_some() || hover == Some(l.rank) { t.ink_primary } else { t.ink_muted });
         let sign = match role {
             Some(0) => Spans::new("T ", font::tick(), t.accent_active),
@@ -469,9 +482,9 @@ fn bars(
         place(p, name, Align2::RIGHT_CENTER, sign.then(short(rank.facts.rank, s.ranks.len()), font::tick(), ink));
         if let Some(c) = slow.or(role.filter(|i| *i == 0).map(|_| t.ink_primary)) {
             let sign = if slow.is_some() { "▲ " } else { "" };
-            let text = format!("{sign}{:.0}ms ({:+.1}%)", rank.total_ms, 100.0 * (rank.total_ms / s.p50_ms - 1.0));
+            let text = format!("{sign}{:.0}ms ({:+.1}%)", rank.took_ms(), 100.0 * (rank.took_ms() / s.p50_ms - 1.0));
             // Past the line of the 99th percentile, which often ends where the bar does.
-            let from = x(rank.total_ms).max(x(s.p99_ms)) + 7.0;
+            let from = x(rank.took_ms()).max(x(s.p99_ms)) + 7.0;
             let at = Rect::from_min_max(pos2(from, y - 7.0), pos2(r.right(), y + 7.0));
             place(p, at, Align2::LEFT_CENTER, Spans::new(text, font::tick(), c));
         }
@@ -504,11 +517,11 @@ fn columns(
             mesh.add_colored_rect(rect(plot.top(), plot.bottom()).expand2(vec2(1.0, 0.0)), t.hairline_strong);
         }
         let mut from = 0.0;
-        for (c, ms) in Category::ALL.into_iter().zip(rank.parts()) {
+        for (c, ms) in Category::ALL.into_iter().zip(rank.bar()) {
             mesh.add_colored_rect(rect(y(from + ms), y(from)), color(t, c));
             from += ms;
         }
-        if let Some(c) = cap(t, traces::outlier(rank.total_ms, s.p50_ms)) {
+        if let Some(c) = cap(t, traces::outlier(rank.took_ms(), s.p50_ms)) {
             mesh.add_colored_rect(rect(y(from) - 2.0, y(from)), c);
         }
         if let Some(i) = chosen.iter().position(|c| *c == Some(l.rank)) {
@@ -547,14 +560,14 @@ fn columns(
     // The worst one by name, beside its column and above the others.
     if let Some(l) = c.lanes.iter().find(|l| s.ranks[l.rank].facts.rank == s.straggler_rank)
         && let rank = &s.ranks[l.rank]
-        && let Some(ink) = cap(t, traces::outlier(rank.total_ms, s.p50_ms))
+        && let Some(ink) = cap(t, traces::outlier(rank.took_ms(), s.p50_ms))
     {
         let text =
-            format!("▲ {} {:.0}ms ({:+.1}%)", rank.label, rank.total_ms, 100.0 * (rank.total_ms / s.p50_ms - 1.0));
+            format!("▲ {} {:.0}ms ({:+.1}%)", rank.label, rank.took_ms(), 100.0 * (rank.took_ms() / s.p50_ms - 1.0));
         let text = Spans::new(text, font::tick(), ink);
         let width = text.clone().galley(p).size().x + 4.0;
         // Clear of the other slow ranks of its node.
-        let slow = |l: &&Lane| y(s.ranks[l.rank].total_ms) < y(rank.total_ms) + 14.0;
+        let slow = |l: &&Lane| y(s.ranks[l.rank].took_ms()) < y(rank.took_ms()) + 14.0;
         let group: Vec<f32> = c.lanes.iter().filter(slow).map(|l| plot.left() + l.at).collect();
         let near = |x: f32| group.iter().any(|g| *g >= x - 3.0 && *g <= x + width);
         let mut x = plot.left() + l.at + l.thick + 5.0;
@@ -564,7 +577,7 @@ fn columns(
         if x + width > r.right() || near(x) {
             x = plot.left() + l.at - width - 4.0;
         }
-        let y = y(rank.total_ms);
+        let y = y(rank.took_ms());
         // The dashed line of the 99th percentile may run right behind it.
         let at = Rect::from_min_size(pos2(x, y - 3.0), vec2(width, 14.0));
         p.rect_filled(at.expand2(vec2(2.0, 0.0)), 0.0, t.bg_canvas);

@@ -24,6 +24,9 @@ pub const OVER: &WireframeTheme = &WireframeTheme::DARK;
 /// Lines over cells: light in both, for the same reason.
 pub const ON_CELLS: Color32 = Color32::from_rgba_premultiplied(0xB0, 0xB0, 0xB0, 0xB0);
 
+/// What a heatmap says when nothing was logged in the steps it shows.
+pub const NO_SAMPLES: &str = "no samples in this window";
+
 /// Between a heatmap and the hairline above it, so the first layer's label has room.
 const TOP: f32 = 5.0;
 /// Between a heatmap and the labels below it, so the last layer's label and the first step's stay apart.
@@ -72,7 +75,9 @@ pub fn layer_ticks(painter: &eframe::egui::Painter, cx: &Cx<'_>, rect: Rect, lay
     } else {
         (0..n).collect()
     };
-    at[0] = 0;
+    if let Some(first) = at.first_mut() {
+        *first = 0;
+    }
     // The pinned layer takes the place of a tick it would touch.
     if let Some(p) = pinned.and_then(|p| layers.iter().position(|l| *l == p)) {
         at.retain(|i| (i.abs_diff(p) as f32) * each >= 13.0);
@@ -81,7 +86,7 @@ pub fn layer_ticks(painter: &eframe::egui::Painter, cx: &Cx<'_>, rect: Rect, lay
     for i in at {
         // The digits stay beside the cells, however thin the first and last row are.
         let half = 4.0f32.min(rect.height() / 2.0);
-        let y = (rect.top() + (i as f32 + 0.5) * each).clamp(rect.top() + half, rect.bottom() - half);
+        let y = paint::within(rect.top() + (i as f32 + 0.5) * each, rect.top() + half, rect.bottom() - half);
         let gutter = Rect::from_min_max(pos2(rect.left() - 40.0, y - 7.0), pos2(rect.left() - 5.0, y + 7.0));
         let ink = if pinned == Some(layers[i]) { cx.t.ink_primary } else { cx.t.ink_muted };
         place(painter, gutter, Align2::RIGHT_CENTER, Spans::new(format!("L{:02}", layers[i]), font::tick(), ink));
@@ -103,7 +108,7 @@ pub fn color_bar(painter: &eframe::egui::Painter, cx: &Cx<'_>, plot: Rect, map: 
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, cx.t.hairline), StrokeKind::Outside);
     for (fraction, label) in marks {
         let y = bar.bottom() - fraction * bar.height();
-        let y = y.clamp(bar.top() + 5.0, bar.bottom() - 5.0);
+        let y = paint::within(y, bar.top() + 5.0, bar.bottom() - 5.0);
         let at = Rect::from_min_max(pos2(bar.right() + 3.0, y - 7.0), pos2(bar.right() + 40.0, y + 7.0));
         place(painter, at, Align2::LEFT_CENTER, Spans::new(label, font::tick(), cx.t.ink_muted));
     }
@@ -130,7 +135,10 @@ fn title(key: &str, layers: &[i32]) -> String {
 pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Mark]) {
     let t = cx.t;
     let v = cx.scene.viewport(d);
-    let grid = cx.session.grid(cx.scene, v).map(|g| g.0);
+    let (grid, empty) = match cx.session.grid(cx.scene, v) {
+        Some((g, _)) if g.layers.is_empty() => (None, true),
+        g => (g.map(|g| g.0), false),
+    };
     let head = Rect::from_min_size(cell.min, vec2(cell.width(), size::PLOT_HEADER));
     paint::hline(ui.painter(), cell.left()..=cell.right(), head.bottom(), t.hairline);
 
@@ -146,8 +154,15 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, cell: Rect, marks: &[Ma
 
     let Some(grid) = grid else {
         let loading = cx.scene.group.is_some() || !cx.session.hits_loaded();
-        let note = if loading { "fetching…" } else { "no layer group in this run" };
+        let note = match (empty, loading) {
+            (true, _) => NO_SAMPLES,
+            (_, true) => "fetching…",
+            _ => "no layer group in this run",
+        };
         place(&painter, axes.rect, Align2::CENTER_CENTER, Spans::new(note, font::small(), t.ink_muted));
+        // The axis still works, which is the way back to where there is something.
+        plot::draw_brush(cx, &painter, axes, r.dragged());
+        plot::gestures(cx, ui, &r, axes, d);
         return;
     };
     let ppp = ui.ctx().pixels_per_point();

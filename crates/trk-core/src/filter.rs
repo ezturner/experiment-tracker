@@ -10,6 +10,41 @@ pub fn is_stale(state: RunState, last_visible_ms: Option<i64>, now_ms: i64) -> b
     state == RunState::Running && last_visible_ms.is_some_and(|seen| now_ms - seen > STALE_AFTER_MS)
 }
 
+type Columns = &'static [&'static str];
+const LOSS: Columns =
+    &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"];
+const BPB: Columns = &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt", "eval_dropless/bpb:lst", "eval/bpb:lst"];
+const GRAD: Columns = &["train/grad_norm:max", "grad_norm:max", "train/grad_norm:lst", "grad_norm:lst"];
+const MFU: Columns = &["throughput/mfu:lst", "mfu:lst"];
+
+/// Short names for columns of the runs table, in the vocabulary of Marin, OLMo, prime-rl and
+/// TorchTitan. Each stands for the first of its columns that the project has.
+pub const ALIASES: [(&str, Columns); 18] = [
+    ("loss", LOSS),
+    ("loss_lst", LOSS),
+    ("bpb", BPB),
+    ("eval_bpb", BPB),
+    ("bpb_ckpt", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt"]),
+    ("grad", GRAD),
+    ("grad_norm", GRAD),
+    ("grad_max", &["train/grad_norm:max", "grad_norm:max"]),
+    ("lr", &["config.optim.learning_rate", "config.lr", "config.learning_rate", "optim/learning_rate:lst", "lr:lst"]),
+    ("mfu", MFU),
+    ("mfu_lst", MFU),
+    ("mfu_max", &["throughput/mfu:max", "mfu:max"]),
+    ("reward", &["reward:lst"]),
+    ("spikes", &["spike_count"]),
+    ("anomalies", &["spike_count"]),
+    ("nans", &["nan_count"]),
+    ("run", &["name"]),
+    ("last_step", &["step"]),
+];
+
+/// The columns a short name may stand for.
+pub fn alias(name: &str) -> Option<Columns> {
+    ALIASES.iter().find(|(a, _)| *a == name).map(|(_, columns)| *columns)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmp {
     Lt,

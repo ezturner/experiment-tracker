@@ -97,9 +97,9 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
             let meta = took(Meta { bytes: page.batch.get_array_memory_size(), ..Meta::default() });
             Ok((meta, Answer::Runs(Box::new(crate::RunsTable::decode(&page.batch, page.total)?))))
         }
-        Ask::Run { project, run } => {
+        Ask::Run { project, run, snapshot } => {
             let id = store.run(&project, &run).await?.id;
-            let detail = store.run_detail(id).await?;
+            let detail = store.run_detail_at(id, snapshot).await?;
             Ok((took(Meta { snapshot: Some(detail.snapshot), ..Meta::default() }), Answer::Run(Box::new(detail))))
         }
         Ask::Query { project, run, query } => {
@@ -127,7 +127,7 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
             let a = sql.query(&request).await?;
             let bytes = a.batch.get_array_memory_size();
             let meta = took(Meta { snapshot: a.snapshot, path: "sql".into(), bytes, ..Meta::default() });
-            Ok((meta, Answer::Sql(Rows { batch: a.batch, truncated: a.truncated })))
+            Ok((meta, Answer::Sql(Rows { batch: a.batch, truncated: a.truncated, live: a.live.join(",") })))
         }
         Ask::Tables { project } => {
             let list = store.table_list(store.project(&project).await?.id).await?;
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(t.parent[hero], t.id[t.find("marin-535b-v2-parent").unwrap()]);
 
         let run = "marin-535b-hero".to_owned();
-        let (meta, a) = get(Ask::Run { project: project.clone(), run: run.clone() });
+        let (meta, a) = get(Ask::Run { project: project.clone(), run: run.clone(), snapshot: None });
         let Ok(Answer::Run(d)) = a else { panic!("{a:?}") };
         assert_eq!((meta.snapshot, d.groups.len()), (Some(d.snapshot), 258 + seed::EVAL_BENCHMARKS.len()));
         assert!(d.run.last_visible_ms.unwrap() >= opened, "the sample's live runs are heard of");
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!((meta.snapshot, meta.path.as_str()), (Some(d.snapshot), "sql"));
         assert_eq!(get(sql("DROP TABLE runs")).1.unwrap_err().title(), "403 Forbidden");
         assert_eq!(get(sql("SELECT")).1.unwrap_err().status, 400);
-        let (_, a) = get(Ask::Run { project, run: "nope".into() });
+        let (_, a) = get(Ask::Run { project, run: "nope".into(), snapshot: None });
         assert_eq!(a.unwrap_err().status, 404);
     }
 }

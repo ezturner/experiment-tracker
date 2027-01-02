@@ -1,0 +1,41 @@
+Unique name/version pairs by dependency kind for Linux x86_64, default features
+trk-ui normal 451 trk-core trk-shaders trk-sql trk-store trk-ui trk-viz-data trk-viz-scene
+  with dev 451 additional workspace packages (none)
+  notable normal datafusion eframe ehttp naga object_store parquet sqlx-postgres wgpu zstd-sys
+trk-viz-data normal 318 trk-core trk-sql trk-store trk-viz-data
+  with dev 318 additional workspace packages (none)
+  notable normal datafusion ehttp object_store parquet sqlx-postgres zstd-sys
+trk-viz-scene normal 322 trk-core trk-shaders trk-sql trk-store trk-viz-data trk-viz-scene
+  with dev 332 additional workspace packages trk-server
+  notable normal datafusion ehttp object_store parquet sqlx-postgres zstd-sys
+trk-server normal 315 trk-core trk-server trk-sql trk-store
+  with dev 322 additional workspace packages (none)
+  notable normal datafusion object_store parquet sqlx-postgres zstd-sys
+trk-mcp normal 323 trk-core trk-mcp trk-shaders trk-sql trk-store trk-viz-data trk-viz-scene
+  with dev 323 additional workspace packages (none)
+  notable normal datafusion ehttp object_store parquet sqlx-postgres zstd-sys
+trk-cli normal 354 trk-cli trk-core trk-mcp trk-server trk-shaders trk-sql trk-store trk-viz-data trk-viz-scene
+  with dev 356 additional workspace packages (none)
+  notable normal datafusion ehttp object_store parquet sqlx-postgres zstd-sys
+trk-shaders normal 7 trk-shaders
+  with dev 31 additional workspace packages (none)
+  notable normal
+UI resolution after suppressing only viz-data's three native directory dependencies
+x86_64-unknown-linux-gnu 451 to 242 removed 209 added 0
+  removed workspace packages trk-sql trk-store
+  dropped groups datafusion object_store parquet sqlx-postgres tokio zstd-sys
+x86_64-pc-windows-msvc 431 to 217 removed 214 added 0
+  removed workspace packages trk-sql trk-store
+  dropped groups datafusion object_store parquet sqlx-postgres tokio zstd-sys
+aarch64-apple-darwin 431 to 214 removed 217 added 0
+  removed workspace packages trk-sql trk-store
+  dropped groups datafusion object_store parquet sqlx-postgres tokio zstd-sys
+wasm32-unknown-unknown 156 to 156 removed 0 added 0
+  removed workspace packages (none)
+  dropped groups
+Linux trk-cli 354 to 354
+Linux trk-server 315 to 315
+Linux trk-mcp 323 to 323
+Linux scene after cut 79 trk-core trk-shaders trk-viz-data trk-viz-scene
+Linux scene dev after cut 332 trk-core trk-server trk-shaders trk-sql trk-store trk-viz-data trk-viz-scene
+Linux UI including build dependencies 464 to 252

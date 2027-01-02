@@ -1,0 +1,16 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== provider ==
+
+running 1 test
+test planner_preserves_filters_limits_and_counts ... projection=Some([1]), filters=[BinaryExpr(BinaryExpr { left: Column(Column { relation: None, name: "step" }), op: Eq, right: Literal(Int64(16), None) })], limit=Some(1)
+SELECT reward AS x FROM rollouts WHERE step=16 LIMIT 1, rows=[Object {"x": Number(0)}], steps=[16]
+projection=Some([1]), filters=[BinaryExpr(BinaryExpr { left: Column(Column { relation: None, name: "step" }), op: Eq, right: Literal(Int64(16), None) })], limit=None
+SELECT reward AS x FROM rollouts WHERE step=16 AND reward > 0 LIMIT 1, rows=[Object {"x": Number(16)}], steps=[16]
+projection=Some([0]), filters=[], limit=Some(1)
+SELECT step AS x FROM rollouts LIMIT 1, rows=[Object {"x": Number(1)}], steps=[1]
+projection=Some([]), filters=[], limit=None
+SELECT count(*) AS x FROM rollouts, rows=[Object {"x": Number(32)}], steps=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

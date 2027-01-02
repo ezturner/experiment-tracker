@@ -93,7 +93,8 @@ pub struct ComparePanelSnapshot {
     pub delta: Option<Arc<Delta>>,
     pub divergence: Option<i64>,
     pub latest_values: Vec<Option<f64>>,
-    pub latest_delta: Option<f64>,
+    /// A and B at the last sample in view that they share. Their `latest_values` are of it too.
+    pub latest: Option<compare::Aligned>,
 }
 
 #[derive(Default)]
@@ -227,6 +228,8 @@ pub struct DerivedSql {
     pub total_rows: usize,
     pub server_us: Option<u64>,
     pub snapshot: Option<i64>,
+    /// Tables of the query that show what there is now, not at the snapshot.
+    pub live: String,
     pub error: Option<String>,
     pub tsv: String,
     last_version: u64,
@@ -373,6 +376,14 @@ impl AppState {
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), self.now_s + 2.5));
         self.dirty = true;
+    }
+
+    /// Shows a metric, or the layers of a group, where they are drawn, or says that they are nowhere.
+    pub fn open(&mut self, show: impl FnOnce(&mut Scene, &RunDetail) -> bool) {
+        if self.session.detail().cloned().is_some_and(|d| !show(&mut self.scene, &d)) {
+            self.set_toast("nothing draws this kind of metric");
+        }
+        self.mark_dirty();
     }
 
     /// Syncs `TextEdit` widgets with `Scene` fields when modified programmatically (reset, fleet toggle, presets).
@@ -967,7 +978,10 @@ impl AppState {
                     if let Some(dl) = &delta {
                         load.deltas += dl.points.len() as u64;
                     }
-                    let latest_delta = delta.as_ref().and_then(|dl| dl.points.last().map(|pt| pt.1));
+                    let latest = delta.as_ref().and_then(|dl| dl.last(vp));
+                    if let Some(s) = latest {
+                        latest_values.splice(..2, [Some(s.a), Some(s.b)]);
+                    }
                     let divergence = if v.runs.len() >= 2 { self.session.divergence(v, 1, p) } else { None };
                     cpanels.push(ComparePanelSnapshot {
                         panel: p.clone(),
@@ -976,7 +990,7 @@ impl AppState {
                         delta,
                         divergence,
                         latest_values,
-                        latest_delta,
+                        latest,
                     });
                 }
                 self.derived.compare.axis = Some(axis);
@@ -1063,6 +1077,7 @@ impl AppState {
                     self.derived.sql.total_rows = b.num_rows();
                     self.derived.sql.server_us = meta.server_us;
                     self.derived.sql.snapshot = meta.snapshot;
+                    self.derived.sql.live = rows.live.replace(',', ", ");
                     self.derived.sql.error = None;
                     self.derived.sql.tsv = tsv(b);
                     self.derived.sql.last_version = sql_ver;
@@ -1346,17 +1361,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
             }
             "0" => {
-                if s.scene.screen == Screen::Run {
-                    s.scene.reset_zoom();
-                    s.mark_dirty();
-                    true
-                } else if s.scene.screen == Screen::Compare {
-                    s.scene.compare.reset_zoom();
-                    s.mark_dirty();
-                    true
-                } else {
-                    false
-                }
+                s.scene.reset_view();
+                s.mark_dirty();
+                true
             }
             _ => false,
         },

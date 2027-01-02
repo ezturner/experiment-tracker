@@ -105,6 +105,9 @@ fn text<'a>(b: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
 struct TraceHead {
     step: i64,
     ranks: Vec<RankFacts>,
+    /// By rank. Files from before it was kept have none.
+    #[serde(default)]
+    elapsed_ns: Vec<i64>,
     frames: Vec<(String, Category, Option<u32>)>,
 }
 const HEAD: &str = "trk.trace";
@@ -136,6 +139,7 @@ pub(crate) fn encode_trace(up: &TraceUpload) -> Result<(Vec<u8>, i64, TraceInfo)
     let head = TraceHead {
         step: up.step,
         ranks: profile.ranks.clone(),
+        elapsed_ns: profile.elapsed_ns.clone(),
         frames: profile.frames.iter().map(|f| (f.name.clone(), f.category, f.parent)).collect(),
     };
     let head = serde_json::to_string(&head).map_err(io_err("describe a profile"))?;
@@ -196,8 +200,9 @@ pub(crate) fn encode_trace(up: &TraceUpload) -> Result<(Vec<u8>, i64, TraceInfo)
         ranks: s.ranks.len() as i64,
         spans: s.spans,
         bytes: data.len() as i64,
+        ranked_by: s.ranked_by,
         p50_ms: s.p50_ms,
-        max_ms: s.ranks.iter().map(|r| r.total_ms).fold(0.0, f64::max),
+        max_ms: s.ranks.iter().map(|r| r.took_ms()).fold(0.0, f64::max),
         straggler_rank: s.straggler_rank,
         ..TraceInfo::default()
     };
@@ -217,7 +222,10 @@ fn read_profile(io: &dyn SegmentIo, file: &TableFile) -> Result<Profile> {
     let cells = head.ranks.len() * head.frames.len();
     let columns = [8, 9];
     let rows = read_rows(io, &file.path, &meta, size, &[0..cells as u64], |c| columns.contains(&c))?;
-    let mut out = Profile { step: head.step, ranks: head.ranks, ..Profile::default() };
+    if !head.elapsed_ns.is_empty() && head.elapsed_ns.len() != head.ranks.len() {
+        return Err(corrupt(HEAD));
+    }
+    let mut out = Profile { step: head.step, ranks: head.ranks, elapsed_ns: head.elapsed_ns, ..Profile::default() };
     out.frames = head.frames.into_iter().map(|(name, category, parent)| Frame { name, category, parent }).collect();
     for b in &rows {
         out.self_ns.extend_from_slice(values::<Int64Type>(b, "dur_ns")?);
@@ -433,6 +441,23 @@ fn read_rollouts(io: &dyn SegmentIo, file: &TableFile, full: bool) -> Result<Rol
     Ok(out)
 }
 
+/// Reads a whole file and compares it with what the catalog says about it.
+pub(crate) fn verify(io: &dyn SegmentIo, file: &TableFile) -> Result<()> {
+    if io.size(&file.path)? != file.bytes as u64 {
+        return Err(Error::Corrupt("the size differs from the manifest".into()));
+    }
+    let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
+    let all = meta.metadata().file_metadata().num_rows();
+    let rows = read_rows(io, &file.path, &meta, size, &[0..all as u64], |_| true)?;
+    if all != file.rows || rows.iter().map(RecordBatch::num_rows).sum::<usize>() as i64 != all {
+        return Err(Error::Corrupt("the row count differs from the manifest".into()));
+    }
+    match file.kind {
+        TableKind::Trace => read_profile(io, file).map(drop),
+        TableKind::Rollouts => read_rollouts(io, file, true).map(drop),
+    }
+}
+
 /// Whether any column or the transcript holds `needle`, which is lower case.
 fn holds(r: &Rollout, needle: &str) -> bool {
     let has = |s: &str| {
@@ -495,6 +520,12 @@ pub(crate) fn table_path(run: RunId, kind: TableKind, step: i64) -> String {
     format!("tables/{run}/{}-{step}-{:x}-{:x}-{n}.parquet", kind.as_str(), now_ms(), std::process::id())
 }
 
+/// Tells a file from the one it replaces. Exact in a JSON number, which is a double to a browser.
+fn revision(path: &str) -> i64 {
+    let hash = blake3::hash(path.as_bytes());
+    i64::from_le_bytes(std::array::from_fn(|i| hash.as_bytes()[i])) & ((1 << 53) - 1)
+}
+
 impl Store {
     /// Files of `kind` that the run or its ancestors logged, by step.
     async fn table_files(&self, run: RunId, kind: TableKind) -> Result<Vec<Found>> {
@@ -538,6 +569,7 @@ impl Store {
         }
     }
 
+    /// Returns the file's [`revision`].
     async fn put_file(
         &self,
         run: RunId,
@@ -546,7 +578,7 @@ impl Store {
         data: Vec<u8>,
         rows: i64,
         facts: serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let path = table_path(run, kind, step);
         let file = TableFile {
             path: path.clone(),
@@ -565,7 +597,8 @@ impl Store {
             io.sync(&[&path])
         })
         .await?;
-        self.runs.put_table(&file).await
+        self.runs.put_table(&file).await?;
+        Ok(revision(&file.path))
     }
 
     fn writable(&self) -> Result<()> {
@@ -579,8 +612,8 @@ impl Store {
         let step = up.step;
         let (data, rows, info) = blocking(move || encode_trace(&up)).await?;
         let facts = serde_json::to_value(&info).map_err(io_err("describe a profile"))?;
-        self.put_file(run, TableKind::Trace, step, data, rows, facts).await?;
-        Ok(TraceInfo { run: name, ..info })
+        let revision = self.put_file(run, TableKind::Trace, step, data, rows, facts).await?;
+        Ok(TraceInfo { run: name, revision, ..info })
     }
 
     /// Every profile the run can show, by step.
@@ -588,7 +621,7 @@ impl Store {
         let files = self.table_files(run, TableKind::Trace).await?;
         let info = |f: Found| {
             let info: TraceInfo = serde_json::from_value(f.file.facts).map_err(|_| corrupt("facts"))?;
-            Ok(TraceInfo { run: f.run, ..info })
+            Ok(TraceInfo { run: f.run, revision: revision(&f.file.path), ..info })
         };
         files.into_iter().map(info).collect()
     }
@@ -598,7 +631,7 @@ impl Store {
         let files = self.table_files(run, TableKind::Rollouts).await?;
         let info = |f: Found| {
             let info: RolloutInfo = serde_json::from_value(f.file.facts).map_err(|_| corrupt("facts"))?;
-            Ok(RolloutInfo { run: f.run, ..info })
+            Ok(RolloutInfo { run: f.run, revision: revision(&f.file.path), ..info })
         };
         files.into_iter().map(info).collect()
     }
@@ -825,14 +858,14 @@ impl Store {
         bytes.await
     }
 
-    /// Every episode without its transcript, by step, and which files that covers.
-    pub async fn rollout_index(&self, run: RunId) -> Result<Vec<(i64, Rollout)>> {
-        let mut out = vec![];
-        for f in self.table_files(run, TableKind::Rollouts).await? {
-            let t = self.episodes(f.file, false).await?;
-            out.extend(t.rows.iter().map(|r| (t.step, outline(r))));
-        }
-        Ok(out)
+    /// The files that hold the episodes a run shows, by step. Opens none of them.
+    pub async fn rollout_files(&self, run: RunId) -> Result<Vec<TableFile>> {
+        Ok(self.table_files(run, TableKind::Rollouts).await?.into_iter().map(|f| f.file).collect())
+    }
+
+    /// The episodes of one file without their transcripts.
+    pub async fn rollout_outlines(&self, file: &TableFile) -> Result<Vec<Rollout>> {
+        Ok(self.episodes(file.clone(), false).await?.rows.iter().map(outline).collect())
     }
 
     /// Changes whenever the rollouts a run shows do.

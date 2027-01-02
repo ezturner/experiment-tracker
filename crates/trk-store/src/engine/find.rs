@@ -1,14 +1,15 @@
 //! `find`: winning samples that pass a test, first `limit` in `metric, step, writer` order.
 //!
 //! Tiles only rule stretches out. Every reported hit comes from raw rows that were deduplicated
-//! **before** the test, so a corrected value can never resurface.
+//! **before** the test, so a corrected value can never resurface. [`Plan::tally`] counts the same
+//! hits without a limit.
 
 use super::{
     query::{Loaded, Part, Plan, Sources, Span, Src, WHOLE, WriterParts},
     rows::Cell,
     sidecar::chunk_span,
 };
-use crate::traits::{Answer, ReadPath};
+use crate::traits::{Answer, ReadPath, Spot, Tally};
 use rayon::prelude::*;
 use std::ops::Range;
 use trk_core::{
@@ -19,7 +20,7 @@ use trk_core::{
 };
 
 /// Rows examined at a time. Long scans walk forward in steps and stop at the limit.
-const BUDGET: i64 = 4 << 20;
+const BUDGET: usize = 4 << 20;
 /// Bucket width of the spike baseline.
 const SPIKE_WIDTH: i64 = 256;
 
@@ -121,16 +122,71 @@ impl Plan {
         Ok(Answer { batch: out.into_batch()?, path, width: 1, metadata: vec![] })
     }
 
-    fn find_in(&self, metric: i32, test: Test, limit: usize, lineage: Option<&Plan>) -> Result<Vec<Hit>> {
+    /// Counts every spike and NaN. Nothing is kept of them, so there is no limit to reach.
+    pub fn tally(&self, spike: Spike) -> Result<Tally> {
+        let each: Vec<Tally> = self.metrics()?.par_iter().map(|m| self.tally_in(*m, spike)).collect::<Result<_>>()?;
+        let mut out = Tally::default();
+        for t in each {
+            (out.nans, out.spikes) = (out.nans + t.nans, out.spikes + t.spikes);
+            out.nan_attempts.extend(t.nan_attempts);
+            out.first_nan = [out.first_nan, t.first_nan].into_iter().flatten().min_by_key(|s| s.step);
+            out.top = [out.top, t.top].into_iter().flatten().max_by(|a, b| a.value.total_cmp(&b.value));
+        }
+        out.nan_attempts.sort_unstable();
+        out.nan_attempts.dedup();
+        Ok(out)
+    }
+
+    fn tally_in(&self, metric: i32, spike: Spike) -> Result<Tally> {
         let src = self.sources(metric)?;
-        let Some((lo, hi)) = src.extent else { return Ok(vec![]) };
+        let mut out = Tally::default();
+        // Totals and tiles know how many NaNs there are, so a run full of them costs no more.
+        for (_, piece, cells) in self.writer_cells(&src, &[(0, WHOLE)], WHOLE, true)?.0 {
+            let nans: i64 = cells.iter().map(|c| c.1.nan).sum();
+            if nans > 0 {
+                out.nans += nans as u64;
+                out.nan_attempts.push(self.pieces[piece].piece.attempt.0);
+            }
+        }
+        let spot = |h: Hit| Spot { metric, step: h.at, writer: h.writer, attempt: h.attempt, value: h.value };
+        if out.nans > 0 {
+            out.first_nan = self.find_in(metric, Test::Nan, 1, None)?.pop().map(spot);
+        }
+        self.visit(&src, Test::Spike(spike), None, &mut |hits| {
+            out.spikes += hits.len() as u64;
+            let found = hits.into_iter().map(spot);
+            out.top = out.top.into_iter().chain(found).max_by(|a, b| a.value.total_cmp(&b.value));
+            true
+        })?;
+        Ok(out)
+    }
+
+    fn find_in(&self, metric: i32, test: Test, limit: usize, lineage: Option<&Plan>) -> Result<Vec<Hit>> {
+        let mut hits = vec![];
+        self.visit(&self.sources(metric)?, test, lineage, &mut |found| {
+            hits.extend(found);
+            hits.len() < limit
+        })?;
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Hands the hits of one metric to `take`, a stretch of steps at a time, until it has enough.
+    fn visit(
+        &self,
+        src: &Sources,
+        test: Test,
+        lineage: Option<&Plan>,
+        take: &mut impl FnMut(Vec<Hit>) -> bool,
+    ) -> Result<()> {
+        let Some((lo, hi)) = src.extent else { return Ok(()) };
         // One per piece where attempts are judged apart, else one for all.
         let needs: Vec<Need> = match test {
             Test::Nan => vec![Need::Nan],
             Test::Above { value } => vec![Need::Above(value)],
             Test::Below { value } => vec![Need::Below(value)],
-            Test::Spike(s) => self.bars(&src, s, false, lineage)?,
-            Test::Anomaly(s) => self.bars(&src, s, true, lineage)?,
+            Test::Spike(s) => self.bars(src, s, false, lineage)?,
+            Test::Anomaly(s) => self.bars(src, s, true, lineage)?,
         };
         let need = |w: &WriterParts| &needs[w.piece.min(needs.len() - 1)];
         let (lo, hi) = (lo.max(src.window.start), hi.min(src.window.end));
@@ -152,16 +208,20 @@ impl Plan {
                 Ok(Candidate { from, ranges: disjoint(found), need })
             })
             .collect::<Result<_>>()?;
-        let mut hits = vec![];
-        self.sweep(&candidates, lo, hi, limit, &mut hits)?;
-        hits.truncate(limit);
-        Ok(hits)
+        self.sweep(&candidates, lo, hi, take).map(drop)
     }
 
-    /// Reads candidates in step order, halving the range until a piece fits the row budget.
-    fn sweep(&self, candidates: &[Candidate<'_>], lo: i64, hi: i64, limit: usize, hits: &mut Vec<Hit>) -> Result<()> {
-        if lo >= hi || hits.len() >= limit {
-            return Ok(());
+    /// Reads candidates in step order, halving the range until a piece fits the row budget. `false`
+    /// once `take` has enough.
+    fn sweep(
+        &self,
+        candidates: &[Candidate<'_>],
+        lo: i64,
+        hi: i64,
+        take: &mut impl FnMut(Vec<Hit>) -> bool,
+    ) -> Result<bool> {
+        if lo >= hi {
+            return Ok(true);
         }
         let spans: Vec<(&Candidate<'_>, Vec<Span>)> = candidates
             .par_iter()
@@ -177,21 +237,10 @@ impl Plan {
                 (c, out)
             })
             .collect();
-        let rows = |s: &Span| match s {
-            Span::Rows { parts, lo, hi, .. } => {
-                let of = |p: &(Src, Range<u64>)| match &p.0 {
-                    Src::Seg(..) => (p.1.end - p.1.start) as i64,
-                    Src::Live(r) => (r.at.partition_point(|a| a < hi) - r.at.partition_point(|a| a < lo)) as i64,
-                };
-                parts.iter().map(of).sum()
-            }
-            _ => 0,
-        };
-        let total: i64 = spans.iter().flat_map(|s| &s.1).map(rows).sum();
+        let total: usize = spans.iter().flat_map(|s| &s.1).map(Span::located).sum();
         if total > BUDGET && hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
-            self.sweep(candidates, lo, mid, limit, hits)?;
-            return self.sweep(candidates, mid, hi, limit, hits);
+            return Ok(self.sweep(candidates, lo, mid, take)? && self.sweep(candidates, mid, hi, take)?);
         }
         let loaded: Loaded = self.load(spans.iter().flat_map(|s| &s.1), false)?;
         let mut found: Vec<Hit> = spans
@@ -215,8 +264,7 @@ impl Plan {
             .flatten()
             .collect();
         found.sort_unstable_by_key(|h| (h.at, h.writer, h.attempt));
-        hits.extend(found);
-        Ok(())
+        Ok(take(found))
     }
 
     /// Walks a series' tiles from coarse to fine, keeping only buckets that may hold a hit.
@@ -234,7 +282,7 @@ impl Plan {
             let width = m.levels[level].width;
             let per_chunk = chunk_span(width, false);
             let mut nos: Vec<i64> =
-                ranges.iter().flat_map(|(a, b)| a.div_euclid(per_chunk)..=(b - 1).div_euclid(per_chunk)).collect();
+                ranges.iter().flat_map(|(a, b)| m.levels[level].within(*a, *b)).map(|c| c.no).collect();
             nos.dedup();
             let mut kept: Vec<(i64, i64)> = vec![];
             for ((_, _, _, no), tiles) in self.chunks(seg, s.metric, level, &nos)? {

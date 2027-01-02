@@ -5,7 +5,7 @@
 
 pub mod client;
 mod columns;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
 mod local;
 pub mod runs;
 pub mod series;

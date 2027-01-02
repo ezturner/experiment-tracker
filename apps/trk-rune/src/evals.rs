@@ -91,6 +91,8 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
             let swatch = c.series_color(idx);
             let l = letter(idx);
             let dirty = if col_meta.dirty { " *" } else { "" };
+            let pin =
+                s.scene.evals.runs.get(idx).and_then(|r| r.snapshot).map_or(String::new(), |n| format!(" snap={n}"));
             let mut chip = row()
                 .key(format!("eval-chip-{idx}"))
                 .h(22.0)
@@ -108,7 +110,9 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
                             s.scene.evals.promote(idx);
                             s.mark_dirty();
                         })
-                        .child(text(format!("{l}: {}{dirty}", col_meta.tag)).font(font::MONO).color(c.ink_primary)),
+                        .child(
+                            text(format!("{l}: {}{dirty}{pin}", col_meta.tag)).font(font::MONO).color(c.ink_primary),
+                        ),
                 );
             if m.columns.len() > 2 {
                 chip = chip.child(
@@ -127,9 +131,27 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
         }
     }
 
+    let (label, ink) = match s.scene.evals.is_pinned() {
+        true => ("[pinned · Resume Live]", c.spike_amber),
+        false => ("[Pin]", c.ink_secondary),
+    };
+    let pin = row()
+        .key("btn-evals-pin")
+        .role("button")
+        .h(20.0)
+        .px(6.0)
+        .items_center()
+        .border(1.0, c.hairline)
+        .hover(c.bg_hover)
+        .on_press(|s: &mut AppState| {
+            s.session.toggle_eval_pin(&mut s.scene);
+            s.mark_dirty();
+        })
+        .child(text(label).font(font::SMALL).color(ink));
     let right = row()
         .items_center()
         .gap(6.0)
+        .child(pin)
         .child(
             row()
                 .key("btn-evals-copy-tsv")
@@ -396,7 +418,7 @@ fn scorecard_row(m: &EvalMatrix, c: &Colors) -> El {
         let (ho_str, ho_ink) = match sc.heldout {
             HeldoutStatus::Ok => ("HO✓", c.healthy_green),
             HeldoutStatus::Failed => ("HO✗", c.nan_vermilion),
-            HeldoutStatus::Missing => ("HO?", c.spike_amber),
+            HeldoutStatus::Missing | HeldoutStatus::Unverified => ("HO?", c.spike_amber),
         };
         let mut cell = row()
             .w(w)

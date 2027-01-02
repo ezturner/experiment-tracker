@@ -1,7 +1,7 @@
 //! JSON bodies of the `/v1` API, shared by the server, the CLI and the UI.
 
 use crate::{
-    AttemptRecord, CheckpointInput, Clock, Error, Event, GlobalAttemptId, HistoryParent, MetricId, MetricKind,
+    AttemptRecord, CheckpointInput, Clock, Error, Event, GlobalAttemptId, Goal, HistoryParent, MetricId, MetricKind,
     MetricSpec, PieceV4, Result, RunRecordV4, RunState, SchemaOrPlacementSpec, Summary, ViewMode, Watermarks,
     WriterRecord, fold::GroupKind, ingest::MetricRef, rollout::RolloutInfo, schema::PrecisionMode, trace::TraceInfo,
 };
@@ -27,7 +27,9 @@ pub mod headers {
     pub const NEXT_CURSOR: &str = "x-trk-next-cursor";
     /// `/query/sql`: present when the row cap cut the result short.
     pub const TRUNCATED: &str = "x-trk-truncated";
-    pub const ALL: [&str; 14] = [
+    /// `/query/sql`: tables of the query that show what there is now, not at the snapshot.
+    pub const LIVE_TABLES: &str = "x-trk-live-tables";
+    pub const ALL: [&str; 15] = [
         SNAPSHOT,
         LINEAGE_EPOCH,
         TRUNCATE_FROM,
@@ -42,6 +44,7 @@ pub mod headers {
         MATCHED,
         NEXT_CURSOR,
         TRUNCATED,
+        LIVE_TABLES,
     ];
 }
 
@@ -124,6 +127,8 @@ impl Default for Spike {
 pub const DEFAULT_BUCKETS: u32 = 1024;
 pub const MAX_BUCKETS: u32 = 16_384;
 pub const MAX_FIND: usize = 100_000;
+/// Most runs on one page of `/runs/columns`.
+pub const MAX_RUNS: usize = 200_000;
 
 fn default_buckets() -> u32 {
     DEFAULT_BUCKETS
@@ -269,6 +274,9 @@ pub struct ForkSpec {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CreateRun {
     pub name: String,
+    /// See [`RunRecordV4::external_name`]. Only the logging adapter sets it.
+    #[serde(skip)]
+    pub external_name: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -355,15 +363,33 @@ pub struct SealResponse {
     pub sealed: usize,
 }
 
+/// What the slots of a count vector stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountKind {
+    /// Experts.
+    Routing,
+    /// Bins between edges.
+    Histogram,
+    /// Experts in some of its samples and bins in others.
+    Mixed,
+}
+
 /// One metric that has data in the queried run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricInfo {
     pub id: MetricId,
     pub name: String,
     pub kind: MetricKind,
+    /// Of a metric that holds counts. Servers before this field leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<CountKind>,
     pub clock: Clock,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// As registered. Without one, clients go by the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
     pub writers: u32,
     /// Samples and NaNs across every attempt, before any view masks a rewind.
     pub samples: i64,
@@ -625,6 +651,18 @@ impl QueryRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_metric_carries_its_goal_if_it_has_one() {
+        // What servers sent before there was one.
+        let old = r#"{"id":3,"name":"eval/brier","kind":"scalar","clock":"step","writers":1,"samples":2,"nan_count":0,"first":0,"last":9}"#;
+        let mut m: MetricInfo = serde_json::from_str(old).unwrap();
+        assert_eq!((m.goal, serde_json::to_string(&m).unwrap()), (None, old.to_owned()));
+        m.goal = Some(Goal::Minimize);
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(text.contains(r#""goal":"minimize""#), "{text}");
+        assert_eq!(serde_json::from_str::<MetricInfo>(&text).unwrap().goal, m.goal);
+    }
 
     #[test]
     fn requests_accept_the_shapes_the_ui_sends() {

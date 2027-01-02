@@ -11,8 +11,8 @@ use trk_core::{
 
 pub const HINT: &str = "tables: runs(name, state, step, loss, bpb, grad_max, lr, spikes, nans, forked_from, mfu), \
     anomalies(kind, step, attempt, metric, writer, value), routing(layer, expert, tokens, ratio_to_layer_mean, \
-    share_pct, is_dead), metrics(name, kind, samples, nan_count, first_step, last_step, writers), rollouts(step, \
-    episode_id, env_id, reward, kl_mean, tokens, status, verifier)";
+    share_pct, is_dead, metric_group), metrics(name, kind, samples, nan_count, first_step, last_step, writers), \
+    rollouts(step, episode_id, env_id, reward, kl_mean, tokens, status, verifier)";
 
 pub async fn query(s: &Scope<'_>) -> Result<String> {
     let request = SqlRequest {
@@ -37,6 +37,9 @@ pub async fn query(s: &Scope<'_>) -> Result<String> {
     let all = a.batch.num_rows();
     let mut out = Answer::default();
     out.put("project", s.slug.clone()).put_some("run", request.run.clone()).put_some("snapshot", a.snapshot);
+    if a.snapshot.is_some() && !a.live.is_empty() {
+        out.put("not_at_snapshot", a.live);
+    }
     out.put("found", all);
     if a.truncated {
         out.put("stopped_at_cap", true);

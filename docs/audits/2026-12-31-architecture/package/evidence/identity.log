@@ -1,0 +1,34 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== identity ==
+
+running 4 tests
+test identity_distinct_graphql_projects_get_distinct_ids ... projects={"mode":"file","projects":[{"created_at":1798765397724,"id":1,"org":"team-a","runs":1,"slug":"team-a--demo"},{"created_at":1798765397749,"id":2,"org":"team","runs":1,"slug":"team--a-demo"}]}, a={"bucket":{"id":"run-1","name":"r","project":{"id":"project-team-a-demo"}},"inserted":true}, b={"bucket":{"id":"run-2","name":"r","project":{"id":"project-team-a-demo"}},"inserted":true}
+
+thread 'identity_distinct_graphql_projects_get_distinct_ids' (4181177) panicked at target/architecture-review-0af86bf/reviewers/integrations/identity.rs:96:5:
+assertion `left != right` failed
+  left: String("project-team-a-demo")
+ right: String("project-team-a-demo")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test identity_legacy_native_intern_and_compat_restart_in_both_orders ... native first=true, project={"created_at":1798765397825,"id":1,"org":"local","runs":1,"slug":"team--demo"}, writer=1, run=1, restart={"attempt":2,"detail":{"abandoned_to":1,"attempt_number":2},"id":1,"kind":"restart","step":null,"time_ms":1798765397889} 
+native first=false, project={"created_at":1798765397949,"id":1,"org":"team","runs":1,"slug":"team--demo"}, writer=1, run=1, restart={"attempt":2,"detail":{"abandoned_to":1,"attempt_number":2},"id":1,"kind":"restart","step":null,"time_ms":1798765398019} 
+ok
+test identity_native_attempt_token_survives_reopen ... native token before={"attempt_id":1,"attempt_number":1,"snapshot":1}, replay={"attempt_id":1,"attempt_number":1,"snapshot":1}
+ok
+test identity_raw_run_and_literal_display_slug_distinct ... first raw name={"bucket":{"id":"run-1","name":"my run","project":{"id":"project-team-demo"}},"inserted":true}, native spelling=my-run-7dcbb3, second raw name={"bucket":{"id":"run-1","name":"my-run-7dcbb3","project":{"id":"project-team-demo"}},"inserted":false}
+
+thread 'identity_raw_run_and_literal_display_slug_distinct' (4181632) panicked at target/architecture-review-0af86bf/reviewers/integrations/identity.rs:109:5:
+assertion `left != right` failed
+  left: String("run-1")
+ right: String("run-1")
+FAILED
+
+failures:
+
+failures:
+    identity_distinct_graphql_projects_get_distinct_ids
+    identity_raw_run_and_literal_display_slug_distinct
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.53s
+
+Suites with failing assertions: identity

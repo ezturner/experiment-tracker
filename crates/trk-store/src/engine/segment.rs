@@ -23,7 +23,10 @@ use parquet::{
     file::{metadata::PageIndexPolicy, page_index::column_index::ColumnIndexMetaData},
 };
 use rayon::prelude::*;
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 use trk_core::{Clock, Error, NULL, Result};
 
 /// Decoded pyramid chunks, shared by every segment and bounded by `TRK_CACHE_MIB`.
@@ -34,6 +37,7 @@ pub struct Segment {
     path: Arc<str>,
     io: Arc<dyn SegmentIo>,
     opened: Mutex<Option<Arc<Opened>>>,
+    schemas: OnceLock<Vec<(i32, u32)>>,
 }
 
 /// The parts of a segment that stay in memory once it has been read.
@@ -67,6 +71,19 @@ impl Columns {
             versions: self.versions | o.versions,
             source: self.source | o.source,
         }
+    }
+}
+
+/// One end of what an attempt logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum End {
+    First,
+    Last,
+}
+
+impl End {
+    pub fn further(self, best: Option<i64>, at: i64) -> Option<i64> {
+        Some(best.map_or(at, |b| if self == Self::First { b.min(at) } else { b.max(at) }))
     }
 }
 
@@ -146,7 +163,7 @@ fn apart<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 
 impl Segment {
     pub fn new(part: SegmentPart, io: Arc<dyn SegmentIo>) -> Self {
-        Self { path: part.path.as_str().into(), part, io, opened: Mutex::new(None) }
+        Self { path: part.path.as_str().into(), part, io, opened: Mutex::new(None), schemas: OnceLock::new() }
     }
 
     /// Footer, page index and series index, loaded once.
@@ -267,6 +284,45 @@ impl Segment {
         from.min(to)..to
     }
 
+    /// First or last step logged by `snapshot`, for a segment that also holds newer rows. `None` when
+    /// it does not lie beyond `best`, the one found elsewhere.
+    pub fn edge(&self, snapshot: i64, end: End, best: Option<i64>) -> Result<Option<i64>> {
+        let o = self.open()?;
+        let clocked = o.index.metrics.iter().filter(|m| m.clock == Clock::Step);
+        let series = clocked.flat_map(|m| o.index.series_of(m));
+        let (whole, mut mixed): (Vec<&Series>, Vec<&Series>) = series.partition(|s| s.rev_max <= snapshot);
+        let edge = |s: &Series| if end == End::First { s.first } else { s.last };
+        let mut best = whole.into_iter().map(edge).fold(best, |best, at| end.further(best, at));
+        mixed.sort_by_key(|s| if end == End::First { s.first } else { -s.last });
+        // What the most promising series shows leaves little to read of the others.
+        let (first, others) = mixed.split_at(mixed.len().min(1));
+        for group in [first, others] {
+            let beyond = |s: &&Series| {
+                let (lo, hi) = match (best, end) {
+                    (None, _) => (s.first, s.last + 1),
+                    (Some(b), End::First) => (s.first, b),
+                    (Some(b), End::Last) => (b + 1, s.last + 1),
+                };
+                if lo < hi { self.locate(&o, s, Clock::Step, lo, hi) } else { 0..0 }
+            };
+            let mut ranges: Vec<Range<u64>> = group.iter().map(beyond).filter(|r| !r.is_empty()).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            best = self.steps(&o, ranges, snapshot)?.into_iter().fold(best, |best, at| end.further(best, at));
+        }
+        Ok(best)
+    }
+
+    /// Steps of the rows that `snapshot` shows, out of ascending ranges.
+    pub fn steps(&self, o: &Opened, ranges: Vec<Range<u64>>, snapshot: i64) -> Result<Vec<i64>> {
+        let (mut step, mut rev) = (vec![], vec![]);
+        // Scalars and counts keep these two columns in the same place.
+        for b in self.batches(o, ranges, |c| c == STEP || c == REV)? {
+            extend_i64(&mut step, b.column(0))?;
+            extend_i64(&mut rev, b.column(1))?;
+        }
+        Ok(step.into_iter().zip(rev).filter(|(_, rev)| *rev <= snapshot).map(|(at, _)| at).collect())
+    }
+
     pub fn read(&self, o: &Opened, ranges: Vec<Range<u64>>, columns: Columns) -> Result<Block> {
         let ranges = coalesce(ranges);
         if ranges.is_empty() {
@@ -349,6 +405,22 @@ impl Segment {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The schemas each metric of a count segment was logged with, as `(metric, schema)`. The index
+    /// does not say, so the rows are asked, once.
+    pub fn schemas(&self, o: &Opened) -> Result<&[(i32, u32)]> {
+        if let Some(s) = self.schemas.get() {
+            return Ok(s);
+        }
+        let mut found = vec![];
+        let (metric, schema) = (0, 6);
+        for b in self.batches(o, vec![0..self.part.rows as u64], |c| c == metric || c == schema)? {
+            found.extend(ints(&b, 0)?.iter().copied().zip(ints(&b, 1)?.iter().map(|s| *s as u32)));
+            found.sort_unstable();
+            found.dedup();
+        }
+        Ok(self.schemas.get_or_init(|| found))
     }
 
     /// Batches of whole rows, for the fixed-count reader.

@@ -1,0 +1,46 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `release` profile [optimized] target(s) in 0.25s
+== publication ==
+
+running 5 tests
+test host_metadata_cannot_create_fake_writer_activity ... real run with host metadata (last visible, writer heartbeat) (None, None) -> (Some(1798765321482), Some(1798765321482))
+
+thread 'host_metadata_cannot_create_fake_writer_activity' (4156075) panicked at target/architecture-review-0af86bf/reviewers/catalog/publication.rs:96:5:
+assertion `left == right` failed
+  left: (Some(1798765321482), Some(1798765321482))
+ right: (None, None)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test real_append_to_existing_example_survives_reseeding ... acknowledged at rev 4 on seed 2, catalog version 1 -> 1 after new attempt, writer, sample and reopen
+reseed=Ok(Seeded { runs: 6, replaced: 6, segments: 17, rows: 947840, bytes: 4621407, took: 259.272474ms }), original run after second reopen=Err(NotFound("run 2 not found"))
+
+thread 'real_append_to_existing_example_survives_reseeding' (4156083) panicked at target/architecture-review-0af86bf/reviewers/catalog/publication.rs:159:5:
+assertion `left == right` failed
+  left: (false, None)
+ right: (true, Some(1))
+FAILED
+test refuses_if_user_fork_commits_during_generation ... child before staging=false result=Ok(Seeded { runs: 6, replaced: 6, segments: 17, rows: 947840, bytes: 4621529, took: 260.926358ms }) old hero=RunId(2) current hero=RunId(8) child's parent=Err(NotFound("run 2 not found"))
+reopened child run=13 resolved parent=Err(NotFound("run 2 not found"))
+
+thread 'refuses_if_user_fork_commits_during_generation' (4156631) panicked at target/architecture-review-0af86bf/reviewers/catalog/publication.rs:65:5:
+assertion `left == right` failed
+  left: (false, None)
+ right: (true, Some(RunId(2)))
+FAILED
+test refuses_if_user_fork_exists_before_generation ... child before staging=true result=Err(Conflict("project 'east' also holds 'my-study', which is not part of the sample; nothing was changed. Seed another store with --data")) old hero=RunId(2) current hero=RunId(2) child's parent=Ok(RunId(2))
+reopened child run=7 resolved parent=Ok(RunId(2))
+ok
+test unchanged_samples_remain_replaceable_after_reopening ... ok
+
+failures:
+
+failures:
+    host_metadata_cannot_create_fake_writer_activity
+    real_append_to_existing_example_survives_reseeding
+    refuses_if_user_fork_commits_during_generation
+
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.43s
+
+Suites with failing assertions: publication

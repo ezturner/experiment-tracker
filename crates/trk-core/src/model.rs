@@ -56,6 +56,10 @@ pub struct ProjectRecord {
     pub org: String,
     pub slug: String,
     pub created_at: i64,
+    /// `entity/project` as the logging adapter was given it. Two names may lead to one slug, and
+    /// then only this one may use it. None until such a client starts a run here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_name: Option<String>,
 }
 
 /// The clock a series is deduplicated and bucketed on.
@@ -163,6 +167,10 @@ impl RunState {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_str() == s)
     }
+    /// Place in a list sorted by state: by name, as in SQL and any other column of text.
+    pub fn rank(self) -> usize {
+        Self::ALL.iter().filter(|s| s.as_str() < self.as_str()).count()
+    }
     pub fn is_terminal(self) -> bool {
         !matches!(self, Self::Created | Self::Running)
     }
@@ -261,6 +269,9 @@ pub struct RunRecordV4 {
     pub id: RunId,
     pub project: ProjectId,
     pub name: String,
+    /// The name the logging adapter was given, which `name` may only resemble. Never changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_name: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]

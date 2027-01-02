@@ -7,6 +7,7 @@ pub mod compact;
 pub mod counts;
 pub mod find;
 pub mod io;
+mod latest;
 pub mod mem;
 pub mod query;
 pub mod routing;
@@ -18,7 +19,7 @@ pub mod wal;
 pub mod write;
 
 use crate::{
-    catalog::RunGraph,
+    catalog::{RunGraph, RunHead},
     cluster::{self, Node},
     traits::*,
 };
@@ -29,9 +30,9 @@ use io::SegmentIo;
 use mem::{LiveCounts, LiveScalars, MemTable};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-use segment::{Segment, TileCache};
+use segment::{End, Segment, TileCache};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         Arc,
@@ -42,7 +43,7 @@ use tokio::sync::{Notify, oneshot};
 use trk_core::{
     BatchV4, Clock, Error, GlobalAttemptId, MetricId, MetricKind, NULL, Receipt, Result, RunId, ScalarColumns,
     ScalarView, SchemaOrPlacementSpec, ViewMode, Watermarks, WriterId,
-    api::{MetricInfo, Test},
+    api::{MetricInfo, Spike, Test},
     check_step,
     frame::{self, Frame, Key},
 };
@@ -60,11 +61,20 @@ pub struct EngineOptions {
     /// Seal a run once its live tail reaches this size or age.
     pub seal_bytes: usize,
     pub seal_age_ms: i64,
+    /// A run nobody has logged to for this long goes back to the cluster once it is sealed, so that
+    /// any node can continue it.
+    pub idle_ms: i64,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { live_ring_bytes: 1 << 30, tile_cache_bytes: 512 << 20, seal_bytes: 64 << 20, seal_age_ms: 5 * 60_000 }
+        Self {
+            live_ring_bytes: 1 << 30,
+            tile_cache_bytes: 512 << 20,
+            seal_bytes: 64 << 20,
+            seal_age_ms: 5 * 60_000,
+            idle_ms: 60_000,
+        }
     }
 }
 
@@ -72,6 +82,36 @@ impl Default for EngineOptions {
 struct WriterReceipts {
     min_retained_seq: i64,
     by_seq: BTreeMap<i64, (i64, [u8; 32])>,
+}
+
+/// A table that is being written out. It is frozen until its segments are published.
+#[derive(Clone)]
+struct Sealing {
+    table: Arc<RwLock<MemTable>>,
+    /// The revision it covers.
+    covered: i64,
+    /// Its segments, once they are written.
+    parts: Option<Vec<SegmentPart>>,
+}
+
+/// Steps an attempt has logged, and the revision since which each end is where it is.
+#[derive(Clone, Copy)]
+struct Extent {
+    steps: [i64; 2],
+    since: [i64; 2],
+}
+
+impl Extent {
+    /// Adds steps that were all visible at `rev`. Of the revisions that reach an end, the lowest counts.
+    fn widen(of: &mut BTreeMap<i32, Self>, attempt: i32, [lo, hi]: [i64; 2], rev: i64) {
+        let x = of.entry(attempt).or_insert(Self { steps: [lo, hi], since: [rev; 2] });
+        if (lo, rev) < (x.steps[0], x.since[0]) {
+            (x.steps[0], x.since[0]) = (lo, rev);
+        }
+        if (-hi, rev) < (-x.steps[1], x.since[1]) {
+            (x.steps[1], x.since[1]) = (hi, rev);
+        }
+    }
 }
 
 struct HotState {
@@ -82,14 +122,16 @@ struct HotState {
     floor: i64,
     segments: Arc<Vec<Arc<Segment>>>,
     active: Arc<RwLock<MemTable>>,
-    /// Frozen while it is being written out, with the revision it covers.
-    sealing: Option<(Arc<RwLock<MemTable>>, i64)>,
+    sealing: Option<Sealing>,
     /// Newest revision that is in a segment or in `active`. Unlike `head` it never counts one that
     /// only the catalog has heard of, so a batch that arrives twice is recognized.
     applied: i64,
     receipts: FxHashMap<(i32, i32), WriterReceipts>,
     /// Step extent per attempt.
-    steps: BTreeMap<i32, [i64; 2]>,
+    steps: BTreeMap<i32, Extent>,
+    /// Set once what this holds is off the count of live bytes. Whoever needs the run from then on
+    /// loads another copy.
+    released: bool,
 }
 
 /// One run held in memory.
@@ -98,6 +140,7 @@ pub struct Hot {
     state: RwLock<HotState>,
     /// Clocks of the metrics seen so far.
     dict: RwLock<Arc<MetricDict>>,
+    latest: tokio::sync::Mutex<latest::Latest>,
     /// Serializes sealing, compaction and attempt deletion.
     maintenance: tokio::sync::Mutex<()>,
     dirty: AtomicBool,
@@ -120,11 +163,33 @@ pub struct View {
     pub tables: Vec<Arc<RwLock<MemTable>>>,
 }
 
+impl View {
+    fn edge(&self, attempt: GlobalAttemptId, snapshot: i64, end: End) -> Result<Option<i64>> {
+        let live = self.tables.iter().filter_map(|t| t.read().steps(attempt.0, snapshot));
+        let parts = self.segments.iter().filter(|s| s.part.attempt == attempt && s.part.rev_lo <= snapshot);
+        let (whole, mixed): (Vec<_>, Vec<_>) = parts.partition(|s| s.part.rev_hi <= snapshot);
+        let known = live.chain(whole.iter().filter_map(|s| s.part.steps)).map(|s| s[end as usize]);
+        let mut best = known.fold(None, |best, at| end.further(best, at));
+        for s in mixed {
+            // Only a segment that reaches further than what is known can change it.
+            if s.part.steps.is_some_and(|s| end.further(best, s[end as usize]) != best) {
+                best = s.edge(snapshot, end, best)?;
+            }
+        }
+        Ok(best)
+    }
+}
+
 /// Facts about a batch that has just become durable.
 pub struct Published {
     pub digest: [u8; 32],
     pub revision: i64,
     pub received_ms: i64,
+}
+
+/// Whether the segments of a run are not what the copy in memory says.
+fn moved<T>(result: &Result<T>) -> bool {
+    matches!(result, Err(Error::Conflict(m)) if m == MOVED)
 }
 
 fn clock_of(dict: &MetricDict, metric: i32) -> Clock {
@@ -156,15 +221,16 @@ impl Hot {
     fn watermarks(&self) -> Watermarks {
         // Received, durable and visible are one moment here: a batch is published right after its
         // sync, and acknowledged after that.
-        let step = self.state.read().steps.last_key_value().map(|(_, s)| s[1]);
+        let step = self.state.read().steps.last_key_value().map(|(_, x)| x.steps[1]);
         Watermarks { received_step: step, durable_step: step, visible_step: step, remote_step: None }
     }
 
-    fn publish(&self, p: Published, f: &Frame) -> usize {
+    fn publish(&self, p: Published, f: &Frame, counters: &Counters) {
         let dict = self.dict.read().clone();
         let mut s = self.state.write();
-        if p.revision <= s.applied {
-            return 0;
+        // Once it is evicted nobody takes its bytes off the count again.
+        if p.revision <= s.applied || self.stale.load(Relaxed) {
+            return;
         }
         s.applied = p.revision;
         let mut steps: Option<[i64; 2]> = None;
@@ -178,14 +244,11 @@ impl Hot {
             }
         }
         f.counts.series.iter().flat_map(|c| &c.steps).for_each(|step| widen(*step));
-        if let Some([lo, hi]) = steps {
-            let s = s.steps.entry(f.key.attempt).or_insert([lo, hi]);
-            *s = [s[0].min(lo), s[1].max(hi)];
+        if let Some(steps) = steps {
+            Extent::widen(&mut s.steps, f.key.attempt, steps, p.revision);
         }
         let mut table = s.active.write();
-        if table.is_empty() {
-            table.since_ms = p.received_ms;
-        }
+        table.pending(p.received_ms);
         let clock = |m| clock_of(&dict, m);
         let bytes = table.insert(f.key.attempt, f.key.writer, f.key.seq, p.revision, &f.scalars, &f.counts, clock);
         drop(table);
@@ -193,39 +256,43 @@ impl Hot {
         r.by_seq.insert(f.key.seq, (p.revision, p.digest));
         s.head = s.head.max(p.revision);
         self.dirty.store(true, Relaxed);
-        bytes
+        counters.live_bytes.fetch_add(bytes, Relaxed);
     }
 
-    fn publish_bump(&self, revision: i64) {
+    fn publish_bump(&self, revision: i64, received_ms: i64) {
         let mut s = self.state.write();
         s.head = s.head.max(revision);
         s.applied = s.applied.max(revision);
+        s.active.write().pending(received_ms);
     }
 
     pub fn view(&self) -> View {
         let s = self.state.read();
-        let tables = s.sealing.iter().map(|(t, _)| t.clone()).chain([s.active.clone()]).collect();
+        let tables = s.sealing.iter().map(|s| s.table.clone()).chain([s.active.clone()]).collect();
         View { head: s.head, floor: s.floor, segments: s.segments.clone(), tables }
     }
 }
 
 pub struct Engine {
+    /// `None` when the store is open for inspection only. Comes first, and so is dropped first: the
+    /// catalog holds the lock on the directory that the last batches are still written to.
+    log: Option<Log>,
     runs: Arc<dyn RunStoreV4>,
     io: Arc<dyn SegmentIo>,
     hot: RwLock<FxHashMap<RunId, Arc<Hot>>>,
     loading: tokio::sync::Mutex<()>,
-    /// `None` when the store is open for inspection only.
-    log: Option<Log>,
     node: Option<Arc<Node>>,
     counters: Arc<Counters>,
     cache: TileCache,
+    /// Ends of attempts as older snapshots saw them, which takes a look at rows to find out.
+    edges: moka::sync::Cache<(GlobalAttemptId, i64, End), Option<i64>>,
     options: EngineOptions,
     seals: AtomicU64,
     compactions: AtomicU64,
     /// Distinguishes files written in the same millisecond.
     serial: AtomicU64,
     /// Signalled when the live ring passes its soft limit.
-    pub pressure: Notify,
+    pub pressure: Arc<Notify>,
 }
 
 /// Where batches become durable before they are acknowledged.
@@ -244,45 +311,22 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + 
     })?
 }
 
-impl Engine {
-    fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
-        Self {
-            runs,
-            io,
-            hot: RwLock::default(),
-            loading: tokio::sync::Mutex::default(),
-            log: None,
-            node: None,
-            counters: Arc::default(),
-            cache: moka::sync::Cache::builder()
-                .max_capacity(options.tile_cache_bytes)
-                .weigher(|_, t: &Arc<sidecar::Tiles>| t.weight().min(u32::MAX as usize) as u32)
-                .build(),
-            options,
-            seals: AtomicU64::new(0),
-            compactions: AtomicU64::new(0),
-            serial: AtomicU64::new(0),
-            pressure: Notify::new(),
-        }
-    }
+/// What the last process had not sealed, read and checked before anything is changed.
+pub struct Unsealed {
+    records: Vec<(RunId, i64, i64, Option<Frame>)>,
+    files: wal::Files,
+    last: u64,
+}
 
-    /// Opens the engine and replays whatever the last process had not sealed.
-    pub async fn open(
-        runs: Arc<dyn RunStoreV4>,
-        io: Arc<dyn SegmentIo>,
-        wal_dir: PathBuf,
-        options: EngineOptions,
-        read_only: bool,
-    ) -> Result<Arc<Self>> {
-        let heads = runs.all_heads().await?;
-        let dir = wal_dir.clone();
-        type Replayed = (Vec<(RunId, i64, i64, Option<Frame>)>, wal::Files, u64);
-        let (records, files, last): Replayed = blocking(move || {
+impl Unsealed {
+    /// `heads` tells which records are in segments already.
+    pub async fn read(dir: PathBuf, heads: HashMap<RunId, RunHead>) -> Result<Self> {
+        blocking(move || {
             let mut records = vec![];
             let (files, last) = wal::replay(&dir, |r| {
                 match heads.get(&r.run) {
                     Some(h) if r.revision > h.covered_rev => {
-                        let f = r.frame.map(frame::decode).transpose();
+                        let f = r.frame.map(frame::decode_stored).transpose();
                         let f = f.map_err(|e| Error::Corrupt(format!("WAL record: {e}")))?;
                         records.push((r.run, r.revision, r.received_ms, f));
                     }
@@ -291,9 +335,45 @@ impl Engine {
                 }
                 Ok(())
             })?;
-            Ok((records, files, last))
+            Ok(Self { records, files, last })
         })
-        .await?;
+        .await
+    }
+}
+
+impl Engine {
+    fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
+        Self {
+            log: None,
+            runs,
+            io,
+            hot: RwLock::default(),
+            loading: tokio::sync::Mutex::default(),
+            node: None,
+            counters: Arc::default(),
+            cache: moka::sync::Cache::builder()
+                .max_capacity(options.tile_cache_bytes)
+                .weigher(|_, t: &Arc<sidecar::Tiles>| t.weight().min(u32::MAX as usize) as u32)
+                .build(),
+            edges: moka::sync::Cache::new(1 << 16),
+            options,
+            seals: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            serial: AtomicU64::new(0),
+            pressure: Arc::default(),
+        }
+    }
+
+    /// Opens the engine and replays whatever the last process had not sealed.
+    pub async fn open(
+        runs: Arc<dyn RunStoreV4>,
+        io: Arc<dyn SegmentIo>,
+        wal_dir: PathBuf,
+        unsealed: Unsealed,
+        options: EngineOptions,
+        read_only: bool,
+    ) -> Result<Arc<Self>> {
+        let Unsealed { records, files, last } = unsealed;
         let mut engine = Self::new(runs, io, options);
         let counters = engine.counters.clone();
         if !records.is_empty() {
@@ -302,16 +382,15 @@ impl Engine {
         for (run, revision, received_ms, frame) in records {
             let hot = engine.hot(run).await?;
             let Some(f) = frame else {
-                hot.publish_bump(revision);
+                hot.publish_bump(revision, received_ms);
                 continue;
             };
             let graph = engine.runs.graph(run).await?;
             if graph.attempt(GlobalAttemptId(f.key.attempt)).is_none_or(|a| a.deleted) {
-                hot.publish_bump(revision);
+                hot.publish_bump(revision, received_ms);
                 continue;
             }
-            let bytes = hot.publish(Published { digest: f.digest, revision, received_ms }, &f);
-            counters.live_bytes.fetch_add(bytes, Relaxed);
+            hot.publish(Published { digest: f.digest, revision, received_ms }, &f, &counters);
         }
         if !read_only {
             engine.log = Some(Log::Local(Wal::start(wal_dir, files, last, counters)?));
@@ -362,6 +441,18 @@ impl Engine {
         Err(Error::Unavailable(format!("run {run} keeps changing hands; retry shortly")))
     }
 
+    /// The same with everything up to `snapshot`, which the caller has from the catalog or from another
+    /// node. What that node has just committed may have come too late for the last look at the log.
+    async fn hot_at(&self, run: RunId, snapshot: i64) -> Result<Arc<Hot>> {
+        let hot = self.hot(run).await?;
+        // The largest number stands for whatever is newest.
+        if self.mine(run) || snapshot == i64::MAX || snapshot <= hot.head() {
+            return Ok(hot);
+        }
+        *hot.followed.lock().await = 0;
+        self.hot(run).await
+    }
+
     /// What is in memory, if it is up to date.
     async fn current(&self, run: RunId) -> Result<Option<Arc<Hot>>> {
         let Some(hot) = self.hot.read().get(&run).cloned() else { return Ok(None) };
@@ -405,28 +496,78 @@ impl Engine {
                 match b.frame {
                     Some(f) if graph.attempt(GlobalAttemptId(f.key.attempt)).is_some_and(|a| !a.deleted) => {
                         let p = Published { digest: f.digest, revision: b.revision, received_ms: b.received_ms };
-                        self.counters.live_bytes.fetch_add(hot.publish(p, &f), Relaxed);
+                        hot.publish(p, &f, &self.counters);
                     }
-                    _ => hot.publish_bump(b.revision),
+                    _ => hot.publish_bump(b.revision, b.received_ms),
                 }
             }
         }
         *followed = crate::now_ms();
-        Ok(true)
+        // It may have been evicted since, and then it lacks these batches.
+        Ok(!hot.stale.load(Relaxed))
     }
 
+    /// Takes what a run holds off the count. Batches still queued for it must not land in memory
+    /// nobody looks at.
     fn release_memory(&self, hot: &Hot) {
-        let s = hot.state.read();
-        let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |(t, _)| t.read().bytes);
-        self.counters.live_bytes.fetch_sub(bytes, Relaxed);
+        let mut s = hot.state.write();
+        hot.stale.store(true, Relaxed);
+        if !std::mem::replace(&mut s.released, true) {
+            let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
+            self.counters.live_bytes.fetch_sub(bytes, Relaxed);
+        }
+    }
+
+    /// Has a run read from the catalog and the log again before it is used the next time. Only a
+    /// cluster can do that: elsewhere the newest batches are in memory alone.
+    fn reload(&self, run: RunId) {
+        if self.node.is_some()
+            && let Some(hot) = self.hot.read().get(&run)
+        {
+            hot.stale.store(true, Relaxed);
+        }
+    }
+
+    /// Follows every change to the segments of a run. Work on them goes on while a write to the log
+    /// fails, and then the run may have been loaded again without the change.
+    async fn changed(&self, hot: &Hot) {
+        if hot.state.read().released {
+            // Whoever is loading it may have read the catalog before the change.
+            let _guard = self.loading.lock().await;
+            self.reload(hot.run);
+        }
     }
 
     fn evict(&self, run: RunId) {
         let old = self.hot.write().remove(&run);
         if let Some(old) = old {
-            // Batches still queued for it must not land in memory nobody looks at.
-            old.stale.store(true, Relaxed);
             self.release_memory(&old);
+        }
+    }
+
+    /// The live ring is filled up to here before anything has to go.
+    fn soft_limit(&self) -> usize {
+        self.options.live_ring_bytes / 10 * 7
+    }
+
+    /// Makes room by dropping the batches of other nodes' runs, least recently used first. They can
+    /// be read again, unlike what this node has to seal.
+    pub fn relieve(&self) {
+        let soft = self.soft_limit();
+        if self.node.is_none() || self.counters.live_bytes.load(Relaxed) <= soft {
+            return;
+        }
+        let mut map = self.hot.write();
+        let theirs = map.values().filter(|h| !self.mine(h.run) && h.needs_seal());
+        let mut theirs: Vec<(i64, RunId)> = theirs.map(|h| (h.used.load(Relaxed), h.run)).collect();
+        theirs.sort_unstable();
+        for (_, run) in theirs {
+            if self.counters.live_bytes.load(Relaxed) <= soft / 2 {
+                break;
+            }
+            if let Some(h) = map.remove(&run) {
+                self.release_memory(&h);
+            }
         }
     }
 
@@ -456,6 +597,22 @@ impl Engine {
         self.hot(run).await
     }
 
+    /// Does something to a run that may belong to nobody, and then leaves it as free as it was.
+    /// Another node's run is left to that node.
+    pub(crate) async fn borrow(&self, run: RunId, work: impl Future<Output = Result<()>>) -> Result<()> {
+        let had = self.mine(run);
+        let hot = match self.own(run).await {
+            Err(Error::Unavailable(_)) if !had => return Ok(()),
+            hot => hot?,
+        };
+        let before = crate::now_ms() + 1;
+        let done = work.await;
+        if let Some(node) = self.node.as_ref().filter(|_| !had && !hot.needs_seal()) {
+            node.release(run, before).await?;
+        }
+        done
+    }
+
     /// Passes an error on. If it says that another node took the run over, this one lets go of it.
     fn lost<T>(&self, run: RunId, result: Result<T>) -> Result<T> {
         if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
@@ -463,6 +620,9 @@ impl Engine {
         {
             node.forget(run);
             self.evict(run);
+        }
+        if moved(&result) {
+            self.reload(run);
         }
         result
     }
@@ -474,10 +634,12 @@ impl Engine {
             tracing::warn!("another node took over run {run}");
             self.evict(run);
         }
-        for run in node.idle() {
+        let before = crate::now_ms() - self.options.idle_ms;
+        for run in node.idle(before) {
             let hot = self.hot.read().get(&run).cloned();
             if hot.is_none_or(|h| !h.needs_seal()) {
-                node.release(run).await?;
+                // Unless a batch has come in since.
+                node.release(run, before).await?;
             }
         }
         Ok(())
@@ -487,7 +649,7 @@ impl Engine {
     pub async fn leave(&self) -> Result<()> {
         let Some(node) = &self.node else { return Ok(()) };
         for run in node.held() {
-            node.release(run).await?;
+            node.release(run, i64::MAX).await?;
         }
         Ok(())
     }
@@ -508,11 +670,10 @@ impl Engine {
             let r = WriterReceipts { min_retained_seq: b.min_retained_seq, by_seq };
             receipts.insert((b.attempt.0, b.writer.0), r);
         }
-        let mut steps: BTreeMap<i32, [i64; 2]> = BTreeMap::new();
+        let mut steps = BTreeMap::new();
         for p in &parts {
-            if let Some([lo, hi]) = p.steps {
-                let s = steps.entry(p.attempt.0).or_insert([lo, hi]);
-                *s = [s[0].min(lo), s[1].max(hi)];
+            if let Some(s) = p.steps {
+                Extent::widen(&mut steps, p.attempt.0, s, p.rev_hi);
             }
         }
         let hot = Arc::new(Hot {
@@ -527,8 +688,10 @@ impl Engine {
                 applied: head.covered_rev,
                 receipts,
                 steps,
+                released: false,
             }),
             dict: RwLock::new(self.runs.metrics(graph.project).await?),
+            latest: tokio::sync::Mutex::default(),
             maintenance: tokio::sync::Mutex::default(),
             dirty: AtomicBool::new(false),
             used: AtomicI64::new(crate::now_ms()),
@@ -582,6 +745,10 @@ impl Engine {
         if scalars.is_empty() && counts.series.is_empty() {
             return Err(Error::invalid("the batch is empty"));
         }
+        if graph.sample {
+            // Committed before the batch is, so that no seeding can come in between and delete it.
+            self.runs.claim(b.run).await?;
+        }
         *hot.dict.write() = dict;
         let key = Key { attempt: b.attempt.0, writer: b.writer.0, seq: b.seq };
         let (frame, digest) = match b.frame {
@@ -622,15 +789,15 @@ impl Engine {
         for h in hot {
             let s = h.state.read();
             let t = s.active.read();
-            let old = s.head > s.covered && now - t.since_ms.max(h.used.load(Relaxed)) >= self.options.seal_age_ms;
-            let aged = !t.is_empty() && now - t.since_ms >= self.options.seal_age_ms;
-            if t.bytes >= self.options.seal_bytes || aged || old || s.sealing.is_some() {
+            // From when it was written, however often it is read.
+            let old = s.head > s.covered && now - t.since_ms >= self.options.seal_age_ms;
+            if t.bytes >= self.options.seal_bytes || old || s.sealing.is_some() {
                 out.push(h.run);
             } else if !t.is_empty() {
                 sizes.push((t.bytes, h.run));
             }
         }
-        let soft = self.options.live_ring_bytes / 10 * 7;
+        let soft = self.soft_limit();
         let mut live = self.counters.live_bytes.load(Relaxed);
         if out.is_empty() && live > soft {
             sizes.sort_unstable();
@@ -661,7 +828,7 @@ impl Engine {
         let dirty: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| h.dirty.swap(false, Relaxed)).cloned().collect();
         let mut told = vec![];
         for h in dirty {
-            let live = h.live_summary();
+            let live = self.live_summary(&h, false).await;
             self.runs.update_live(h.run, &live).await?;
             told.push((h.run, live));
         }
@@ -675,48 +842,67 @@ impl Engine {
         Ok(())
     }
 
-    /// Writes the frozen table out and publishes it. The caller holds the maintenance lock.
-    async fn flush(&self, hot: &Arc<Hot>, table: Arc<RwLock<MemTable>>, covered: i64) -> Result<usize> {
+    async fn seal_run(&self, run: RunId) -> Result<usize> {
+        let hot = self.own(run).await?;
+        let _guard = hot.maintenance.lock().await;
+        let mut sealed = 0;
+        // A table left over from a seal that failed goes first.
+        let stuck = hot.state.read().sealing.clone();
+        if let Some(stuck) = stuck {
+            sealed += self.flush(&hot, stuck).await?;
+        }
+        let taken = {
+            let mut s = hot.state.write();
+            let covered = s.head;
+            (covered > s.covered).then(|| {
+                let taken = Sealing { table: std::mem::take(&mut s.active), covered, parts: None };
+                s.sealing = Some(taken.clone());
+                taken
+            })
+        };
+        if let Some(taken) = taken {
+            sealed += self.flush(&hot, taken).await?;
+        }
+        Ok(sealed)
+    }
+
+    /// Publishes the frozen table. The caller holds the maintenance lock.
+    ///
+    /// A commit goes on when its caller is cancelled, and its reply can get lost. So whoever repeats
+    /// the seal names the same files, which changes nothing if they have been published already.
+    async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
         let graph = self.runs.graph(hot.run).await?;
-        let mut live = hot.live_summary();
-        let (h, io) = (hot.clone(), self.io.clone());
-        let serial = self.serial.fetch_add(1, Relaxed);
-        let t = table.clone();
-        let parts = blocking(move || {
-            let t = t.read();
-            let mut parts = vec![];
-            for attempt in t.attempts() {
-                if graph.attempt(GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
-                    continue;
+        // A seal that was interrupted has used up what had changed, so this one repeats it.
+        let mut live = self.live_summary(hot, true).await;
+        let mut parts = match parts {
+            Some(parts) => parts,
+            None => {
+                let parts = self.write_out(hot.run, graph.clone(), table.clone(), covered).await?;
+                if let Some(s) = &mut hot.state.write().sealing {
+                    s.parts = Some(parts.clone());
                 }
-                let name = |kind| segment_path(h.run, attempt, 0, covered, serial, kind);
-                let scalars = LiveScalars::new(&t, attempt);
-                if !scalars.is_empty() {
-                    let path = name("scalars");
-                    let staged = io.staging(&path)?;
-                    let single = write::SeriesSource::single(&scalars);
-                    let w = write::write_scalars(&staged, &scalars, false)?;
-                    parts.push(publish(&*io, &staged, path, h.run, attempt, PartKind::Scalars, 0, single, w)?);
-                }
-                let counts = LiveCounts::new(&t, attempt);
-                if !counts.is_empty() {
-                    let path = name("counts");
-                    let staged = io.staging(&path)?;
-                    let w = counts::write_counts(&staged, &counts, false)?;
-                    parts.push(publish(&*io, &staged, path, h.run, attempt, PartKind::FixedCounts, 0, false, w)?);
-                }
+                parts
             }
-            sync_parts(&*io, &parts)?;
-            Ok(parts)
-        })
-        .await?;
+        };
+        // An attempt may have been deleted since they were written.
+        parts.retain(|p| graph.attempt(p.attempt).is_some_and(|a| !a.deleted));
         let receipts = hot.take_receipts(covered);
         if live.last_visible_ms.is_none() {
             live.last_visible_ms = Some(crate::now_ms());
         }
-        let commit = SealCommit { run: hot.run, covered_rev: covered, parts: parts.clone(), receipts, live };
+        let from = hot.state.read().covered;
+        let commit = SealCommit {
+            run: hot.run,
+            covered_rev: covered,
+            parts: parts.clone(),
+            receipts,
+            live,
+            // Anywhere else there is one copy of a run, which cannot be loaded again.
+            from_rev: self.node.is_some().then_some(from),
+            ..SealCommit::default()
+        };
         self.lost(hot.run, self.runs.commit_seal(&commit).await)?;
-        let freed = table.read().bytes;
+        self.changed(hot).await;
         {
             let mut s = hot.state.write();
             let mut segments = (*s.segments).clone();
@@ -724,11 +910,79 @@ impl Engine {
             s.segments = Arc::new(segments);
             s.covered = covered;
             s.sealing = None;
+            if !s.released {
+                self.counters.live_bytes.fetch_sub(table.read().bytes, Relaxed);
+            }
         }
-        self.counters.live_bytes.fetch_sub(freed, Relaxed);
         self.seals.fetch_add(1, Relaxed);
         self.retire_wal();
         Ok(parts.len())
+    }
+
+    /// Writes a table into one segment per attempt and kind.
+    async fn write_out(
+        &self,
+        run: RunId,
+        graph: Arc<RunGraph>,
+        table: Arc<RwLock<MemTable>>,
+        covered: i64,
+    ) -> Result<Vec<SegmentPart>> {
+        let io = self.io.clone();
+        let serial = self.serial.fetch_add(1, Relaxed);
+        blocking(move || {
+            let t = table.read();
+            let mut parts = vec![];
+            for attempt in t.attempts() {
+                if graph.attempt(GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
+                    continue;
+                }
+                let name = |kind| segment_path(run, attempt, 0, covered, serial, kind);
+                let scalars = LiveScalars::new(&t, attempt);
+                if !scalars.is_empty() {
+                    let path = name("scalars");
+                    let staged = io.staging(&path)?;
+                    let single = write::SeriesSource::single(&scalars);
+                    let w = write::write_scalars(&staged, &scalars, false)?;
+                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::Scalars, 0, single, w)?);
+                }
+                let counts = LiveCounts::new(&t, attempt);
+                if !counts.is_empty() {
+                    let path = name("counts");
+                    let staged = io.staging(&path)?;
+                    let w = counts::write_counts(&staged, &counts, false)?;
+                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::FixedCounts, 0, false, w)?);
+                }
+            }
+            sync_parts(&*io, &parts)?;
+            Ok(parts)
+        })
+        .await
+    }
+
+    /// Where an attempt began or had got to by `snapshot`. Rows know the revision they came with, so
+    /// this needs nothing recorded; only a snapshot older than the end it asks for has to look at them.
+    async fn edge(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64, end: End) -> Result<Option<i64>> {
+        let hot = self.hot_at(run, snapshot).await?;
+        let Some(x) = hot.state.read().steps.get(&attempt.0).copied() else { return Ok(None) };
+        let i = end as usize;
+        if snapshot >= x.since[i] {
+            return Ok(Some(x.steps[i]));
+        }
+        if let Some(found) = self.edges.get(&(attempt, snapshot, end)) {
+            return Ok(found);
+        }
+        let view = hot.view();
+        let found = blocking(move || view.edge(attempt, snapshot, end)).await?;
+        self.edges.insert((attempt, snapshot, end), found);
+        Ok(found)
+    }
+
+    /// Fails for a snapshot that merging has overtaken, unless a fork pins it.
+    async fn retained(&self, run: RunId, snapshot: i64, floor: i64) -> Result<()> {
+        if snapshot < floor && !self.runs.fork_pins(run).await?.contains(&snapshot) {
+            return Err(Error::SnapshotExpired { requested: snapshot, floor });
+        }
+        Ok(())
     }
 
     fn retire_wal(&self) {
@@ -840,48 +1094,6 @@ impl Hot {
         }
         out
     }
-
-    /// Newest sample of every metric in the live tail: highest step of the newest attempt, lowest
-    /// writer on ties.
-    fn live_summary(&self) -> LiveSummary {
-        let (tables, last_step) = {
-            let s = self.state.read();
-            let tables: Vec<_> = s.sealing.iter().map(|(t, _)| t.clone()).chain([s.active.clone()]).collect();
-            (tables, s.steps.last_key_value().map(|(_, s)| s[1]))
-        };
-        let dict = self.dict.read().clone();
-        let mut newest: FxHashMap<i32, (i32, i64, i32, f64)> = FxHashMap::default();
-        let mut any = false;
-        for t in tables {
-            let t = t.read();
-            any |= !t.is_empty();
-            for ((attempt, metric), (_, writers)) in &t.scalars {
-                for (writer, s) in writers {
-                    let Some((at, v)) = s.latest() else { continue };
-                    let key = (*attempt, at, -*writer);
-                    match newest.get_mut(metric) {
-                        Some(old) if (old.0, old.1, -old.2) >= key => {}
-                        slot => {
-                            let new = (*attempt, at, *writer, v);
-                            match slot {
-                                Some(old) => *old = new,
-                                None => drop(newest.insert(*metric, new)),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let name = |m: i32| dict.by_id.get(&MetricId(m)).map(|d| d.spec.name.clone());
-        LiveSummary {
-            last_step,
-            last_visible_ms: any.then(crate::now_ms),
-            spike_count: None,
-            nan_count: None,
-            latest: newest.into_iter().filter_map(|(m, (_, _, _, v))| name(m).map(|n| (n, v))).collect(),
-            ..LiveSummary::default()
-        }
-    }
 }
 
 fn check_scalars(dict: &MetricDict, c: &ScalarColumns) -> Result<()> {
@@ -954,12 +1166,12 @@ fn check_counts(dict: &MetricDict, graph: &RunGraph, c: &trk_core::FixedCountsBa
 #[async_trait]
 impl MetricStoreV4 for Engine {
     async fn append(&self, batch: BatchV4) -> Result<Receipt> {
+        self.relieve();
         let live = self.counters.live_bytes.load(Relaxed);
-        let ring = self.options.live_ring_bytes;
-        if live > ring / 10 * 7 {
+        if live > self.soft_limit() {
             self.pressure.notify_one();
         }
-        if live > ring / 100 * 95 {
+        if live > self.options.live_ring_bytes / 100 * 95 {
             return Err(Error::Busy("the live ring is full; retry shortly".into()));
         }
         let hot = self.own(batch.run).await?;
@@ -968,31 +1180,13 @@ impl MetricStoreV4 for Engine {
     }
 
     async fn seal(&self, run: RunId) -> Result<usize> {
-        let hot = self.own(run).await?;
-        let _guard = hot.maintenance.lock().await;
-        let mut sealed = 0;
-        // A table left over from a seal that failed goes first.
-        let stuck = hot.state.read().sealing.clone();
-        if let Some((table, covered)) = stuck {
-            sealed += self.flush(&hot, table, covered).await?;
-        }
-        let taken = {
-            let mut s = hot.state.write();
-            let covered = s.head;
-            (covered > s.covered).then(|| {
-                let table = std::mem::take(&mut s.active);
-                s.sealing = Some((table.clone(), covered));
-                (table, covered)
-            })
-        };
-        if let Some((table, covered)) = taken {
-            sealed += self.flush(&hot, table, covered).await?;
-        }
-        Ok(sealed)
+        let sealed = self.seal_run(run).await;
+        if moved(&sealed) { self.seal_run(run).await } else { sealed }
     }
 
     async fn compact(&self, run: RunId, min_parts: usize) -> Result<usize> {
-        self.compact_run(run, min_parts).await
+        let merged = self.compact_run(run, min_parts).await;
+        if moved(&merged) { self.compact_run(run, min_parts).await } else { merged }
     }
 
     fn scan_arrow(&self, req: ColumnarScanRequest) -> BoxStream<'_, Result<RecordBatch>> {
@@ -1032,6 +1226,10 @@ impl MetricStoreV4 for Engine {
         };
         blocking(move || plan.find(test, limit, lineage.as_ref())).await
     }
+    async fn tally(&self, scope: &QueryScope, spike: Spike) -> Result<Tally> {
+        let plan = self.plan(scope).await?;
+        blocking(move || plan.tally(spike)).await
+    }
     async fn routing_sum(&self, scope: &QueryScope, layers: &[Layer]) -> Result<Answer> {
         let mut scope = scope.clone();
         scope.metrics = Some(layers.iter().map(|l| l.metric).collect());
@@ -1044,11 +1242,25 @@ impl MetricStoreV4 for Engine {
         blocking(move || plan.contents()).await
     }
 
-    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId) -> Result<Option<[i64; 2]>> {
-        Ok(self.hot(run).await?.state.read().steps.get(&attempt.0).copied())
+    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<[i64; 2]>> {
+        let first = self.edge(run, attempt, snapshot, End::First).await?;
+        let last = if first.is_some() { self.edge(run, attempt, snapshot, End::Last).await? } else { None };
+        Ok(first.zip(last).map(|(a, b)| [a, b]))
+    }
+    async fn first_step(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<i64>> {
+        self.edge(run, attempt, snapshot, End::First).await
     }
     async fn head(&self, run: RunId) -> Result<i64> {
         Ok(self.hot(run).await?.head())
+    }
+    async fn pin(&self, run: RunId, wanted: Option<i64>) -> Result<i64> {
+        let view = self.hot_at(run, wanted.unwrap_or(i64::MAX)).await?.view();
+        let Some(snapshot) = wanted else { return Ok(view.head) };
+        if !(0..=view.head).contains(&snapshot) {
+            return Err(Error::Invalid(format!("the run is at snapshot {}, not {snapshot}", view.head)));
+        }
+        self.retained(run, snapshot, view.floor).await?;
+        Ok(snapshot)
     }
     async fn watermarks(&self, run: RunId) -> Result<Watermarks> {
         Ok(self.hot(run).await?.watermarks())
@@ -1071,13 +1283,18 @@ impl MetricStoreV4 for Engine {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
         self.lost(run, self.runs.delete_attempt(run, attempt).await)?;
+        self.changed(&hot).await;
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
         s.steps.remove(&attempt.0);
-        // Accounting stays as it was; the next seal releases the table's bytes as a whole.
-        s.active.write().remove_attempt(attempt.0);
-        if let Some((t, _)) = &s.sealing {
-            t.write().remove_attempt(attempt.0);
+        hot.dirty.store(true, Relaxed);
+        // The next seal takes only what is left in the table off the count.
+        let mut freed = s.active.write().remove_attempt(attempt.0);
+        if let Some(s) = &s.sealing {
+            freed += s.table.write().remove_attempt(attempt.0);
+        }
+        if !s.released {
+            self.counters.live_bytes.fetch_sub(freed, Relaxed);
         }
         Ok(())
     }
@@ -1090,13 +1307,15 @@ impl MetricStoreV4 for Engine {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
         self.lost(seal.run, self.runs.commit_seal(&seal).await)?;
+        self.changed(&hot).await;
+        // These samples never were in the tail.
+        *hot.latest.lock().await = latest::Latest::default();
         let mut s = hot.state.write();
         let mut segments = (*s.segments).clone();
         for p in &seal.parts {
             segments.push(Arc::new(Segment::new(p.clone(), self.io.clone())));
-            if let Some([lo, hi]) = p.steps {
-                let e = s.steps.entry(p.attempt.0).or_insert([lo, hi]);
-                *e = [e[0].min(lo), e[1].max(hi)];
+            if let Some(steps) = p.steps {
+                Extent::widen(&mut s.steps, p.attempt.0, steps, p.rev_hi);
             }
         }
         s.segments = Arc::new(segments);

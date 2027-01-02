@@ -1,17 +1,22 @@
 //! The Draft 4.1 data access layer. The server, CLI and adapters see only these traits and the
 //! [`Store`](crate::Store) façade over them; no SQL, path or file format crosses this line.
 
-use crate::catalog::{Op, RunGraph, RunHead};
+use crate::catalog::{Op, Replaced, RunGraph, RunHead};
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
 use trk_core::{
     AttemptRecord, BatchV4, Event, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4, ProjectId, ProjectRecord,
-    Receipt, Result, RunId, RunRecordV4, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId, WriterRecord,
-    WriterSpec,
-    api::{MetricInfo, RunsTableQuery, Test},
+    Receipt, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId,
+    WriterRecord, WriterSpec,
+    api::{MetricInfo, PatchRun, RunsTableQuery, Spike, Test},
     schema::PrecisionMode,
 };
 
@@ -29,6 +34,8 @@ pub struct QueryScope {
     pub pieces: Vec<PieceV4>,
     /// What the `lineage` view of the same run and snapshot shows, whichever `view` is asked for.
     pub lineage: Vec<PieceV4>,
+    /// Writers that an ancestor knows by another id than the queried run, and that id.
+    pub renamed: Arc<BTreeMap<i32, i32>>,
     /// `None` means every metric.
     pub metrics: Option<Vec<MetricId>>,
     /// Any writer id of the lineage; ranks match across forks by logical slot.
@@ -71,6 +78,29 @@ pub struct Answer {
     pub width: i64,
     /// Extra facts for the IPC footer, e.g. `missing_layers`.
     pub metadata: Vec<(String, String)>,
+}
+
+/// Where one sample was logged.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    pub metric: i32,
+    pub step: i64,
+    pub writer: i32,
+    pub attempt: i32,
+    pub value: f64,
+}
+
+/// What the spikes and NaNs of a scope add up to, over all of them.
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub nans: u64,
+    pub spikes: u64,
+    /// Attempts that logged a NaN, ascending.
+    pub nan_attempts: Vec<i32>,
+    /// The NaN at the lowest step.
+    pub first_nan: Option<Spot>,
+    /// The largest spike.
+    pub top: Option<Spot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +152,7 @@ pub struct ColumnarScanRequest {
     pub projection: Vec<ColumnId>,
     /// `writer, metric, step` order. Unordered scans still deduplicate.
     pub ordered: bool,
-    /// The scan fails with `TooLarge` instead of exceeding this.
+    /// The scan fails with `TooLarge` once the rows it has found come to more than this.
     pub memory_budget_bytes: usize,
     pub deadline: Duration,
 }
@@ -169,15 +199,23 @@ pub trait MetricStoreV4: Send + Sync {
     async fn summary(&self, scope: &QueryScope) -> Result<Answer>;
     /// The first `limit` winning hits, ordered `metric, step, writer`.
     async fn find(&self, scope: &QueryScope, test: Test, limit: usize) -> Result<Answer>;
+    /// Counts what [`find`](Self::find) lists, without its limit. Spikes are judged by what the
+    /// scope itself shows.
+    async fn tally(&self, scope: &QueryScope, spike: Spike) -> Result<Tally>;
     /// Exact totals per logical expert.
     async fn routing_sum(&self, scope: &QueryScope, layers: &[Layer]) -> Result<Answer>;
 
     /// Metrics with data in the scope.
     async fn contents(&self, scope: &QueryScope) -> Result<Vec<MetricInfo>>;
-    /// First and last step logged by an attempt.
-    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId) -> Result<Option<[i64; 2]>>;
+    /// First and last step an attempt had logged by `snapshot`.
+    async fn attempt_steps(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<[i64; 2]>>;
+    /// The first of them alone, which every read of a restarted run needs.
+    async fn first_step(&self, run: RunId, attempt: GlobalAttemptId, snapshot: i64) -> Result<Option<i64>>;
     /// Newest visible revision.
     async fn head(&self, run: RunId) -> Result<i64>;
+    /// The revision a read of `run` sees: `wanted`, if it can still be read, or else the newest.
+    /// Every read asks this first, so what is cached expires together with what is stored.
+    async fn pin(&self, run: RunId, wanted: Option<i64>) -> Result<i64>;
     async fn watermarks(&self, run: RunId) -> Result<Watermarks>;
     /// Per attempt that `writer` logged to: the oldest `seq` whose retry is still recognized, and
     /// the newest one accepted.
@@ -259,6 +297,8 @@ pub struct LiveSummary {
     pub nan_count: Option<i32>,
     /// Latest sample per metric name.
     pub latest: Vec<(String, f64)>,
+    /// Metrics the run has logged, but of which nothing is visible any more.
+    pub gone: Vec<String>,
     /// Smallest and largest number per metric name, for the metrics the runs table shows.
     pub extremes: Vec<(String, [f64; 2])>,
 }
@@ -301,14 +341,23 @@ pub struct TableFile {
     pub retired_at: Option<i64>,
 }
 
+/// The message of the [`Error::Conflict`] for a change to segments that are not as the caller thinks.
+pub const MOVED: &str = "the segments of this run have changed; retry";
+
 /// One atomic publication: segments, receipts and the revision they cover.
 #[derive(Clone, Debug, Default)]
 pub struct SealCommit {
     pub run: RunId,
     pub covered_rev: i64,
+    /// Set if `parts` have everything after this revision. They are refused if some of that is in
+    /// other segments by now.
+    pub from_rev: Option<i64>,
     pub parts: Vec<SegmentPart>,
     pub receipts: Vec<ReceiptBlock>,
     pub live: LiveSummary,
+    /// Set if `live` has the counts and extremes of everything up to this revision. They are due
+    /// after every commit of segments.
+    pub counted_rev: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -353,12 +402,25 @@ pub enum IdKind {
 #[async_trait]
 pub trait RunStoreV4: Send + Sync {
     async fn ensure_project(&self, org: &str, slug: &str) -> Result<ProjectRecord>;
+    /// Like `ensure_project`, and gives the project this external name if it has none. The answer
+    /// says whose it is: the first name stays.
+    async fn claim_project(&self, org: &str, slug: &str, external_name: &str) -> Result<ProjectRecord>;
     async fn get_project(&self, slug: &str) -> Result<ProjectRecord>;
     /// Projects with their live run counts.
     async fn list_projects(&self) -> Result<Vec<(ProjectRecord, usize)>>;
 
     /// Creates when `expected` is `None`, otherwise updates if the version still matches.
     async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version)>;
+    /// Changes the fields that are in `patch`, if the version is still the `expected` one. Returns the
+    /// state before the change and the new record.
+    async fn patch_run(
+        &self,
+        run: RunId,
+        patch: &PatchRun,
+        expected: Option<Version>,
+    ) -> Result<(RunState, RunRecordV4)>;
+    /// Gives a run this external name if it has none. The answer says whose it is.
+    async fn claim_run(&self, run: RunId, external_name: &str) -> Result<RunRecordV4>;
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)>;
     async fn get_run_by_id(&self, run: RunId) -> Result<RunRecordV4>;
     async fn query_runs_columns(&self, project: ProjectId, q: &RunsTableQuery) -> Result<RunsPage>;
@@ -416,6 +478,13 @@ pub trait RunStoreV4: Send + Sync {
     async fn reserve(&self, kind: IdKind, n: i32) -> Result<i64>;
     /// Commits prepared records in one transaction.
     async fn import(&self, ops: Vec<Op>) -> Result<()>;
+    /// Runs of a generated project that the next one may replace. Fails if it holds any other.
+    async fn sample(&self, project: ProjectId) -> Result<Vec<RunId>>;
+    /// Commits a generated project in the place of the last one, unless it holds any other run by
+    /// now. The caller deletes the files of what was replaced.
+    async fn replace_sample(&self, project: ProjectId, new: Vec<Op>) -> Result<Replaced>;
+    /// Somebody is about to add to this run. If it was generated, it is theirs from now on.
+    async fn claim(&self, run: RunId) -> Result<()>;
     /// Every segment, retired or not, for GC and checks.
     async fn all_parts(&self) -> Result<Vec<SegmentPart>>;
     async fn all_heads(&self) -> Result<HashMap<RunId, RunHead>>;

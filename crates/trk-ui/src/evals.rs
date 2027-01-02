@@ -151,6 +151,18 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
             bar.ui.ctx().copy_text(m.to_tsv());
             cx.local.toast = Some(("TSV copied".into(), cx.time + 1.5));
         }
+        bar.separator(Side::Right);
+        let (label, ink, tip) = if cx.scene.is_pinned() {
+            ("Unpin", t.spike_amber, "Follow the runs again")
+        } else {
+            ("Pin", t.ink_secondary, "Pin these snapshots: every score and link stays reproducible")
+        };
+        if bar
+            .button(Side::Right, "eval_pin", Spans::new(label, font::small(), ink))
+            .is_some_and(|b| b.on_hover_text(tip).clicked())
+        {
+            cx.session.toggle_pin(cx.scene);
+        }
         bar.gap(Side::Right, 8.0);
     }
 
@@ -176,6 +188,9 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
             && c.dirty
         {
             text = text.then(" dirty*", font::tick(), t.spike_amber);
+        }
+        if let Some(s) = rref.snapshot {
+            text = text.then(format!(" snap={s}"), font::tick(), t.spike_amber);
         }
         let close = if refs.len() > 2 { 14.0 } else { 0.0 };
         let around = 6.0 + 6.0 + 5.0 + 6.0 + close;
@@ -647,7 +662,7 @@ fn draw_scorecard(ui: &Ui, t: &WireframeTheme, m: &EvalMatrix, layout: &Layout, 
         let (ho_str, ho_color) = match sc.heldout {
             HeldoutStatus::Ok => (" HO✓", t.healthy_green),
             HeldoutStatus::Failed => (" HO×", t.nan_vermilion),
-            HeldoutStatus::Missing => (" HO?", t.spike_amber),
+            HeldoutStatus::Missing | HeldoutStatus::Unverified => (" HO?", t.spike_amber),
         };
         let mut spans = Spans::new(format!("{}W", sc.wins), font::footer(), t.healthy_green)
             .then("·", font::footer(), t.ink_muted)
@@ -1009,7 +1024,7 @@ fn draw_progression_plot(
         ui.painter().add(Callback::new_paint_callback(
             axes.rect,
             Curves {
-                id: ui.scope_id().with(("eval_curve", i, &row.metric)),
+                id: Curves::place(ui, ("eval_curve", i)),
                 frame: cx.frame,
                 policy: cx.scene.compute,
                 repeat: cx.repeat,

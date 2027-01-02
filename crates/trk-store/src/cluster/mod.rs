@@ -27,7 +27,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use pg::{col, db};
+use pg::{begin, col, db};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, postgres::PgListener};
@@ -51,8 +51,6 @@ pub const FENCED: &str = "fenced: stale lease epoch";
 pub const DEFAULT_SCHEMA: &str = "trk_cluster";
 /// How long a run stays with a node that has gone silent.
 pub const LEASE_TTL: Duration = Duration::from_secs(15);
-/// A run nobody has logged to for this long goes back, so that any node can continue it.
-const IDLE_MS: i64 = 60_000;
 /// Commits kept for nodes that lag behind. One that missed more reads the tables again.
 const LOG_ENTRIES: i64 = 10_000;
 /// Larger commits, such as a seeded project, are not logged: the tables are read faster.
@@ -100,6 +98,8 @@ struct Live {
     step: Option<i64>,
     ms: Option<i64>,
     latest: Vec<(String, Float)>,
+    #[serde(default)]
+    gone: Vec<String>,
 }
 
 fn ids(runs: impl IntoIterator<Item = RunId>) -> Vec<i64> {
@@ -138,8 +138,8 @@ impl Node {
     pub(crate) fn forget(&self, run: RunId) {
         self.held.write().remove(&run);
     }
-    pub(crate) fn idle(&self) -> Vec<RunId> {
-        let before = now_ms() - IDLE_MS;
+    /// Runs nobody has written since `before`.
+    pub(crate) fn idle(&self, before: i64) -> Vec<RunId> {
         self.held.read().iter().filter(|(_, h)| h.wrote_ms < before).map(|(run, _)| *run).collect()
     }
 
@@ -165,10 +165,15 @@ impl Node {
         epoch.ok_or_else(|| Error::Unavailable(format!("run {run} is written by another node; retry there")))
     }
 
-    pub(crate) async fn release(&self, run: RunId) -> Result<()> {
-        let Some(epoch) = self.epoch(run) else { return Ok(()) };
-        // Forgotten first: from here on a write has to ask for the run again.
-        self.forget(run);
+    /// Hands a run back, unless somebody has written it since `before`.
+    pub(crate) async fn release(&self, run: RunId, before: i64) -> Result<()> {
+        let epoch = {
+            let mut held = self.held.write();
+            let Some(h) = held.get(&run).copied().filter(|h| h.wrote_ms < before) else { return Ok(()) };
+            // Forgotten first: from here on a write has to ask for the run again.
+            held.remove(&run);
+            h.epoch
+        };
         self.expire(run, epoch).await
     }
 
@@ -222,7 +227,7 @@ impl Node {
         for r in &rows {
             tail.covered = col(r, "covered")?;
             let Some(revision) = col::<Option<i64>>(r, "revision")? else { continue };
-            let frame = col::<Option<&[u8]>>(r, "frame")?.map(frame::decode).transpose();
+            let frame = col::<Option<&[u8]>>(r, "frame")?.map(frame::decode_stored).transpose();
             let frame = frame.map_err(|e| Error::Corrupt(format!("batch {revision} of run {run}: {e}")))?;
             tail.batches.push(TailBatch { revision, received_ms: col(r, "received_ms")?, frame });
         }
@@ -237,7 +242,7 @@ impl Node {
                 .into_iter()
                 .map(|(run, l)| {
                     let latest = l.latest.into_iter().map(|(name, v)| (name, Float(v))).collect();
-                    let live = Live { step: l.last_step, ms: l.last_visible_ms, latest };
+                    let live = Live { step: l.last_step, ms: l.last_visible_ms, latest, gone: l.gone };
                     (run.0, serde_json::to_string(&live).unwrap_or_default())
                 })
                 .unzip();
@@ -265,7 +270,8 @@ impl Node {
             self.live_ms.fetch_max(col(r, "updated_ms")?, Relaxed);
             let sqlx::types::Json(l) = col::<sqlx::types::Json<Live>>(r, "live")?;
             let latest = l.latest.into_iter().map(|(name, v)| (name, v.0)).collect();
-            let live = LiveSummary { last_step: l.step, last_visible_ms: l.ms, latest, ..LiveSummary::default() };
+            let (last_step, last_visible_ms, gone) = (l.step, l.ms, l.gone);
+            let live = LiveSummary { last_step, last_visible_ms, latest, gone, ..LiveSummary::default() };
             heard.push((RunId(col(r, "run_id")?), live));
         }
         Ok(heard)
@@ -304,6 +310,7 @@ impl Node {
 /// Group commit into `trk_wal`. While one statement is on its way, new batches queue up and share the
 /// next.
 pub(crate) struct BatchLog {
+    node: Arc<Node>,
     queue: mpsc::UnboundedSender<Job>,
 }
 
@@ -311,15 +318,20 @@ impl BatchLog {
     /// The task ends once this is dropped and everything in the queue is committed.
     pub fn start(node: Arc<Node>, counters: Arc<Counters>) -> Self {
         let (queue, mut jobs) = mpsc::unbounded_channel();
+        let own = node.clone();
         tokio::spawn(async move {
             while let Some(first) = jobs.recv().await {
-                commit(&node, &counters, wal::group(first, || jobs.try_recv().ok())).await;
+                commit(&own, &counters, wal::group(first, || jobs.try_recv().ok())).await;
             }
         });
-        Self { queue }
+        Self { node, queue }
     }
 
     pub fn submit(&self, job: Job) -> Result<()> {
+        // Nobody lets go of a run while a batch for it is on its way.
+        if let Some(h) = self.node.held.write().get_mut(&job.hot.run) {
+            h.wrote_ms = now_ms();
+        }
         self.queue.send(job).map_err(|_| Error::Unavailable("the store is shutting down".into()))
     }
 }
@@ -399,7 +411,7 @@ type Entry = (i64, Option<Vec<u8>>);
 impl Shared {
     /// Reads the whole catalog as of one commit.
     pub async fn load(node: Arc<Node>, read_only: bool) -> Result<(Self, State)> {
-        let mut tx = node.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&node.pool).await?;
         snapshot(&mut tx).await?;
         let seen = AtomicI64::new(newest(&mut tx, "").await?);
         let state = pg::read_state(&mut tx).await?;
@@ -461,7 +473,7 @@ impl Journal for Shared {
         if self.read_only {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
-        let mut tx = self.node.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&self.node.pool).await?;
         let newest = newest(&mut tx, "FOR UPDATE").await?;
         let missed = self.fetch(&mut tx, newest).await?;
         Ok(Some(Turn { tx, missed }))
@@ -513,7 +525,7 @@ impl Journal for Shared {
             return Ok(Missed::Nothing);
         }
         drop(conn);
-        let mut tx = self.node.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&self.node.pool).await?;
         snapshot(&mut tx).await?;
         let newest = newest(&mut tx, "").await?;
         self.fetch(&mut tx, newest).await
@@ -598,10 +610,39 @@ pub(crate) async fn store_id(pool: &PgPool, new: Option<&str>) -> Result<String>
     })
 }
 
+/// Whether the cluster has a bucket already. From then on it accepts no other.
+pub(crate) async fn bound(pool: &PgPool) -> Result<bool> {
+    sqlx::query_scalar("SELECT bound FROM trk_instance").fetch_one(pool).await.map_err(db)
+}
+
+/// Ties the cluster to a bucket. `mark` looks for the cluster's marker there, may put it if nothing is
+/// bound yet, and returns whether it is there now. Nodes that start at once do this one by one, so
+/// only the first can choose a bucket.
+pub(crate) async fn bind<F>(pool: &PgPool, mark: impl FnOnce(bool) -> F) -> Result<bool>
+where
+    F: Future<Output = Result<bool>>,
+{
+    let mut tx = begin(pool).await?;
+    let sql = "SELECT bound FROM trk_instance FOR UPDATE";
+    let bound: bool = sqlx::query_scalar(sql).fetch_one(&mut *tx).await.map_err(db)?;
+    let marked = mark(!bound).await?;
+    if marked && !bound {
+        sqlx::query("UPDATE trk_instance SET bound = TRUE").execute(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+    }
+    Ok(marked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::Next;
+
+    #[test]
+    fn a_node_that_does_not_know_of_cleared_metrics_reports_none() {
+        let l: Live = serde_json::from_str(r#"{"step":3,"ms":null,"latest":[["loss",0.5]]}"#).unwrap();
+        assert_eq!((l.step, l.latest.len(), l.gone.len()), (Some(3), 1, 0));
+    }
 
     #[test]
     fn catalog_entries_survive_the_log() {

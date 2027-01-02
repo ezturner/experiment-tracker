@@ -19,3 +19,4 @@ tempfile.workspace = true
 tokio.workspace = true
 trk-server.workspace = true
 trk-store.workspace = true
+trk-viz-data = { workspace = true, features = ["directory"] }

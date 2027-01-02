@@ -165,6 +165,11 @@ fn toolbar(cx: &mut Cx<'_>, ui: &mut Ui, table: Option<&RunsTable>, rect: Rect) 
             font::mono(),
             t.ink_muted,
         );
+        let partial = match table.is_complete() {
+            true => String::new(),
+            false => format!(" · only {} loaded", format::steps(table.id.len() as i64)),
+        };
+        let spans = spans.then(partial, font::mono(), t.nan_vermilion);
         bar.text(Side::Left, spans);
     }
     bar.gap(Side::Left, 8.0);

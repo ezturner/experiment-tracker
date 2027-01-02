@@ -106,7 +106,7 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
     if let Some(diag) = &s.derived.traces.diagnosis {
         let cause = diag.causes.join(" · ");
         left = left.child(
-            text(format!("Δ {} {}", diag.delta, cause))
+            text(format!("Δ work {} {}", diag.delta, cause))
                 .font(font::MONO)
                 .color(if diag.slow { c.spike_amber } else { c.healthy_green })
                 .truncate(),
@@ -171,7 +171,7 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
 fn rank_latency_panel(s: &AppState, summary: &TraceSummary, c: &Colors) -> El {
     let order = traces::order(summary, s.scene.traces.slowest_first);
     let target_rank = traces::rank_of(s.scene.traces.target, summary);
-    let max_ms = summary.ranks.iter().map(|r| r.total_ms).fold(1.0_f64, f64::max);
+    let max_ms = summary.ranks.iter().map(|r| r.took_ms()).fold(1.0_f64, f64::max);
 
     let header = row()
         .w_full()
@@ -183,8 +183,9 @@ fn rank_latency_panel(s: &AppState, summary: &TraceSummary, c: &Colors) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(
             text(format!(
-                "RANK STEP LATENCY · {} GPUs · p50 {:.1}ms · max {:.1}ms (straggler gpu_{:02})",
+                "RANK STEP LATENCY · {} GPUs · {} p50 {:.1}ms · max {:.1}ms (straggler gpu_{:02})",
                 summary.ranks.len(),
+                traces::measure(summary.ranked_by),
                 summary.p50_ms,
                 max_ms,
                 summary.straggler_rank
@@ -205,15 +206,15 @@ fn rank_latency_panel(s: &AppState, summary: &TraceSummary, c: &Colors) -> El {
         let rt = &summary.ranks[ri];
         let is_straggler = rt.facts.rank == summary.straggler_rank;
         let is_target = target_rank == Some(rt.facts.rank);
-        let out = traces::outlier(rt.total_ms, summary.p50_ms);
+        let out = traces::outlier(rt.took_ms(), summary.p50_ms);
         let bar_col = match out {
             Outlier::Bad => c.nan_vermilion,
             Outlier::Slow => c.spike_amber,
             Outlier::No => c.series[0],
         };
-        let frac = (rt.total_ms / max_ms).clamp(0.02, 1.0) as f32;
+        let frac = (rt.took_ms() / max_ms).clamp(0.02, 1.0) as f32;
         let rank_id = rt.facts.rank;
-        let pct = 100.0 * (rt.total_ms / summary.p50_ms.max(1e-6) - 1.0);
+        let pct = 100.0 * (rt.took_ms() / summary.p50_ms.max(1e-6) - 1.0);
         let badge = if is_straggler { " ★" } else { "" };
 
         list = list.child(
@@ -247,7 +248,7 @@ fn rank_latency_panel(s: &AppState, summary: &TraceSummary, c: &Colors) -> El {
                         .child(el().w_frac(frac).h_full().fill(bar_col)),
                 )
                 .child(
-                    text(format!("{:.1}ms ({pct:+.1}%)", rt.total_ms))
+                    text(format!("{:.1}ms ({pct:+.1}%)", rt.took_ms()))
                         .font(font::TICK)
                         .color(if out != Outlier::No { bar_col } else { c.ink_secondary })
                         .w(122.0)
@@ -299,7 +300,7 @@ fn flame_panel(s: &AppState, flame: &Flame, c: &Colors) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(
             text(format!(
-                "FLAME DIFF CALL TREE · {} ({:.1}ms) vs {} ({:.1}ms)",
+                "FLAME DIFF CALL TREE · work of {} ({:.1}ms) vs {} ({:.1}ms)",
                 flame.target, flame.target_ms, flame.reference, flame.ref_ms
             ))
             .font(font::TICK)

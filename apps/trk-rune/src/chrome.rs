@@ -187,7 +187,9 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
 
     // Quiet right actions (Zed / Linear inspired): [pinned snap] | SQL | Display ▾ | ⚙ Settings
     let mut right = row().items_center().h_full().pr(8.0).gap(2.0);
-    if let Some(snap) = s.scene.snap {
+    if s.scene.is_pinned() {
+        let snap = s.scene.snap.filter(|_| s.scene.screen != Screen::Evals);
+        let label = snap.map_or("pinned ×".to_owned(), |n| format!("snap={n} ×"));
         right = right
             .child(
                 row()
@@ -201,11 +203,10 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
                     .border(1.0, c.spike_amber)
                     .hover(c.bg_hover)
                     .on_press(|s: &mut AppState| {
-                        s.scene.snap = None;
-                        s.session.refresh_run();
+                        s.session.toggle_pin(&mut s.scene);
                         s.mark_dirty();
                     })
-                    .child(text(format!("snap={snap} ×")).font(font::TICK).color(c.spike_amber)),
+                    .child(text(label).font(font::TICK).color(c.spike_amber)),
             )
             .child(vsep(c));
     }
@@ -772,7 +773,11 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
         err.clone()
     } else if !s.derived.sql.columns.is_empty() {
         let us = s.derived.sql.server_us.map_or(String::new(), |u| format!(" · {}", format::micros(u as f64)));
-        let snap = s.derived.sql.snapshot.map_or(String::new(), |sn| format!(" · snap={sn}"));
+        let live = match &s.derived.sql.live {
+            l if l.is_empty() => String::new(),
+            l => format!(" ({l} live)"),
+        };
+        let snap = s.derived.sql.snapshot.map_or(String::new(), |sn| format!(" · snap={sn}{live}"));
         format!("{} rows{us}{snap}", format::steps(s.derived.sql.total_rows as i64))
     } else {
         "read-only DataFusion SQL".to_owned()

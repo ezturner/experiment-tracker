@@ -105,11 +105,27 @@ pub struct RankFacts {
     pub spans: i64,
 }
 
+/// What ranks are compared by, to find the slowest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Basis {
+    /// The own times of all calls, added up. Profiles from before elapsed time was kept have only
+    /// this, in which a rank that does two things at once looks slower than one that waits.
+    #[default]
+    Work,
+    /// From the start of a rank's first call to the end of its last.
+    Elapsed,
+}
+
 /// Self time and calls per rank and frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Profile {
     pub step: i64,
     pub ranks: Vec<RankFacts>,
+    /// From the start of the first call to the end of the last, by rank. Calls side by side count
+    /// once, and so does the time between calls. A call that outlasts the step belongs to it: a
+    /// device may still work on what the step started. Empty in an old profile.
+    pub elapsed_ns: Vec<i64>,
     pub frames: Vec<Frame>,
     /// `ranks.len()` rows of `frames.len()` values.
     pub self_ns: Vec<i64>,
@@ -252,6 +268,9 @@ impl Profile {
             // Kernels of one caller may overlap; then it did no waiting of its own.
             out.self_ns.extend(rows[i].iter().map(|v| v.0.max(0)));
             out.calls.extend(rows[i].iter().map(|v| v.1));
+            let start = r.spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
+            let end = r.spans.iter().map(|s| s.start_ns + s.dur_ns).max().unwrap_or(0);
+            out.elapsed_ns.push(end - start);
             out.ranks.push(RankFacts {
                 rank: r.rank,
                 node: r.node.clone(),
@@ -269,12 +288,21 @@ impl Profile {
         &self.self_ns[i * n..(i + 1) * n]
     }
 
-    fn total(&self, i: usize) -> i64 {
+    fn work(&self, i: usize) -> i64 {
         self.row(i).iter().sum()
     }
 
+    fn basis(&self) -> Basis {
+        if self.elapsed_ns.is_empty() { Basis::Work } else { Basis::Elapsed }
+    }
+
+    /// How long a rank took, as far as this profile knows.
+    fn took(&self, i: usize) -> i64 {
+        self.elapsed_ns.get(i).copied().unwrap_or_else(|| self.work(i))
+    }
+
     fn slowest(&self) -> usize {
-        (0..self.ranks.len()).max_by_key(|i| (self.total(*i), std::cmp::Reverse(*i))).unwrap_or(0)
+        (0..self.ranks.len()).max_by_key(|i| (self.took(*i), std::cmp::Reverse(*i))).unwrap_or(0)
     }
 
     pub fn spans(&self) -> i64 {
@@ -297,15 +325,17 @@ impl Profile {
                     h2d_ms: ms(by[2]),
                     ckpt_idle_ms: ms(by[3]),
                     total_ms: ms(by.iter().sum()),
+                    elapsed_ms: self.elapsed_ns.get(i).copied().map(ms),
                 }
             })
             .collect();
-        let mut totals: Vec<i64> = (0..self.ranks.len()).map(|i| self.total(i)).collect();
+        let mut took: Vec<i64> = (0..self.ranks.len()).map(|i| self.took(i)).collect();
         TraceSummary {
             step: self.step,
             spans: self.spans(),
-            p50_ms: ms(percentile(&mut totals, 0.5)),
-            p99_ms: ms(percentile(&mut totals, 0.99)),
+            ranked_by: self.basis(),
+            p50_ms: ms(percentile(&mut took, 0.5)),
+            p99_ms: ms(percentile(&mut took, 0.99)),
             straggler_rank: self.ranks[self.slowest()].rank,
             ranks,
             ..TraceSummary::default()
@@ -522,13 +552,28 @@ pub struct RankTime {
     pub nccl_comm_ms: f64,
     pub h2d_ms: f64,
     pub ckpt_idle_ms: f64,
+    /// Work: the sum of the four. Work done at the same time counts in full.
     pub total_ms: f64,
+    /// See [`Profile::elapsed_ns`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
 }
 
 impl RankTime {
     /// In the order of [`Category::ALL`].
     pub fn parts(&self) -> [f64; 4] {
         [self.compute_ms, self.nccl_comm_ms, self.h2d_ms, self.ckpt_idle_ms]
+    }
+
+    /// What ranks are compared by: the elapsed time, or the work if that is all there is.
+    pub fn took_ms(&self) -> f64 {
+        self.elapsed_ms.unwrap_or(self.total_ms)
+    }
+
+    /// A bar as long as the rank took, divided the way its work was.
+    pub fn bar(&self) -> [f64; 4] {
+        let scale = if self.total_ms > 0.0 { self.took_ms() / self.total_ms } else { 0.0 };
+        self.parts().map(|ms| ms * scale)
     }
 }
 
@@ -539,6 +584,9 @@ pub struct TraceSummary {
     pub run: String,
     pub step: i64,
     pub spans: i64,
+    /// What `p50_ms`, `p99_ms` and the straggler are about.
+    #[serde(default)]
+    pub ranked_by: Basis,
     pub p50_ms: f64,
     pub p99_ms: f64,
     pub straggler_rank: i32,
@@ -583,7 +631,8 @@ pub struct Straggler {
     pub nodes: Vec<u32>,
 }
 
-/// Answer of `GET …/traces/flame`.
+/// Answer of `GET …/traces/flame`. Its times are work, see [`RankTime::total_ms`]: a rank can be
+/// the slowest and still have done less than the others.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Flame {
     pub step: i64,
@@ -611,9 +660,15 @@ pub struct Flame {
 pub struct TraceInfo {
     pub step: i64,
     pub run: String,
+    /// Another one whenever the step is profiled again.
+    #[serde(default)]
+    pub revision: i64,
     pub ranks: i64,
     pub spans: i64,
     pub bytes: i64,
+    /// As in [`TraceSummary`].
+    #[serde(default)]
+    pub ranked_by: Basis,
     pub p50_ms: f64,
     pub max_ms: f64,
     pub straggler_rank: i32,
@@ -711,6 +766,42 @@ mod tests {
         let f = p.flame(Pick::Median, Pick::Rank(3)).unwrap();
         assert_eq!((f.delta_ms, f.top.last().unwrap().delta_ms), (-50.0, -50.0));
         assert!(matches!(p.flame(Pick::Rank(9), Pick::Median), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn the_slowest_rank_is_the_one_that_took_longest() {
+        use Category::{Ckpt, Comm, Compute};
+        let ms = 1_000_000;
+        let of = |rank, spans: &[(Category, Option<u32>, i64, i64)]| RankTrace {
+            rank,
+            spans: spans.iter().map(|(c, parent, at, dur)| span("x", *c, *parent, at * ms, dur * ms)).collect(),
+            ..RankTrace::default()
+        };
+        let ranks = [
+            // 140 ms of work in a step of 100 ms.
+            of(0, &[(Ckpt, None, 0, 100), (Compute, Some(0), 0, 80), (Comm, Some(0), 20, 60)]),
+            // Waits for 40 ms between two calls, and is the last to finish.
+            of(1, &[(Ckpt, None, 0, 120), (Compute, Some(0), 0, 40), (Comm, Some(0), 80, 40)]),
+            // Starts late, and its kernel ends 15 ms after the step that started it.
+            of(2, &[(Ckpt, None, 5, 90), (Compute, Some(0), 10, 100)]),
+        ];
+        let p = Profile::fold(7, &ranks).unwrap();
+        let s = p.summary();
+        assert_eq!(s.ranks.iter().map(|r| r.total_ms).collect::<Vec<_>>(), [140.0, 120.0, 100.0]);
+        assert_eq!(s.ranks.iter().map(|r| r.elapsed_ms.unwrap()).collect::<Vec<_>>(), [100.0, 120.0, 105.0]);
+        assert_eq!((s.ranked_by, s.straggler_rank, s.p50_ms, s.p99_ms), (Basis::Elapsed, 1, 105.0, 120.0));
+        assert_eq!(p.flame(Pick::Slowest, Pick::Median).unwrap().target, "gpu_01");
+        // A bar is as long as the rank took, whatever it did at the same time.
+        assert!(s.ranks.iter().all(|r| (r.bar().iter().sum::<f64>() - r.took_ms()).abs() < 1e-9));
+
+        // A profile from before says what it can, and that it is something else.
+        let old = Profile { elapsed_ns: vec![], ..p }.summary();
+        assert_eq!((old.ranked_by, old.straggler_rank, old.p50_ms), (Basis::Work, 0, 120.0));
+        assert!(old.ranks.iter().all(|r| r.elapsed_ms.is_none() && r.took_ms() == r.total_ms));
+        let v = serde_json::to_value(&old).unwrap();
+        assert!(v["ranked_by"] == "work" && v["ranks"][0].get("elapsed_ms").is_none(), "{v}");
+        let line = r#"{"step":1,"run":"","ranks":3,"spans":9,"bytes":1,"p50_ms":1,"max_ms":2,"straggler_rank":0}"#;
+        assert_eq!(serde_json::from_str::<TraceInfo>(line).unwrap().ranked_by, Basis::Work);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use arrow_array::{
     cast::AsArray,
     types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type},
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Schema};
 use serde_json::{Value, json};
 use std::fmt;
 
@@ -103,9 +103,35 @@ pub fn tsv(b: &RecordBatch) -> String {
     out
 }
 
-/// One object per row. JSON has no NaN or infinity, so those are strings, as everywhere in the API.
+/// Bytes the rows of `b` take up. Arrays often share larger buffers with others, which
+/// [`RecordBatch::get_array_memory_size`] counts in full for every one of them.
+pub fn data_size(b: &RecordBatch) -> usize {
+    let size = |c: &dyn Array| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size());
+    b.columns().iter().map(|c| size(c)).sum()
+}
+
+/// What the columns are called where names must differ, as in a JSON object: the second `name` is
+/// `name_2`.
+pub fn labels(schema: &Schema) -> Vec<String> {
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let mut out: Vec<String> = vec![];
+    for name in &names {
+        let mut label = (*name).to_owned();
+        let mut n = 1;
+        // A name that stands in the schema itself is never given to another column.
+        while out.contains(&label) || (n > 1 && names.contains(&label.as_str())) {
+            n += 1;
+            label = format!("{name}_{n}");
+        }
+        out.push(label);
+    }
+    out
+}
+
+/// One object per row, by [`labels`]. JSON has no NaN or infinity, so those are strings, as
+/// everywhere in the API.
 pub fn json(b: &RecordBatch) -> Vec<Value> {
-    let schema = b.schema();
+    let labels = labels(&b.schema());
     let value = |c: Cell<'_>| match c {
         Cell::Null => Value::Null,
         Cell::Bool(v) => json!(v),
@@ -121,7 +147,7 @@ pub fn json(b: &RecordBatch) -> Vec<Value> {
         },
     };
     let row = |r: usize| {
-        let cells = schema.fields().iter().zip(b.columns()).map(|(f, c)| (f.name().clone(), value(cell(c, r))));
+        let cells = labels.iter().zip(b.columns()).map(|(l, c)| (l.clone(), value(cell(c, r))));
         Value::Object(cells.collect())
     };
     (0..b.num_rows()).map(row).collect()
@@ -157,5 +183,26 @@ mod tests {
         assert_eq!(rows[0]["f"], "NaN");
         assert_eq!(rows[0]["s"], 0.1);
         assert_eq!((&rows[1]["n"], &rows[1]["s"]), (&Value::Null, &json!("Infinity")));
+    }
+
+    #[test]
+    fn rows_are_measured_without_the_buffers_behind_them() {
+        let n: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8000));
+        let s: ArrayRef = Arc::new(StringArray::from_iter_values((0..8000).map(|i| format!("{i:04}"))));
+        let all = RecordBatch::try_from_iter([("n", n.clone()), ("m", n), ("s", s)]).unwrap();
+        // Two numbers, four letters and where they end.
+        for (b, rows) in [(all.clone(), 8000), (all.slice(4000, 10), 10)] {
+            assert!((rows * 24..=rows * 24 + 4).contains(&data_size(&b)), "{rows} rows, {} bytes", data_size(&b));
+        }
+    }
+
+    #[test]
+    fn columns_of_one_name_all_reach_json() {
+        let one = |v: i64| Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+        let fields =
+            ["name", "name", "name_2", "name", "x"].map(|n| arrow_schema::Field::new(n, DataType::Int64, true));
+        let b = RecordBatch::try_new(Arc::new(Schema::new(fields.to_vec())), (1..=5).map(one).collect()).unwrap();
+        assert_eq!(labels(&b.schema()), ["name", "name_3", "name_2", "name_4", "x"]);
+        assert_eq!(json(&b), [json!({ "name": 1, "name_3": 2, "name_2": 3, "name_4": 4, "x": 5 })]);
     }
 }

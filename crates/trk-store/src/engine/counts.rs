@@ -161,7 +161,7 @@ fn digest(metric: i32, writer: i32, rows: &[CountRow]) -> Result<Digest> {
     for run in winners.chunk_by(|a, b| key(a) == key(b)) {
         let (Some(a), Some(b)) = (run.first(), run.last()) else { continue };
         let mut block = 256;
-        while (b.at - a.at) / block * MIN_PER_BLOCK > run.len() as i64 && block < 1 << 40 {
+        while (b.at - a.at) / block * MIN_PER_BLOCK > run.len() as i64 {
             block *= 2;
         }
         let from = floor_to(a.at, block) + block;
@@ -366,4 +366,22 @@ pub(super) fn rebuild(io: &dyn SegmentIo, path: &str, meta: &ArrowReaderMetadata
         add(&mut side, &mut index, &digest(run[0].0, run[0].1, &own)?);
     }
     Ok((index, side.out.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_grow_with_the_samples_and_not_with_the_gap_between_them() {
+        let data = Bytes::from_static(&[1, 0, 0, 0]);
+        let row = |at| {
+            let data = data.clone();
+            CountRow { at, time_ms: NULL, seq: 1, rev: 1, schema_id: 1, placement_id: 0, width: 1, data }
+        };
+        for far in [1 << 20, 1 << 40, (1 << 60) - 1] {
+            let d = digest(1, 1, &[row(0), row(far)]).unwrap();
+            assert!(d.sums.len() < 1024, "{} bytes for a gap of {far}", d.sums.len());
+        }
+    }
 }

@@ -38,9 +38,10 @@ forked from with its rewind, `marin-535b-fork-lr2e4`, which left the hero at ste
 rate and went on to 396,000, two more relatives, 10,000 small sweep runs, and `prime-rl-grpo-32b`, a reinforcement
 learning run whose reward collapses. The hero has traces of 64 GPUs at steps 352,318 and 393,216, the other one has
 rollouts at steps 11,200, 11,800 and 12,400. `--runs` and `--steps` make
-it smaller. Run it again to replace the sample; it refuses if `east` holds any run of your own. The sample
-has fourteen live runs, the hero among them. Nothing writes to them, so whatever has the store open keeps their
-heartbeats fresh, in memory only.
+it smaller. Run it again to replace the sample. It refuses, and changes nothing, if `east` holds anything else: a run
+of your own, or a sample run that somebody logged to, edited or added a file to. That also goes for samples made before
+trk recorded which runs are samples; seed an empty store instead. The sample has fourteen live runs, the hero among
+them. Nothing writes to them, so whatever has the store open keeps their heartbeats fresh, in memory only.
 
 ```sh
 curl -s localhost:8080/v1/projects/east/runs/marin-535b-hero | jq '.run.state, .attempts'
@@ -52,7 +53,7 @@ curl -sG localhost:8080/v1/projects/east/runs/columns -o runs.arrow \
 # Is this run sound? NaNs, spikes, frozen losses, dead layers, missing steps.
 curl -s localhost:8080/v1/projects/east/runs/marin-535b-hero/health | jq
 
-trk store check          # rereads every segment, then compares all queries with a naive reference
+trk store check          # rereads every segment, profile and rollout file, then compares all queries with a naive reference
 trk store gc --dry-run   # lists files nothing refers to
 ```
 
@@ -65,19 +66,32 @@ trk query health --mode file --run marin-535b-hero    # exits with 1 if the run 
 ```
 
 The same goes to a server as `POST /v1/query/sql` with `{"sql": …, "project": …, "run": …, "snapshot": …}`; the
-answer is an Arrow file, or JSON for `accept: application/json`. There are five tables:
+answer is an Arrow file, or JSON for `accept: application/json`. In JSON the second of two columns called `name` is
+`name_2`. There are five tables:
 
 | Table | One row for each | Columns |
 | --- | --- | --- |
 | `runs` | run of the project | see `SELECT * FROM runs LIMIT 1` |
 | `anomalies` | spike or NaN of the run | `kind`, `step`, `attempt`, `metric`, `writer`, `value`, `is_nan` |
-| `routing` | layer and expert of the run | `layer`, `expert`, `tokens`, `ratio_to_layer_mean`, `share_pct`, `is_dead` |
+| `routing` | layer and expert of the run | `layer`, `expert`, `tokens`, `ratio_to_layer_mean`, `share_pct`, `is_dead`, `metric_group` |
 | `metrics` | metric of the run | `name`, `kind`, `samples`, `nan_count`, `first_step`, `last_step` |
 | `rollouts` | episode of the run | `step`, `episode_id`, `prompt_hash`, `env_id`, `reward`, `kl_mean`, `tokens`, `status`, `verifier` |
 
-All of them are read at one snapshot, the run's newest unless you name another. Only a single `SELECT` or `WITH`
-runs. Anything that writes, sets or reads files is refused with 403. An answer has at most 10,000 rows, and a query
-that takes too long or too much memory is stopped. `trk query` does not need the server and may run beside it.
+`routing` leaves out histograms. A run that logs several groups of routing counts has rows for each of them, told apart
+by `metric_group`, and shares add up within a layer of one group.
+
+A table always holds all of its rows. A run with more than 500,000 spikes and NaNs has no table `anomalies`, and asking
+for it is an error; `runs` and `metrics` still count them.
+
+`anomalies`, `routing` and `metrics` are read at one snapshot, the run's newest unless you name another. `runs` and
+`rollouts` keep no history: they show what there is when the query runs, so the same query at the same snapshot may
+answer differently once a run was edited or a step's rollouts were uploaded again. An answer names the ones it used, as
+`live_tables` in JSON and in the `x-trk-live-tables` header. A snapshot the run has not reached is an error.
+
+Only a single `SELECT` or `WITH` runs. Anything that writes, sets or reads files is refused with 403. An answer has at
+most 10,000 rows, and a query that takes too long or too much memory is stopped. Its ten seconds include building the
+tables it reads. Of `rollouts` only the steps are read that a condition on `step` leaves over. `trk query` does not need
+the server and may run beside it.
 
 ## Let an agent ask
 
@@ -99,14 +113,15 @@ Other clients take the same as JSON:
 | `list_runs(filter, sort, limit)` | runs, with the filter language of the table of runs |
 | `run_health(run)` | `VERIFIED`, `WARN` or `ANOMALY`, and the five checks for silent failures |
 | `find_anomalies(run, kind, limit)` | where each spike and NaN is |
-| `compare_runs(run_a, run_b, align)` | configuration keys that differ, B − A after the fork, where they first diverge |
-| `straggler_summary(run, step)` | the slowest GPU against p50 and p99, and the five spans that cost it most |
+| `compare_runs(run_a, run_b, align)` | configuration keys that differ, A, B and B − A at the last step they share after the fork, where they first diverge; `b_interpolated` names the metrics whose B is between two samples |
+| `straggler_summary(run, step)` | the GPU that took longest against p50 and p99, and the five spans it did most extra work in |
 | `rollout_failures(run, step, status, limit)` | failures by verifier, and one next to an earlier episode that passed |
 | `eval_matrix(runs, baseline, snapshots)` | checkpoint eval scorecard across Core, Math/Code, Paloma and held-out suites, with harness drift and top regressions |
 | `query_sql(sql, run)` | the tables above; anything that writes is JSON-RPC error 403 |
 
-Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of less than
-1,500 bytes, unless `limit` asks for more. It names the `snapshot` it was read at, says how many rows it left out, and ends with
+Each takes `project` too, unless the store holds one or `--project` names it. An answer is one JSON object of at most
+1,500 bytes of UTF-8, unless `limit` asks for more. To fit, it first shortens the `example`, then leaves out rows, but never the
+last one, and then cuts long texts. It names the `snapshot` it was read at, says how many rows it left out, and ends with
 `next_hint`, mostly a call worth making next. Pass `snapshot` to keep reading the same state while a run goes on. In the
 integrity ledger (`i`), **Copy MCP** copies the call for what is on screen.
 
@@ -125,6 +140,8 @@ and held-out suites.
 cargo build --release -p trk-ui
 target/release/trk-ui --server http://127.0.0.1:8080
 target/release/trk-ui --dir data/file --screen run --run marin-535b-hero
+# Without --dir, and so without the storage engine, SQL or Postgres: a smaller build that only asks servers.
+cargo build --release -p trk-ui --no-default-features
 
 # Web: build once with trunk and the wasm32-unknown-unknown target, then let trk serve it.
 (cd crates/trk-ui && trunk build --release)
@@ -156,6 +173,7 @@ The browser's address always holds the current view, and the desktop app takes t
 | `sweep` | `1` opens the profiler and runs the A/B sweep once the run is on screen |
 | `q`, `sort` | the runs filter, and a column as in `loss:asc` |
 | `snap` | a pinned snapshot, so every number stays the same |
+| `snaps` | on `evals`, a snapshot for each of `runs` as in `snaps=2,,7`; one left empty follows its run |
 | `theme`, `compute`, `telemetry`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `1` shows the developer render telemetry footer; `webgl2` to try the fallback |
 
 `?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `,` / `Ctrl+,` for Settings (theme, heatmap palette, compute backend, snapshot pin, developer telemetry footer), `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
@@ -163,7 +181,9 @@ the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity l
 the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else. The intended UI layout and design tokens are tracked in OpenPencil at [`design/trk-ui.fig`](../design/trk-ui.fig) ([`design/DESIGN.md`](../design/DESIGN.md)).
 
 To compare runs, check them in the table and press `4`. Runs that share history are lined up at their fork, where
-`Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. `div@` marks where B
+`Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. The numbers above it are
+of one sample of A: `~` before B's says that B logged nothing at that step and this is between its samples on either
+side, and without such samples close by there is no difference. `div@` marks where B
 leaves A for good: two stretches in a row whose means are more than two standard deviations of A's noise apart. It is
 worked out from a fixed window around the fork, so it does not move with the zoom.
 
@@ -180,9 +200,11 @@ text. `d` compares an episode with the nearest earlier one that passed on the sa
 
 A filter is a list of terms that must all hold: `lr<=3e-4 loss<2.2 state:run sweep`. States are `run`, `fin`,
 `fail`, `crash`, `pre`, `kill` and `stale` (running, but silent for 30 s); comma-separated lists like `state:run,stale`
-or `state:fail,crash` match any listed state. A bare word matches part of a name. Click **[Active Fleet]** on the runs
-table (or open `?fleet=1`) to filter to `state:run,stale`, triage by anomalies → staleness → MFU drop, and show the
-inline fleet summary strip with `MFU` and `HB AGE` columns.
+or `state:fail,crash` match any listed state. A bare word matches part of a name. Short names such as `loss`, `lr`,
+`grad` or `bpb` mean the same here, in the API and over MCP: `bpb` is the score of a checkpoint, or the newest score in
+a project that has none. Click **[Active Fleet]** on the runs table (or open `?fleet=1`) to filter to
+`state:run,stale`, triage by anomalies → staleness → MFU drop, and show the inline fleet summary strip with `MFU` and
+`HB AGE` columns.
 
 The curves, the heatmaps and the differences between runs are computed by the shaders in [`shaders/`](../shaders/), written
 in Rust. The same kernels also run on the CPU. `Auto` picks one of them for every frame that has something to compute:
@@ -199,7 +221,8 @@ run, or a comparison. Without WebGPU everything runs on the CPU and Settings say
 
 The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
-at the latest after five minutes.
+at the latest after five minutes. An open run that is not running is looked at again every 30 seconds, in
+case it starts or is taken up again.
 
 <details><summary>Screenshots without a display</summary>
 
@@ -216,13 +239,20 @@ env -u WAYLAND_DISPLAY -u DISPLAY timeout -k 1 14 gamescope --backend headless -
 
 ## Traces and rollouts over HTTP
 
+Two times describe a rank. `elapsed_ms` runs from the start of its first call to the end of its last, so calls side by
+side count once, waiting between calls counts, and so does a kernel that outlasts the step that started it. Each rank
+has one call without a parent, the step itself. `total_ms` is work: the own times of all calls added up, which is more
+than the elapsed time when calls overlap. Ranks are compared by elapsed time; the flame graph compares work. Profiles
+stored before elapsed time was kept say `"ranked_by": "work"` and have no `elapsed_ms`. Sending such a profile again
+adds it.
+
 A training script sends them as JSON, up to 128 MiB at a time. All of this is below `/v1/projects/{project}/runs/{run}`:
 
 | Request | Answer |
 | --- | --- |
 | `POST /traces` | stores `{"step", "ranks": [{"rank", "node", "spans": [{"name", "category", "start_ns", "dur_ns", "parent"}]}]}` |
-| `GET /traces/summary?step=` | compute, NCCL, H2D and idle time of every rank, p50, p99, the slowest |
-| `GET /traces/flame?step=&target=7&ref=median` | the call tree with both times, and the spans that lost most |
+| `GET /traces/summary?step=` | elapsed time and work of every rank, work in compute, NCCL, H2D and idle, and p50, p99 and the slowest by elapsed time |
+| `GET /traces/flame?step=&target=7&ref=median` | the call tree with the work of both, and the spans with most extra work |
 | `GET /traces/perfetto?step=&rank=7` | Chrome Trace Event JSON |
 | `POST /rollouts` | stores `{"step", "max_tokens", "episodes": [{"episode_id", "prompt", "completion", "reward", …}]}` |
 | `GET /rollouts?step=&status=fail` | episodes with their texts, KL per token and repetitions; `fields=meta` leaves those out |
@@ -288,9 +318,12 @@ state of its own. Reads fetch only the byte ranges they need and keep decoded ti
 | Setting | Default |
 | --- | --- |
 | `TRK_S3_ENDPOINT` or `--s3-endpoint` | `http://127.0.0.1:9000` |
-| `TRK_S3_BUCKET` or `--s3-bucket` | `trk`, created if missing |
+| `TRK_S3_BUCKET` or `--s3-bucket` | `trk`, created by the first start if missing |
 | `TRK_S3_ACCESS_KEY`, `TRK_S3_SECRET_KEY` | those of the compose file |
 | `TRK_DATABASE_SCHEMA` or `--database-schema` | `trk_cluster` |
+
+A cluster belongs to the bucket of its first start. With another one, or without its objects, no node starts, and nothing
+is written there. After restoring a backup, check both halves with `trk store check --mode cluster`.
 
 One node at a time writes a run. It holds a lease in `trk_run_leases`; taking the lease over raises its epoch, and every
 commit checks the epoch in the same transaction. A node that was paused and lost its lease gets

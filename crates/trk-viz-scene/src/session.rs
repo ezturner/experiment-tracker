@@ -6,6 +6,8 @@
 
 mod evals;
 mod files;
+#[cfg(test)]
+mod live;
 mod sides;
 pub use sides::Versus;
 
@@ -18,12 +20,15 @@ use crate::{
     moe::{self, Epoch, Matrix},
     panels::{self, Panel, Strip},
     ranks::{Drawing, RankLines},
-    scene::{FAVORITE_RUN, Scene},
+    scene::{FAVORITE_RUN, Scene, is_scalar},
 };
 use std::sync::Arc;
 use trk_core::{
     MetricKind, RunState,
-    api::{Health, ProjectList, QueryKind, QueryRequest, RunDetail, Spike, SqlRequest, Test, ViewName},
+    api::{
+        CountKind, Health, MetricInfo, ProjectList, QueryKind, QueryRequest, RunDetail, Spike, SqlRequest, Test,
+        ViewName,
+    },
     ingest::MetricRef,
 };
 use trk_viz_data::{
@@ -44,6 +49,8 @@ const LIVE: f64 = 1.5;
 const REFRESH: f64 = 5.0;
 /// Heartbeats move even while a run logs nothing.
 const HEARTBEAT: f64 = 15.0;
+/// A run that is not running may start, or be taken up again.
+const IDLE: f64 = 30.0;
 const RUNS_REFRESH: f64 = 10.0;
 pub const RETRY: f64 = 3.0;
 
@@ -106,23 +113,42 @@ struct Loaded<T> {
     at: f64,
 }
 
+/// An answer that has not yet been held against what the screen wants by now.
+#[derive(Debug)]
+struct Arrived<T> {
+    seq: u64,
+    key: Key,
+    meta: Meta,
+    answer: Result<T, Failure>,
+    at: f64,
+}
+
 #[derive(Debug)]
 struct Slot<T> {
     have: Option<Loaded<T>>,
     sent: Option<(u64, Key, f64)>,
+    arrived: Option<Arrived<T>>,
     want: Option<(Key, f64)>,
     failed: Option<(Key, Failure, f64)>,
+    /// When it last asked, whether or not that has been answered.
+    asked: f64,
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self { have: None, sent: None, want: None, failed: None }
+        Self { have: None, sent: None, arrived: None, want: None, failed: None, asked: f64::NEG_INFINITY }
     }
 }
 
 impl<T> Slot<T> {
-    /// Whether to ask for `key` now. `wake` is lowered to when it is worth looking again.
+    /// Files what has arrived if it is for `key`, and tells whether to ask for that now. `wake` is
+    /// lowered to when it is worth looking again.
     fn due(&mut self, key: &Key, pace: Pace, now: f64, wake: &mut f64) -> bool {
+        if let Some(a) = self.arrived.take()
+            && (a.key == *key || self.is_near(&a, key, pace))
+        {
+            self.file(a);
+        }
         if self.have.as_ref().is_some_and(|h| h.key == *key) {
             self.want = None;
             self.failed = None;
@@ -151,7 +177,7 @@ impl<T> Slot<T> {
                     now + SETTLE
                 }
             },
-            Pace::Throttle => self.sent.as_ref().map_or(now, |s| s.2 + THROTTLE),
+            Pace::Throttle => self.asked + THROTTLE,
         };
         if now + 1e-6 < ready {
             *wake = wake.min(ready - now);
@@ -159,23 +185,33 @@ impl<T> Slot<T> {
         }
         true
     }
+    /// While a view moves, where it just was is better than where it was before that. Not once the
+    /// view is somewhere that is at hand already.
+    fn is_near(&self, a: &Arrived<T>, key: &Key, pace: Pace) -> bool {
+        let moves = !matches!(pace, Pace::Now) && a.answer.is_ok() && self.have.as_ref().is_none_or(|h| h.key != *key);
+        moves && Key { range: key.range, ..a.key.clone() } == *key
+    }
     fn send(&mut self, seq: u64, key: Key, now: f64) {
         self.failed = None;
+        self.arrived = None;
+        self.asked = now;
         self.sent = Some((seq, key, now));
     }
-    /// Takes an answer unless a later question has replaced this one.
-    fn receive(&mut self, seq: u64, meta: Meta, r: Result<T, Failure>, now: f64) -> bool {
-        let Some((_, key, _)) = self.sent.take_if(|s| s.0 == seq) else { return false };
-        match r {
+    /// Takes an answer unless a later question has replaced this one. [`Self::due`] files it: between
+    /// asking and then, the screen may have gone back to what it had.
+    fn receive(&mut self, seq: u64, meta: Meta, answer: Result<T, Failure>, now: f64) {
+        if let Some((_, key, _)) = self.sent.take_if(|s| s.0 == seq) {
+            self.arrived = Some(Arrived { seq, key, meta, answer, at: now });
+        }
+    }
+    fn file(&mut self, a: Arrived<T>) {
+        let Arrived { seq, key, meta, answer, at } = a;
+        match answer {
             Ok(value) => {
                 self.failed = None;
-                self.have = Some(Loaded { key, value: Arc::new(value), meta, version: seq, at: now });
-                true
+                self.have = Some(Loaded { key, value: Arc::new(value), meta, version: seq, at });
             }
-            Err(f) => {
-                self.failed = Some((key, f, now));
-                false
-            }
+            Err(f) => self.failed = Some((key, f, at)),
         }
     }
     fn value(&self) -> Option<&Arc<T>> {
@@ -259,6 +295,9 @@ pub struct Session {
     head: Option<i64>,
     followed: Option<i64>,
     followed_at: f64,
+    /// When the history last changed as a live view watched. What was loaded before it and what was
+    /// loaded since are two histories.
+    restarted: Option<i64>,
     polled_at: f64,
     runs_round: u64,
     run_round: u64,
@@ -297,6 +336,7 @@ impl Session {
             head: None,
             followed: None,
             followed_at: 0.0,
+            restarted: None,
             polled_at: 0.0,
             runs_round: 0,
             run_round: 0,
@@ -338,14 +378,6 @@ impl Session {
         self.ask_run(scene, now, &mut wake);
         if let Some(d) = self.detail().cloned() {
             self.panels = Arc::new(panels::overview(&d, scene.pinned_metric));
-            let answered = self.hits.have.is_some() || self.hits.failed.is_some();
-            if scene.group.is_none()
-                && answered
-                && let Some((group, layer)) = anomaly::default_group(&d, self.hits())
-            {
-                scene.group = Some(group);
-                scene.layer = scene.layer.or(layer);
-            }
             // A sweep measures drawing; nothing may arrive in the middle of it.
             if scene.sweep_progress().is_none() {
                 let round = self.run_round;
@@ -434,6 +466,7 @@ impl Session {
         self.delta = None;
         self.head = None;
         self.followed = None;
+        self.restarted = None;
         self.derived = Derived::default();
         self.panels = Arc::default();
         self.delta_bytes = None;
@@ -452,7 +485,7 @@ impl Session {
         for r in replies {
             let ((part, seq), meta) = (r.tag, r.meta);
             if part == Part::Delta {
-                self.receive_delta(seq, &meta, r.answer);
+                self.receive_delta(seq, &meta, r.answer, now);
                 continue;
             }
             self.server_us = meta.server_us.or(self.server_us);
@@ -477,7 +510,7 @@ impl Session {
                     self.$slot.receive(seq, meta, answer, now)
                 }};
             }
-            let filed = match part {
+            match part {
                 Part::Projects => file!(projects, Projects),
                 Part::Runs => file!(runs, Runs, *),
                 Part::Run => file!(run, Run, *),
@@ -490,21 +523,19 @@ impl Session {
                 Part::Routing => file!(routing, Routing),
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
-                Part::Sql => file!(sql, Sql),
-                Part::Delta | Part::Side(_) | Part::Eval(_) | Part::File(_) => false,
-            };
-            if part == Part::Run
-                && filed
-                && let Some(h) = &self.run.have
-            {
-                self.head = self.head.max(Some(h.value.snapshot));
-                self.followed = self.head;
-                self.followed_at = now;
+                Part::Sql => {
+                    file!(sql, Sql);
+                    // A query runs because someone said so, and nothing else on screen changes what it asked.
+                    if let Some(a) = self.sql.arrived.take() {
+                        self.sql.file(a);
+                    }
+                }
+                Part::Delta | Part::Side(_) | Part::Eval(_) | Part::File(_) => {}
             }
         }
     }
 
-    fn receive_delta(&mut self, seq: u64, meta: &Meta, answer: Result<Answer, Failure>) {
+    fn receive_delta(&mut self, seq: u64, meta: &Meta, answer: Result<Answer, Failure>, now: f64) {
         let Some((_, key)) = self.delta.take_if(|d| d.0 == seq) else { return };
         // A failed poll is not worth a message: the next one follows shortly.
         let Ok(Answer::Bands(new)) = answer else { return };
@@ -516,9 +547,20 @@ impl Session {
             return;
         }
         self.head = self.head.max(meta.snapshot);
+        if meta.truncate_from.is_some() || meta.lineage_epoch != have.meta.lineage_epoch {
+            // An attempt began. The run knows from where on it counts, and the rest waits for the run.
+            self.restarted = meta.snapshot;
+            self.run_round += 1;
+            self.followed_at = now;
+            if meta.truncate_from.is_none() {
+                // Only changes, which say nothing about what the new attempt hides.
+                return;
+            }
+        }
         if Arc::make_mut(&mut have.value).merge(&new, meta.truncate_from) {
             have.key.snapshot = meta.snapshot;
             have.meta.snapshot = meta.snapshot;
+            have.meta.lineage_epoch = meta.lineage_epoch;
             have.version = version;
         }
         // The axis grows with the curves. What can be read is on disk already, so both marks move.
@@ -557,8 +599,13 @@ impl Session {
             }
         }
         let mut more = self.runs.have.as_ref().map(|h| h.key.more.clone()).unwrap_or_default();
-        if let (Some(table), Ok(filter)) = (self.runs(), trk_viz_data::Filter::parse(&scene.filter)) {
-            more.extend(filter.missing(table).into_iter().filter(|c| !more.contains(c)).collect::<Vec<_>>());
+        if let Some(table) = self.runs() {
+            let filter = trk_viz_data::Filter::parse(&scene.filter).unwrap_or_default();
+            for c in filter.missing(table).into_iter().chain(scene.sort.missing(table)) {
+                if !more.contains(&c) {
+                    more.push(c);
+                }
+            }
         }
         let key = Key { project: project.clone(), more: more.clone(), refresh: self.runs_round, ..Key::default() };
         // Typing a column's name asks for it once the typing pauses.
@@ -579,22 +626,37 @@ impl Session {
     fn ask_run(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         // Loaded from the table screen too, so opening the pinned run is instant.
-        let key = Key { project: project.clone(), run: run.clone(), refresh: self.run_round, ..Key::default() };
+        let (snapshot, refresh) = (scene.snap, self.run_round);
+        let key = Key { project: project.clone(), run: run.clone(), snapshot, refresh, ..Key::default() };
+        let version = self.run.version();
         if self.run.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
             self.run.send(seq, key, now);
-            self.client.ask((Part::Run, seq), Ask::Run { project, run });
+            self.client.ask((Part::Run, seq), Ask::Run { project, run, snapshot });
+        }
+        if let Some(h) = self.run.have.as_ref().filter(|h| h.version != version) {
+            self.head = self.head.max(Some(h.value.snapshot));
+            // The others load what the run describes, even if its curves are further already.
+            self.followed = self.followed.max(Some(h.value.snapshot));
+            self.followed_at = h.at;
         }
     }
 
-    /// Polls a running run for what changed since the bands were loaded.
+    /// Looks at the run again every now and then, and polls a running one for what changed since the
+    /// bands were loaded.
     fn follow(&mut self, scene: &Scene, d: &RunDetail, now: f64, wake: &mut f64) {
-        if d.run.state != RunState::Running || scene.snap.is_some() || scene.screen == Screen::Runs {
+        if scene.snap.is_some() || scene.screen == Screen::Runs {
             return;
         }
-        if now >= self.followed_at + HEARTBEAT && self.run.sent.is_none() {
+        let due = self.followed_at + patience(d);
+        if now >= due && self.run.sent.is_none() {
             self.run_round += 1;
             self.followed_at = now;
+        } else if now < due {
+            *wake = wake.min(due - now);
+        }
+        if d.run.state != RunState::Running {
+            return;
         }
         // The other parts catch up less often; they are far larger than the update itself.
         if self.head > self.followed {
@@ -604,7 +666,8 @@ impl Session {
             }
             *wake = wake.min(REFRESH);
         }
-        if self.delta.is_some() {
+        // Neither while the run or its curves are on their way: an update is about those at hand.
+        if self.delta.is_some() || self.run.sent.is_some() || self.bands.sent.is_some() {
             return;
         }
         if now < self.polled_at + LIVE {
@@ -633,7 +696,7 @@ impl Session {
         }
     }
 
-    fn ask_plots(&mut self, scene: &Scene, d: &RunDetail, now: f64, wake: &mut f64) {
+    fn ask_plots(&mut self, scene: &mut Scene, d: &RunDetail, now: f64, wake: &mut f64) {
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         let snapshot = scene.snap.or(self.followed);
         let base = Key { project, run, view: scene.view, snapshot, ..Key::default() };
@@ -658,6 +721,17 @@ impl Session {
             q.test = Some(Test::Anomaly(Spike::default()));
             q.limit = Some(anomaly::LIMIT);
         });
+        let answered = self.hits.have.is_some() || self.hits.failed.is_some();
+        // A link may name expert counts, which are no heatmap of scalars.
+        let first = |key: &String| d.groups.iter().find(|g| g.key == *key).and_then(|g| g.metrics.first());
+        scene.group.take_if(|g| first(g).is_some_and(|m| !is_scalar(d, m.0)));
+        if scene.group.is_none()
+            && answered
+            && let Some((group, layer)) = anomaly::default_group(d, self.hits())
+        {
+            scene.group = Some(group);
+            scene.layer = scene.layer.or(layer);
+        }
         let mut metrics: Vec<i32> = self.panels.iter().map(|p| p.metric).collect();
         metrics.extend(drop_metric(d).filter(|m| !metrics.contains(m)));
         if !metrics.is_empty() {
@@ -748,6 +822,28 @@ impl Session {
     /// Monotonic counter incremented whenever any reply arrives, a retry starts, or the project resets.
     pub fn activity_version(&self) -> u64 {
         self.activity
+    }
+
+    /// Pins the screen to what it shows now, or lets it follow its runs again.
+    pub fn toggle_pin(&mut self, scene: &mut Scene) {
+        if scene.screen == Screen::Evals {
+            return self.toggle_eval_pin(scene);
+        }
+        scene.snap = if scene.snap.is_some() { None } else { self.snapshot(scene) };
+        self.refresh_run();
+    }
+
+    /// What the settings say about the pin, and what a click there does.
+    pub fn pin_label(&self, scene: &Scene) -> String {
+        // The columns of the eval matrix show their own snapshots.
+        let snap = self.snapshot(scene).filter(|_| scene.screen != Screen::Evals);
+        match (scene.is_pinned(), snap) {
+            (true, Some(s)) => format!("Pinned snap={s} · Resume Live"),
+            (true, None) => "Pinned · Resume Live".into(),
+            (false, Some(s)) => format!("Live (snap={s}) · Pin"),
+            (false, None) if scene.screen == Screen::Evals => "Live · Pin".into(),
+            (false, None) => "Live (head)".into(),
+        }
     }
 
     /// Fetches the run again, as after resuming from a pinned snapshot.
@@ -899,11 +995,14 @@ impl Session {
             _ => Some(whole),
         }
     }
+    /// Whether two parts may be shown together: neither a change of view nor a restart lies between.
+    fn one_history(&self, a: &Key, b: &Key) -> bool {
+        a.view == b.view && (a.snapshot < self.restarted) == (b.snapshot < self.restarted)
+    }
     fn strip_of(&mut self, metric: i32, window: bool) -> Option<Arc<Strip>> {
         let slot = if window { &self.window } else { &self.bands };
         let bands = slot.have.as_ref()?;
-        // A window from before a view change would mix two histories.
-        if window && self.bands.have.as_ref().is_some_and(|b| b.key.view != bands.key.view) {
+        if window && self.bands.have.as_ref().is_some_and(|b| !self.one_history(&b.key, &bands.key)) {
             return None;
         }
         let d = self.run.value()?;
@@ -918,7 +1017,7 @@ impl Session {
         let r = self.ranks.have.as_ref()?;
         let [a, b] = r.key.range?;
         // Until the new window arrives the old one still shows most of the view.
-        if v.end <= a as f64 || v.start >= b as f64 || self.bands.have.as_ref()?.key.view != r.key.view {
+        if v.end <= a as f64 || v.start >= b as f64 || !self.one_history(&self.bands.have.as_ref()?.key, &r.key) {
             return None;
         }
         let d = self.run.value()?;
@@ -941,8 +1040,9 @@ impl Session {
         let whole = self.grid.have.as_ref()?;
         let fits = |g: &&Loaded<LayerGrid>| {
             let [a, b] = g.key.range.unwrap_or([0, 0]);
-            let same =
-                g.key.group == whole.key.group && g.key.view == whole.key.view && g.value.width < whole.value.width;
+            let same = g.key.group == whole.key.group
+                && self.one_history(&g.key, &whole.key)
+                && g.value.width < whole.value.width;
             let end = v.end.min((whole.value.first + whole.value.width * whole.value.columns as i64) as f64);
             same && a as f64 <= v.start && b as f64 >= end.floor()
         };
@@ -982,6 +1082,11 @@ impl Session {
     }
 }
 
+/// How old the record of a run on screen may get.
+fn patience(d: &RunDetail) -> f64 {
+    if d.run.state == RunState::Running { HEARTBEAT } else { IDLE }
+}
+
 /// `moe/drop_fraction`, shown above the routing matrix.
 pub fn drop_metric(d: &RunDetail) -> Option<i32> {
     d.metrics.iter().find(|m| m.name == "moe/drop_fraction").map(|m| m.id.0)
@@ -989,9 +1094,12 @@ pub fn drop_metric(d: &RunDetail) -> Option<i32> {
 
 /// The group of per-layer expert counts, and its first metric.
 pub fn counts_group(d: &RunDetail) -> Option<(String, i32)> {
-    let is_counts = |id: trk_core::MetricId| {
-        d.metrics.iter().any(|m| m.id == id && m.kind == MetricKind::FixedCounts && m.name.contains("expert"))
+    let routes = |m: &MetricInfo| match m.counts {
+        Some(kind) => kind == CountKind::Routing,
+        // An older server does not say, but the name may.
+        None => m.kind == MetricKind::FixedCounts && m.name.contains("expert"),
     };
+    let is_counts = |id: trk_core::MetricId| d.metrics.iter().any(|m| m.id == id && routes(m));
     d.groups.iter().find(|g| g.metrics.first().is_some_and(|m| is_counts(*m))).map(|g| (g.key.clone(), g.metrics[0].0))
 }
 
@@ -1021,6 +1129,19 @@ mod tests {
     const HERO: &str = "screen=run&run=marin-535b-hero";
 
     #[test]
+    fn routing_opens_on_what_counts_experts() {
+        let mut d = crate::panels::tests::detail(&["act/layer_0/expert_counts", "moe/layer_0/slot_counts"]);
+        let picked = |d: &RunDetail| counts_group(d).map(|(_, first)| first);
+        assert_eq!(picked(&d), Some(1), "all a name can tell");
+        for (m, kind) in d.metrics.iter_mut().zip([CountKind::Histogram, CountKind::Routing]) {
+            m.counts = Some(kind);
+        }
+        assert_eq!(picked(&d), Some(2));
+        d.metrics.pop();
+        assert_eq!(picked(&d), None);
+    }
+
+    #[test]
     fn a_slot_waits_for_the_view_to_settle_and_ignores_old_answers() {
         let key = |r: i64| Key { range: Some([r, r + 1]), ..Key::default() };
         let mut s: Slot<i32> = Slot::default();
@@ -1036,10 +1157,10 @@ mod tests {
         assert!(!s.due(&key(9), Pace::Settle, 9.0, &mut wake), "already on its way");
         // The view moves on; the late answer to the first question is dropped.
         s.send(2, key(20), 0.3);
-        assert!(!s.receive(1, Meta::default(), Ok(1), 0.4));
-        assert!(s.receive(2, Meta::default(), Ok(2), 0.5));
-        assert_eq!((s.value().map(|v| **v), s.version()), (Some(2), 2));
+        s.receive(1, Meta::default(), Ok(1), 0.4);
+        s.receive(2, Meta::default(), Ok(2), 0.5);
         assert!(!s.due(&key(20), Pace::Now, 1.0, &mut wake));
+        assert_eq!((s.value().map(|v| **v), s.version()), (Some(2), 2));
 
         // Throttled: at most one question per interval while brushing.
         s.send(3, key(30), 2.0);
@@ -1047,12 +1168,77 @@ mod tests {
 
         // Failures keep what is shown. Temporary ones are tried again after a while.
         let busy = Failure { status: 503, message: String::new() };
-        assert!(!s.receive(3, Meta::default(), Err(busy), 3.0));
-        assert_eq!(s.value().map(|v| **v), Some(2));
+        s.receive(3, Meta::default(), Err(busy), 3.0);
         assert!(!s.due(&key(30), Pace::Now, 5.9, &mut wake) && s.due(&key(30), Pace::Now, 6.0, &mut wake));
+        assert_eq!(s.value().map(|v| **v), Some(2));
         s.send(4, key(30), 6.0);
         s.receive(4, Meta::default(), Err(Failure { status: 400, message: String::new() }), 6.1);
         assert!(!s.due(&key(30), Pace::Now, 1e6, &mut wake), "a bad request stays bad");
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_what_is_wanted_when_it_arrives() {
+        let view = |view| Key { view, ..Key::default() };
+        let (a, b) = (view(ViewName::Lineage), view(ViewName::Execution));
+        let busy = || Failure { status: 503, message: String::new() };
+        let mut wake = f64::INFINITY;
+        let held = |s: &Slot<i32>| (s.value().map(|v| **v), s.failed.is_some());
+        for pace in [Pace::Now, Pace::Settle, Pace::Throttle] {
+            for answer in [Ok(2), Err(busy())] {
+                let mut s: Slot<i32> = Slot::default();
+                s.send(1, a.clone(), 0.0);
+                s.receive(1, Meta::default(), Ok(1), 0.1);
+                assert!(!s.due(&a, pace, 0.1, &mut wake));
+                // Away and back before the answer: what was there is still right, and needs no retry.
+                s.send(2, b.clone(), 1.0);
+                s.receive(2, Meta::default(), answer, 1.1);
+                assert!(!s.due(&a, pace, 1.1, &mut wake), "no reason to ask again");
+                assert_eq!(held(&s), (Some(1), false));
+            }
+        }
+        // Nothing at hand either: an answer to another question is not one to this.
+        let mut s: Slot<i32> = Slot::default();
+        for answer in [Ok(2), Err(busy())] {
+            s.send(1, b.clone(), 1.0);
+            s.receive(1, Meta::default(), answer, 1.1);
+            assert!(s.due(&a, Pace::Now, 1.1, &mut wake));
+            assert_eq!(held(&s), (None, false));
+        }
+        s.send(2, a.clone(), 2.0);
+        s.receive(2, Meta::default(), Err(busy()), 2.1);
+        assert!(!s.due(&a, Pace::Now, 2.2, &mut wake));
+        assert_eq!(held(&s), (None, true));
+    }
+
+    #[test]
+    fn a_moving_window_shows_where_it_just_was() {
+        let key = |r: i64| Key { range: Some([r, r + 1]), ..Key::default() };
+        let mut wake = f64::INFINITY;
+        for pace in [Pace::Settle, Pace::Throttle] {
+            let mut s: Slot<i32> = Slot::default();
+            s.send(1, key(1), 0.0);
+            s.receive(1, Meta::default(), Ok(1), 0.05);
+            s.due(&key(2), pace, 0.05, &mut wake);
+            assert_eq!(s.value().map(|v| **v), Some(1), "better than nothing until the next one");
+            // Where the window is now is at hand, so an answer for where it was says nothing new.
+            s.send(2, key(3), 1.0);
+            s.receive(2, Meta::default(), Ok(3), 1.05);
+            s.due(&key(1), pace, 1.05, &mut wake);
+            assert_eq!(s.value().map(|v| **v), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_throttle_counts_from_the_last_question_and_not_its_answer() {
+        let key = |r: i64| Key { range: Some([r, r + 1]), ..Key::default() };
+        let mut s: Slot<i32> = Slot::default();
+        let mut wake = f64::INFINITY;
+        assert!(s.due(&key(1), Pace::Throttle, 1.0, &mut wake));
+        s.send(1, key(1), 1.0);
+        s.receive(1, Meta::default(), Ok(1), 1.001);
+        assert!(!s.due(&key(2), Pace::Throttle, 1.016, &mut wake));
+        assert!((wake - 0.044).abs() < 1e-9, "{wake}");
+        assert!(s.due(&key(3), Pace::Throttle, 1.061, &mut wake));
     }
 
     #[test]
@@ -1257,6 +1443,8 @@ mod tests {
         // The clock runs ahead so the test need not wait for polls. The jump makes a full refresh due, which
         // comes first: whichever of it and the small update wins would show the new steps.
         let mut now = 100.0;
+        // The first look finds it due, and the second asks.
+        s.update(&mut scene, now);
         s.update(&mut scene, now);
         while s.is_loading() {
             std::thread::sleep(Duration::from_millis(5));
@@ -1305,6 +1493,8 @@ mod tests {
         }
         assert_eq!(s.strip(1, v).unwrap().rows.iter().map(|r| r.count).sum::<i64>(), 5050);
         drop(s);
+        // The directory is not free while somebody else has the store.
+        drop(store);
         rt.block_on(running.stop()).unwrap();
     }
 

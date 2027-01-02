@@ -454,19 +454,28 @@ fn band_chunks(writers: &[i32], base: &[Cells], width: i64) -> Vec<Tiles> {
 pub fn band(writers: &[i32], parts: &[&[(i64, super::rows::Cell)]], origin: i64, width: i64) -> Tiles {
     let slot = |b: i64| ((b - origin) / width) as usize;
     let n = parts.iter().filter_map(|p| p.last()).map(|(b, _)| slot(*b) + 1).max().unwrap_or(0);
-    // Dense numbering of the buckets in use, since a few cut buckets may lie far apart.
-    let mut dense = vec![0u32; n];
-    parts.iter().flat_map(|p| p.iter()).for_each(|(b, _)| dense[slot(*b)] = 1);
-    let mut used = vec![];
-    for (i, d) in dense.iter_mut().enumerate().filter(|(_, d)| **d == 1) {
-        *d = used.len() as u32;
-        used.push(origin + i as i64 * width);
+    // Numbers the buckets in use. They may lie very far apart, and then a table of all between them
+    // would be mostly empty or not even fit into memory.
+    let buckets = || parts.iter().flat_map(|p| p.iter()).map(|(b, _)| *b);
+    let (mut dense, mut used) = (vec![], vec![]);
+    if n <= 4 * buckets().count() + 1024 {
+        dense.resize(n, 0u32);
+        buckets().for_each(|b| dense[slot(b)] = 1);
+        for (i, d) in dense.iter_mut().enumerate().filter(|(_, d)| **d == 1) {
+            *d = used.len() as u32;
+            used.push(origin + i as i64 * width);
+        }
+    } else {
+        used.extend(buckets());
+        used.sort_unstable();
+        used.dedup();
     }
+    let number = |b: i64| if dense.is_empty() { used.partition_point(|u| *u < b) } else { dense[slot(b)] as usize };
     let mut acc = vec![(super::rows::Cell::EMPTY, -1, 0u32); used.len()];
     let mut lasts = vec![0.0; used.len() * parts.len()];
     for (writer, part) in writers.iter().zip(parts) {
         for (b, c) in *part {
-            let i = dense[slot(*b)] as usize;
+            let i = number(*b);
             let (cell, max_writer, k) = &mut acc[i];
             let before = (cell.max.to_bits(), cell.max_at);
             cell.merge(c);
@@ -645,5 +654,30 @@ pub fn cells_in(cells: &[(i64, super::rows::Cell)], lo: i64, hi: i64) -> &[(i64,
 pub fn fold_into(out: &mut Cells, cells: &[(i64, super::rows::Cell)], width: i64) {
     for (b, c) in cells {
         push_cell(out, floor_to(*b, width), c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_band_does_not_depend_on_how_far_apart_its_buckets_are() {
+        let cells = |writer: i64, far: i64| {
+            let mut out = Cells::new();
+            let at = [0, 3, 4 + writer, far + writer, far + 9];
+            push_rows(&mut out, &at, &[], &at.map(|s| (s % 7) as f64), 4);
+            out
+        };
+        // The bucket without the gap, and what it holds.
+        let bands = |far: i64| -> Vec<(i64, u64, f64, (f64, i32))> {
+            let t = band(&[5, 8], &[&cells(0, far), &cells(1, far)], 0, 4);
+            let near = |b: i64| if b < far { b } else { b - far + 100 };
+            t.cells.iter().zip(&t.band).map(|((b, c), m)| (near(*b), c.count as u64, c.max, *m)).collect()
+        };
+        // Both are multiples of 28, which keeps buckets and values as they are.
+        let close = bands(28 << 2);
+        assert_eq!(close.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), [(0, 4), (4, 2), (100, 2), (108, 2)]);
+        assert_eq!(bands(28 << 50), close);
     }
 }

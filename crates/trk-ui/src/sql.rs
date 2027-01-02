@@ -89,13 +89,16 @@ fn text(c: &Cell<'_>, d: Digits) -> String {
 }
 
 fn look(b: &RecordBatch) -> Vec<Look> {
-    /// Enough to know what the rest looks like.
+    /// Enough to know how wide the rest is.
     const SEEN: usize = 200;
     let schema = b.schema();
     let of = |(f, a): (&Arc<arrow_schema::Field>, &arrow_array::ArrayRef)| {
-        let rows = || (0..b.num_rows().min(SEEN)).map(|r| cell(a, r));
+        let rows = || (0..b.num_rows()).map(|r| cell(a, r));
+        // All of them count here: a fraction only the last row has must not be rounded away.
         let digits = digits(rows().filter_map(|c| number(&c)));
-        let longest = rows().map(|c| text(&c, digits).chars().count()).max().unwrap_or(0);
+        let size = |c: &Cell<'_>| number(c).filter(|v| v.is_finite()).map_or(0.0, f64::abs);
+        let largest = rows().max_by(|a, b| size(a).total_cmp(&size(b)));
+        let longest = rows().take(SEEN).chain(largest).map(|c| text(&c, digits).chars().count()).max().unwrap_or(0);
         let chars = longest.max(f.name().chars().count()) as f32;
         let width = (chars * 6.95 + 2.0 * size::PAD + 6.0).clamp(64.0, 420.0).ceil();
         Look { name: f.name().clone(), number: table::is_number(f.data_type()), digits, width }
@@ -237,7 +240,11 @@ fn status(
             let n = format!("{} rows", format::steps(rows.batch.num_rows() as i64));
             let more = if rows.truncated { " (capped)" } else { "" };
             let ms = meta.server_us.map_or("—".into(), |us| format::millis(us as f64 / 1e3));
-            let snap = meta.snapshot.map_or(String::new(), |s| format!(" · snap={s}"));
+            let snap = match meta.snapshot {
+                Some(s) if rows.live.is_empty() => format!(" · snap={s}"),
+                Some(s) => format!(" · snap={s} ({} live)", rows.live.replace(',', ", ")),
+                None => String::new(),
+            };
             mono(n, t.ink_primary).then(more, font::footer(), t.spike_amber).then(
                 format!(" · {ms}{snap} · {cap}"),
                 font::footer(),

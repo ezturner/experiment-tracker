@@ -35,7 +35,6 @@ use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use signal::*;
 use std::{
-    collections::HashSet,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -167,8 +166,9 @@ struct Big {
     /// Metrics this run logs, by position. `None` is all of them.
     only: Option<Vec<usize>>,
     plants: Vec<Plant>,
-    /// First metric id of the routing counts.
-    routing: Option<i32>,
+    /// Metric and layer of the routing counts, ordered by metric. A name keeps the id it got first,
+    /// so the two need not be in the same order.
+    routing: Arc<Vec<(i32, usize)>>,
 }
 
 /// One series of one attempt.
@@ -318,14 +318,13 @@ const PLACEMENTS: [u32; 2] = [2, 3];
 
 impl<'a> Routing<'a> {
     fn new(big: &'a Big, at: Stretch) -> Option<Self> {
-        let first = big.routing?;
         let from = (at.lo + ROUTING_STRIDE as i64 - 1) / ROUTING_STRIDE as i64 * ROUTING_STRIDE as i64;
         let steps: Vec<i64> = (from..at.hi).step_by(ROUTING_STRIDE).collect();
-        if steps.is_empty() {
+        if steps.is_empty() || big.routing.is_empty() {
             return None;
         }
         let bytes = steps.len() * (EXPERTS * 4 + size_of::<CountRow>());
-        let specs = (0..LAYERS as i32).map(|l| (first + l, big.first_writer, bytes)).collect();
+        let specs = big.routing.iter().map(|(metric, _)| (*metric, big.first_writer, bytes)).collect();
         Some(Self { big, at, steps, specs, placement: moved_placement() })
     }
 }
@@ -336,7 +335,7 @@ impl CountSource for Routing<'_> {
     }
     fn load(&self, range: Range<usize>) -> Result<Vec<Vec<CountRow>>> {
         let c = &self.big.character;
-        let layer = |l: usize| {
+        let layer = |&(_, l): &(i32, usize)| {
             let logical = [expert_load(l, 0), expert_load(l, 1)];
             // The first placement is the identity, the second moves experts to other slots.
             let moved: Vec<f64> = self.placement.iter().map(|e| logical[1][*e as usize]).collect();
@@ -362,7 +361,7 @@ impl CountSource for Routing<'_> {
             };
             self.steps.iter().enumerate().map(row).collect()
         };
-        Ok(range.into_par_iter().map(layer).collect())
+        Ok(self.big.routing[range].par_iter().map(layer).collect())
     }
 }
 
@@ -523,7 +522,7 @@ fn config(lr: f64) -> Json {
 }
 
 /// Fills the sample project. Runs of an earlier seeding are replaced in the same commit, but only if
-/// the project holds nothing else.
+/// the project holds nothing else and nobody has added to them.
 pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let start = Instant::now();
     if !(MIN_STEPS..=1 << 30).contains(&cfg.steps) {
@@ -533,24 +532,16 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         return Err(Error::invalid("--runs must be at most 1,000,000"));
     }
     let project = store.runs.ensure_project("marin", PROJECT).await?.id;
-    let old = store.runs.all_runs(project).await?;
-    let ours =
-        |r: &RunRecordV4| [PARENT, HERO, FORK, STALE, ABLATION, POLICY].contains(&r.name.as_str()) || light::owns(r);
-    if let Some(r) = old.iter().find(|r| !ours(r)) {
-        return Err(Error::Conflict(format!(
-            "project '{PROJECT}' also holds '{}', which is not part of the sample; nothing was changed. Seed another \
-             store with --data",
-            r.name
-        )));
-    }
-    let old: Vec<RunId> = old.iter().map(|r| r.id).collect();
+    // Checked again in the commit. This only saves the work if it is in vain.
+    store.runs.sample(project).await?;
     let mut names = names::all();
     names.extend(EVAL_BENCHMARKS.into_iter().map(String::from));
     let mut specs: Vec<MetricSpec> = names.iter().map(MetricSpec::scalar).collect();
     specs.extend((0..LAYERS).map(|l| MetricSpec::fixed_counts(format!("moe/layer_{l}/expert_counts"))));
     specs.extend(policy::METRICS.into_iter().map(MetricSpec::scalar));
     let ids: Vec<i32> = store.runs.intern_metrics(project, &specs).await?.iter().map(|m| m.id.0).collect();
-    let routing = ids[names.len()];
+    let mut routing: Vec<(i32, usize)> = ids[names.len()..][..LAYERS].iter().copied().zip(0..).collect();
+    routing.sort_unstable();
     let of_policy = std::array::from_fn(|i| ids[names.len() + LAYERS + i]);
     let metrics: Vec<Metric> = names.iter().zip(&ids).map(|(n, id)| Metric::new(*id, n)).collect();
 
@@ -615,22 +606,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     })
     .await?;
 
-    let known: HashSet<RunId> = old.iter().copied().collect();
-    for run in store.engine().unsealed().into_iter().filter(|r| known.contains(r)) {
-        // Whatever was logged to the old runs leaves the WAL before they go.
-        store.seal(run).await?;
-    }
-    let mut files: Vec<String> =
-        store.runs.all_parts().await?.into_iter().filter(|p| known.contains(&p.run)).fold(vec![], |mut all, p| {
-            all.push(p.path);
-            all.extend(p.sidecar);
-            all
-        });
-    files.extend(store.runs.all_tables().await?.into_iter().filter(|t| known.contains(&t.run)).map(|t| t.path));
     let mut ops = vec![];
-    if !old.is_empty() {
-        ops.push(Op::Purge { runs: old.clone() });
-    }
     let now = now_ms();
     for b in bigs.iter() {
         ops.extend(b.records(project, &bigs, now));
@@ -638,28 +614,37 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     ops.extend(small.into_iter().flat_map(|s| s.records(now)));
     let policy_run = policy.part.run;
     let tables: Vec<TableFile> = policy.tables.iter().chain(&traces).cloned().collect();
+    let mut staged: Vec<String> = tables.iter().map(|t| t.path.clone()).collect();
     ops.extend(policy.records());
     // A file belongs to a run that is there already.
     ops.extend(tables.into_iter().map(Op::Table));
-    let mut out = Seeded {
-        runs: big_runs as usize + cfg.runs + 1,
-        replaced: old.len(),
-        segments: parts.len(),
-        ..Seeded::default()
-    };
+    let mut out = Seeded { runs: big_runs as usize + cfg.runs + 1, segments: parts.len(), ..Seeded::default() };
     for p in &parts {
         out.rows += p.rows as u64;
         out.bytes += (p.bytes + p.sidecar_bytes) as u64;
+        staged.extend([Some(p.path.clone()), p.sidecar.clone()].into_iter().flatten());
     }
     ops.extend(parts.into_iter().map(Op::Part));
     // One commit, so that a crash leaves either the old sample or the new one.
     let from = Instant::now();
-    store.runs.import(ops).await?;
+    let old = match store.runs.replace_sample(project, ops).await {
+        Ok(old) => old,
+        Err(e) => {
+            // After any other error the commit may have gone through, and then they are in use.
+            if matches!(e, Error::Conflict(_))
+                && let Err(e) = store.engine().forget(&[], staged).await
+            {
+                tracing::warn!("files of the new sample are left for `trk store gc`: {e}");
+            }
+            return Err(e);
+        }
+    };
+    out.replaced = old.runs.len();
     tracing::debug!("the catalog took {:.2?}", from.elapsed());
     let from = Instant::now();
     let forget = async {
         // The new sample is in place whatever happens here.
-        match store.engine().forget(&old, files).await {
+        match store.engine().forget(&old.runs, old.files).await {
             Ok(()) => tracing::debug!("deleting the old files took {:.2?}", from.elapsed()),
             Err(e) => tracing::warn!("files of the old sample are left for `trk store gc`: {e}"),
         }
@@ -714,7 +699,7 @@ fn bigs(
     run: i64,
     attempt: i32,
     writer: i32,
-    routing: i32,
+    routing: Vec<(i32, usize)>,
     metrics: Vec<Metric>,
     names: Vec<String>,
 ) -> Vec<Big> {
@@ -734,7 +719,7 @@ fn bigs(
         incident: false,
         branch: None,
     };
-    let (metrics, names) = (Arc::new(metrics), Arc::new(names));
+    let (metrics, names, routing) = (Arc::new(metrics), Arc::new(names), Arc::new(routing));
     let coarse: Vec<usize> = names
         .iter()
         .enumerate()
@@ -757,7 +742,7 @@ fn bigs(
         names: names.clone(),
         only: None,
         plants,
-        routing: Some(routing),
+        routing: routing.clone(),
     };
     // Attempts in the order they ran, each starting where its predecessor's checkpoint was.
     let chain = |first: i32, ranges: &[(i64, i64, bool)]| {
@@ -802,7 +787,7 @@ fn bigs(
     stale.start_s = (now_ms() / 1000) as f64 - 2_520.0 - last as f64 * step_s;
     let mut rebalanced = big(3, STALE, stale, plants);
     rebalanced.stretches = chain(attempt + 7, &[(0, last + 1, false)]);
-    rebalanced.routing = None;
+    rebalanced.routing = Arc::default();
 
     let last = t.rewind;
     let mut plants = finish(last, 4.9102, 0.0, 3.1);
@@ -817,7 +802,7 @@ fn bigs(
     failing.start_s -= 40.0 * 86_400.0;
     let mut ablation = big(4, ABLATION, failing, plants);
     ablation.stretches = chain(attempt + 8, &[(0, last + 1, false)]);
-    ablation.routing = None;
+    ablation.routing = Arc::default();
 
     for b in [&mut rebalanced, &mut ablation] {
         b.ranks = 8;
@@ -977,7 +962,7 @@ impl Big {
                 step_finalized: Some(last),
             }));
         }
-        if self.routing.is_some() {
+        if !self.routing.is_empty() {
             let identity = (0..EXPERTS as u32).collect();
             let specs = [
                 SchemaOrPlacementSpec::Routing { experts: EXPERTS as u32 },
@@ -987,7 +972,7 @@ impl Big {
             ops.extend((SCHEMA..).zip(specs).map(|(id, spec)| Op::Schema { run: self.run, id, spec }));
         }
         let rev = self.head();
-        ops.push(Op::Head { run: self.run, head: RunHead { head: rev, covered_rev: rev, snapshot_floor: 0 } });
+        ops.push(Op::Head { run: self.run, head: RunHead { head: rev, covered_rev: rev, ..RunHead::default() } });
         ops
     }
 }

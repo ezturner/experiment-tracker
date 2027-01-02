@@ -14,7 +14,7 @@ These four experiments informed the [tracker design](../../spec/README.md). The 
    - **Vortex (`0.99.0`, Compact mode)** beat every Parquet config on both **size (`4.08 B/val` with full `f64 + time_ms + seq + is_nan`, `2.02 B/val` on hardware decimals)** and **write throughput (`41.9 M/s`, 2.6× faster than the scalar prototype Parquet)**, and ran 1-metric DuckDB queries **2× faster** than Parquet (`10.5` vs `21.9 ms`). Because Vortex is still pre-1.0, keep Parquet as the v1 authoritative interchange format and design the segment abstraction so Vortex Compact can plug in as a high-density serving/storage format once 1.0 stabilizes.
    - **Lance v2 (`15.0`)** is poorly suited to scalar metrics (`13.29 B/val`, `118–187 ms` range scans), **but wins random 100-row lookups by 22.8× (`2.15 ms` vs Parquet `48.9 ms`)** — making it the best optional store specifically for **RL rollout tables, multimodal media tables, and trajectory replay datasets**.
 4. **Dashboard acceleration: Dyadic multi-resolution pyramid (`16, 64, 256, 1024, 4096`) + precomputed cross-writer Band tiles + incremental delta updates.** On a **1.26-billion-value Marin-length run** (`393,216 steps × 64 writers × 50 metrics`), precomputed dyadic bands drop whole-run 50-chart dashboard generation from **233.9 ms → 0.081 ms** (**2,887× faster**) at **`+0.006 B/val`** uncompressed overhead; custom writer subsets drop from **233.9 ms → 10.4 ms** (**22.5× faster**); and live 1-bucket delta pushes shrink wire payloads to **3.8 KB** (**2,740× smaller** than the scalar prototype's 10.5 MB full-lines response).
-5. **Compute & ingest topology: Stateful-hot (Consistent-Hashed Run-Affinity), Stateless-cold (Object-Store Authoritative).** Combining binary columnar ingest (`5.8×` smaller than JSON), an **8 ms group-commit binary WAL** (`64×` fewer fsyncs), an **in-memory live ring buffer**, and **singleflight miss coalescing** delivered **37.4 M/s** durable ingest (**2.66 ms p99** vs `21.3 ms` serialized / `111–206 ms` PG) while serving **8 concurrent 50-chart dashboard readers at `0.57 ms p50 / 0.98 ms p95`** with 100% WAL crash recovery.
+5. **Compute & ingest topology: Stateful-hot (Consistent-Hashed Run-Affinity), Stateless-cold (Object-Store Authoritative).** Combining binary columnar ingest (`5.8×` smaller than JSON), an **8 ms group-commit binary WAL** (`64×` fewer fsyncs), an **in-memory live ring buffer**, and **singleflight miss coalescing** wrote **37.4 M/s** to a synced log (**2.66 ms p99** vs `21.3 ms` serialized) while serving **8 concurrent 50-chart dashboard readers at `0.57 ms p50 / 0.98 ms p95`**. This is a standalone prototype, not the tracker, and it did not test recovery from a crash. [Section 5.2](#52-bench-4-results-binary-group-commit-wal--live-ring-buffer--singleflight) lists what it leaves out.
 6. **Query engines: Never route interactive UI queries through SQL; face the DuckDB vs. DataFusion concurrency reality honestly.**
    - **Interactive UI paths (`chart`, `bands`, `summary`, `heatmap`, `routing`, `runs table`)**: Dedicated vectorized Rust kernels over Arrow/mmap buffers (`0.08 ms` bands, `0.17 ms` 127k-run summary table filter/sort, `1.17 ms` MoE routing sums, `6.0 ms` raw 500k-row summary).
    - **Ad-hoc SQL & GPU Traces (`trk query`, `TraceStore`)**: Under 8 concurrent readers, **DuckDB 2.0.1** beat **DataFusion 56** by **8.6×–10× QPS** on correction-safe sequence dedup (`294–339 QPS` vs `34 QPS`) and **2×–4×** on 13.52M-event GPU flame graphs (`55–121 ms` vs `164 ms p50 / 356 ms p95`). **Recommendation:** Ship DuckDB (isolated read-only worker/pool with strict memory/CPU/FS sandboxing) for local/CLI/trace SQL **or** expose a real persistent DataFusion `TableProvider` with `ParquetAccessPlan` pruning for multi-tenant server-side SQL where Rust-native row-level auth + live WAL union is required — and keep **ClickHouse (SharedMergeTree)** strictly as an optional Tier-2 analytical/trace engine fed *only* sealed deduplicated blocks.
@@ -171,7 +171,15 @@ the scalar prototype routed all requests round-robin across stateless API pods w
 
 ### 5.2 Bench 4 Results: Binary Group-Commit WAL + Live Ring Buffer + Singleflight
 
-**Workload:** 64 concurrent writers × 25 steps × 1,000 metrics = **1.6M live fsync-durable samples**, with **8 concurrent dashboard readers** continuously fetching 50-chart bands during peak write load ([bench2_and_4_rust.json](results/bench2_and_4_rust.json)).
+**Workload:** 64 concurrent writers × 25 steps × 1,000 metrics = **1.6M fsync-durable samples**, with **8 concurrent dashboard readers** fetching 50-chart bands during the writes ([bench2_and_4_rust.json](results/bench2_and_4_rust.json)).
+
+This is a standalone program that shares no code with the tracker. Read its numbers as the cost of group commit, not of the product:
+
+- Writers and readers are tasks in one process. There is no HTTP, authentication, idempotency check or catalog in either mode.
+- Mode A parses each JSON batch in full. Mode B copies its batches to the log undecoded, then reads one value from each and derives the 50 dashboard values from it. Every batch carries sequence 1.
+- Nothing crashed. After a clean stop, mode B's log was read once to count its length-prefixed records. There are no checksums, and the values were not compared. Mode A's log was not read back.
+
+The tracker's own recovery is covered by its tests, and its latency by the [continuous benchmark](../continuous/README.md).
 
 | Metric | Mode A: Per-Batch JSON + Serialized Fsync | Mode B: Binary Columnar + 8 ms Group-Commit WAL + Live Ring + Singleflight | Improvement |
 |---|---:|---:|---:|
@@ -179,8 +187,10 @@ the scalar prototype routed all requests round-robin across stateless API pods w
 | **Total `fsync` calls (1,600 batches)** | 1,600 | **25** | **64× fewer fsyncs** |
 | **Sustained durable ingest** | 18.17 M/s | **37.42 M/s** | **2.06× faster** |
 | **Write ack latency p50 / p95 / p99** | 1.92 / 8.48 / 21.27 ms | **1.54 / 2.59 / 2.66 ms** | **8.0× lower p99** |
-| **8 concurrent 50-chart live reads during writes** | *(142–175 ms p95 in the scalar prototype)* | **0.572 ms p50 / 0.982 ms p95 / 0.983 ms p99** | **~178× faster** |
-| **Crash recovery (WAL replay)** | 1,600 / 1,600 | **1,600 / 1,600 verified** | 0 data loss |
+| **8 concurrent 50-chart live reads during writes** | not measured | **0.572 ms p50 / 0.982 ms p95 / 0.983 ms p99** | — |
+| **Records counted in the log after a clean stop** | not measured | 1,600 of 1,600 | — |
+
+The scalar prototype took 142–175 ms p95 for live dashboard reads, but over HTTP with another workload, so the two are not a ratio.
 
 ### 5.3 Recommended 3-Tier Compute Architecture (Zero-Daemon → Single Binary → Run-Affinity Cloud Cluster)
 

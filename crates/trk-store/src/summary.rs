@@ -2,7 +2,7 @@
 //!
 //! Columns are named `metric:rule` for summaries (`train/loss:lst`, `eval_dropless/bpb:ckpt`),
 //! `config.a.b` for configuration, and the fixed names in [`FIXED`]. Short aliases (`loss`, `lr`,
-//! `bpb`, ...) resolve to the first matching column the project has.
+//! `bpb`, ...) resolve to the first matching column the project has, see [`filter::ALIASES`].
 
 use crate::{
     now_ms,
@@ -35,30 +35,11 @@ pub const FIXED: [&str; 12] = [
 ];
 /// Returned when a request names no columns.
 pub const DEFAULT_COLS: &str = "last_visible_ms,updated_at,group,loss_lst,bpb_ckpt,grad_max,lr";
-const MAX_LIMIT: usize = 200_000;
 const DEFAULT_LIMIT: usize = 10_000;
-
-/// `(alias, candidates)`: the vocabulary of Marin, OLMo, prime-rl and TorchTitan.
-const ALIASES: [(&str, &[&str]); 14] = [
-    ("loss", &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"]),
-    ("loss_lst", &["train/loss:lst", "loss:lst", "loss/avg:lst", "train/ce_loss:lst", "train/cross_entropy_loss:lst"]),
-    ("bpb", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt", "eval_dropless/bpb:lst", "eval/bpb:lst"]),
-    ("eval_bpb", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt", "eval_dropless/bpb:lst", "eval/bpb:lst"]),
-    ("bpb_ckpt", &["eval_dropless/bpb:ckpt", "eval/bpb:ckpt"]),
-    ("grad", &["train/grad_norm:max", "grad_norm:max", "train/grad_norm:lst", "grad_norm:lst"]),
-    ("grad_norm", &["train/grad_norm:max", "grad_norm:max", "train/grad_norm:lst", "grad_norm:lst"]),
-    ("grad_max", &["train/grad_norm:max", "grad_norm:max"]),
-    ("lr", &["config.optim.learning_rate", "config.lr", "config.learning_rate", "optim/learning_rate:lst", "lr:lst"]),
-    ("mfu", &["throughput/mfu:lst", "mfu:lst"]),
-    ("mfu_max", &["throughput/mfu:max", "mfu:max"]),
-    ("reward", &["reward:lst"]),
-    ("spikes", &["spike_count"]),
-    ("nans", &["nan_count"]),
-];
 
 /// Metrics behind the short names, whose minimum and maximum the table can show.
 pub fn headline_metrics() -> std::collections::BTreeSet<&'static str> {
-    let columns = ALIASES.iter().flat_map(|(_, all)| all.iter());
+    let columns = filter::ALIASES.iter().flat_map(|(_, all)| all.iter());
     columns.filter_map(|c| c.rsplit_once(':')).map(|(metric, _)| metric).collect()
 }
 
@@ -226,6 +207,11 @@ impl SummaryCache {
             }
             self.numbers.entry(key).or_default().set(row, Some(*value), rows);
         }
+        for (name, rule) in live.gone.iter().flat_map(|name| ["lst", "min", "max"].map(|rule| (name, rule))) {
+            if let Some(c) = self.numbers.get_mut(&format!("{name}:{rule}")) {
+                c.set(row, None, rows);
+            }
+        }
     }
 
     pub fn remove(&mut self, run: RunId) {
@@ -257,7 +243,7 @@ impl SummaryCache {
             })
         };
         exact(name)
-            .or_else(|| ALIASES.iter().find(|(a, _)| *a == name).and_then(|(_, all)| all.iter().find_map(|c| exact(c))))
+            .or_else(|| filter::alias(name)?.iter().find_map(|c| exact(c)))
             // A bare metric name means its latest sample, and a bare config key its value.
             .or_else(|| SummaryValues::RULES.iter().find_map(|rule| exact(&format!("{name}:{rule}"))))
             .or_else(|| exact(&format!("config.{name}")))
@@ -265,13 +251,13 @@ impl SummaryCache {
 
     /// A name no run has set is not an error when it could have been: the column is just empty.
     fn known_shape(name: &str) -> bool {
-        ALIASES.iter().any(|(a, _)| *a == name)
+        filter::alias(name).is_some()
             || name.starts_with("config.")
             || name.rsplit_once(':').is_some_and(|(_, rule)| SummaryValues::RULES.contains(&rule))
     }
 
     pub fn query(&self, q: &RunsTableQuery) -> Result<RunsPage> {
-        let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+        let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
         let offset = match q.cursor.as_deref() {
             None | Some("") => 0,
             Some(c) => c.parse::<usize>().map_err(|_| Error::invalid("bad cursor"))?,
@@ -281,8 +267,9 @@ impl SummaryCache {
             self.retain(&mut rows, &term)?;
         }
         let matched = rows.len();
-        self.sort(&mut rows, q.sort.as_deref().filter(|s| !s.is_empty()).unwrap_or("updated_at:desc"), offset + limit)?;
-        let page = &rows[offset.min(matched)..offset.saturating_add(limit).min(matched)];
+        let end = offset.saturating_add(limit);
+        self.sort(&mut rows, q.sort.as_deref().filter(|s| !s.is_empty()).unwrap_or("updated_at:desc"), end)?;
+        let page = &rows[offset.min(matched)..end.min(matched)];
 
         let mut fields = schema::runs_fields();
         let pick = |v: &[i64]| Int64Array::from_iter(page.iter().map(|r| not_null(v[*r as usize])));
@@ -307,7 +294,6 @@ impl SummaryCache {
             columns.push(array);
         }
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
-        let end = offset.saturating_add(limit);
         let next_cursor = (end < matched).then(|| end.to_string());
         Ok(RunsPage { batch, total: self.count, matched, next_cursor })
     }
@@ -581,6 +567,18 @@ mod tests {
     }
 
     #[test]
+    fn who_asks_for_every_run_gets_every_run() {
+        let mut c = SummaryCache::default();
+        let n = trk_core::api::MAX_RUNS as i64 + 2;
+        for id in 0..n {
+            c.upsert(&RunRecordV4 { id: RunId(id), ..RunRecordV4::default() });
+        }
+        let all = RunsTableQuery { limit: Some(usize::MAX), cursor: Some("1".into()), ..RunsTableQuery::default() };
+        let p = c.query(&all).unwrap();
+        assert_eq!((p.batch.num_rows() as i64, p.total as i64, p.next_cursor), (n - 1, n, None));
+    }
+
+    #[test]
     fn live_updates_replace_only_what_changed() {
         let mut c = cache();
         let mut r = RunRecordV4 { id: RunId(3), state: RunState::Running, ..RunRecordV4::default() };
@@ -588,5 +586,10 @@ mod tests {
         c.update_live(&r, &LiveSummary { latest: vec![("train/loss".into(), 0.5)], ..LiveSummary::default() });
         assert_eq!(ids(&c, "loss < 1 step = 9", "run_id:asc"), [3]);
         assert_eq!(ids(&c, "optim.name:adamw", "run_id:asc"), [1, 3, 4]);
+        // Nothing is left of a metric whose samples were all hidden. One nobody has is no error.
+        let gone = vec!["train/loss".into(), "nope".into()];
+        c.update_live(&r, &LiveSummary { gone, ..LiveSummary::default() });
+        assert_eq!(ids(&c, "", "loss:asc"), [4, 1, 2, 3]);
+        assert_eq!(ids(&c, "loss < 1", "run_id:asc"), [] as [i64; 0]);
     }
 }

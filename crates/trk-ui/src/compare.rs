@@ -393,7 +393,9 @@ fn grid(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, grid: Rect) {
     let over = plots.find(|a| ui.rect_contains_pointer(*a)).zip(ui.input(|i| i.pointer.interact_pos()));
     cx.scene.point_at(over.map(|(rect, p)| Axes { rect, v: view }.step(p.x)));
     let mut moves = vec![];
-    for (p, cell) in v.panels.iter().zip(&cells) {
+    for (i, (p, cell)) in v.panels.iter().zip(&cells).enumerate() {
+        // Its own ids, by the place of the plot.
+        let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt(("plot", i)));
         moves.extend(panel(cx, ui, v, &axis, p, *cell));
     }
     for m in moves {
@@ -491,7 +493,7 @@ fn panel(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, axis: &Axis, p: &Panel, cell:
 
     for (i, s) in strips.iter().enumerate() {
         if let Some(s) = s {
-            curve(cx, ui, axis, i, p, s, axes, &range);
+            curve(cx, ui, axis, i, s, axes, &range);
         }
     }
     // Single samples as dots, once they are far enough apart to tell.
@@ -533,8 +535,7 @@ fn panel(cx: &mut Cx<'_>, ui: &mut Ui, v: &Versus, axis: &Axis, p: &Panel, cell:
     plot::moves(cx, ui, &r, whole)
 }
 
-#[expect(clippy::too_many_arguments, reason = "all of it describes one draw")]
-fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, p: &Panel, strip: &Arc<Strip>, axes: Axes, range: &YRange) {
+fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, strip: &Arc<Strip>, axes: Axes, range: &YRange) {
     let t = cx.t;
     let ppp = ui.ctx().pixels_per_point();
     let color = t.series[run % 8];
@@ -545,7 +546,7 @@ fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, p: &Panel, strip: &Arc<S
     ui.painter().add(Callback::new_paint_callback(
         axes.rect,
         Curves {
-            id: ui.scope_id().with(("side", run, &p.name)),
+            id: Curves::place(ui, ("side", run)),
             frame: cx.frame,
             policy: cx.scene.compute,
             repeat: cx.repeat,
@@ -692,7 +693,7 @@ fn differences(
         plot.add(Callback::new_paint_callback(
             pane,
             Curves {
-                id: ui.scope_id().with(("difference", i, &p.name)),
+                id: Curves::place(ui, ("difference", i)),
                 frame: cx.frame,
                 policy: cx.scene.compute,
                 repeat: cx.repeat,
@@ -724,7 +725,16 @@ fn readout(
     };
     let ends = |n| strips.iter().enumerate().take(n).filter_map(|(i, s)| end(i, s.as_deref()?)).reduce(f64::min);
     // The runs after B may have ended long before: they give way.
-    let Some(at) = cursor.or_else(|| ends(2)).or_else(|| ends(MOST)) else { return vec![] };
+    let Some(mut at) = cursor.or_else(|| ends(2)).or_else(|| ends(MOST)) else { return vec![] };
+    // A, B and the difference are of one sample. Where B has nothing to put beside A there is none.
+    let delta = deltas.first().and_then(|d| d.as_deref());
+    let mut pair = delta.and_then(|d| d.at(axis.own_step(0, at)));
+    if cursor.is_none()
+        && pair.is_none()
+        && let Some(s) = delta.and_then(|d| d.last(axis.own(0, view)))
+    {
+        (at, pair) = (axis.place(0, s.step), Some(s));
+    }
     let digits = [range.lo, range.hi].map(|v| format::value(v).len()).into_iter().max().unwrap_or(6).clamp(6, 9);
     let slot = |label, text: String, chars: usize, color, swatch| Slot {
         label,
@@ -743,28 +753,30 @@ fn readout(
             let sparse = s.rows.len() as i64 * s.width * 2 < s.rows.last()?.bucket - s.rows.first()?.bucket;
             (!done || sparse || cursor.is_none()).then_some(r.median)
         });
+        if i == 0 && row.is_none() {
+            pair = None;
+        }
+        let (row, mark) = match (i, pair) {
+            (0, Some(p)) => (Some(p.a), ""),
+            // Not a sample of B's own, but between two.
+            (1, Some(p)) => (Some(p.b), if p.interpolated { "~" } else { "" }),
+            _ => (row, ""),
+        };
         let (text, ink) = match row {
             Some(v) if v.is_nan() => ("NaN".into(), t.nan_vermilion),
-            Some(v) => (format::value(v), t.ink_primary),
+            Some(v) => (format!("{mark}{}", format::value(v)), t.ink_primary),
             None => ("—".into(), t.ink_muted),
         };
-        out.push(slot(["A ", "B ", "C ", "D ", "E "][i], text, digits, ink, Some(t.series[i])));
+        out.push(slot(["A ", "B ", "C ", "D ", "E "][i], text, digits + usize::from(i == 1), ink, Some(t.series[i])));
     }
-    let base = strips[0].as_deref().and_then(|s| s.at(axis.own_step(0, at))).map_or(f64::NAN, |r| r.median);
-    let gap = deltas.first().and_then(|d| d.as_deref()).and_then(|d| {
-        let last = d.points.last()?.0;
-        let (x, v) = d.at(at)?;
-        // Past the end of either run there is nothing to subtract.
-        (x < last || at <= last + strips[0].as_deref()?.width as f64).then_some(v)
-    });
-    let (text, ink) = match gap {
-        Some(v) => {
-            let ink = match compare::improves(p.goal, v) {
+    let (text, ink) = match pair {
+        Some(s) => {
+            let ink = match compare::improves(p.goal, s.delta()) {
                 Some(true) => t.healthy_green,
                 Some(false) => t.nan_vermilion,
                 None => t.ink_secondary,
             };
-            (format::difference(v, base), ink)
+            (format::difference(s.delta(), s.a), ink)
         }
         None => ("—".into(), t.ink_muted),
     };

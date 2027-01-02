@@ -9,6 +9,7 @@ use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::io::Write;
+use trk_core::api::CreateRun;
 use trk_server::Options;
 
 const UPSERT: &str = "mutation UpsertBucket($id: String, $name: String, $project: String, $entity: String, \
@@ -83,7 +84,7 @@ both_modes!(a_run_from_start_to_finish, env, {
     let event = json!({"system.gpu.0.gpu": 97, "_timestamp": 1700000000.5, "_runtime": 1, (wire::INTERNAL): true});
     post["files"][wire::EVENTS] = json!({ "offset": 0, "content": [event.to_string()] });
     post["files"][wire::SUMMARY] =
-        json!({ "offset": 0, "content": [r#"{"loss":NaN,"best":{"acc":0.5},"_runtime":12.5}"#] });
+        json!({ "offset": 0, "content": [r#"{"loss":NaN,"low":-Infinity,"best":{"acc":0.5},"_runtime":12.5}"#] });
     assert!(api.post(STREAM, post).await.ok().json().get("limits").is_some());
 
     // The first two lines arrived, but the answer was lost: they come again with a third.
@@ -123,6 +124,12 @@ both_modes!(a_run_from_start_to_finish, env, {
     // Resuming continues the line numbers and the steps, as a second attempt.
     let b = gql(&api, &resume, missing).await["model"]["bucket"].clone();
     assert_eq!(b["historyLineCount"], 3);
+    let summary: Value = serde_json::from_str(b["summaryMetrics"].as_str().unwrap()).unwrap();
+    // The newest logged values join what was sent here at the next refresh of the runs table.
+    let want = json!({ "loss": "NaN", "low": "-Infinity", "best.acc": 0.5, "_runtime": 12.5, "_step": 2 });
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&summary[key], value, "{key}: what is no number is named, not dropped: {summary}");
+    }
     let tail: Vec<String> = serde_json::from_str(b["historyTail"].as_str().unwrap()).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&tail[0]).unwrap()["_step"], 2);
     assert_eq!(serde_json::from_str::<Value>(b["config"].as_str().unwrap()).unwrap()["lr"]["value"], 3e-4);
@@ -255,3 +262,188 @@ async fn what_is_not_supported_says_so() {
     assert!(events.as_array().unwrap().iter().any(|e| e["kind"] == "alert" && e["detail"]["title"] == "hot"));
     api.server.stop().await.unwrap();
 }
+
+/// A process starts under these names. Returns the whole answer, errors included.
+async fn start(api: &Api, entity: &str, project: &str, name: &str) -> Value {
+    let vars = json!({ "name": name, "project": project, "entity": entity, "displayName": format!("{entity}/{project}/{name}"),
+        "host": "box" });
+    api.post("/graphql", json!({ "query": UPSERT, "variables": vars })).await.ok().json()
+}
+
+/// The name belongs to somebody else: said in the answer, where the client does not retry it.
+fn assert_taken(answer: &Value, owner: &str) {
+    assert_eq!(answer["data"]["upsertBucket"], Value::Null, "{answer}");
+    assert_eq!(answer["errors"][0]["extensions"]["code"], "Conflict");
+    let message = answer["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(owner), "{message}");
+}
+
+both_modes!(names_that_share_a_path_stay_apart, env, {
+    let mut api = env.serve(Options::default()).await;
+    for (first, second) in [(["team", "demo"], ["local", "team--demo"]), (["local", "a--b--c"], ["a--b", "c"])] {
+        let path = format!("/v1/projects/{}/runs/r", if first[0] == "team" { "team--demo" } else { "a--b--c" });
+        let made = start(&api, first[0], first[1], "r").await["data"]["upsertBucket"].clone();
+        assert_eq!(made["inserted"], true, "{made}");
+        let own = format!("/files/{}/{}/r", first[0], first[1]);
+        let end = json!({ "files": history(0, &[r#"{"loss":3}"#])["files"], "complete": true });
+        api.post(&format!("{own}/file_stream"), end).await.ok();
+
+        // Names are remembered with the store, not by this process.
+        api.server.stop().await.unwrap();
+        api = env.serve(Options::default()).await;
+        let before = api.get(&path).await.ok().json();
+        assert_eq!((&before["run"]["external_name"], &before["run"]["state"]), (&json!("r"), &json!("finished")));
+        assert_taken(&start(&api, second[0], second[1], "r").await, &first.join("/"));
+        assert_taken(&start(&api, second[0], second[1], "other").await, &first.join("/"));
+        let other = format!("/files/{}/{}/r", second[0], second[1]);
+        api.post(&format!("{other}/file_stream"), history(1, &[r#"{"loss":9}"#])).await.error(409, "Conflict");
+        let put = api.request(Method::PUT, &format!("{other}/upload/config.yaml")).body("a: 1");
+        api.send(put).await.error(409, "Conflict");
+        let resume = RESUME.replace("CONFIG_FIELD", wire::CONFIG);
+        let vars = json!({ "project": second[1], "entity": second[0], "name": "r" });
+        let r = api.post("/graphql", json!({ "query": resume, "variables": vars })).await.ok().json();
+        assert_eq!(r["errors"][0]["extensions"]["code"], "Conflict", "{r}");
+        let alert = format!(
+            r#"mutation {{ notifyScriptableRunAlert(input: {{entityName: "{}", projectName: "{}", runName: "r", title: "x"}}) {{ success }} }}"#,
+            second[0], second[1]
+        );
+        let r = api.post("/graphql", json!({ "query": alert })).await.ok().json();
+        assert_eq!(r["errors"][0]["extensions"]["code"], "Conflict", "{r}");
+        assert_eq!(api.get(&path).await.ok().json(), before, "nothing of it reached the first run");
+
+        // Whoever had the name goes on as before, and so does the native API.
+        let again = start(&api, first[0], first[1], "r").await["data"]["upsertBucket"].clone();
+        assert_eq!((&again["inserted"], &again["bucket"]["id"]), (&json!(false), &made["bucket"]["id"]));
+        api.post(&path.replace("/runs/r", "/runs"), json!({ "name": "r" })).await.ok();
+    }
+
+    // Run names, in both orders. `my run` is stored under a readable name with a hash.
+    for spaced_first in [true, false] {
+        let project = format!("runs-{spaced_first}");
+        let names = ["my run", "my-run-7dcbb3"];
+        let [first, second] = if spaced_first { names } else { [names[1], names[0]] };
+        assert_eq!(start(&api, "local", &project, first).await["data"]["upsertBucket"]["inserted"], true);
+        assert_taken(&start(&api, "local", &project, second).await, first);
+        let d = api.get(&format!("/v1/projects/{project}/runs/my-run-7dcbb3")).await.ok().json();
+        assert_eq!(d["run"]["display_name"], format!("local/{project}/{first}"));
+    }
+
+    // Two projects whose names only look alike when joined with a dash.
+    let id = async |entity: &str, project: &str| {
+        start(&api, entity, project, "r").await["data"]["upsertBucket"]["bucket"]["project"]["id"].clone()
+    };
+    assert_ne!(id("team-a", "demo").await, id("team", "a-demo").await);
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(projects_from_before_names_were_kept_still_resume, env, {
+    let api = env.serve(Options::default()).await;
+    // What the native API and earlier releases of this adapter left behind.
+    let old = async |org: &str, slug: &str, client: Value| {
+        let store = &api.server.store;
+        let project = store.runs.ensure_project(org, slug).await.unwrap().id;
+        let new = CreateRun { name: "r".into(), host_meta: client, ..CreateRun::default() };
+        store.create_run(project, new).await.unwrap().run_id
+    };
+    let compat = || json!({ "client": "compat" });
+    let cases = [
+        // The stored entity says whose project it is, and a local one needs no entity.
+        (old("team", "team--demo", compat()).await, ["team", "demo"]),
+        (old("local", "plain", compat()).await, ["local", "plain"]),
+        (old("local", "plain2", compat()).await, ["", "plain2"]),
+        // Nobody but the native API was here, so the first client to ask may have it.
+        (old("local", "team--native", json!({})).await, ["team", "native"]),
+        (old("marin", "east", compat()).await, ["local", "east"]),
+        // Its path spells out the local name, whoever created it.
+        (old("local", "team--unclear", compat()).await, ["local", "team--unclear"]),
+    ];
+    for (id, [entity, project]) in cases {
+        // A process that outlived the upgrade sends lines without starting again.
+        let stream = format!("/files/{}/{project}/r/file_stream", if entity.is_empty() { "local" } else { entity });
+        api.post(&stream, history(0, &[r#"{"loss":1}"#])).await.ok();
+        let made = start(&api, entity, project, "r").await["data"]["upsertBucket"].clone();
+        assert_eq!(
+            (&made["inserted"], &made["bucket"]["id"]),
+            (&json!(false), &json!(format!("run-{id}"))),
+            "{project}"
+        );
+    }
+
+    // These may belong to somebody else. The answer says how to go on with them all the same.
+    old("local", "team--mixed", compat()).await;
+    assert_taken(&start(&api, "team", "mixed", "r").await, "entity 'local' and project 'team--mixed'");
+    old("team", "team--other", compat()).await;
+    assert_taken(&start(&api, "local", "team--other", "r").await, "entity 'team' and project 'other'");
+    for project in ["team--mixed", "team--other"] {
+        let d = api.get(&format!("/v1/projects/{project}/runs/r")).await.ok().json();
+        assert_eq!((&d["attempts"], &d["run"]["version"]), (&json!([]), &json!(1)), "{d}");
+    }
+    api.server.stop().await.unwrap();
+});
+
+async fn attempts_and_restarts(api: &Api) -> (usize, usize) {
+    let d = api.get(RUN_PATH).await.ok().json();
+    let restarts = d["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "restart").count();
+    (d["attempts"].as_array().unwrap().len(), restarts)
+}
+
+/// What a process that resumes is told: how many lines there are, and the last step.
+async fn resume_point(api: &Api) -> (i64, i64) {
+    let vars = json!({ "project": "demo", "entity": "team", "name": "abc" });
+    let b = gql(api, &RESUME.replace("CONFIG_FIELD", wire::CONFIG), vars).await["model"]["bucket"].clone();
+    let tail: Vec<String> = serde_json::from_str(b["historyTail"].as_str().unwrap()).unwrap();
+    let step = serde_json::from_str::<Value>(&tail[0]).unwrap()["_step"].as_i64().unwrap();
+    (b["historyLineCount"].as_i64().unwrap(), step)
+}
+
+both_modes!(a_startup_sent_again_is_one_restart, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    api.post(STREAM, history(0, &[r#"{"loss":3}"#, r#"{"loss":2}"#])).await.ok();
+    // The answer was lost, or is slow: the same startup comes again before its first line.
+    let (a, b) = tokio::join!(init(&api), init(&api));
+    assert_eq!((&a, &b), (&b, &init(&api).await));
+    assert_eq!(attempts_and_restarts(&api).await, (2, 1));
+    // The new attempt is empty, so the lines to continue from are still those before it.
+    assert_eq!(resume_point(&api).await, (2, 1));
+    api.server.stop().await.unwrap();
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    assert_eq!((attempts_and_restarts(&api).await, resume_point(&api).await), ((2, 1), (2, 1)));
+    api.post(STREAM, history(2, &[r#"{"loss":1}"#])).await.ok();
+    assert_eq!(values(&api, "loss").await, [(0, 3.0), (1, 2.0), (2, 1.0)]);
+
+    // Hardware samples are data too. A process that starts after them has its own line numbers.
+    let sample = |v: i64, more: Value| {
+        let row = json!({ "system.cpu": v, "_timestamp": 1_700_000_000 + v }).to_string();
+        let mut post = json!({ "files": { (wire::EVENTS): { "offset": 0, "content": [row] } } });
+        post.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post
+    };
+    init(&api).await;
+    api.post(STREAM, sample(1, json!({}))).await.ok();
+    init(&api).await;
+    api.post(STREAM, sample(2, json!({ "complete": true }))).await.ok();
+    assert_eq!(attempts_and_restarts(&api).await, (4, 3));
+    // An ended attempt takes no more lines, even if it never had any.
+    init(&api).await;
+    api.post(STREAM, json!({ "complete": true })).await.ok();
+    init(&api).await;
+    assert_eq!(attempts_and_restarts(&api).await, (6, 5));
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(a_shorter_rerun_resumes_from_its_own_lines, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    api.post(STREAM, history(0, &[r#"{"loss":4}"#, r#"{"loss":3}"#, r#"{"loss":2}"#])).await.ok();
+    init(&api).await;
+    api.post(STREAM, history(0, &[r#"{"loss":6}"#])).await.ok();
+    assert_eq!(resume_point(&api).await, (1, 0));
+    api.post(STREAM, json!({ "complete": true })).await.ok();
+    assert_eq!(init(&api).await["bucket"]["historyLineCount"], 1);
+    // Without a step of its own, a line counts from the offset the client was given.
+    api.post(STREAM, history(1, &[r#"{"loss":5}"#])).await.ok();
+    assert_eq!(values(&api, "loss").await, [(0, 6.0), (1, 5.0)]);
+    api.server.stop().await.unwrap();
+});

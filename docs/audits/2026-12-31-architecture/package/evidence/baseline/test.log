@@ -1,0 +1,507 @@
+   Compiling trk-viz-scene v0.1.0 (crates/trk-viz-scene)
+   Compiling trk-mcp v0.1.0 (crates/trk-mcp)
+   Compiling trk-cli v0.1.0 (crates/trk-cli)
+   Compiling trk-ui v0.1.0 (crates/trk-ui)
+    Finished `release` profile [optimized] target(s) in 32.63s
+     Running unittests src/main.rs (target/release/deps/trk-fc18639b94186057)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli.rs (target/release/deps/cli-3212077b163ecf95)
+
+running 4 tests
+test acknowledged_batches_survive_kill_9 ... ok
+test queries_from_the_shell ... ok
+test seed_check_and_gc ... ok
+test mistakes_are_explained ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.04s
+
+     Running tests/mcp.rs (target/release/deps/mcp-23963618090b88cd)
+
+running 5 tests
+test sql_only_reads_and_long_answers_have_to_be_asked_for ... ok
+2027-01-01T00:54:02.193422Z ERROR cannot open the store yet: not found: no store at /tmp/.tmpuDYqGy
+test answers_arrive_even_after_the_last_question ... ok
+test the_protocol_of_both_generations ... ok
+test an_agent_finds_what_is_wrong_with_a_run ... ok
+test an_agent_follows_a_run_that_is_being_written ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+     Running unittests src/lib.rs (target/release/deps/trk_compat-9a7a0afbd67aeddc)
+
+running 12 tests
+test files::tests::upload_paths_are_escaped ... ok
+test api::tests::configs_are_unwrapped ... ok
+test graphql::tests::picks_the_named_operation ... ok
+test graphql::tests::unknown_objects_are_reported_and_unknown_scalars_are_null ... ok
+test graphql::tests::arguments_aliases_defaults_and_fragments ... ok
+test rows::tests::bare_words_parse_only_outside_strings ... ok
+test rows::tests::rows_become_flat_numbers ... ok
+test tests::names_map_to_distinct_slugs ... ok
+test stream::tests::heartbeats_and_bad_bodies ... ok
+test stream::tests::lines_are_numbered_from_their_offset ... ok
+test graphql::tests::hostile_requests_fail_quickly ... ok
+test stream::tests::a_gzip_bomb_is_refused ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/release/deps/trk_core-272dc6c8a21e0ab0)
+
+running 46 tests
+test api::tests::requests_accept_the_shapes_the_ui_sends ... ok
+test bucket::tests::median_takes_the_lower_middle ... ok
+test api::tests::bad_requests_are_named ... ok
+test api::tests::the_verdict_follows_the_worst_finding ... ok
+test bucket::tests::negative_times_floor_down ... ok
+test bucket::tests::width_is_the_narrowest_that_fits ... ok
+test filter::tests::states_match_by_prefix_and_stale_needs_a_silent_running_run ... ok
+test filter::tests::terms_split_on_spaces_and_operators ... ok
+test float::tests::f32_check_is_exact ... ok
+test float::tests::non_finite_values_survive_json ... ok
+test fold::tests::a_constant_index_keeps_its_value ... ok
+test fold::tests::delimited_indexes_fold_in_numeric_order ... ok
+test fold::tests::identifiers_with_digits_are_never_folded ... ok
+test fold::tests::odd_names_do_not_panic ... ok
+test fold::tests::small_and_multi_index_groups_are_not_heatmaps ... ok
+test frame::tests::series_frames_round_trip_every_shape ... ok
+test ingest::tests::bad_input_is_rejected ... ok
+test ingest::tests::points_series_and_counts_become_columns ... ok
+test model::tests::custom_roles_round_trip ... ok
+test model::tests::fork_step_is_inclusive ... ok
+test frame::tests::wide_frames_round_trip_and_stay_small ... ok
+test model::tests::logical_slot_ignores_host_but_not_rank_or_role ... ok
+test model::tests::placements_must_be_permutations ... ok
+test model::tests::slugs_cannot_escape_a_directory ... ok
+test model::tests::states_only_restart_through_running ... ok
+test redact::tests::command_lines_keep_their_shape ... ok
+test redact::tests::masks_versioned_credentials_and_keeps_training_parameters ... ok
+test redact::tests::secrets_are_masked_and_hyperparameters_are_not ... ok
+test rollout::tests::diffs_are_complete_and_small ... ok
+test redact::tests::secrets_in_uploaded_files_are_masked ... ok
+test rollout::tests::loops_are_found_where_they_start ... ok
+test rollout::tests::ordinary_text_has_no_loops ... ok
+test rollout::tests::queries_are_checked ... ok
+test rollout::tests::tokens_and_bytes_map_both_ways ... ok
+test rollout::tests::uploads_are_completed_and_checked ... ok
+test schema::tests::raw_rows_pair_null_with_is_nan ... ok
+test schema::tests::tiles_are_non_nullable_and_narrow_only_when_exact ... ok
+test frame::tests::damaged_frames_are_errors_not_panics ... ok
+test trace::tests::only_whole_numbers_fold ... ok
+test table::tests::cells_keep_null_nan_and_precision_apart ... ok
+test trace::tests::broken_profiles_are_refused ... ok
+test trace::tests::picks_have_names ... ok
+test trace::tests::spans_merge_by_call_path_and_add_up ... ok
+test schema::tests::ipc_round_trips_both_ways ... ok
+test trace::tests::perfetto_gets_complete_events_on_named_threads ... ok
+test frame::tests::zstd_bodies_decode_within_bounds ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/deps/trk_mcp-80cfb0f43321e2e6)
+
+running 5 tests
+test answer::tests::numbers_are_short_and_never_invalid_json ... ok
+test answer::tests::text_is_clipped_to_characters_on_one_line ... ok
+test tools::tests::arguments_are_checked_against_the_schema ... ok
+test tools::tests::the_list_of_tools_is_small_and_complete ... ok
+test answer::tests::a_long_list_gives_way_and_says_so ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/modes.rs (target/release/deps/modes-67146afb694d9193)
+
+running 1 test
+test all_modes_agree ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.74s
+
+     Running unittests src/lib.rs (target/release/deps/trk_server-38b4bbba4a02806e)
+
+running 2 tests
+test guard::tests::local_hosts_and_origins ... ok
+test guard::tests::secrets_from_either_scheme ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/api.rs (target/release/deps/api-1d307f2fef45f604)
+
+running 13 tests
+test serves_the_web_ui_next_to_the_api ... ok
+test bad_input_gets_a_clear_answer ... ok
+test only_the_right_callers_get_in ... ok
+test equal_queries_are_computed_once ... ok
+test a_full_live_ring_pushes_back_and_recovers ... ok
+test forks_inherit_through_the_api ... ok
+test polling_with_since_snapshot_catches_up ... ok
+test groups_are_answered_from_the_cache ... ok
+test edits_and_the_runs_table ... ok
+test a_restart_changes_nothing ... ok
+test sql_reads_and_never_writes ... ok
+test everything_a_client_logs_can_be_queried ... ok
+test profiles_and_rollouts_go_in_and_come_out ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+     Running tests/compat.rs (target/release/deps/compat-9b6ea5e1e314b77c)
+
+running 4 tests
+test files_come_back_to_this_server_with_the_callers_token ... ok
+test what_is_not_supported_says_so ... ok
+test a_run_from_start_to_finish ... ok
+test a_retry_works_after_a_restart_too ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running unittests src/lib.rs (target/release/deps/trk_shaders-e85cd1fc45b9b8b2)
+
+running 4 tests
+test tests::cpu_decimate_preserves_spikes_and_nans ... ok
+test tests::cpu_heatmap_distinguishes_nan_dead_and_hot ... ok
+test tests::render_shaders_contain_zero_storage_bindings ... ok
+test tests::all_seven_shaders_validate_with_strict_webgpu_baseline ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/trk_sql-ad23efea42a48bc8)
+
+running 4 tests
+test guard::tests::everything_that_could_write_is_forbidden ... ok
+test guard::tests::files_urls_and_table_functions_are_out_of_reach ... ok
+test guard::tests::queries_pass_and_name_their_tables ... ok
+test guard::tests::mistakes_are_the_callers_and_not_forbidden ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/sql.rs (target/release/deps/sql-9b220ee3bf5d8352)
+
+running 4 tests
+test nothing_can_be_written_or_read_from_outside ... ok
+test presets_run_as_they_are ... ok
+test the_tables_say_what_the_ui_says ... ok
+test a_runaway_query_ends ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
+
+     Running unittests src/lib.rs (target/release/deps/trk_store-1b570baf4295d95e)
+
+running 42 tests
+test cluster::objects::tests::secrets_stay_out_of_debug_output ... ok
+test cluster::objects::tests::a_crashed_nodes_files_go_and_a_live_ones_stay ... ok
+test engine::query::tests::interval_arithmetic ... ok
+test engine::rows::tests::nan_counts_but_never_becomes_an_extreme ... ok
+test engine::rows::tests::merging_disjoint_cells_equals_one_pass ... ok
+test engine::rows::tests::source_steps_survive_mixed_appends ... ok
+test engine::rows::tests::highest_seq_wins_and_ties_go_to_the_last_written ... ok
+test catalog::file::tests::type_changes_are_refused ... ok
+test health::tests::a_loss_is_frozen_only_when_it_repeats_itself ... ok
+test health::tests::gaps_are_longer_than_the_rhythm ... ok
+test lineage::tests::an_attempt_without_data_or_resume_step_hides_nothing ... ok
+test lineage::tests::an_old_snapshot_keeps_the_old_lineage ... ok
+test lineage::tests::lineage_masks_abandoned_steps_and_stitches_forks ... ok
+test catalog::file::tests::a_torn_commit_is_dropped_whole ... ok
+test engine::sidecar::tests::damage_is_reported_not_trusted ... ok
+test lineage::tests::other_views_do_not_mask ... ok
+test seed::names::tests::layers_are_read_from_names ... ok
+test log::tests::a_flipped_bit_ends_the_log ... ok
+test log::tests::a_torn_tail_is_cut_and_appends_continue ... ok
+test seed::signal::tests::a_branch_leaves_gradually ... ok
+test seed::signal::tests::landmarks_match_the_public_run_and_keep_their_order ... ok
+test summary::tests::bad_filters_and_columns_are_errors ... ok
+test cluster::objects::tests::ranges_are_cut_out_of_blocks ... ok
+test wire::tests::short_reads_are_corrupt ... ok
+test wire::tests::crc_matches_the_published_check_value ... ok
+test summary::tests::filters_follow_the_documented_grammar ... ok
+test catalog::file::tests::everything_survives_reopen_and_compaction ... ok
+test engine::io::tests::near_ranges_share_a_request_and_come_back_in_order ... ok
+test summary::tests::missing_then_nan_sort_last_in_both_directions ... ok
+test summary::tests::live_updates_replace_only_what_changed ... ok
+test summary::tests::pages_and_columns_come_back_typed ... ok
+test seed::signal::tests::expert_loads_have_the_planted_extremes ... ok
+test seed::profile::tests::calls_lie_inside_their_callers ... ok
+test engine::sidecar::tests::tiles_round_trip_in_both_precisions_and_widths ... ok
+test seed::names::tests::marin_names_fold_back_into_257_groups ... ok
+test cluster::tests::catalog_entries_survive_the_log ... ok
+test seed::signal::tests::throughput_and_drops_breathe ... ok
+test seed::episodes::tests::the_broken_step_shares_its_prompts_with_the_healthy_one ... ok
+test seed::profile::tests::the_straggler_tells_its_story ... ok
+test seed::profile::tests::a_healthy_step_is_flat_and_a_wide_one_has_one_slow_node ... ok
+test seed::episodes::tests::each_step_ends_as_planned ... ok
+test catalog::pg::tests::round_trips_and_fences ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/cluster.rs (target/release/deps/cluster-c1e8e774e6617db4)
+
+running 6 tests
+test nodes_share_one_catalog ... ok
+test an_overtaken_seal_leaves_only_orphans ... ok
+test a_paused_node_loses_its_run_without_harm ... ok
+test a_fresh_node_answers_from_byte_ranges ... ok
+test a_stale_epoch_commits_nothing ... ok
+test the_sample_project_reads_the_same_from_s3 ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.17s
+
+     Running tests/conformance.rs (target/release/deps/conformance-3567e9f56c4b101e)
+
+running 3 tests
+test postgres_mode_matches_the_reference ... ok
+test file_mode_matches_the_reference ... ok
+test cluster_mode_matches_the_reference ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.25s
+
+     Running tests/seed.rs (target/release/deps/seed-b8681db156feda4e)
+
+running 2 tests
+test postgres_mode_seeds_a_queryable_project ... ok
+test file_mode_seeds_a_queryable_project ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.26s
+
+     Running tests/store.rs (target/release/deps/store-abc21efb9c606544)
+
+running 13 tests
+test retries_are_idempotent_and_reuse_is_a_conflict ... ok
+test a_read_only_store_neither_locks_nor_writes ... ok
+test ten_thousand_runs_filter_and_sort_from_memory ... ok
+test routing_totals_follow_experts_across_a_placement_change ... ok
+test deleting_an_attempt_hides_it_everywhere ... ok
+test late_corrections_win_before_any_filter ... ok
+test forks_and_rewinds_meet_exactly_at_the_boundary ... ok
+test opening_a_segment_never_waits_for_itself ... ok
+test a_missing_or_damaged_pyramid_is_rebuilt ... ok
+test rollouts_can_be_listed_compared_and_exported ... ok
+test profiles_belong_to_a_step_and_are_inherited ... ok
+test acknowledged_batches_survive_a_crash ... ok
+test readers_and_sealing_run_alongside_64_writers ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.19s
+
+     Running unittests src/main.rs (target/release/deps/trk_ui-bfb9e24bb36bc4b6)
+
+running 16 tests
+test brush::tests::a_window_never_turns_inside_out_or_leaves_the_run ... ok
+test brush::tests::a_press_takes_the_nearest_part ... ok
+test chrome::tests::profiler_numbers_line_up_at_the_slash ... ok
+test compare::tests::labels_know_the_lines_below_them ... ok
+test compare::tests::overlay_and_difference_share_the_axis ... ok
+test chrome::tests::the_profiler_fits_its_rows ... ok
+test dock::tests::titles_show_which_layers ... ok
+test gpu::curves::tests::every_pixel_covers_as_many_buckets_and_the_same_ones_while_panning ... ok
+test ledger::tests::a_full_ledger_stays_below_its_limit ... ok
+test run::tests::six_cells_tile_the_grid ... ok
+test files::tests::saving_never_replaces_a_file ... ok
+test sql::tests::errors_read_as_one_line ... ok
+test sql::tests::a_column_keeps_one_format ... ok
+test sql::tests::numbers_go_right_and_widths_fit ... ok
+test theme::tests::eval_heatmap_cells_stay_readable_at_max_tint ... ok
+test theme::tests::flame_blocks_carry_readable_text ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/trk_viz_data-0bc4c03e928a798b)
+
+running 18 tests
+test client::tests::failures_keep_the_servers_words ... ok
+test client::tests::files_are_named_and_queries_leave_out_what_is_not_set ... ok
+test client::tests::urls_are_encoded_and_carry_the_token ... ok
+test local::tests::a_directory_that_is_not_a_store_is_refused ... ok
+test runs::tests::header_clicks_toggle_the_order ... ok
+test client::tests::rows_come_with_whether_there_were_more ... ok
+test series::tests::bands_keep_f64_values_and_split_by_metric_and_attempt ... ok
+test series::tests::a_missing_column_is_an_error_not_a_panic ... ok
+test series::tests::deltas_replace_the_buckets_they_cover ... ok
+test runs::tests::bad_filters_and_unfetched_columns_are_reported ... ok
+test series::tests::grids_are_dense_and_tell_gaps_from_nans ... ok
+test series::tests::hits_carry_nans ... ok
+test series::tests::rank_lines_are_found_by_metric ... ok
+test series::tests::routing_reads_counts_and_placement_starts ... ok
+test runs::tests::sorting_puts_nan_then_missing_last_and_breaks_ties_by_id ... ok
+test runs::tests::filters_match_a_row_by_row_reference ... ok
+test runs::tests::ten_thousand_runs_filter_and_sort_in_under_a_millisecond ... ok
+test local::tests::a_seeded_directory_answers_every_question_the_ui_asks ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running unittests src/lib.rs (target/release/deps/trk_viz_scene-e4ddeaf139395fff)
+
+running 117 tests
+test axis::tests::panning_stops_at_the_ends ... ok
+test axis::tests::ticks_are_round_and_labels_short ... ok
+test axis::tests::zooming_keeps_the_step_under_the_cursor ... ok
+test compare::tests::a_delta_axis_always_shows_zero_and_both_signs ... ok
+test anomaly::tests::metrics_find_their_layer ... ok
+test anomaly::tests::rows_name_the_attempt_writer_and_metric ... ok
+test anomaly::tests::the_heatmap_opens_on_the_exploding_layer ... ok
+test compare::tests::a_difference_is_taken_at_the_baselines_samples ... ok
+test compare::tests::a_wide_view_shows_means_and_a_narrow_one_every_sample ... ok
+test compare::tests::green_means_better_and_not_lower ... ok
+test compare::tests::the_baseline_leads_and_two_always_stay ... ok
+test compare::tests::the_axis_reads_in_steps_since_the_fork_or_tokens ... ok
+test compare::tests::only_what_differs_is_a_difference ... ok
+test compare::tests::the_fork_is_the_last_step_two_runs_share ... ok
+test evals::tests::classifier_filters_timing_unknown_direction_and_prefers_bpb ... ok
+test evals::tests::non_ascii_run_names_never_panic_in_prefix_stripping ... ok
+test evals::tests::run_ref_rejects_bad_step_suffixes_and_compact_step_avoids_collisions ... ok
+test evals::tests::pinned_snapshot_skips_current_summary_fallback ... ok
+test evals::tests::matrix_detects_wins_losses_hash_drift_and_provenance ... ok
+test evals::tests::zero_baseline_is_clamped_and_missing_evals_or_hashes_are_flagged ... ok
+test format::tests::differences_keep_the_digits_of_their_values ... ok
+test format::tests::numbers_read_like_the_wireframe ... ok
+test compare::tests::the_kernel_computes_what_the_readout_shows ... ok
+test heat::tests::dead_experts_are_masked_and_the_ramp_ends_differ ... ok
+test fleet::tests::summary_ignores_non_running_rows_and_uses_consistent_mfu_scale ... ok
+test fleet::tests::triage_sort_surfaces_nans_then_stale_then_mfu_drops_regardless_of_fresh_age ... ok
+test heat::tests::explosions_nans_and_gaps_survive_any_width ... ok
+test heat::tests::panning_moves_the_window_and_leaves_the_cells_alone ... ok
+test heat::tests::norms_get_a_logarithmic_scale ... ok
+test heat::tests::the_layer_that_leaves_the_others_behind_is_found ... ok
+test ledger::tests::averaged_checkpoints_take_one_row ... ok
+test link::tests::a_comparison_is_a_link ... ok
+test ledger::tests::five_checks_say_what_they_found ... ok
+test link::tests::evals_links_round_trip ... ok
+test link::tests::links_to_profiles_and_rollouts_parse ... ok
+test link::tests::nonsense_is_ignored ... ok
+test link::tests::every_field_survives_a_round_trip ... ok
+test link::tests::the_documented_link_parses ... ok
+test moe::tests::epochs_follow_the_placement_not_the_run ... ok
+test moe::tests::kpis_find_the_hot_and_the_dead ... ok
+test heat::tests::every_bucket_reaches_a_pixel ... ok
+test moe::tests::the_drop_rate_is_weighted_by_samples ... ok
+test moe::tests::the_first_window_is_the_end_of_the_run_from_a_round_step ... ok
+test panels::tests::a_band_that_fills_the_plot_is_told_from_one_that_does_not ... ok
+test panels::tests::a_lone_spike_is_labelled_instead_of_flattening_the_curve ... ok
+test panels::tests::a_pinned_metric_takes_the_last_place_and_leaves_colors_alone ... ok
+test panels::tests::a_window_covers_the_view_only_where_there_is_data ... ok
+test panels::tests::curves_keep_clear_of_both_edges_without_inventing_negative_rates ... ok
+test panels::tests::each_vocabulary_gets_its_headline_metrics ... ok
+test panels::tests::flat_and_empty_curves_still_get_an_axis ... ok
+test panels::tests::rewound_suffixes_become_ghosts ... ok
+test panels::tests::strips_rebase_steps_and_flag_spikes_and_nans ... ok
+test ranks::tests::a_rewound_attempt_stops_at_the_rewind ... ok
+test rollouts::tests::a_strip_keeps_every_spike ... ok
+test rollouts::tests::a_loop_is_marked_where_it_starts ... ok
+test rollouts::tests::a_comparison_folds_what_rambles_and_keeps_where_it_got_stuck ... ok
+test rollouts::tests::control_tokens_and_answers_are_found ... ok
+test rollouts::tests::long_lines_break_at_spaces_and_lose_nothing ... ok
+test rollouts::tests::steps_come_from_the_run ... ok
+test router::tests::a_browser_prefers_the_gpu_much_earlier ... ok
+test rollouts::tests::rows_follow_the_filter_and_the_order ... ok
+test router::tests::a_choice_by_hand_wins_and_leaves_auto_as_it_was ... ok
+test rollouts::tests::the_healthy_episode_shows_what_broke ... ok
+test router::tests::a_desktop_sends_many_points_to_the_gpu_and_few_to_the_cpu ... ok
+test ranks::tests::ranks_never_connect_to_each_other ... ok
+test router::tests::answers_that_arrive_while_a_heatmap_is_zoomed_do_not_flicker ... ok
+test router::tests::heatmaps_and_differences_always_go_to_the_gpu ... ok
+test scene::tests::a_link_holds_the_crosshair_until_the_pointer_takes_it ... ok
+test router::tests::zooming_across_a_limit_switches_once ... ok
+test scene::tests::a_jump_shows_the_step_rank_attempt_and_layer ... ok
+test ranks::tests::averaging_keeps_spikes_drifts_shapes_and_gaps ... ok
+test scene::tests::a_link_to_a_sweep_opens_where_its_result_shows ... ok
+test ranks::tests::the_guilty_rank_leads_where_it_strayed ... ok
+test scene::tests::a_comparison_is_swept_like_a_run ... ok
+test router::tests::without_compute_shaders_everything_is_the_cpus ... ok
+test scene::tests::a_spike_of_the_reward_leads_to_the_episodes_behind_it ... ok
+test scene::tests::a_run_that_stands_in_gives_way_on_every_other_screen ... ok
+test scene::tests::active_fleet_toggles_filter_and_survives_link_round_trip ... ok
+test scene::tests::a_sweep_restores_the_view_and_reports ... ok
+test scene::tests::keys_cycle_and_toggle ... ok
+test scene::tests::comparisons_ledgers_and_queries_are_part_of_the_link ... ok
+test scene::tests::links_open_a_profile_and_a_comparison_of_episodes ... ok
+test scene::tests::layers_pin_and_unpin ... ok
+test scene::tests::links_reproduce_the_view_and_another_run_starts_fresh ... ok
+test scene::tests::the_brush_keeps_a_window_inside_the_run ... ok
+test scene::tests::markers_zoom_and_rewinds_show_every_attempt ... ok
+test scene::tests::zooming_out_all_the_way_follows_the_run_again ... ok
+test session::tests::a_memo_recomputes_only_when_an_input_changes ... ok
+test session::tests::a_slot_waits_for_the_view_to_settle_and_ignores_old_answers ... ok
+test session::tests::panning_inside_the_loaded_window_asks_for_nothing ... ok
+test traces::tests::a_rank_says_what_is_wrong_with_it ... ok
+test timing::tests::a_sweep_runs_both_halves_alike_and_never_repeats_a_viewport ... ok
+test tree::tests::long_labels_lose_whole_segments ... ok
+test traces::tests::zooming_fills_the_graph_and_keeps_the_callers ... ok
+test theme::tests::guides_are_faint_and_the_ghost_is_see_through ... ok
+test timing::tests::the_window_rolls_and_late_timestamps_find_their_frame ... ok
+test tree::tests::metrics_fold_into_sections ... ok
+test theme::tests::text_and_marks_stay_readable_in_both_themes ... ok
+test traces::tests::only_a_real_difference_has_a_color ... ok
+test traces::tests::a_new_step_starts_with_its_own_slowest_rank ... ok
+test timing::tests::unmeasured_stages_say_so ... ok
+test tree::tests::labels_drop_the_layer_segment ... ok
+test traces::tests::sixty_four_ranks_fit_and_the_outlier_is_easy_to_hit ... ok
+test compare::tests::runs_diverge_where_the_difference_outgrows_the_noise ... ok
+test traces::tests::every_rank_of_a_large_job_has_its_own_column ... ok
+test session::tests::a_missing_run_is_reported_and_not_retried ... ok
+test session::sides::tests::a_missing_run_is_named_and_the_others_can_go_on ... ok
+test session::files::tests::a_profile_loads_and_follows_the_ranks_picked ... ok
+test session::evals::tests::evals_at_step_never_reads_samples_logged_after_step ... ok
+test session::evals::tests::evals_screen_loads_marin_triple_with_regressions_and_drift ... ok
+test session::sides::tests::the_favorites_are_compared_from_their_fork_on ... ok
+test session::tests::the_routing_screen_sums_the_brushed_window ... ok
+test session::sides::tests::a_ledger_and_a_query_describe_the_run_on_screen ... ok
+test session::files::tests::a_run_without_rollouts_shows_those_of_another ... ok
+test session::tests::the_table_opens_first_with_the_favorite_run_ready ... ok
+test session::tests::a_run_opens_with_everything_a_screen_needs_and_never_blanks ... ok
+test session::tests::a_live_run_grows_through_small_updates ... ok
+
+test result: ok. 117 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.35s
+
+   Doc-tests trk_compat
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_mcp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_shaders
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_sql
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_viz_data
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trk_viz_scene
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

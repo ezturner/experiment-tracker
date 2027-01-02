@@ -22,7 +22,7 @@ use trk_core::{
     AttemptSpec, Clock, Error, FixedCountsBatch, GlobalAttemptId, MetricId, MetricKind, MetricSpec, Result,
     RunRecordV4, RunState, ScalarColumns, SummaryValues, WriterSpec, api::PatchRun, check_step, frame::Key,
 };
-use trk_store::MetricDict;
+use trk_store::{MetricDict, catalog::RunGraph};
 
 #[derive(Deserialize)]
 struct Post {
@@ -156,8 +156,16 @@ impl Adapter {
         let graph = self.store.runs.graph(run.id).await?;
         match graph.attempts.iter().rev().find(|a| !a.deleted) {
             Some(a) => Ok(a.id),
-            None => Ok(GlobalAttemptId(self.store.create_attempt(run.id, AttemptSpec::default()).await?.attempt_id)),
+            None => self.next_attempt(&graph).await,
         }
+    }
+
+    /// Starts an attempt after those in `seen`. Requests that saw the same ones get the same new
+    /// one, so a startup that arrives twice at once is one restart.
+    pub async fn next_attempt(&self, seen: &RunGraph) -> Result<GlobalAttemptId> {
+        let last = seen.attempts.last().map_or(0, |a| a.id.0);
+        let spec = AttemptSpec { client_attempt_token: Some(format!("start-after-{last}")), ..AttemptSpec::default() };
+        Ok(GlobalAttemptId(self.store.create_attempt(seen.run, spec).await?.attempt_id))
     }
 
     /// Stores the lines that are not stored yet, all at once so that they share one disk sync.

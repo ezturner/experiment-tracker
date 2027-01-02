@@ -94,15 +94,16 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                 }
             }
         }
-        if let Some(snap) = cx.scene.snap {
+        if cx.scene.is_pinned() {
             bar.separator(Side::Right);
-            let label = Spans::new(format!("snap={snap} ×"), font::mono(), t.spike_amber);
+            let snap = cx.scene.snap.filter(|_| cx.scene.screen != Screen::Evals);
+            let label = snap.map_or("pinned ×".into(), |s| format!("snap={s} ×"));
+            let label = Spans::new(label, font::mono(), t.spike_amber);
             if bar
                 .button(Side::Right, "unpin_snap", label)
                 .is_some_and(|r| r.on_hover_text("Pinned snapshot — click to resume live updates").clicked())
             {
-                cx.scene.snap = None;
-                cx.session.refresh_run();
+                cx.session.toggle_pin(cx.scene);
             }
         }
         bar.separator(Side::Left);
@@ -399,7 +400,7 @@ fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
             ("[", "tree"),
             ("0", "reset zoom"),
         ],
-        Screen::Routing => &[("/", "filter"), ("j k Enter", "rows"), ("v", "view")],
+        Screen::Routing => &[("/", "filter"), ("j k Enter", "rows"), ("v", "view"), ("0", "reset window")],
         Screen::Compare => &[("a", "align"), ("d", "Δ strips"), ("c", "config"), ("0", "reset zoom")],
         Screen::Traces => &[
             ("click", "Target"),
@@ -818,7 +819,9 @@ fn commands(screen: Screen, checked: usize) -> Vec<(Command, String, String)> {
     add(Command::Ranks, "toggle: Top-5 ranks", "b");
     add(Command::Heatmap, "toggle: layer heatmap", "h");
     add(Command::Tree, "toggle: metric tree", "[");
-    add(Command::ResetZoom, "reset zoom", "0");
+    if !matches!(screen, Screen::Runs | Screen::Rollouts) {
+        add(Command::ResetZoom, "reset zoom", "0");
+    }
     for c in ComputePolicy::ALL {
         let name = ["auto, by the size of the work", "GPU (rust-gpu)", "CPU (Rust/WASM)"][c as usize];
         add(Command::Compute(c), &format!("compute: {name}"), "g");
@@ -951,7 +954,7 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
         }
         Command::ResetZoom => {
             cx.scene.close_settings();
-            cx.scene.reset_zoom();
+            cx.scene.reset_view();
         }
         Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
@@ -965,10 +968,7 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
                 cx.scene.profiler = !cx.scene.profiler;
             }
         }
-        Command::Pin => {
-            cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
-            cx.session.refresh_run();
-        }
+        Command::Pin => cx.session.toggle_pin(cx.scene),
         Command::Ledger => {
             let from_settings = cx.scene.settings;
             let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
@@ -1025,13 +1025,14 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             }
         }
         Command::Metric(id) => {
-            cx.scene.go(Screen::Run);
-            cx.scene.pinned_metric = Some(id);
+            if let Some(d) = cx.session.detail().cloned() {
+                cx.open_metric(&d, id);
+            }
         }
         Command::Group(key) => {
-            cx.scene.go(Screen::Run);
-            cx.scene.heatmap = true;
-            cx.scene.group = Some(key);
+            if let Some(d) = cx.session.detail().cloned() {
+                cx.open_group(&d, &key);
+            }
         }
     }
 }

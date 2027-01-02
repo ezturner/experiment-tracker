@@ -1,8 +1,13 @@
 //! Scenarios with answers worked out by hand, each in every storage mode.
 
 use arrow_array::{Array, cast::AsArray, types::*};
+use futures::FutureExt;
 use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 use trk_core::{
@@ -12,9 +17,15 @@ use trk_core::{
     frame::{self, Key},
     ingest::MetricRef,
     rollout::{Rollout, RolloutQuery, RolloutUpload, Status, StatusCounts},
-    trace::{Category, Pick, RankTrace, Span, TraceUpload},
+    trace::{Basis, Category, Pick, RankTrace, Span, TraceUpload},
 };
-use trk_store::{Answer, Mode, Store, StoreConfig, engine::segment::Segment, testing::PgSchema};
+use trk_store::{
+    Answer, Mode, Store, StoreConfig,
+    engine::{segment::Segment, wal},
+    log,
+    testing::PgSchema,
+    traits::ColumnId,
+};
 
 struct Env {
     dir: tempfile::TempDir,
@@ -44,10 +55,39 @@ impl Env {
     async fn open(&self) -> Arc<Store> {
         Store::open(self.config()).await.unwrap()
     }
-    fn wal(&self) -> std::path::PathBuf {
+    fn wal(&self) -> PathBuf {
         let files = std::fs::read_dir(self.dir.path().join("wal")).unwrap();
         files.map(|f| f.unwrap().path()).max().unwrap()
     }
+}
+
+/// Every file below `dir` and what it holds.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    out
+}
+
+/// Opening is refused as corruption in both modes, and changes nothing. Returns the explanation.
+async fn refused(cfg: &StoreConfig) -> String {
+    let before = files(&cfg.data);
+    let mut why = String::new();
+    for read_only in [true, false] {
+        match Store::open(StoreConfig { read_only, ..cfg.clone() }).await {
+            Err(e @ Error::Corrupt(_)) => why = e.to_string(),
+            Err(e) => panic!("read_only {read_only}: {e}"),
+            Ok(_) => panic!("read_only {read_only}: the store opened"),
+        }
+        assert!(files(&cfg.data) == before, "read_only {read_only}: files changed");
+    }
+    why
 }
 
 /// Runs a scenario in file mode, with Postgres at hand in local mode, and with S3 in cluster mode.
@@ -85,10 +125,13 @@ struct Lab {
 
 impl Lab {
     async fn new(store: Arc<Store>, ranks: i32) -> Self {
+        Self::named(store, "base", ranks).await
+    }
+    async fn named(store: Arc<Store>, name: &str, ranks: i32) -> Self {
         let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
         let loss = store.runs.intern_metrics(project, &[MetricSpec::scalar("loss")]).await.unwrap()[0].id.0;
         let mut lab = Self { store, project, run: RunId(0), attempt: 0, ranks: vec![], loss };
-        lab.run = lab.child("base", None).await;
+        lab.run = lab.child(name, None).await;
         lab.attempt = lab.attempt(lab.run, None).await;
         lab.ranks = lab.writers(lab.run, ranks).await;
         lab
@@ -101,6 +144,18 @@ impl Lab {
         });
         let new = CreateRun { name: name.into(), history_parent, ..CreateRun::default() };
         RunId(self.store.create_run(self.project, new).await.unwrap().run_id)
+    }
+    /// A fork of `parent` at `step` that reads it as of `snapshot`.
+    async fn fork(&self, name: &str, parent: &str, step: i64, snapshot: i64) -> RunId {
+        let fork = ForkSpec { parent_run: parent.into(), fork_step_inclusive: step, pinned_snapshot: Some(snapshot) };
+        let new = CreateRun { name: name.into(), history_parent: Some(fork), ..CreateRun::default() };
+        RunId(self.store.create_run(self.project, new).await.unwrap().run_id)
+    }
+    /// The same run after a restart.
+    async fn reopen(self, env: &Env) -> Self {
+        let Self { store, project, run, attempt, ranks, loss } = self;
+        drop(store);
+        Self { store: env.reopen().await, project, run, attempt, ranks, loss }
     }
     async fn attempt(&self, run: RunId, resume_step: Option<i64>) -> i32 {
         let spec = AttemptSpec { resume_step, ..AttemptSpec::default() };
@@ -213,6 +268,128 @@ every_mode!(acknowledged_batches_survive_a_crash, env, {
     assert_eq!(store.query(run, &q).await.unwrap().1.batch.num_rows(), 1400);
 });
 
+#[tokio::test]
+async fn damage_in_the_middle_of_a_log_stops_the_start() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    for seq in 1..=3 {
+        lab.log(lab.key(0, seq), line(seq * 10..seq * 10 + 10, seq as f64)).await.unwrap();
+    }
+    let (run, before) = (lab.run, lab.lineage(lab.run).await);
+    drop(lab);
+    for (path, magic) in [(env.wal(), b"TRKW"), (env.dir.path().join("catalog/catalog-000001.log"), b"TRKC")] {
+        let bytes = std::fs::read(&path).unwrap();
+        let starts: Vec<usize> = (0..bytes.len()).filter(|i| bytes[*i..].starts_with(magic)).collect();
+        let at = starts[1];
+        // A payload byte, then the length, so that the frame seems to reach past the end.
+        for (byte, bit) in [(at + 20, 1), (at + 11, 0x40)] {
+            let mut bad = bytes.clone();
+            bad[byte] ^= bit;
+            std::fs::write(&path, &bad).unwrap();
+            let why = refused(&env.config()).await;
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(why.contains(name) && why.contains(&format!("byte {at},")), "{why}");
+        }
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    // With the bytes back, so is everything else.
+    let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
+    assert_eq!(env.open().await.query(run, &q).await.unwrap().1.batch.num_rows(), before.len());
+}
+
+#[tokio::test]
+async fn a_store_that_lost_part_of_its_catalog_does_not_start_over() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    let run = lab.run;
+    drop(lab);
+    let at = |name: &str| env.dir.path().join(name);
+    let (catalog, journal) = (at("catalog"), at("catalog/catalog-000001.log"));
+    // The whole catalog, then single files of it, with and without the file that names the store.
+    for lost in ["catalog", "catalog/CURRENT", "catalog/catalog-000001.snap", "catalog/catalog-000001.log"] {
+        std::fs::rename(at(lost), at("lost")).unwrap();
+        let why = refused(&env.config()).await;
+        assert!(why.contains("missing") && why.contains("restore"), "{lost}: {why}");
+        std::fs::rename(at("store.json"), at("identity")).unwrap();
+        assert!(matches!(Store::open(env.config()).await, Err(Error::Corrupt(_))), "{lost}");
+        assert!(!at("store.json").exists());
+        std::fs::rename(at("identity"), at("store.json")).unwrap();
+        // The first refusal may not have made a new one.
+        assert!(!at(lost).exists(), "{lost}");
+        std::fs::rename(at("lost"), at(lost)).unwrap();
+    }
+    // A snapshot that holds nothing at all is not one of an empty store.
+    let snapshot = at("catalog/catalog-000001.snap");
+    let bytes = std::fs::read(&snapshot).unwrap();
+    std::fs::write(&snapshot, []).unwrap();
+    assert!(refused(&env.config()).await.contains("incomplete"));
+    std::fs::write(&snapshot, bytes).unwrap();
+
+    // The journal is torn and the WAL damaged. Neither is touched until both have been read.
+    let (whole, wal) = (std::fs::read(&journal).unwrap(), std::fs::read(env.wal()).unwrap());
+    std::fs::write(&journal, [&whole[..], b"TRKC\x01\0"].concat()).unwrap();
+    let mut bad = wal.clone();
+    bad[30] ^= 1;
+    std::fs::write(env.wal(), [&bad[..], b"more"].concat()).unwrap();
+    assert!(refused(&env.config()).await.contains(".wal"));
+    std::fs::write(env.wal(), &wal).unwrap();
+    let store = env.open().await;
+    assert_eq!(std::fs::read(&journal).unwrap(), whole, "now the torn commit is cut off");
+    let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
+    assert_eq!(store.query(run, &q).await.unwrap().1.batch.num_rows(), 10);
+    assert!(catalog.exists());
+}
+
+#[tokio::test]
+async fn a_first_start_that_was_interrupted_can_be_repeated() {
+    let first = tempfile::tempdir().unwrap();
+    let config = |dir: &Path| StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) };
+    drop(Store::open(config(first.path())).await.unwrap());
+    // Everything it writes, in order. `store.json` comes last.
+    let steps = ["writer.lock", "catalog/catalog-000001.snap", "catalog/catalog-000001.log", "catalog/CURRENT"];
+    let mut stops: Vec<Vec<&str>> = (0..=steps.len()).map(|n| steps[..n].to_vec()).collect();
+    // Older versions created the log after `CURRENT`.
+    stops.push(vec![steps[0], steps[1], steps[3]]);
+    for done in stops {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("catalog")).unwrap();
+        for name in &done {
+            std::fs::copy(first.path().join(name), dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("catalog/CURRENT.tmp"), b"{\"gen").unwrap();
+        let store = Store::open(config(dir.path())).await.unwrap();
+        store.runs.ensure_project("local", "lab").await.unwrap();
+        drop(store);
+        let store = Store::open(config(dir.path())).await.unwrap();
+        assert!(store.project("lab").await.is_ok(), "after {done:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_handle_that_is_kept_keeps_the_directory_locked() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let config = StoreConfig { background: true, ..env.config() };
+    let store = Store::open(config.clone()).await.unwrap();
+    store.runs.ensure_project("local", "one").await.unwrap();
+    let (runs, metrics) = (store.runs.clone(), store.metrics.clone());
+    drop(store);
+    let busy = async || matches!(Store::open(config.clone()).await, Err(Error::Conflict(m)) if m.contains("holds on"));
+    // Either handle can still write, so a second writer would hand out the same ids.
+    assert!(busy().await);
+    runs.ensure_project("local", "two").await.unwrap();
+    drop(runs);
+    assert!(busy().await);
+    drop(metrics);
+    let store = Store::open(config.clone()).await.unwrap();
+    let projects = store.runs.list_projects().await.unwrap();
+    assert_eq!(projects.iter().map(|(p, _)| (p.id.0, p.slug.as_str())).collect::<Vec<_>>(), [(1, "one"), (2, "two")]);
+    // Background work alone does not keep it: it had a second to start here.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(store);
+    assert!(Store::open(config).await.is_ok());
+}
+
 every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let first = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
@@ -230,6 +407,68 @@ every_mode!(retries_are_idempotent_and_reuse_is_a_conflict, env, {
     let bad = [Key { attempt: 999, ..lab.key(0, 9) }, Key { writer: 999, ..lab.key(0, 9) }];
     for key in bad {
         assert!(matches!(lab.log(key, line(0..1, 0.0)).await, Err(Error::NotFound(_) | Error::Invalid(_))));
+    }
+});
+
+every_mode!(a_batch_that_could_not_be_replayed_is_refused, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let run = lab.run;
+    let moe = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe")]).await.unwrap()[0].id.0;
+    let routing = SchemaOrPlacementSpec::Routing { experts: 384 };
+    let schema_id = lab.store.runs.register_schema(run, &routing).await.unwrap();
+    // Small as JSON, but 17 MB as the frame that the log keeps.
+    const ROWS: i64 = 11_000;
+    let counts = |each: u32| FixedCountsSeries {
+        metric: moe,
+        schema_id,
+        placement_id: 0,
+        width: 384,
+        steps: (0..ROWS).collect(),
+        times_ms: vec![NULL; ROWS as usize],
+        counts: Counts::U32(vec![each; ROWS as usize * 384]),
+    };
+    let batch = |each| FixedCountsBatch { series: vec![counts(each)] };
+    let send = async |lab: &Lab, seq, each| {
+        lab.store.append_columns(lab.project, run, lab.key(0, seq), ScalarColumns::default(), batch(each)).await
+    };
+    let head = lab.store.metrics.head(run).await.unwrap();
+    assert!(matches!(send(&lab, 1, 1).await, Err(Error::TooLarge(_))));
+    // It took neither a revision nor its sequence number.
+    assert_eq!(lab.store.metrics.head(run).await.unwrap(), head);
+    assert_eq!(lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap(), head + 1);
+
+    // An older version logged it all the same, and told the client so.
+    let revision = head + 2;
+    let (frame, _) = frame::encode(lab.key(0, 2), &ScalarColumns::default(), &batch(1));
+    if env.mode == Mode::Cluster {
+        let pg = env.pg.as_ref().unwrap();
+        let sql = format!("INSERT INTO {}.trk_wal VALUES ($1, $2, 1, $3, $4)", pg.schema);
+        let pool = sqlx::PgPool::connect(&pg.url).await.unwrap();
+        let insert = sqlx::query(&sql).bind(run.0).bind(revision).bind(trk_store::now_ms()).bind(&frame);
+        insert.execute(&pool).await.unwrap();
+    } else {
+        let head: Vec<u8> = [run.0, revision, trk_store::now_ms()].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bytes = vec![];
+        log::push_frame(&mut bytes, *b"TRKW", wal::BATCH, &[&head, &frame]);
+        let mut wal = std::fs::OpenOptions::new().append(true).open(env.wal()).unwrap();
+        std::io::Write::write_all(&mut wal, &bytes).unwrap();
+    }
+    let mut lab = lab.reopen(&env).await;
+    for sealed in [false, true] {
+        if sealed {
+            lab.store.seal(run).await.unwrap();
+            lab = lab.reopen(&env).await;
+        }
+        let q = QueryRequest { metrics: vec![MetricRef::Id(moe)], ..QueryRequest::new(QueryKind::RoutingSum) };
+        let b = lab.ask(run, q).await.batch;
+        assert_eq!(b.column_by_name("count").unwrap().as_primitive::<UInt64Type>().values()[..], [ROWS as u64; 384]);
+        assert_eq!(lab.lineage(run).await, line(0..10, 1.0));
+        // The client never heard back and sends it again.
+        let again = send(&lab, 2, 1).await.unwrap();
+        assert_eq!((again.duplicate, again.snapshot), (true, revision), "sealed {sealed}");
+        assert!(matches!(send(&lab, 2, 7).await, Err(Error::Conflict(_))));
+        assert!(matches!(send(&lab, 3, 1).await, Err(Error::TooLarge(_))));
+        assert_eq!(lab.store.metrics.head(run).await.unwrap(), revision);
     }
 });
 
@@ -325,6 +564,577 @@ every_mode!(forks_and_rewinds_meet_exactly_at_the_boundary, env, {
     assert!(matches!(lab.store.runs.soft_delete_run(lab.run, false).await, Err(Error::Conflict(_))));
 });
 
+every_mode!(a_fork_made_during_a_merge_keeps_what_it_pins, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let old = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 2), line(0..10, 9.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    // The merge has chosen its inputs. It cannot publish the result before it is polled again.
+    let mut merge = lab.store.metrics.compact(lab.run, 2);
+    assert!(futures::poll!(&mut merge).is_pending());
+    let child = lab.fork("child", "base", 9, old).await;
+    assert_eq!(merge.await.unwrap(), 0, "the two segments have to stay apart");
+    assert_eq!(lab.lineage(child).await, line(0..10, 1.0));
+
+    let lab = lab.reopen(&env).await;
+    assert_eq!(lab.lineage(child).await, line(0..10, 1.0));
+    assert_eq!(lab.lineage(lab.run).await, line(0..10, 9.0));
+    // A fork that is there before the merge gets the same.
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 0);
+    // Without the fork nobody needs the old values.
+    lab.store.runs.soft_delete_run(child, false).await.unwrap();
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 1);
+    assert_eq!(lab.lineage(lab.run).await, line(0..10, 9.0));
+});
+
+every_mode!(a_hidden_run_keeps_what_its_forks_still_read, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let runs = &lab.store.runs;
+    let old = lab.log(lab.key(0, 1), line(0..1, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let middle = lab.fork("middle", "base", 0, old).await;
+    let key = Key { attempt: lab.attempt(middle, None).await, writer: lab.writers(middle, 1).await[0], seq: 1 };
+    let inherited = lab.log_to(middle, key, line(1..2, 2.0)).await.unwrap();
+    let leaf = lab.fork("leaf", "middle", 1, inherited).await;
+    lab.log(lab.key(0, 2), line(0..1, 9.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+
+    runs.soft_delete_run(middle, true).await.unwrap();
+    assert_eq!(runs.fork_pins(lab.run).await.unwrap(), [old], "the leaf reads the base through the hidden run");
+    assert!(matches!(runs.soft_delete_run(lab.run, false).await, Err(Error::Conflict(_))));
+    let attempt = GlobalAttemptId(lab.attempt);
+    assert!(matches!(lab.store.metrics.delete_attempt(lab.run, attempt).await, Err(Error::Conflict(_))));
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 0);
+    let lab = lab.reopen(&env).await;
+    assert_eq!(lab.lineage(leaf).await, [(0, 1.0), (1, 2.0)]);
+
+    // The pin goes with the last run that depends on it.
+    lab.store.runs.soft_delete_run(leaf, false).await.unwrap();
+    assert!(lab.store.runs.fork_pins(lab.run).await.unwrap().is_empty());
+    assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 1);
+});
+
+/// Seals the run that `log` has filled and walks away as soon as the catalog has the segments, as a
+/// task does that is aborted.
+async fn abandon_seal(env: &Env, log: impl AsyncFn(&Lab)) -> Lab {
+    let store = env.open().await;
+    for i in 0.. {
+        let lab = Lab::named(store.clone(), &format!("base-{i}"), 1).await;
+        log(&lab).await;
+        let mut seal = lab.store.metrics.seal(lab.run);
+        let interrupted = std::future::poll_fn(|cx| {
+            // The commit wakes this up once it is through, so the seal does not get to see that.
+            let parts = lab.store.runs.list_parts(lab.run).now_or_never().unwrap().unwrap();
+            if !parts.is_empty() {
+                return Poll::Ready(true);
+            }
+            // Unless it is through before the seal has begun to wait, which takes another run.
+            seal.poll_unpin(cx).map(|done| {
+                done.unwrap();
+                false
+            })
+        })
+        .await;
+        drop(seal);
+        if interrupted {
+            return lab;
+        }
+    }
+    unreachable!()
+}
+
+every_mode!(an_interrupted_seal_publishes_its_rows_once, env, {
+    let first = Cell::new(0);
+    let mut lab = abandon_seal(&env, async |lab| {
+        first.set(lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap());
+        lab.log(lab.key(0, 2), line(5..10, 2.0)).await.unwrap();
+    })
+    .await;
+    lab.store.close().await.unwrap();
+    for stage in ["closed", "reopened"] {
+        let runs = &lab.store.runs;
+        assert_eq!(runs.list_parts(lab.run).await.unwrap().len(), 1, "{stage}");
+        assert_eq!(runs.receipts(lab.run).await.unwrap()[0].entries.len(), 2, "{stage}");
+        assert_eq!(lab.lineage(lab.run).await, [line(0..5, 1.0), line(5..10, 2.0)].concat(), "{stage}");
+        assert_eq!(lab.samples(lab.run, ViewName::Lineage, None, Some(first.get())).await, line(0..10, 1.0), "{stage}");
+        // With a second copy of the rows, this would merge the two and drop the older snapshot.
+        assert_eq!(lab.store.metrics.compact(lab.run, 2).await.unwrap(), 0, "{stage}");
+        if stage == "closed" {
+            lab = lab.reopen(&env).await;
+        }
+    }
+    let garbage = lab.store.garbage(Duration::ZERO).await.unwrap();
+    assert_eq!((garbage.orphans.len(), garbage.retired.len()), (0, 0));
+});
+
+every_mode!(a_deleted_attempt_gives_its_memory_back, env, {
+    let (kept, attempt) = (Cell::new(0), Cell::new(0));
+    let log = async |lab: &Lab, seq| {
+        let key = Key { attempt: attempt.get(), ..lab.key(0, seq) };
+        lab.log(key, line(100..300, 2.0)).await.unwrap();
+    };
+    // One part of its rows is frozen by a seal that never ended, and another is still to come.
+    let lab = abandon_seal(&env, async |lab| {
+        lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
+        kept.set(lab.store.metrics.stats().live_bytes);
+        attempt.set(lab.attempt(lab.run, None).await);
+        log(lab, 1).await;
+    })
+    .await;
+    log(&lab, 2).await;
+    let (kept, attempt) = (kept.get(), attempt.get());
+    assert!(kept > 0);
+    let live = || lab.store.metrics.stats().live_bytes;
+    assert_eq!(live(), 5 * kept);
+    lab.store.metrics.delete_attempt(lab.run, GlobalAttemptId(attempt)).await.unwrap();
+    assert_eq!(live(), kept);
+    lab.store.seal(lab.run).await.unwrap();
+    assert_eq!(live(), 0, "or the store would think ever more of its memory taken");
+});
+
+every_mode!(an_interrupted_seal_still_clears_what_a_rewind_hides, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let other = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("other")]).await.unwrap()[0].id.0;
+    for polls in 1.. {
+        let run = lab.child(&format!("run-{polls}"), None).await;
+        let writer = lab.writers(run, 1).await[0];
+        let key = Key { attempt: lab.attempt(run, None).await, writer, seq: 1 };
+        lab.log_to(run, key, line(5..10, 1.0)).await.unwrap();
+        lab.store.seal(run).await.unwrap();
+        // The new attempt hides all of it, and its own samples do not say so.
+        let key = Key { attempt: lab.attempt(run, Some(2)).await, writer, seq: 1 };
+        let mut c = ScalarColumns::default();
+        c.push(other, Some(2), None, None, 3.0);
+        lab.store.append_columns(lab.project, run, key, c, FixedCountsBatch::default()).await.unwrap();
+
+        let mut seal = lab.store.metrics.seal(run);
+        let mut left = polls;
+        let done = std::future::poll_fn(|cx| {
+            left -= 1;
+            match seal.poll_unpin(cx) {
+                Poll::Ready(r) => Poll::Ready(Some(r)),
+                Poll::Pending if left == 0 => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        drop(seal);
+        lab.store.seal(run).await.unwrap();
+        let r = lab.store.runs.get_run_by_id(run).await.unwrap();
+        let newest = ["loss", "other"].map(|m| r.summary.get(m).and_then(|s| s.lst));
+        assert_eq!(newest, [None, Some(3.0)], "interrupted after {polls} polls");
+        if done.is_some() {
+            break;
+        }
+    }
+});
+
+every_mode!(an_interrupted_seal_does_not_bring_back_a_deleted_attempt, env, {
+    let lab = abandon_seal(&env, async |lab| {
+        lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    })
+    .await;
+    lab.store.metrics.delete_attempt(lab.run, GlobalAttemptId(lab.attempt)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    assert!(lab.store.runs.list_parts(lab.run).await.unwrap().is_empty());
+    let lab = lab.reopen(&env).await;
+    assert!(lab.lineage(lab.run).await.is_empty());
+});
+
+every_mode!(a_deleted_attempt_is_not_counted_any_more, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    let attempt = lab.attempt(lab.run, None).await;
+    let key = Key { attempt, ..lab.key(0, 1) };
+    lab.log(key, line(10..12, f64::NAN).into_iter().chain([(12, 50.0)])).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let shown = async |lab: &Lab| {
+        let r = lab.store.runs.get_run_by_id(lab.run).await.unwrap();
+        (r.nan_count, r.summary["loss"].lst)
+    };
+    assert_eq!(shown(&lab).await, (2, Some(50.0)));
+    lab.store.metrics.delete_attempt(lab.run, GlobalAttemptId(attempt)).await.unwrap();
+    assert!(lab.store.runs.run_head(lab.run).await.unwrap().recount);
+    // No round of maintenance comes before the end.
+    lab.store.close().await.unwrap();
+    let lab = lab.reopen(&env).await;
+    assert_eq!(shown(&lab).await.1, Some(1.0));
+    lab.store.seal(lab.run).await.unwrap();
+    assert_eq!(shown(&lab).await, (0, Some(1.0)));
+});
+
+every_mode!(counts_that_failed_are_taken_again, env, {
+    let mut lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let nans = async |lab: &Lab| lab.store.runs.get_run_by_id(lab.run).await.unwrap().nan_count;
+    for (i, repair) in ["by the next seal", "after a restart"].into_iter().enumerate() {
+        // Nothing of the history is in memory yet, and the oldest segment cannot be read for a while.
+        lab = lab.reopen(&env).await;
+        let io = lab.store.engine().io().clone();
+        let path = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0).path;
+        let whole = io.size(&path).and_then(|n| io.get_ranges(&path, std::slice::from_ref(&(0..n)))).unwrap();
+        io.remove(std::slice::from_ref(&path)).unwrap();
+        let seq = i as i64 + 2;
+        lab.log(lab.key(0, seq), line(seq * 10..seq * 10 + 1, f64::NAN)).await.unwrap();
+        assert!(lab.store.seal(lab.run).await.is_err());
+        io.put(&path, &whole[0]).unwrap();
+        let segments = lab.store.runs.list_parts(lab.run).await.unwrap().len();
+        assert_eq!((segments, nans(&lab).await), (i + 2, i as i32), "the seal went through, the counts did not");
+
+        if i == 0 {
+            assert_eq!(lab.store.seal(lab.run).await.unwrap(), 0);
+        } else {
+            drop((io, lab.store));
+            tokio::time::sleep(env.config().lease_ttl + Duration::from_millis(50)).await;
+            lab.store = Store::open(StoreConfig { background: true, ..env.config() }).await.unwrap();
+            for _ in 0..500 {
+                if nans(&lab).await > i as i32 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert_eq!(nans(&lab).await, i as i32 + 1, "{repair}");
+        assert_eq!(lab.store.runs.list_parts(lab.run).await.unwrap().len(), segments, "{repair}");
+    }
+    lab.store.close().await.unwrap();
+});
+
+every_mode!(reading_a_run_does_not_put_off_its_seal, env, {
+    let mut cfg = env.config();
+    cfg.engine.seal_age_ms = 300;
+    let store = Store::open(cfg).await.unwrap();
+    // The new attempt is a revision without rows.
+    let lab = Lab::new(store, 1).await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        lab.store.run_detail(lab.run).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lab.store.engine().due(), [lab.run]);
+    lab.store.seal(lab.run).await.unwrap();
+    assert!(lab.store.engine().due().is_empty());
+});
+
+every_mode!(an_undeclared_restart_takes_over_at_its_first_sample, env, {
+    let mut lab = Lab::new(env.open().await, 1).await;
+    let (a1, schema) = (lab.attempt, SchemaOrPlacementSpec::Routing { experts: 2 });
+    let schema_id = lab.store.runs.register_schema(lab.run, &schema).await.unwrap();
+    let routed = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe")]).await.unwrap()[0].id.0;
+    lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
+    lab.attempt = lab.attempt(lab.run, None).await;
+    // Readable from here on, and the child is pinned to it.
+    let created = lab.store.metrics.head(lab.run).await.unwrap();
+    let child = lab.child("child", Some(("base", 99))).await;
+    lab.attempt(child, None).await;
+    let first = lab.log(lab.key(0, 2), line(50..60, 2.0)).await.unwrap();
+    // Late samples move the boundary back.
+    let moved = lab.log(lab.key(0, 3), [(40, 3.0)]).await.unwrap();
+    // The third attempt begins with counts alone.
+    let a3 = lab.attempt(lab.run, None).await;
+    let counts = FixedCountsBatch {
+        series: vec![FixedCountsSeries {
+            metric: routed,
+            schema_id,
+            placement_id: 0,
+            width: 2,
+            steps: vec![55],
+            times_ms: vec![NULL],
+            counts: Counts::U32(vec![1, 2]),
+        }],
+    };
+    let key = Key { attempt: a3, ..lab.key(0, 4) };
+    let last = lab.store.append_columns(lab.project, lab.run, key, ScalarColumns::default(), counts).await.unwrap();
+
+    let once = [line(0..50, 1.0), line(50..60, 2.0)].concat();
+    let twice = [line(0..40, 1.0), line(40..41, 3.0), line(50..60, 2.0)].concat();
+    let thrice = twice[..46].to_vec();
+    let want = [(created, line(0..100, 1.0)), (first, once), (moved, twice), (last.snapshot, thrice)];
+    let check = async |lab: &Lab, stage: &str| {
+        for (snapshot, want) in &want {
+            let got = lab.samples(lab.run, ViewName::Lineage, None, Some(*snapshot)).await;
+            assert_eq!(&got, want, "{stage}, snapshot {snapshot}");
+        }
+        assert_eq!(lab.lineage(child).await, line(0..100, 1.0), "{stage}");
+        // A delta names the step from which the client has to start over.
+        let cut = async |since| {
+            let q = QueryRequest { since_snapshot: Some(since), ..lab.request(QueryKind::Bands) };
+            let r = lab.store.resolve(lab.run, &q).await.unwrap();
+            assert_eq!(r.scope.since_snapshot.is_none(), r.truncate_from.is_some());
+            r.truncate_from
+        };
+        let cuts = [cut(created).await, cut(first).await, cut(moved).await, cut(last.snapshot).await];
+        assert_eq!(cuts, [Some(40), Some(40), Some(55), None], "{stage}");
+        // Attempts are described as they were, and every boundary passed changes the epoch.
+        let then = async |snapshot| {
+            let d = lab.store.run_detail_at(lab.run, Some(snapshot)).await.unwrap();
+            (d.attempts.iter().map(|a| (a.steps, a.abandoned_from)).collect::<Vec<_>>(), d.lineage_epoch)
+        };
+        let whole = (Some([0, 99]), None);
+        assert_eq!(then(created).await, (vec![whole, (None, None)], 2), "{stage}");
+        assert_eq!(then(first).await, (vec![(whole.0, Some(50)), (Some([50, 59]), None)], 3), "{stage}");
+        assert_eq!(then(moved).await, (vec![(whole.0, Some(40)), (Some([40, 59]), None)], 3), "{stage}");
+        assert_eq!(then(last.snapshot).await.1, 5, "{stage}");
+        assert_eq!(lab.samples(lab.run, ViewName::Execution, Some(a1), None).await, line(0..100, 1.0));
+    };
+    check(&lab, "live").await;
+    lab.store.seal(lab.run).await.unwrap();
+    check(&lab, "sealed").await;
+    lab.store.metrics.compact(lab.run, 1).await.unwrap();
+    check(&lab, "compacted").await;
+    lab.store.close().await.unwrap();
+    let Lab { store, project, run, attempt, ranks, loss } = lab;
+    drop(store);
+    check(&Lab { store: env.open().await, project, run, attempt, ranks, loss }, "reopened").await;
+});
+
+every_mode!(a_fork_below_its_parents_fork_point_reads_the_grandparent, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.log(lab.key(0, 1), line(0..100, 1.0)).await.unwrap();
+    let child = lab.child("child", Some(("base", 80))).await;
+    let (attempt, writer) = (lab.attempt(child, None).await, lab.writers(child, 1).await[0]);
+    lab.log_to(child, Key { attempt, writer, seq: 1 }, line(81..100, 2.0)).await.unwrap();
+    let grandchild = lab.child("grandchild", Some(("child", 40))).await;
+    let (attempt, writer) = (lab.attempt(grandchild, None).await, lab.writers(grandchild, 1).await[0]);
+    lab.log_to(grandchild, Key { attempt, writer, seq: 1 }, line(41..50, 3.0)).await.unwrap();
+    let want = [line(0..41, 1.0), line(41..50, 3.0)].concat();
+    for stage in ["live", "sealed"] {
+        assert_eq!(lab.lineage(grandchild).await, want, "{stage}");
+        assert_eq!(lab.samples(grandchild, ViewName::AllAttempts, None, None).await, want, "{stage}");
+        for run in [lab.run, child, grandchild] {
+            lab.store.seal(run).await.unwrap();
+        }
+    }
+});
+
+every_mode!(a_snapshot_expires_for_every_reader_at_once, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let pinned = lab.log(lab.key(0, 1), line(0..10, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let forks = [lab.child("one", Some(("base", 9))).await, lab.child("two", Some(("base", 9))).await];
+    let doomed = lab.log(lab.key(0, 2), line(0..10, 2.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    lab.log(lab.key(0, 3), line(0..10, 3.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    // `resolve` comes before any cached answer, and a run's description is cached itself.
+    let readable = async |snapshot| {
+        let q = QueryRequest { snapshot: Some(snapshot), ..lab.request(QueryKind::Scan) };
+        let expired = |e: Option<Error>| match e {
+            None => false,
+            Some(Error::SnapshotExpired { requested, floor }) => requested == snapshot && floor > snapshot,
+            Some(e) => panic!("{e}"),
+        };
+        let asked = expired(lab.store.resolve(lab.run, &q).await.err());
+        let detail = expired(lab.store.run_detail_at(lab.run, Some(snapshot)).await.err());
+        let health = expired(lab.store.health(lab.run, Some(snapshot)).await.err());
+        assert!(asked == detail && detail == health, "snapshot {snapshot}: {asked} {detail} {health}");
+        !asked
+    };
+    assert!(readable(pinned).await && readable(doomed).await);
+    lab.store.metrics.compact(lab.run, 2).await.unwrap();
+    assert!(readable(pinned).await && !readable(doomed).await);
+    // The pin lasts as long as the last fork that needs it.
+    lab.store.runs.soft_delete_run(forks[0], false).await.unwrap();
+    assert!(readable(pinned).await);
+    lab.store.runs.soft_delete_run(forks[1], false).await.unwrap();
+    assert!(!readable(pinned).await);
+});
+
+every_mode!(a_run_is_described_as_it_was, env, {
+    let lab = Lab::new(env.open().await, 2).await;
+    let ids = [MetricSpec::scalar("late"), MetricSpec::fixed_counts("moe")];
+    let ids = lab.store.runs.intern_metrics(lab.project, &ids).await.unwrap();
+    let schema = SchemaOrPlacementSpec::Routing { experts: 2 };
+    let schema_id = lab.store.runs.register_schema(lab.run, &schema).await.unwrap();
+    let route = async |seq: i64, steps: std::ops::Range<i64>| {
+        let n = steps.clone().count();
+        let series = FixedCountsSeries {
+            metric: ids[1].id.0,
+            schema_id,
+            placement_id: 0,
+            width: 2,
+            steps: steps.collect(),
+            times_ms: vec![NULL; n],
+            counts: Counts::U32(vec![seq as u32; n * 2]),
+        };
+        let counts = FixedCountsBatch { series: vec![series] };
+        let r = lab.store.append_columns(lab.project, lab.run, lab.key(0, seq), ScalarColumns::default(), counts);
+        r.await.unwrap().snapshot
+    };
+    let nan_at_50 = (0..100).map(|s| (s, if s == 50 { f64::NAN } else { 1.0 }));
+    lab.log(lab.key(0, 1), nan_at_50).await.unwrap();
+    lab.log(lab.key(1, 1), line(0..50, 1.0)).await.unwrap();
+    let one = route(2, 0..10).await;
+    lab.store.seal(lab.run).await.unwrap();
+    // A correction of steps that are sealed, of scalars as well as counts, and new steps after them.
+    lab.log(lab.key(0, 3), [(50, 5.0)].into_iter().chain(line(100..120, 1.0))).await.unwrap();
+    let two = route(4, 5..15).await;
+    let child = lab.child("child", Some(("base", 59))).await;
+    lab.attempt(child, None).await;
+    // Neither the past nor the child knows this metric, or anything else from here on.
+    let mut c = ScalarColumns::default();
+    c.push(ids[0].id.0, Some(7), None, None, 1.0);
+    let counts = FixedCountsBatch::default();
+    lab.store.append_columns(lab.project, lab.run, lab.key(1, 2), c, counts).await.unwrap();
+    lab.log(lab.key(0, 5), line(120..130, 1.0)).await.unwrap();
+
+    // Name, writers, samples, NaNs, and the first and last step.
+    let describe = async |run: RunId, snapshot: Option<i64>| {
+        let d = lab.store.run_detail_at(run, snapshot).await.unwrap();
+        let of = |m: &MetricInfo| (m.name.clone(), m.writers, m.samples, m.nan_count, m.first, m.last);
+        d.metrics.iter().map(of).collect::<Vec<_>>()
+    };
+    let row = |name: &str, writers, samples, nan, first, last| (name.to_owned(), writers, samples, nan, first, last);
+    let routed = row("moe", 1, 15, 0, 0, 14);
+    for stage in ["live", "sealed", "compacted"] {
+        if stage != "compacted" {
+            let then = [row("loss", 2, 150, 1, 0, 99), row("moe", 1, 10, 0, 0, 9)];
+            assert_eq!(describe(lab.run, Some(one)).await, then, "{stage}");
+        }
+        let then = [row("loss", 2, 170, 0, 0, 119), routed.clone()];
+        assert_eq!(describe(lab.run, Some(two)).await, then, "{stage}");
+        assert_eq!(describe(child, None).await, [row("loss", 2, 110, 0, 0, 59), routed.clone()], "{stage}");
+        let now = [row("late", 1, 1, 0, 7, 7), row("loss", 2, 180, 0, 0, 129), routed.clone()];
+        assert_eq!(describe(lab.run, None).await, now, "{stage}");
+        match stage {
+            "live" => drop(lab.store.metrics.seal(lab.run).await.unwrap()),
+            _ => drop(lab.store.metrics.compact(lab.run, 2).await.unwrap()),
+        }
+    }
+});
+
+every_mode!(the_runs_table_shows_the_newest_visible_values, env, {
+    let mut lab = Lab::new(env.open().await, 2).await;
+    let (a1, run) = (lab.attempt, lab.run);
+    let lr = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("lr")]).await.unwrap()[0].id.0;
+    // Both as the record has them and as the table does, before and after sealing.
+    let newest = async |lab: &Lab| {
+        let mut seen = vec![];
+        for sealed in [false, true] {
+            if sealed {
+                lab.store.seal(run).await.unwrap();
+            } else {
+                lab.store.engine().refresh_live().await.unwrap();
+            }
+            let r = lab.store.runs.get_run_by_id(run).await.unwrap();
+            let q = RunsTableQuery { cols: Some("loss:lst,lr:lst".into()), ..RunsTableQuery::default() };
+            let b = lab.store.runs.query_runs_columns(lab.project, &q).await.unwrap().batch;
+            for (name, metric) in [("loss:lst", "loss"), ("lr:lst", "lr")] {
+                let c = b.column_by_name(name).and_then(|c| c.as_primitive_opt::<Float64Type>());
+                let shown = c.filter(|c| c.is_valid(0)).map(|c| c.value(0));
+                assert_eq!(r.summary.get(metric).and_then(|s| s.lst), shown, "{name}, sealed {sealed}");
+                seen.push(shown);
+            }
+        }
+        assert_eq!(seen[..2], seen[2..], "live and sealed");
+        (seen[0], seen[1])
+    };
+    let log_lr = async |lab: &Lab, seq: i64, step: i64, value: f64| {
+        let mut c = ScalarColumns::default();
+        c.push(lr, Some(step), None, None, value);
+        lab.store.append_columns(lab.project, run, lab.key(0, seq), c, FixedCountsBatch::default()).await.unwrap();
+    };
+    let reopened = async |lab: Lab| {
+        lab.store.close().await.unwrap();
+        let Lab { store, project, run, attempt, ranks, loss } = lab;
+        drop(store);
+        Lab { store: env.open().await, project, run, attempt, ranks, loss }
+    };
+    lab.log(lab.key(1, 1), [(10, 0.5)]).await.unwrap();
+    lab.log(lab.key(0, 10), [(10, 0.25)]).await.unwrap();
+    log_lr(&lab, 11, 8, 0.1).await;
+    assert_eq!(newest(&lab).await, (Some(0.25), Some(0.1)), "the lower writer wins a tie");
+    lab.log(lab.key(1, 2), [(10, 9.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(0.25), "also over one that comes later");
+    lab.log(lab.key(0, 12), [(5, 7.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(0.25), "a backfill is not the newest");
+    lab.log(lab.key(0, 3), [(10, 8.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(0.25), "a lower seq corrects nothing");
+    lab.log(lab.key(0, 13), [(10, 1.5)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(1.5), "a higher one does");
+    lab.log(lab.key(1, 3), [(11, 2.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(2.0), "a later step wins from any writer");
+
+    // A rewind hides steps before it has any of its own, and with them all there is of `lr`.
+    lab.attempt = lab.attempt(run, Some(6)).await;
+    assert_eq!(newest(&lab).await, (Some(7.0), None));
+    log_lr(&lab, 1, 6, 0.2).await;
+    assert_eq!(newest(&lab).await, (Some(7.0), Some(0.2)));
+    // What the old attempt still sends is hidden as well.
+    lab.log(Key { attempt: a1, ..lab.key(0, 14) }, [(12, 3.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await, (Some(7.0), Some(0.2)));
+
+    lab = reopened(lab).await;
+    assert_eq!(newest(&lab).await, (Some(7.0), Some(0.2)));
+    lab.log(Key { attempt: a1, ..lab.key(0, 15) }, [(4, 6.0)]).await.unwrap();
+    assert_eq!(newest(&lab).await.0, Some(7.0));
+    // Without the rewind, the first attempt counts again. That is kept although nothing is left to seal.
+    lab.store.metrics.delete_attempt(run, GlobalAttemptId(lab.attempt)).await.unwrap();
+    assert_eq!(newest(&lab).await, (Some(3.0), Some(0.1)));
+    lab = reopened(lab).await;
+    assert_eq!(newest(&lab).await, (Some(3.0), Some(0.1)));
+});
+
+every_mode!(a_scan_is_charged_for_the_rows_it_returns, env, {
+    let lab = Lab::new(env.open().await, 2).await;
+    // Dense at first, then a sample that makes the average share of any range tiny.
+    let first = lab.log(lab.key(0, 1), line(0..5000, 1.0).into_iter().chain([(1 << 40, 1.0)])).await.unwrap();
+    // Hidden from the first snapshot, and half of it replaces what was there.
+    let second = lab.log(lab.key(0, 2), line(2500..7500, 2.0)).await.unwrap();
+    let mut answers: Vec<Vec<arrow_array::RecordBatch>> = vec![];
+    for stage in ["live", "sealed"] {
+        for (range, snapshot, rows) in [
+            (Some([0, 4096]), first, 4096),
+            (Some([0, 4096]), second, 4096),
+            (Some([4900, 6000]), first, 100),
+            (None, first, 5001),
+            (None, second, 7501),
+        ] {
+            let q = QueryRequest { snapshot: Some(snapshot), step_range: range, ..lab.request(QueryKind::Scan) };
+            let scope = lab.store.resolve(lab.run, &q).await.unwrap().scope;
+            let what = format!("{stage}, {range:?} at {snapshot}");
+            let scan = |rows: usize| lab.store.scan(scope.clone(), ColumnId::ALL.to_vec(), rows * 65);
+            let batches = scan(rows).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), rows, "{what}");
+            for short in [rows - 1, rows / 2, 1, 0] {
+                let e = scan(short).await.err();
+                assert!(matches!(e, Some(Error::TooLarge(_))), "{what}, room for {short}: {e:?}");
+            }
+            answers.push(batches);
+        }
+        lab.store.seal(lab.run).await.unwrap();
+    }
+    assert_eq!(answers[..5], answers[5..]);
+});
+
+every_mode!(a_gap_between_steps_costs_nothing, env, {
+    let lab = Lab::new(env.open().await, 2).await;
+    const FAR: i64 = 1 << 59;
+    // Enough samples for tiles, from two writers, then one of each beyond any table of buckets.
+    for rank in 0..2 {
+        let spike = |s: i64| (s, if s == 3000 { 50.0 } else { 1.0 });
+        lab.log(lab.key(rank, 1), (0..8192).chain([FAR]).map(spike)).await.unwrap();
+    }
+    for stage in ["live", "sealed"] {
+        lab.store.recount(lab.run).await.unwrap();
+        let r = lab.store.runs.get_run_by_id(lab.run).await.unwrap();
+        assert_eq!((r.spike_count, r.nan_count), (2, 0), "{stage}");
+        let hits = lab.find(Test::Above { value: 40.0 }).await;
+        assert_eq!(hits, [(3000, 50.0); 2], "{stage}");
+        for kind in [QueryKind::Bands, QueryKind::Chart] {
+            for range in [None, Some([0, 8192])] {
+                let q = QueryRequest { step_range: range, max_buckets: 64, ..lab.request(kind) };
+                let b = lab.ask(lab.run, q).await.batch;
+                let count = b.column_by_name("count").unwrap().as_primitive::<Int64Type>().values().iter().sum::<i64>();
+                assert_eq!(count, if range.is_none() { 2 * 8193 } else { 2 * 8192 }, "{stage}");
+            }
+        }
+        lab.store.seal(lab.run).await.unwrap();
+    }
+});
+
 every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
     let lab = Lab::new(env.open().await, 2).await;
     let runs = &lab.store.runs;
@@ -375,6 +1185,61 @@ every_mode!(routing_totals_follow_experts_across_a_placement_change, env, {
             let steps = batch.column_by_name("observed_steps").unwrap().as_primitive::<Int64Type>().values().to_vec();
             assert_eq!(steps, [b - a; 4]);
         }
+    }
+});
+
+every_mode!(bins_of_a_histogram_are_not_taken_for_experts, env, {
+    let mut store = env.open().await;
+    let lab = Lab::new(store.clone(), 1).await;
+    let names = ["moe/0/counts", "moe/1/counts", "act/0/expert_hist", "act/1/expert_hist", "both/0/n", "both/1/n"];
+    let specs = names.map(MetricSpec::fixed_counts);
+    let ids = store.runs.intern_metrics(lab.project, &specs).await.unwrap();
+    let edges = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+    let mut schemas = vec![];
+    for spec in [SchemaOrPlacementSpec::Routing { experts: 4 }, SchemaOrPlacementSpec::Histogram { edges }] {
+        schemas.push(store.runs.register_schema(lab.run, &spec).await.unwrap());
+    }
+    // The last metric holds bins at first and experts later on.
+    let of = [(0, 0, 0), (1, 0, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0), (5, 1, 0), (5, 0, 1)];
+    let series = of.map(|(metric, schema, step): (usize, usize, i64)| FixedCountsSeries {
+        metric: ids[metric].id.0,
+        schema_id: schemas[schema],
+        placement_id: 0,
+        width: 4,
+        times_ms: vec![NULL],
+        counts: Counts::U32(vec![1, 2, 3, 4]),
+        steps: vec![step],
+    });
+    let counts = FixedCountsBatch { series: series.into() };
+    store.append_columns(lab.project, lab.run, lab.key(0, 1), ScalarColumns::default(), counts).await.unwrap();
+    let run = lab.run;
+    drop(lab);
+    for stage in ["live", "sealed", "opened again"] {
+        match stage {
+            "sealed" => assert!(store.seal(run).await.unwrap() > 0),
+            "opened again" => {
+                // The index of a segment says nothing about schemas, so this is what an old one looks like.
+                store.close().await.unwrap();
+                drop(store);
+                store = env.reopen().await;
+            }
+            _ => {}
+        }
+        let d = store.run_detail(run).await.unwrap();
+        let kind = |n: &str| d.metrics.iter().find(|m| m.name == n).unwrap().counts.unwrap();
+        use CountKind::*;
+        assert_eq!(names.map(kind), [Routing, Routing, Histogram, Histogram, Histogram, Mixed], "{stage}");
+        let group = |metric: usize| {
+            let g = d.groups.iter().find(|g| g.metrics.contains(&ids[metric].id)).unwrap();
+            QueryRequest { groups: vec![g.key.clone()], ..QueryRequest::new(QueryKind::RoutingSum) }
+        };
+        let rows = async |q| store.query(run, &q).await.map(|a| a.1.batch.num_rows());
+        assert_eq!((rows(group(0)).await.unwrap(), rows(group(2)).await.unwrap()), (8, 0), "{stage}");
+        assert!(matches!(rows(group(5)).await, Err(Error::Invalid(m)) if m.contains("both/1/n")), "{stage}");
+        // Whoever names a metric means it.
+        let named =
+            QueryRequest { metrics: vec![MetricRef::Id(ids[2].id.0)], ..QueryRequest::new(QueryKind::RoutingSum) };
+        assert_eq!(rows(named).await.unwrap(), 4, "{stage}");
     }
 });
 
@@ -575,6 +1440,28 @@ every_mode!(ten_thousand_runs_filter_and_sort_from_memory, env, {
     assert!(took[10].as_millis() < if cfg!(debug_assertions) { 500 } else { 50 }, "{:?}", took[10]);
 });
 
+every_mode!(totals_count_past_the_limit_of_a_find, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let last = lab.store.runs.intern_metrics(lab.project, &[MetricSpec::scalar("z")]).await.unwrap()[0].id.0;
+    let n = MAX_FIND as i64 + 50_000;
+    for seq in 1..=5 {
+        let mut c = ScalarColumns::default();
+        for step in (seq - 1) * n / 5..seq * n / 5 {
+            c.push(lab.loss, Some(step), None, None, f64::NAN);
+            c.push(last, Some(step), None, None, if step == n - 300 { 50.0 } else { 1.0 });
+        }
+        let none = FixedCountsBatch::default();
+        lab.store.append_columns(lab.project, lab.run, lab.key(0, seq), c, none).await.unwrap();
+    }
+    lab.store.recount(lab.run).await.unwrap();
+    let run = lab.store.runs.get_run_by_id(lab.run).await.unwrap();
+    assert_eq!((run.nan_count, run.spike_count), (n as i32, 1));
+    let health = lab.store.health(lab.run, None).await.unwrap();
+    let top = health.spikes.top.as_ref().map(|t| (t.metric.as_str(), t.step, t.value));
+    assert_eq!((health.nans.count as i64, health.nans.attempts, health.spikes.count), (n, vec![1], 1));
+    assert_eq!(top, Some(("z", n - 300, 50.0)));
+});
+
 /// `ranks` profiles with one kernel call per layer; rank 2 is slow in the collective.
 fn profile(step: i64, ranks: i32, layers: i64) -> TraceUpload {
     let rank = |rank: i32| {
@@ -660,6 +1547,114 @@ every_mode!(profiles_belong_to_a_step_and_are_inherited, env, {
     assert_eq!(store.traces(child).await.unwrap().len(), 3);
 });
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_slowest_rank_took_longest_even_if_another_did_more() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    let rank = |rank: i32, spans: [(i64, i64); 3]| {
+        let span = |(i, (start, dur)): (usize, (i64, i64))| {
+            let (start_ns, dur_ns) = (start * 1_000_000, dur * 1_000_000);
+            Span { start_ns, dur_ns, parent: (i > 0).then_some(0), ..Span::default() }
+        };
+        RankTrace { rank, spans: spans.into_iter().enumerate().map(span).collect(), ..RankTrace::default() }
+    };
+    // 140 ms of work in 100 ms, against two calls with a wait between them.
+    let ranks = vec![rank(0, [(0, 100), (0, 80), (20, 60)]), rank(1, [(0, 120), (0, 40), (80, 40)])];
+    let info = lab.store.put_trace(lab.run, TraceUpload { step: 7, ranks }).await.unwrap();
+    assert_eq!((info.ranked_by, info.straggler_rank, info.p50_ms, info.max_ms), (Basis::Elapsed, 1, 100.0, 120.0));
+    let times = async |store: &Store| {
+        let s = store.trace_summary(lab.run, None).await.unwrap();
+        assert_eq!(store.rank_trace(lab.run, None, Pick::Slowest).await.unwrap().2.rank, s.straggler_rank);
+        let ranks: Vec<_> = s.ranks.iter().map(|r| (r.elapsed_ms, r.total_ms)).collect();
+        (s.ranked_by, s.straggler_rank, ranks)
+    };
+    assert_eq!(times(&lab.store).await, (Basis::Elapsed, 1, vec![(Some(100.0), 140.0), (Some(120.0), 120.0)]));
+    lab.store.close().await.unwrap();
+
+    // The file as earlier versions wrote it, without that part of its header.
+    let dir = env.dir.path().join(format!("tables/{}", lab.run));
+    let file = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let new = br#","elapsed_ns":[100000000,120000000]"#;
+    let at = bytes.windows(new.len()).position(|w| w == new).unwrap();
+    bytes[at..at + new.len()].fill(b' ');
+    std::fs::write(&file, bytes).unwrap();
+    let store = Store::open(StoreConfig { read_only: true, ..env.config() }).await.unwrap();
+    assert_eq!(times(&store).await, (Basis::Work, 0, vec![(None, 140.0), (None, 120.0)]));
+}
+
+/// A restored directory without some of its profiles or rollouts is not a good one.
+#[tokio::test]
+async fn the_check_reads_profiles_and_rollouts() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None, mode: Mode::File };
+    let lab = Lab::new(env.open().await, 1).await;
+    lab.store.put_trace(lab.run, profile(1, 3, 4)).await.unwrap();
+    let episodes = vec![Rollout { episode_id: 1, prompt: "A".into(), completion: "B".into(), ..Rollout::default() }];
+    lab.store.put_rollouts(lab.run, RolloutUpload { step: 1, max_tokens: None, episodes }).await.unwrap();
+    lab.store.close().await.unwrap();
+    let paths: Vec<_> = lab.store.runs.all_tables().await.unwrap().into_iter().map(|f| f.path).collect();
+    drop(lab);
+    let check = async || {
+        let store = Store::open(StoreConfig { read_only: true, ..env.config() }).await.unwrap();
+        let r = trk_store::check::integrity(&store).await.unwrap();
+        assert_eq!(r.tables, 2);
+        r.problems
+    };
+    assert_eq!(check().await, [] as [String; 0]);
+    for path in paths {
+        let file = env.dir.path().join(&path);
+        let whole = std::fs::read(&file).unwrap();
+        // Gone, cut short, and with other bytes in place of its columns.
+        let mut blank = whole.clone();
+        blank[4..whole.len() / 4].fill(0);
+        for damaged in [None, Some(whole[..whole.len() - 1].to_vec()), Some(blank)] {
+            match &damaged {
+                None => std::fs::remove_file(&file).unwrap(),
+                Some(d) => std::fs::write(&file, d).unwrap(),
+            }
+            let found = check().await;
+            assert!(found.len() == 1 && found[0].starts_with(&path), "{:?}: {found:?}", damaged.map(|d| d.len()));
+        }
+        std::fs::write(&file, whole).unwrap();
+    }
+    assert_eq!(check().await, [] as [String; 0]);
+}
+
+every_mode!(a_step_logged_again_has_another_revision, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    let (store, run) = (&lab.store, lab.run);
+    let child = lab.child("child", Some(("base", 100))).await;
+    let up = |step, text: &str| {
+        let episode = Rollout { episode_id: 1, completion: text.into(), ..Rollout::default() };
+        RolloutUpload { step, max_tokens: None, episodes: vec![episode] }
+    };
+    let revisions = async |store: &Arc<Store>, run| {
+        let (rollouts, traces) = (store.rollout_steps(run).await.unwrap(), store.traces(run).await.unwrap());
+        let traces: Vec<i64> = traces.iter().map(|t| t.revision).collect();
+        (rollouts.iter().map(|r| r.revision).collect::<Vec<i64>>(), traces)
+    };
+    for step in [10, 20] {
+        store.put_rollouts(run, up(step, "one")).await.unwrap();
+        store.put_trace(run, profile(step, 2, 4)).await.unwrap();
+    }
+    let before = revisions(store, run).await;
+    assert!(before.0[0] != before.0[1] && before.1[0] != before.1[1], "{before:?}");
+    assert_eq!(revisions(store, child).await, before);
+    // As many episodes, and a profile of the same size.
+    store.put_rollouts(run, up(20, "two")).await.unwrap();
+    let info = store.put_trace(run, profile(20, 2, 4)).await.unwrap();
+    let after = revisions(store, run).await;
+    assert_eq!((after.0[0], after.1[0]), (before.0[0], before.1[0]), "step 10 is what it was");
+    assert!(after.0[1] != before.0[1] && after.1[1] != before.1[1], "{before:?} {after:?}");
+    assert_eq!(info.revision, after.1[1]);
+    // Both are exact in JSON numbers, which are doubles to a browser.
+    assert!(after.0.iter().chain(&after.1).all(|r| (1..1 << 53).contains(r)), "{after:?}");
+    assert_eq!(revisions(store, child).await, after);
+    lab.store.close().await.unwrap();
+    drop(lab);
+    assert_eq!(revisions(&env.reopen().await, run).await, after);
+});
+
 every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
     let lab = Lab::new(env.open().await, 1).await;
     let (store, run) = (&lab.store, lab.run);
@@ -743,14 +1738,19 @@ every_mode!(rollouts_can_be_listed_compared_and_exported, env, {
     let id = b.column_by_name("episode_id").unwrap().as_primitive::<Int64Type>().values().to_vec();
     assert_eq!(id, [6, 8]);
 
-    let version = store.rollout_version(run).await.unwrap();
+    let (version, files) = (store.rollout_version(run).await.unwrap(), store.rollout_files(run).await.unwrap());
     store.put_rollouts(run, up(20, vec![ep(5, "B", "math", 1.0, 9)])).await.unwrap();
     assert_ne!(store.rollout_version(run).await.unwrap(), version);
+    let renewed = store.rollout_files(run).await.unwrap();
+    let changed: Vec<bool> = files.iter().zip(&renewed).map(|(a, b)| a.path != b.path).collect();
+    assert_eq!(changed, [false, true, false], "new episodes are in a new file");
     assert_eq!(store.healthy_rollout(run, 30, 9).await.unwrap().episode.rollout.episode_id, 5);
     lab.store.close().await.unwrap();
     drop(lab);
     let store = env.reopen().await;
-    let index: Vec<(i64, i64)> =
-        store.rollout_index(run).await.unwrap().iter().map(|r| (r.0, r.1.episode_id)).collect();
+    let mut index = vec![];
+    for f in store.rollout_files(run).await.unwrap() {
+        index.extend(store.rollout_outlines(&f).await.unwrap().iter().map(|r| (f.step, r.episode_id)));
+    }
     assert_eq!(index, [(10, 1), (10, 2), (20, 5), (30, 6), (30, 7), (30, 8), (30, 9)]);
 });

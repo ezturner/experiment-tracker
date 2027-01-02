@@ -1,0 +1,122 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== store ==
+ Network trk-audit-ecf78ddfa0502b54_default Creating 
+ Volume trk-audit-ecf78ddfa0502b54_postgres Creating 
+ Volume trk-audit-ecf78ddfa0502b54_objects Creating 
+ Volume trk-audit-ecf78ddfa0502b54_postgres Created 
+ Volume trk-audit-ecf78ddfa0502b54_objects Created 
+ Network trk-audit-ecf78ddfa0502b54_default Created 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Creating 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Creating 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Created 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Created 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Starting 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Starting 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Started 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Started 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Waiting 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Waiting 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Healthy 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Healthy 
+
+running 10 tests
+test acknowledged_json_can_be_replayed ... JSON bytes=9492963 packed counts alone=16896000 cap=16777216
+acknowledged snapshot=2
+
+thread 'acknowledged_json_can_be_replayed' (4131467) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:110:41:
+must be possible to restart after acknowledgment: Corrupt("WAL record: too large: frame is over 16 MiB")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test cluster_follower_tail_is_reclaimable ... budget=16384, initial=0, read=196608, after remote seal and maintenance=196608, unrelated write=Err(Busy("the live ring is full; retry shortly")), revisit=0, retry=Ok(2)
+
+thread 'cluster_follower_tail_is_reclaimable' (4131504) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:328:5:
+assertion failed: last.is_ok()
+FAILED
+test cluster_idle_control_and_read_traffic ... after 72.198660073s on node B, idle control=Ok(2), polled by A every 500ms=Err(Unavailable("run 2 is written by another node; retry there"))
+
+thread 'cluster_idle_control_and_read_traffic' (4132179) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:401:5:
+assertion failed: idle.is_ok() && reads.is_ok()
+FAILED
+test cluster_new_pin_survives_compaction ... A pins=[] B pins=[2] compact=Ok(1) reopened child=[] parent=[9.0]
+
+thread 'cluster_new_pin_survives_compaction' (4159305) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:291:5:
+assertion `left == right` failed
+  left: []
+ right: [1.0]
+FAILED
+test cluster_patch_preserves_other_fields ... A v2 notes=Some("keep"), B read v1, B patch result=Ok(3), current notes=None tags=["later"]
+
+thread 'cluster_patch_preserves_other_fields' (4159513) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:261:5:
+assertion `left == right` failed
+  left: None
+ right: Some("keep")
+FAILED
+test cluster_table_only_wrong_bucket_is_rejected ... read_only wrong bucket open=Ok(())
+reading the raw trace in wrong bucket succeeded=false
+writable wrong bucket open=Ok(())
+
+thread 'cluster_table_only_wrong_bucket_is_rejected' (4159537) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:369:5:
+assertion `left == right` failed
+  left: (false, false)
+ right: (true, true)
+FAILED
+test count_all_anomalies ... written=100001, health=100000, sql count=100000, truncated=false
+
+thread 'count_all_anomalies' (4159600) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:186:5:
+assertion `left == right` failed
+  left: (100000, 100000)
+ right: (100001, 100001)
+FAILED
+test historical_metric_counts_match_scan ... S=2 scan rows=1 detail=(samples 2, last 55) SQL=(samples 2, last 55)
+
+thread 'historical_metric_counts_match_scan' (4159631) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:167:5:
+assertion `left == right` failed
+  left: (1, 2, 55, 2, 55)
+ right: (1, 1, 1, 1, 1)
+FAILED
+test pinned_rewind_and_child_stay_stable ... snapshot=3 parent=100 -> 50 child=100 -> 50 after seal=50 delta cut=None
+
+thread 'pinned_rewind_and_child_stay_stable' (4159638) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:140:5:
+assertion `left == right` failed
+  left: (50, 50, 50, None)
+ right: (100, 100, 100, Some(50))
+FAILED
+test straggler_matches_elapsed_step ... wall durations (100,120) reported (140,120) slowest=0
+
+thread 'straggler_matches_elapsed_step' (4159710) panicked at target/architecture-review-0af86bf/reviewers/store/probe.rs:215:5:
+assertion `left == right` failed
+  left: 0
+ right: 1
+FAILED
+
+failures:
+
+failures:
+    acknowledged_json_can_be_replayed
+    cluster_follower_tail_is_reclaimable
+    cluster_idle_control_and_read_traffic
+    cluster_new_pin_survives_compaction
+    cluster_patch_preserves_other_fields
+    cluster_table_only_wrong_bucket_is_rejected
+    count_all_anomalies
+    historical_metric_counts_match_scan
+    pinned_rewind_and_child_stay_stable
+    straggler_matches_elapsed_step
+
+test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.84s
+
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Stopping 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Stopping 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Stopped 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Removing 
+ Container trk-audit-ecf78ddfa0502b54-rustfs-1 Removed 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Stopped 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Removing 
+ Container trk-audit-ecf78ddfa0502b54-postgres-1 Removed 
+ Volume trk-audit-ecf78ddfa0502b54_objects Removing 
+ Volume trk-audit-ecf78ddfa0502b54_postgres Removing 
+ Network trk-audit-ecf78ddfa0502b54_default Removing 
+ Volume trk-audit-ecf78ddfa0502b54_objects Removed 
+ Volume trk-audit-ecf78ddfa0502b54_postgres Removed 
+ Network trk-audit-ecf78ddfa0502b54_default Removed 
+Suites with failing assertions: store

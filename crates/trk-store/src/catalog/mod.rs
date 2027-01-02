@@ -11,11 +11,12 @@ pub mod state;
 use crate::traits::*;
 use async_trait::async_trait;
 use parking_lot::RwLock;
-pub use state::{LIVE_SAMPLE, Lease, LineageRef, Next, Op, RunGraph, RunHead, State};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+pub use state::{LIVE_SAMPLE, Lease, LineageRef, Next, Op, Replaced, RunGraph, RunHead, State};
+use std::{collections::HashMap, fs::File, sync::Arc, time::Duration};
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, MetricDef, MetricSpec, ProjectId, ProjectRecord, Result, RunId,
-    RunRecordV4, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec, api::RunsTableQuery,
+    RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec,
+    api::{PatchRun, RunsTableQuery},
 };
 
 /// What other nodes changed.
@@ -82,6 +83,9 @@ impl Journal for ReadOnly {
 struct Inner {
     state: RwLock<State>,
     journal: Box<dyn Journal>,
+    /// Keeps other writers out of the data directory for as long as anything here can still commit:
+    /// a handle somebody kept after the store was dropped, or a commit whose caller went away.
+    _lock: Option<File>,
 }
 
 impl Inner {
@@ -110,7 +114,12 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(state: State, journal: Box<dyn Journal>) -> Self {
-        Self { inner: Arc::new(Inner { state: RwLock::new(state), journal }), writer: Arc::default() }
+        Self::locked(state, journal, None)
+    }
+
+    /// The writer of a data directory. `lock` is let go with the last handle to the catalog.
+    pub fn locked(state: State, journal: Box<dyn Journal>, lock: Option<File>) -> Self {
+        Self { inner: Arc::new(Inner { state: RwLock::new(state), journal, _lock: lock }), writer: Arc::default() }
     }
 
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes
@@ -150,6 +159,23 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Like [`Self::write`], for a change that somebody makes to a run. If that is a sample, the same
+    /// commit makes it theirs, and no later seeding deletes it.
+    async fn edit<T: Send + 'static>(
+        &self,
+        run: RunId,
+        plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>,
+    ) -> Result<T> {
+        self.write(|s| {
+            let (out, mut ops) = plan(s)?;
+            if !ops.is_empty() {
+                ops.extend(s.plan_claim(run));
+            }
+            Ok((out, ops))
+        })
+        .await
+    }
+
     fn read<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
         f(&self.inner.state.read())
     }
@@ -182,6 +208,13 @@ impl RunStoreV4 for Catalog {
         .await
     }
 
+    async fn claim_project(&self, org: &str, slug: &str, external_name: &str) -> Result<ProjectRecord> {
+        match self.get_project(slug).await {
+            Ok(p) if p.external_name.is_some() => Ok(p),
+            _ => self.write(|s| s.plan_claim_project(org, slug, external_name)).await,
+        }
+    }
+
     async fn get_project(&self, slug: &str) -> Result<ProjectRecord> {
         self.find(|s| s.project(slug).cloned()).await
     }
@@ -191,7 +224,24 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn put_run(&self, run: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version)> {
-        self.write(|s| s.plan_put_run(run, expected).map(|(id, version, ops)| ((id, version), ops))).await
+        // A new run has no id yet, and nothing to claim.
+        self.edit(run.id, |s| s.plan_put_run(run, expected).map(|(id, version, ops)| ((id, version), ops))).await
+    }
+
+    async fn patch_run(
+        &self,
+        run: RunId,
+        patch: &PatchRun,
+        expected: Option<Version>,
+    ) -> Result<(RunState, RunRecordV4)> {
+        self.edit(run, |s| s.plan_patch(run, patch, expected)).await
+    }
+
+    async fn claim_run(&self, run: RunId, external_name: &str) -> Result<RunRecordV4> {
+        match self.get_run_by_id(run).await? {
+            r if r.external_name.is_some() => Ok(r),
+            _ => self.edit(run, |s| s.plan_claim_run(run, external_name)).await,
+        }
     }
 
     async fn get_run(&self, project: ProjectId, name: &str) -> Result<(RunRecordV4, Version)> {
@@ -215,7 +265,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn create_or_join_attempt(&self, run: RunId, new: &NewAttempt) -> Result<AttemptRecord> {
-        self.write(|s| {
+        self.edit(run, |s| {
             Ok(match s.plan_attempt(run, new)? {
                 Ok(found) => (found, vec![]),
                 Err(ops) => match &ops[..] {
@@ -232,11 +282,11 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
-        self.write(|s| Ok(((), s.plan_delete_attempt(run, attempt)?))).await
+        self.edit(run, |s| Ok(((), s.plan_delete_attempt(run, attempt)?))).await
     }
 
     async fn register_writer(&self, run: RunId, spec: &WriterSpec) -> Result<WriterRecord> {
-        self.write(|s| {
+        self.edit(run, |s| {
             Ok(match s.plan_writer(run, spec)? {
                 Ok(found) => (found, vec![]),
                 Err(Op::Writer(w)) => (w.clone(), vec![Op::Writer(w)]),
@@ -267,7 +317,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn register_schema(&self, run: RunId, spec: &SchemaOrPlacementSpec) -> Result<u32> {
-        self.write(|s| {
+        self.edit(run, |s| {
             Ok(match s.plan_schema(run, spec)? {
                 Ok(found) => (found, vec![]),
                 Err((id, op)) => (id, vec![op]),
@@ -277,7 +327,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn add_event(&self, run: RunId, event: &Event) -> Result<Event> {
-        self.write(|s| s.plan_event(run, event).map(|e| (e.clone(), vec![Op::Event { run, event: e }]))).await
+        self.edit(run, |s| s.plan_event(run, event).map(|e| (e.clone(), vec![Op::Event { run, event: e }]))).await
     }
 
     async fn events(&self, run: RunId) -> Result<Vec<Event>> {
@@ -325,7 +375,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn put_table(&self, table: &TableFile) -> Result<()> {
-        self.write(|s| Ok(((), s.plan_table(table)?))).await
+        self.edit(table.run, |s| Ok(((), s.plan_table(table)?))).await
     }
 
     async fn tables(&self, run: RunId, kind: TableKind) -> Result<Vec<TableFile>> {
@@ -392,17 +442,24 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn import(&self, ops: Vec<Op>) -> Result<()> {
-        self.write(|s| {
-            let mut ops = ops;
-            for op in &mut ops {
-                if let Op::Event { event, .. } = op {
-                    event.id = s.next.event;
-                    s.next.event += 1;
-                }
-            }
-            Ok(((), ops))
-        })
-        .await
+        self.write(|s| Ok(((), s.number_events(ops)))).await
+    }
+
+    async fn sample(&self, project: ProjectId) -> Result<Vec<RunId>> {
+        self.read(|s| s.sample(project))
+    }
+
+    async fn replace_sample(&self, project: ProjectId, new: Vec<Op>) -> Result<Replaced> {
+        self.write(|s| s.plan_sample(project, new)).await
+    }
+
+    async fn claim(&self, run: RunId) -> Result<()> {
+        // A sample that was replaced meanwhile, perhaps through another node, is nobody's any more.
+        let claim = |s: &State| s.run(run).map(|_| s.plan_claim(run));
+        match self.find(claim).await? {
+            None => Ok(()),
+            Some(_) => self.write(|s| Ok(((), claim(s)?.into_iter().collect()))).await,
+        }
     }
 
     async fn all_parts(&self) -> Result<Vec<SegmentPart>> {

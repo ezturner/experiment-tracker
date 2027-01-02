@@ -359,6 +359,9 @@ pub struct RolloutInfo {
     pub step: i64,
     /// The run that logged them.
     pub run: String,
+    /// Another one whenever the step is logged again.
+    #[serde(default)]
+    pub revision: i64,
     #[serde(flatten)]
     pub counts: StatusCounts,
 }

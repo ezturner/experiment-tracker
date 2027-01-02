@@ -2,27 +2,15 @@
 
 use super::Scope;
 use crate::answer::{Answer, BRIEF, rounded};
-use arrow_array::{
-    Array,
-    cast::AsArray,
-    types::{Float32Type, Float64Type, Int32Type, Int64Type},
-};
 use futures::future::try_join_all;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use trk_core::{
     Error, Result, RunId,
     api::{QueryKind, QueryRequest, RunDetail},
-    ingest::MetricRef,
 };
-use trk_viz_data::{Bands, Meta};
-use trk_viz_scene::{
-    evals::{self, EvalMatrix, ExactSample, ExactSamples, RunRef},
-    scene::last_step,
-};
+use trk_viz_data::{Bands, Meta, series::Ranks};
+use trk_viz_scene::evals::{self, Endpoints, EvalMatrix, RunRef};
 
 const EVAL_BUCKETS: u32 = 2048;
 
@@ -47,36 +35,22 @@ async fn resolve_run_ref(s: &Scope<'_>, raw: &str) -> Result<(RunId, RunRef)> {
     Ok((rec.id, RunRef::new(rec.name, None)))
 }
 
-/// Lower median matching `trk-store`'s band aggregation so Screen 7 and MCP agree for even writer counts.
-fn lower_median_f64(vals: &mut [f64]) -> f64 {
-    vals.sort_by(f64::total_cmp);
-    vals[(vals.len() - 1) / 2]
-}
-
-/// Middle-eliding clip (`head…tail`) so both leading hyperparams and trailing suffixes stay visible.
+/// Middle-eliding clip (`head…tail`) to about `most` bytes, so both leading hyperparams and trailing
+/// suffixes stay visible.
 fn clip_middle(text: &str, most: usize) -> String {
-    let chars: Vec<char> = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if chars.len() <= most {
-        return chars.into_iter().collect();
+    let text = text.replace(char::is_control, " ");
+    if text.len() <= most {
+        return text;
     }
-    let avail = most.saturating_sub(1);
-    let head = avail.div_ceil(2);
-    let tail = avail - head;
-    let mut out = String::with_capacity(most + 2);
-    for ch in &chars[..head] {
-        out.push(*ch);
-    }
-    out.push('…');
-    for ch in &chars[chars.len() - tail..] {
-        out.push(*ch);
-    }
-    out
+    let tail = most.saturating_sub(1) / 2;
+    let head = text.floor_char_boundary(most.saturating_sub(1) - tail);
+    format!("{}…{}", &text[..head], &text[text.ceil_char_boundary(text.len() - tail)..])
 }
 
-/// Shortens column display names to fit `max_chars` while guaranteeing every column stays distinct:
+/// Shortens column display names to about `most` bytes while guaranteeing every column stays distinct:
 /// keeps both head and tail of `col.name`, and prefixes colliding entries with `A:`..`F:`.
-fn compact_names(columns: &[evals::ColumnMeta], max_chars: usize) -> Vec<String> {
-    let mut names: Vec<String> = columns.iter().map(|c| clip_middle(&c.name, max_chars)).collect();
+fn compact_names(columns: &[evals::ColumnMeta], most: usize) -> Vec<String> {
+    let mut names: Vec<String> = columns.iter().map(|c| clip_middle(&c.name, most)).collect();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for n in &names {
         *counts.entry(n.clone()).or_default() += 1;
@@ -84,120 +58,30 @@ fn compact_names(columns: &[evals::ColumnMeta], max_chars: usize) -> Vec<String>
     for (i, name) in names.iter_mut().enumerate() {
         if counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
             let letter = (b'A' + i as u8) as char;
-            *name = format!("{letter}:{}", clip_middle(&columns[i].name, max_chars.saturating_sub(2)));
+            *name = format!("{letter}:{}", clip_middle(&columns[i].name, most.saturating_sub(2)));
         }
     }
     names
 }
 
-async fn fetch_eval_bands_and_exact(
-    s: &Scope<'_>,
-    col_idx: usize,
-    d: &RunDetail,
-    at_step: Option<i64>,
-) -> Result<(Option<Arc<Bands>>, ExactSamples)> {
-    let ids = evals::eval_metric_ids(d);
-    if ids.is_empty() {
-        return Ok((None, ExactSamples::new()));
+async fn ends(s: &Scope<'_>, d: &RunDetail, at_step: Option<i64>) -> Result<Endpoints> {
+    let q = evals::endpoint_query(d, at_step);
+    if q.metrics.is_empty() {
+        return Ok(Endpoints::new());
     }
-    let step_range = at_step.map(|st| [0, st.saturating_add(1)]);
-    let q = QueryRequest {
-        snapshot: Some(d.snapshot),
-        step_range,
-        metrics: ids.iter().copied().map(MetricRef::Id).collect(),
-        max_buckets: EVAL_BUCKETS,
-        ..QueryRequest::new(QueryKind::Bands)
-    };
     let a = s.open.store.query(d.run.id, &q).await?.1;
-    let b = Bands::decode(&a.batch, &Meta { snapshot: Some(d.snapshot), width: a.width, ..Meta::default() })?;
-    let mut exact = ExactSamples::new();
+    Ok(evals::endpoints(&Ranks::decode(&a.batch, &Meta { snapshot: q.snapshot, width: a.width, ..Meta::default() })?))
+}
 
-    // Always resolve the exact last logged step & value whenever a final wide bucket aggregates
-    // multiple samples, so both pinned and unpinned calls return the true last step and lower median.
-    let id_to_name: HashMap<i32, &str> = d.metrics.iter().map(|m| (m.id.0, m.name.as_str())).collect();
-    let mut scan_groups: BTreeMap<(i64, i64), Vec<i32>> = BTreeMap::new();
-    if b.width > 1 {
-        for ser in &b.series {
-            if let Some(pos) = ser.median.iter().rposition(|v| v.is_finite())
-                && ser.count.get(pos).copied().unwrap_or(1) > 1
-            {
-                let bkt = ser.bucket[pos];
-                let hi = match at_step {
-                    Some(st) => bkt.saturating_add(b.width).min(st.saturating_add(1)),
-                    None => bkt.saturating_add(b.width),
-                };
-                if hi > bkt {
-                    scan_groups.entry((bkt, hi)).or_default().push(ser.metric);
-                }
-            }
-        }
+/// The baseline's history: how far its scores scatter.
+async fn curve(s: &Scope<'_>, d: &RunDetail, at_step: Option<i64>) -> Result<Option<Bands>> {
+    let ends = evals::endpoint_query(d, at_step);
+    if ends.metrics.is_empty() {
+        return Ok(None);
     }
-
-    for ((lo, hi), metrics) in scan_groups {
-        let scan_q = QueryRequest {
-            snapshot: Some(d.snapshot),
-            step_range: Some([lo, hi]),
-            metrics: metrics.into_iter().map(MetricRef::Id).collect(),
-            ..QueryRequest::new(QueryKind::Scan)
-        };
-        let scan = s.open.store.query(d.run.id, &scan_q).await?.1.batch;
-        if scan.num_rows() == 0 {
-            continue;
-        }
-        let Some(mids) = scan.column_by_name("metric").and_then(|c| c.as_primitive_opt::<Int32Type>()) else {
-            continue;
-        };
-        let Some(steps) = scan.column_by_name("step").and_then(|c| c.as_primitive_opt::<Int64Type>()) else {
-            continue;
-        };
-        let Some(val_col) = scan.column_by_name("value") else {
-            continue;
-        };
-        let vals_f64 = val_col.as_primitive_opt::<Float64Type>();
-        let vals_f32 = val_col.as_primitive_opt::<Float32Type>();
-        if vals_f64.is_none() && vals_f32.is_none() {
-            continue;
-        }
-
-        // Group finite samples at the maximum step <= `at_step` per metric.
-        let mut best: HashMap<i32, (i64, Vec<f64>)> = HashMap::new();
-        for r in 0..scan.num_rows() {
-            if steps.is_null(r) || val_col.is_null(r) {
-                continue;
-            }
-            let st = steps.value(r);
-            let v = match (vals_f64, vals_f32) {
-                (Some(a), _) => a.value(r),
-                (None, Some(a)) => f64::from(a.value(r)),
-                (None, None) => unreachable!(),
-            };
-            if !v.is_finite() || at_step.is_some_and(|cap| st > cap) {
-                continue;
-            }
-            let mid = mids.value(r);
-            match best.get_mut(&mid) {
-                Some((prev, list)) if st > *prev => {
-                    *prev = st;
-                    list.clear();
-                    list.push(v);
-                }
-                Some((prev, list)) if st == *prev => list.push(v),
-                None => {
-                    best.insert(mid, (st, vec![v]));
-                }
-                _ => {}
-            }
-        }
-        for (mid, (st, mut list)) in best {
-            if !list.is_empty()
-                && let Some(&name) = id_to_name.get(&mid)
-            {
-                exact.insert((col_idx, name.to_owned()), ExactSample { step: st, value: lower_median_f64(&mut list) });
-            }
-        }
-    }
-
-    Ok((Some(Arc::new(b)), exact))
+    let q = QueryRequest { kind: QueryKind::Bands, max_buckets: EVAL_BUCKETS, ..ends };
+    let a = s.open.store.query(d.run.id, &q).await?.1;
+    Ok(Some(Bands::decode(&a.batch, &Meta { snapshot: q.snapshot, width: a.width, ..Meta::default() })?))
 }
 
 pub async fn matrix(s: &Scope<'_>) -> Result<String> {
@@ -270,7 +154,7 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         async move {
             let d = s.open.store.run_detail_at(id, snap).await?;
             if let Some(step) = at_step {
-                let last = if snap.is_some() { evals::snapshot_last_step(&d).unwrap_or(0) } else { last_step(&d) };
+                let last = evals::end_step(&d);
                 if step > last {
                     return Err(Error::Invalid(format!(
                         "step {step} is past the end of '{}' (last step {last})",
@@ -283,17 +167,10 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     });
     let details: Vec<Arc<RunDetail>> = try_join_all(detail_futs).await?;
 
-    let band_futs = details.iter().enumerate().map(|(i, d)| fetch_eval_bands_and_exact(s, i, d, resolved[i].1.at_step));
-    let fetched = try_join_all(band_futs).await?;
-    let mut bands = Vec::with_capacity(fetched.len());
-    let mut exact = ExactSamples::new();
-    for (b, ex) in fetched {
-        bands.push(b);
-        exact.extend(ex);
-    }
-
     let at_steps: Vec<Option<i64>> = resolved.iter().map(|(_, r, _, _)| r.at_step).collect();
-    let m = EvalMatrix::build_with_exact(&details, &at_steps, &bands, &exact);
+    let scores = try_join_all(details.iter().zip(&at_steps).map(|(d, at)| ends(s, d, *at)));
+    let (scores, curve) = futures::try_join!(scores, curve(s, &details[0], at_steps[0]))?;
+    let m = EvalMatrix::build(&details, &at_steps, &scores, curve.as_ref());
 
     // Emit `snapshots` in the caller's exact `runs` order so repeating the call with the returned
     // `snapshots` (and `baseline_snapshot` when `baseline` wasn't in `runs`) always pins identically.
@@ -348,13 +225,14 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
     }
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let entry_json = |&(z, r_idx, c_idx): &(f64, usize, usize)| -> Value {
+    // `names` is how many bytes are left for one.
+    let entry_json = |&(z, r_idx, c_idx): &(f64, usize, usize), names: Option<usize>| -> Value {
         let row = &m.rows[r_idx];
         let cell = &row.cells[c_idx];
         let col = &m.columns[c_idx];
         let mut arr = vec![
-            json!(col.tag),
-            json!(row.short_name),
+            json!(names.map_or_else(|| col.tag.clone(), |most| clip_middle(&col.tag, most))),
+            json!(names.map_or_else(|| row.short_name.clone(), |_| clip_middle(&row.short_name, 40))),
             cell.value.map_or(Value::Null, rounded),
             cell.delta.map_or(Value::Null, rounded),
             rounded(z),
@@ -365,11 +243,12 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
         Value::Array(arr)
     };
 
-    let all_regs: Vec<Value> =
-        entries.iter().filter(|(z, _, _)| *z < -evals::TIE_SIGMA).take(4).map(entry_json).collect();
+    let regressions = |names| -> Vec<Value> {
+        entries.iter().filter(|(z, _, _)| *z < -evals::TIE_SIGMA).take(4).map(|e| entry_json(e, names)).collect()
+    };
     let total_regs = entries.iter().filter(|(z, _, _)| *z < -evals::TIE_SIGMA).count();
     let all_gains: Vec<Value> =
-        entries.iter().rev().filter(|(z, _, _)| *z > evals::TIE_SIGMA).take(4).map(entry_json).collect();
+        entries.iter().rev().filter(|(z, _, _)| *z > evals::TIE_SIGMA).take(4).map(|e| entry_json(e, None)).collect();
     let total_gains = entries.iter().filter(|(z, _, _)| *z > evals::TIE_SIGMA).count();
 
     // Never suggest `compare_runs(run_a=X, run_b=X)` when comparing two `@step`s of the same run.
@@ -400,33 +279,30 @@ pub async fn matrix(s: &Scope<'_>) -> Result<String> {
             if include_hint {
                 out.put("next_hint", hint.clone());
             }
-            out.finish(BRIEF)
+            // What gives way is decided below: two cut names may look the same.
+            out.finish(usize::MAX)
         };
 
     let full_names: Vec<String> = m.columns.iter().map(|c| c.name.clone()).collect();
-    let compared_full = build_compared(&full_names);
-    let mut text = build_answer(&baseline_full, &compared_full, &all_regs, &all_gains, true);
-    if text.len() > BRIEF {
-        // Trim gains first (via `Answer::list`), then regressions with explicit `top_regressions_more`,
-        // then middle-elide long names (with column-letter disambiguation if any collide) so runs
-        // differing at the start, middle, or end all stay distinct within `BRIEF` (1,500 B).
-        for r_keep in (0..=all_regs.len()).rev() {
-            text = build_answer(&baseline_full, &compared_full, &all_regs[..r_keep], &[], true);
-            if text.len() <= BRIEF {
-                return Ok(text);
-            }
+    let mut text = String::new();
+    let (compared, regs) = (build_compared(&full_names), regressions(None));
+    for keep in (0..=all_gains.len()).rev() {
+        text = build_answer(&baseline_full, &compared, &regs, &all_gains[..keep], true);
+        if text.len() <= BRIEF {
+            return Ok(text);
         }
-        for (max_c, include_hint) in [(28usize, true), (28, false), (20, false), (14, false)] {
-            let names = compact_names(&m.columns, max_c);
-            let base_c = json!({
-                "run": names[0],
-                "step": col0.step,
-                "snapshot": details[0].snapshot,
-                "provenance": col0.provenance,
-            });
-            let comp_c = build_compared(&names);
-            for r_keep in (0..=all_regs.len()).rev() {
-                text = build_answer(&base_c, &comp_c, &all_regs[..r_keep], &[], include_hint);
+    }
+    // Gains go first, then regressions, which `top_regressions_more` counts. The worst one stays as long
+    // as shorter names make room for it (with column-letter disambiguation if any collide, so runs
+    // differing at the start, middle, or end all stay distinct), and then the hint.
+    for least in [1, 0] {
+        for (most, hint) in [(None, true), (Some(28), true), (Some(28), false), (Some(20), false), (Some(14), false)] {
+            let names = most.map_or_else(|| full_names.clone(), |n| compact_names(&m.columns, n));
+            let mut base = baseline_full.clone();
+            base["run"] = json!(names[0]);
+            let (compared, regs) = (build_compared(&names), regressions(most));
+            for keep in (least..=regs.len()).rev() {
+                text = build_answer(&base, &compared, &regs[..keep], &[], hint);
                 if text.len() <= BRIEF {
                     return Ok(text);
                 }

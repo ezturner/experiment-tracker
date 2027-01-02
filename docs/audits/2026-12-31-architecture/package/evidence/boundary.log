@@ -1,0 +1,87 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== boundary ==
+
+running 3 tests
+test boundary_deleting_the_last_sibling_releases_a_preserved_pin ... (live head, catalog head, run version, manifest) (4, 4, 2, 14) to (4, 4, 2, 14), last pin removed, warm 200, cold 410
+
+thread 'boundary_deleting_the_last_sibling_releases_a_preserved_pin' (4151866) panicked at target/architecture-review-0af86bf/reviewers/api/boundary.rs:87:5:
+assertion `left == right` failed
+  left: (200, 410)
+ right: (410, 410)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test boundary_live_grandchild_keeps_its_ancestor_pin_after_detach ... ancestor revision 2, pins after hiding intermediate run [], merges 1, grandchild before 1, warm 1, cold status 200, cold rows 0
+
+thread 'boundary_live_grandchild_keeps_its_ancestor_pin_after_detach' (4152100) panicked at target/architecture-review-0af86bf/reviewers/api/boundary.rs:119:5:
+assertion `left == right` failed
+  left: RecordBatch { schema: Schema { fields: [Field { name: "writer", data_type: Int32 }, Field { name: "metric", data_type: Int32 }, Field { name: "step", data_type: Int64, nullable: true }, Field { name: "value", data_type: Float64, nullable: true }, Field { name: "is_nan", data_type: Boolean }, Field { name: "time_ms", data_type: Int64, nullable: true }, Field { name: "source_step", data_type: Int64, nullable: true }, Field { name: "attempt", data_type: Int32 }, Field { name: "seq", data_type: Int64 }, Field { name: "revision", data_type: Int64 }], metadata: {} }, columns: [PrimitiveArray<Int32>
+[
+], PrimitiveArray<Int32>
+[
+], PrimitiveArray<Int64>
+[
+], PrimitiveArray<Float64>
+[
+], BooleanArray
+[
+], PrimitiveArray<Int64>
+[
+], PrimitiveArray<Int64>
+[
+], PrimitiveArray<Int32>
+[
+], PrimitiveArray<Int64>
+[
+], PrimitiveArray<Int64>
+[
+]], row_count: 0 }
+ right: RecordBatch { schema: Schema { fields: [Field { name: "writer", data_type: Int32 }, Field { name: "metric", data_type: Int32 }, Field { name: "step", data_type: Int64, nullable: true }, Field { name: "value", data_type: Float64, nullable: true }, Field { name: "is_nan", data_type: Boolean }, Field { name: "time_ms", data_type: Int64, nullable: true }, Field { name: "source_step", data_type: Int64, nullable: true }, Field { name: "attempt", data_type: Int32 }, Field { name: "seq", data_type: Int64 }, Field { name: "revision", data_type: Int64 }], metadata: {} }, columns: [PrimitiveArray<Int32>
+[
+  1,
+], PrimitiveArray<Int32>
+[
+  1,
+], PrimitiveArray<Int64>
+[
+  0,
+], PrimitiveArray<Float64>
+[
+  1.0,
+], BooleanArray
+[
+  false,
+], PrimitiveArray<Int64>
+[
+  null,
+], PrimitiveArray<Int64>
+[
+  null,
+], PrimitiveArray<Int32>
+[
+  1,
+], PrimitiveArray<Int64>
+[
+  1,
+], PrimitiveArray<Int64>
+[
+  2,
+]], row_count: 1 }
+FAILED
+test boundary_writer_label_changes_without_manifest_update ... (live head, catalog head, run version, manifest) (2, 1, 2, 1) to (2, 1, 2, 1), writer "trainer", cached "trainer", fresh router "new machine"
+
+thread 'boundary_writer_label_changes_without_manifest_update' (4152219) panicked at target/architecture-review-0af86bf/reviewers/api/boundary.rs:54:5:
+assertion `left == right` failed
+  left: String("trainer")
+ right: String("new machine")
+FAILED
+
+failures:
+
+failures:
+    boundary_deleting_the_last_sibling_releases_a_preserved_pin
+    boundary_live_grandchild_keeps_its_ancestor_pin_after_detach
+    boundary_writer_label_changes_without_manifest_update
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.69s
+
+Suites with failing assertions: boundary

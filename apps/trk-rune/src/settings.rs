@@ -531,20 +531,37 @@ fn row_hints(s: &AppState, c: &Colors, divider: bool) -> El {
 }
 
 fn row_snapshot(s: &AppState, c: &Colors, divider: bool) -> El {
-    let per_column = matches!(s.scene.screen, Screen::Compare | Screen::Evals);
+    let compare = s.scene.screen == Screen::Compare;
+    let evals = s.scene.screen == Screen::Evals;
+    let is_pinned = s.scene.is_pinned();
     let pinned = s.scene.snap;
     let live_snap = s.derived.status.snapshot;
 
-    let ctrl = if per_column {
+    let ctrl = if compare {
         text("Per-column snapshots").font(font::MONO).color(c.ink_secondary)
+    } else if evals {
+        let (status, status_color, btn_label, accent) = if is_pinned {
+            ("Pinned · per-column", c.spike_amber, "Resume live", Some(c.spike_amber))
+        } else {
+            ("Live · per-column", c.ink_secondary, "Pin", None)
+        };
+        row().items_center().gap(10.0).child(text(status).font(font::MONO).color(status_color)).child(action_chip(
+            "set-snap-toggle",
+            btn_label,
+            accent,
+            c,
+            |s| {
+                s.session.toggle_pin(&mut s.scene);
+                s.mark_dirty();
+            },
+        ))
     } else if let Some(sn) = pinned {
         row()
             .items_center()
             .gap(10.0)
             .child(text(format!("Pinned · snap={sn}")).font(font::MONO).color(c.spike_amber))
             .child(action_chip("set-snap-toggle", "Resume live", Some(c.spike_amber), c, |s| {
-                s.scene.snap = None;
-                s.session.refresh_run();
+                s.session.toggle_pin(&mut s.scene);
                 s.mark_dirty();
             }))
     } else if let Some(sn) = live_snap {
@@ -552,20 +569,20 @@ fn row_snapshot(s: &AppState, c: &Colors, divider: bool) -> El {
             .items_center()
             .gap(10.0)
             .child(text(format!("Live · snap={sn}")).font(font::MONO).color(c.ink_secondary))
-            .child(action_chip("set-snap-toggle", "Pin", None, c, move |s| {
-                s.scene.snap = Some(sn);
-                s.session.refresh_run();
+            .child(action_chip("set-snap-toggle", "Pin", None, c, |s| {
+                s.session.toggle_pin(&mut s.scene);
                 s.mark_dirty();
             }))
     } else {
         text("Live · head").font(font::MONO).color(c.ink_secondary)
     };
 
-    let reset = (!per_column && pinned.is_some()).then_some((
+    let reset = (!compare && is_pinned).then_some((
         "reset-snap",
         (|s: &mut AppState| {
-            s.scene.snap = None;
-            s.session.refresh_run();
+            if s.scene.is_pinned() {
+                s.session.toggle_pin(&mut s.scene);
+            }
         }) as fn(&mut AppState),
     ));
 

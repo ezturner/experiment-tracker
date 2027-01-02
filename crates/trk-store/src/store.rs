@@ -5,9 +5,9 @@ use crate::{
     blocking,
     catalog::{Catalog, ReadOnly, file, pg},
     cluster::{self, Node, ObjectIo, S3Config},
-    engine::{Engine, EngineOptions, io::LocalIo, io::SegmentIo},
+    engine::{Engine, EngineOptions, Unsealed, io::LocalIo, io::SegmentIo},
     io_err,
-    lineage::{Lineage, Link},
+    lineage::Lineage,
     log, now_ms,
     summary::headline_metrics,
     traits::*,
@@ -32,6 +32,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 use trk_core::{
     AttemptSpec, BatchV4, Error, FixedCountsBatch, GlobalAttemptId, HistoryParent, MetricId, MetricKind, MetricSpec,
     ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, ScalarColumns, ViewMode, WriterId,
@@ -129,7 +130,6 @@ pub struct Store {
     node: Option<Arc<Node>>,
     pub(crate) cache: bool,
     read_only: bool,
-    _lock: Option<File>,
 }
 
 /// What a run logged, as one view of one snapshot shows it.
@@ -156,7 +156,10 @@ fn lock(data: &Path) -> Result<File> {
     let file = File::options().create(true).append(true).open(path).map_err(io_err("open writer.lock"))?;
     // SAFETY: the descriptor belongs to `file`, which is open.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Conflict(format!("another trk process is using {}", data.display())));
+        return Err(Error::Conflict(format!(
+            "another trk process is using {}, or this one still holds on to a store it opened there",
+            data.display()
+        )));
     }
     Ok(file)
 }
@@ -171,7 +174,9 @@ fn identity(data: &Path) -> Result<Option<Identity>> {
 }
 
 fn holds_data(data: &Path) -> bool {
-    ["wal", "segments"].iter().any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
+    ["wal", "segments", "tables", "files"]
+        .iter()
+        .any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
 }
 
 fn new_store_id(data: &Path) -> String {
@@ -205,15 +210,29 @@ impl Store {
             )));
         }
         let id = known.as_ref().map_or_else(|| new_store_id(&data), |i| i.store_id.clone());
-        let runs: Arc<dyn RunStoreV4> = match cfg.mode {
+        let wal = data.join("wal");
+        // Everything is read and checked before anything is written, so a start that is refused
+        // leaves the files as they were.
+        let (runs, unsealed): (Arc<dyn RunStoreV4>, _) = match cfg.mode {
             Mode::File => {
                 let dir = data.join("catalog");
-                if cfg.read_only {
-                    Arc::new(Catalog::new(file::load(&dir)?.0, Box::new(ReadOnly)))
-                } else {
-                    let (journal, state) = file::FileJournal::open(&dir)?;
-                    Arc::new(Catalog::new(state, Box::new(journal)))
+                let found = file::load(&dir)?;
+                // `store.json` is written after the catalog, so the first start never gets here.
+                if found.is_new() && (known.is_some() || holds_data(&data)) {
+                    return Err(Error::Corrupt(format!(
+                        "{} holds a store, but its catalog is missing; nothing was changed, restore the whole \
+                         directory from a backup",
+                        data.display()
+                    )));
                 }
+                let unsealed = Unsealed::read(wal.clone(), found.state.heads()).await?;
+                let runs = if cfg.read_only {
+                    Catalog::new(found.state, Box::new(ReadOnly))
+                } else {
+                    let (journal, state) = file::FileJournal::open(&dir, found)?;
+                    Catalog::locked(state, Box::new(journal), guard)
+                };
+                (Arc::new(runs), unsealed)
             }
             _ => {
                 let o = pg::load(&cfg.database_url, cfg.database_schema.as_deref(), !cfg.read_only).await?;
@@ -232,7 +251,7 @@ impl Store {
                         )));
                     }
                     // Run ids would restart at 1 and collide with what the directory already holds.
-                    (None, Some(_)) if holds_data(&data) => {
+                    (None, _) | (_, None) if holds_data(&data) => {
                         return Err(Error::Conflict(format!(
                             "{} belongs to a database that no longer exists; pass another --data",
                             data.display()
@@ -240,11 +259,14 @@ impl Store {
                     }
                     _ => {}
                 }
-                if cfg.read_only {
-                    Arc::new(Catalog::new(o.state, Box::new(ReadOnly)))
+                let unsealed = Unsealed::read(wal.clone(), o.state.heads()).await?;
+                let runs = if cfg.read_only {
+                    Catalog::new(o.state, Box::new(ReadOnly))
                 } else {
-                    Arc::new(Catalog::new(o.state, Box::new(pg::PgJournal::take_over(o.pool, &id).await?)))
-                }
+                    let journal = pg::PgJournal::take_over(o.pool, &id).await?;
+                    Catalog::locked(o.state, Box::new(journal), guard)
+                };
+                (Arc::new(runs), unsealed)
             }
         };
         if known.is_none() {
@@ -252,8 +274,8 @@ impl Store {
             log::replace(&data.join("store.json"), &text)?;
         }
         let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
-        let engine = Engine::open(runs.clone(), io, data.join("wal"), cfg.engine.clone(), cfg.read_only).await?;
-        Ok(Self::start(cfg, id, runs, engine, None, guard))
+        let engine = Engine::open(runs.clone(), io, wal, unsealed, cfg.engine.clone(), cfg.read_only).await?;
+        Ok(Self::start(cfg, id, runs, engine, None))
     }
 
     /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
@@ -275,34 +297,40 @@ impl Store {
         let id = cluster::store_id(&pool, new.as_deref()).await?;
         let node = Arc::new(Node::new(pool.clone(), cfg.lease_ttl));
         let (journal, state) = cluster::Shared::load(node.clone(), cfg.read_only).await?;
-        let holds_segments = !state.all_parts().is_empty();
+        let bound = cfg.read_only || cluster::bound(&pool).await?;
+        // Only the first start makes a bucket its own. A reader never does, nor a node that should find
+        // objects there.
+        let new = !bound && state.all_parts().is_empty() && state.all_tables().is_empty();
         let (s3, scratch, prefix) = (cfg.s3.clone(), cfg.data.join("staging"), id.clone());
         let cache = cfg.engine.tile_cache_bytes / 2;
-        let io = blocking(move || {
-            let io = ObjectIo::open(&s3, &prefix, &scratch, cache)?;
-            if !io.exists(MARKER)? {
-                // Better to say so now than to fail on every chart later.
-                if holds_segments {
-                    return Err(Error::Conflict(format!(
-                        "the database describes a cluster whose objects are not in bucket '{}'; point TRK_S3_ENDPOINT \
-                         and TRK_S3_BUCKET at them, or start over with an empty database",
-                        s3.bucket
-                    )));
+        let io = blocking(move || ObjectIo::open(&s3, &prefix, &scratch, cache, new).map(Arc::new)).await?;
+        let mark = |free: bool| {
+            let (io, text) = (io.clone(), id.clone());
+            blocking(move || {
+                let marked = io.exists(MARKER)?;
+                if !marked && free && new {
+                    io.put(MARKER, text.as_bytes())?;
                 }
-                io.put(MARKER, prefix.as_bytes())?;
-            }
-            Ok(io)
-        })
-        .await?;
+                Ok(marked || free && new)
+            })
+        };
+        // Better to say so now than to fail on every chart later.
+        if !(if bound { mark(false).await? } else { cluster::bind(&pool, mark).await? }) {
+            return Err(Error::Conflict(format!(
+                "the database describes a cluster whose objects are not in bucket '{}'; point TRK_S3_ENDPOINT and \
+                 TRK_S3_BUCKET at them, or start over with an empty database",
+                cfg.s3.bucket
+            )));
+        }
         if !cfg.read_only {
             // So that no other mode mistakes the directory for one of its own.
             let text = serde_json::to_vec(&Identity { store_id: id.clone(), mode: Mode::Cluster }).unwrap_or_default();
             log::replace(&cfg.data.join("store.json"), &text)?;
         }
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
-        let engine = Engine::join(runs.clone(), Arc::new(io), node.clone(), cfg.engine.clone(), cfg.read_only);
+        let engine = Engine::join(runs.clone(), io, node.clone(), cfg.engine.clone(), cfg.read_only);
         let listen = cfg.background || cfg.read_only;
-        let store = Self::start(cfg, id, runs, engine, Some(node), None);
+        let store = Self::start(cfg, id, runs, engine, Some(node));
         if listen {
             let runs = Arc::downgrade(&store.runs);
             store.background.lock().push(tokio::spawn(cluster::listen(runs, pool)));
@@ -316,7 +344,6 @@ impl Store {
         runs: Arc<dyn RunStoreV4>,
         engine: Arc<Engine>,
         node: Option<Arc<Node>>,
-        guard: Option<File>,
     ) -> Arc<Self> {
         let store = Arc::new(Self {
             mode: cfg.mode,
@@ -338,12 +365,12 @@ impl Store {
             node,
             cache: cfg.cache,
             read_only: cfg.read_only,
-            _lock: guard,
         });
         if cfg.background && !cfg.read_only {
             let ttl = cfg.lease_ttl;
-            let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.clone(), ttl));
-            store.background.lock().push(task);
+            let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.pressure.clone(), ttl));
+            let counts = tokio::spawn(recount(Arc::downgrade(&store)));
+            store.background.lock().extend([task, counts]);
         }
         store
     }
@@ -376,6 +403,12 @@ impl Store {
         }
         for run in self.engine.unsealed() {
             self.seal(run).await?;
+        }
+        // What no seal has recorded, such as the newest values once an attempt is deleted.
+        if !self.read_only
+            && let Err(e) = self.engine.refresh_live().await
+        {
+            tracing::warn!("could not refresh live summaries: {e}");
         }
         self.engine.leave().await
     }
@@ -414,6 +447,7 @@ impl Store {
         let record = RunRecordV4 {
             project,
             name: new.name,
+            external_name: new.external_name,
             display_name: new.display_name,
             group: new.group,
             tags: new.tags,
@@ -438,43 +472,18 @@ impl Store {
         }
     }
 
-    /// Applies a partial update. Without `expected` the newest version is retried on a race.
+    /// Applies a partial update to the `expected` version, or to the newest one.
     pub async fn patch_run(
         self: &Arc<Self>,
         run: RunId,
         patch: PatchRun,
         expected: Option<i64>,
     ) -> Result<RunRecordV4> {
-        for attempt in 0.. {
-            let old = self.runs.get_run_by_id(run).await?;
-            let mut r = old.clone();
-            r.state = patch.state.unwrap_or(r.state);
-            r.display_name = patch.display_name.clone().or(r.display_name);
-            r.group = patch.group.clone().or(r.group);
-            r.tags = patch.tags.clone().unwrap_or(r.tags);
-            r.notes = patch.notes.clone().or(r.notes);
-            match (&mut r.config, &patch.config) {
-                (serde_json::Value::Object(old), Some(serde_json::Value::Object(new))) => {
-                    old.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-                (old, Some(new)) => *old = new.clone(),
-                _ => {}
-            }
-            for (k, v) in patch.summary.iter().flatten() {
-                r.summary.entry(k.clone()).or_default().merge(v);
-            }
-            match self.runs.put_run(&r, Some(expected.unwrap_or(old.version))).await {
-                Ok(_) => {
-                    if r.state.is_terminal() && !old.state.is_terminal() {
-                        self.archive(run);
-                    }
-                    return self.runs.get_run_by_id(run).await;
-                }
-                Err(Error::Conflict(_)) if expected.is_none() && attempt < 8 && old.state.can_become(r.state) => {}
-                Err(e) => return Err(e),
-            }
+        let (was, new) = self.runs.patch_run(run, &patch, expected).await?;
+        if new.state.is_terminal() && !was.is_terminal() {
+            self.archive(run);
         }
-        Err(Error::Conflict("the run keeps changing".into()))
+        Ok(new)
     }
 
     /// Seals and merges an ended run without making the caller wait.
@@ -508,13 +517,14 @@ impl Store {
         }
         let mut last = None;
         for a in graph.attempts.iter().filter(|a| !a.deleted) {
-            last = last.max(self.metrics.attempt_steps(run, a.id).await?.map(|s| s[1]));
+            last = last.max(self.metrics.attempt_steps(run, a.id, i64::MAX).await?.map(|s| s[1]));
         }
         // The revision comes from the WAL, so the attempt has a place among the batches: snapshots
         // taken before it keep reading the old lineage.
         let created_rev = self.metrics.bump_revision(run).await?;
         let new = NewAttempt { spec, created_rev, previous_last_step: last };
         let a = self.runs.create_or_join_attempt(run, &new).await?;
+        self.engine.lineage_changed(run);
         Ok(AttemptCreated { attempt_id: a.id.0, attempt_number: a.number, snapshot: created_rev })
     }
 
@@ -595,55 +605,23 @@ impl Store {
 
     /// The run's ancestry as of `snapshot` of the run itself.
     pub async fn lineage(&self, run: RunId, snapshot: i64) -> Result<Lineage> {
-        let mut links = vec![];
-        let (mut next, mut end) = (Some((run, snapshot)), None);
-        while let Some((run, snapshot)) = next {
-            let graph = self.runs.graph(run).await?;
-            let mut first_steps = Vec::with_capacity(graph.attempts.len());
-            for a in &graph.attempts {
-                first_steps.push(self.metrics.attempt_steps(run, a.id).await?.map(|s| s[0]));
-            }
-            let parent = graph.parent;
-            links.push(Link { graph, snapshot, end, first_steps });
-            end = parent.map(|p| p.parent_end());
-            next = parent.map(|p| (p.parent_run, p.pinned_snapshot));
-            if links.len() > 1000 {
-                return Err(Error::Corrupt("the fork chain never ends".into()));
-            }
-        }
-        links.reverse();
-        Ok(Lineage { links })
-    }
-
-    fn scope(&self, project: ProjectId, run: RunId, snapshot: i64, view: ViewMode, l: &Lineage) -> Result<QueryScope> {
-        Ok(QueryScope {
-            project,
-            run,
-            snapshot,
-            view,
-            pieces: l.pieces(view)?,
-            lineage: l.pieces(ViewMode::Lineage)?,
-            metrics: None,
-            writers: None,
-            step_range: None,
-            time_range_ms: None,
-            since_snapshot: None,
-            precision: trk_core::schema::PrecisionMode::Exact,
-        })
+        Lineage::at(&*self.runs, &*self.metrics, run, snapshot).await
     }
 
     pub async fn resolve(&self, run: RunId, q: &QueryRequest) -> Result<Resolved> {
         q.check()?;
         let graph = self.runs.graph(run).await?;
-        let head = self.metrics.head(run).await?;
-        let snapshot = pinned(q.snapshot, head)?;
+        let snapshot = self.metrics.pin(run, q.snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
         let view = q.view_mode(lineage.latest_attempt())?;
-        let mut scope = self.scope(graph.project, run, snapshot, view, &lineage)?;
+        let mut scope = lineage.scope(view)?;
         scope.writers = q.writers.as_ref().map(|w| w.iter().map(|w| WriterId(*w)).collect());
         (scope.step_range, scope.time_range_ms) = (range(q.step_range), range(q.time_range_ms));
         scope.precision = q.precision;
-        let truncate_from = q.since_snapshot.and_then(|since| lineage.truncate_from(since));
+        let truncate_from = match q.since_snapshot {
+            Some(since) => lineage.truncate_from(&lineage.before(&*self.metrics, since).await?),
+            None => None,
+        };
         // A lineage change moves samples between attempts, so a delta would not cover it.
         scope.since_snapshot = q.since_snapshot.filter(|_| truncate_from.is_none());
         let mut metrics = vec![];
@@ -657,7 +635,11 @@ impl Store {
             }
         }
         if !q.groups.is_empty() {
-            let contents = self.contents(&scope, lineage.epoch()).await?;
+            // The groups are those of the run's description, which does not depend on the request. What a
+            // rewind hides of them is then empty rather than unknown.
+            let view = if let ViewMode::Execution(_) = view { view } else { ViewMode::AllAttempts };
+            let all = lineage.scope(view)?;
+            let contents = self.contents(&all, lineage.epoch()).await?;
             for key in &q.groups {
                 // Folding sorts by key.
                 let g = contents.groups.binary_search_by(|g| g.key.as_str().cmp(key)).ok();
@@ -665,6 +647,9 @@ impl Store {
                 let g = &contents.groups[g];
                 for (i, m) in g.members.iter().enumerate() {
                     let metric = contents.metrics[m.input].id;
+                    if q.kind == QueryKind::RoutingSum && !holds_routing(&contents.metrics[m.input])? {
+                        continue;
+                    }
                     // Groups with several indexes have no single layer axis; number their rows.
                     let axis = if g.kind == GroupKind::LayerAxis { m.axes.first().copied() } else { None };
                     layers.push(Layer { layer: axis.map_or(i as i32, |a| a as i32), metric });
@@ -748,6 +733,13 @@ impl Store {
         Ok((r, a))
     }
 
+    /// How many spikes and NaNs the `lineage` view shows at `snapshot`, or now. A `find` stops at its
+    /// limit, so what it returns is no total.
+    pub async fn tally(&self, run: RunId, snapshot: Option<i64>) -> Result<Tally> {
+        let r = self.resolve(run, &QueryRequest { snapshot, ..QueryRequest::new(QueryKind::Summary) }).await?;
+        self.metrics.tally(&r.scope, Spike::default()).await
+    }
+
     pub async fn scan(&self, scope: QueryScope, projection: Vec<ColumnId>, budget: usize) -> Result<Vec<RecordBatch>> {
         let deadline = Duration::from_secs(60);
         let req = ColumnarScanRequest { scope, projection, ordered: true, memory_budget_bytes: budget, deadline };
@@ -764,10 +756,10 @@ impl Store {
         if record.deleted_at.is_some() {
             return Err(Error::NotFound(format!("run {run} not found")));
         }
-        let head = self.metrics.head(run).await?;
-        let snapshot = pinned(snapshot, head)?;
+        let pinned = snapshot.is_some();
+        let snapshot = self.metrics.pin(run, snapshot).await?;
         let lineage = self.lineage(run, snapshot).await?;
-        let all = self.scope(record.project, run, snapshot, ViewMode::AllAttempts, &lineage)?;
+        let all = lineage.scope(ViewMode::AllAttempts)?;
         let pieces = lineage.pieces(ViewMode::Lineage)?;
         let contents = self.contents(&all, lineage.epoch()).await?;
         let metrics = &contents.metrics;
@@ -788,7 +780,7 @@ impl Store {
         for l in &lineage.links {
             let inherited = l.graph.run != run;
             for a in l.graph.attempts.iter().filter(|a| a.created_rev <= l.snapshot && !a.deleted) {
-                let steps = self.metrics.attempt_steps(l.graph.run, a.id).await?;
+                let steps = self.metrics.attempt_steps(l.graph.run, a.id, l.snapshot).await?;
                 let shown = pieces.iter().find(|p| p.attempt == a.id).and_then(|p| p.step_range.clone());
                 // A fork point hides steps too, but those belong to the parent's own history.
                 let end = l.end.unwrap_or(i64::MAX);
@@ -830,11 +822,17 @@ impl Store {
                 })
             }
         };
+        let mut watermarks = self.metrics.watermarks(run).await?;
+        if pinned {
+            // The newest attempt of its own that had logged anything, as for the live ones.
+            let own = attempts.iter().filter(|a| !a.inherited && a.steps.is_some());
+            watermarks.visible_step = own.max_by_key(|a| a.record.id).and_then(|a| a.steps).map(|s| s[1]);
+        }
         Ok(RunDetail {
             run: record,
             snapshot,
             lineage_epoch: lineage.epoch(),
-            watermarks: self.metrics.watermarks(run).await?,
+            watermarks,
             parent,
             attempts,
             writers,
@@ -853,23 +851,37 @@ impl Store {
     /// Seals a run and refreshes what the runs table shows about its history.
     pub async fn seal(&self, run: RunId) -> Result<usize> {
         let sealed = self.metrics.seal(run).await?;
-        if sealed > 0 {
+        // Also if an earlier count failed: the catalog remembers until one goes through.
+        if self.runs.run_head(run).await?.recount {
             self.recount(run).await?;
         }
         Ok(sealed)
     }
 
+    /// Repeats the counts that are missing after a seal, whichever process was to take them.
+    async fn recount_all(&self) -> Result<()> {
+        for (run, _) in self.runs.all_heads().await?.into_iter().filter(|(_, head)| head.recount) {
+            if self.runs.graph(run).await?.deleted {
+                continue;
+            }
+            let count = async {
+                // Another node may have done it by now.
+                if self.runs.run_head(run).await?.recount { self.recount(run).await } else { Ok(()) }
+            };
+            if let Err(e) = self.engine.borrow(run, count).await {
+                tracing::warn!("counting run {run} failed and will be retried: {e}");
+            }
+        }
+        Ok(())
+    }
+
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
-        let mut q = QueryRequest::new(QueryKind::Find);
-        q.limit = Some(MAX_FIND);
-        let mut counts = [0, 0];
-        for (n, test) in counts.iter_mut().zip([Test::Spike(Spike::default()), Test::Nan]) {
-            q.test = Some(test);
-            *n = self.query(run, &q).await?.1.batch.num_rows() as i32;
-        }
+        let counted_rev = self.metrics.head(run).await?;
+        let all = self.tally(run, Some(counted_rev)).await?;
+        let counts = [all.spikes, all.nans].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
         let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;
-        let mut q = QueryRequest::new(QueryKind::Summary);
+        let mut q = QueryRequest { snapshot: Some(counted_rev), ..QueryRequest::new(QueryKind::Summary) };
         let known = headline_metrics().into_iter().filter_map(|m| dict.by_name.get(m));
         let scalar = known.filter(|m| dict.by_id.get(*m).is_some_and(|d| d.spec.kind == MetricKind::Scalar));
         q.metrics = scalar.map(|m| MetricRef::Id(m.0)).collect();
@@ -897,7 +909,8 @@ impl Store {
                 .collect(),
             ..LiveSummary::default()
         };
-        self.runs.commit_seal(&SealCommit { run, live, ..SealCommit::default() }).await
+        let counted = SealCommit { run, live, counted_rev: Some(counted_rev), ..SealCommit::default() };
+        self.runs.commit_seal(&counted).await
     }
 
     /// Keeps a file that belongs to a run, such as its console log. A later upload replaces it.
@@ -915,6 +928,7 @@ impl Store {
             return Err(Error::Invalid("the file name is not a plain relative path".into()));
         }
         self.runs.get_run_by_id(run).await?;
+        self.runs.claim(run).await?;
         if self.mode == Mode::Cluster {
             let (io, path) = (self.engine.io().clone(), format!("files/{run}/{name}"));
             return blocking(move || {
@@ -999,10 +1013,13 @@ pub struct Garbage {
     pub live_bytes: u64,
 }
 
-fn pinned(wanted: Option<i64>, head: i64) -> Result<i64> {
-    match wanted {
-        Some(s) if !(0..=head).contains(&s) => Err(Error::Invalid(format!("the run is at snapshot {head}, not {s}"))),
-        s => Ok(s.unwrap_or(head)),
+/// Whether a routing query by group counts this metric. Bins of a histogram are no experts.
+fn holds_routing(m: &MetricInfo) -> Result<bool> {
+    match m.counts {
+        Some(CountKind::Mixed) => {
+            Err(Error::Invalid(format!("metric '{}' holds routing counts as well as histograms", m.name)))
+        }
+        kind => Ok(kind != Some(CountKind::Histogram)),
     }
 }
 
@@ -1027,8 +1044,9 @@ pub fn concat(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     }
 }
 
-/// Seals due runs, merges small segments and keeps the runs table current.
-async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
+/// Seals due runs, merges small segments and keeps the runs table current. Between rounds it holds
+/// nothing of the store, which would keep the data directory locked after everybody else let go.
+async fn maintain(store: Weak<Store>, pressure: Arc<Notify>, ttl: Duration) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     // Well inside the 30 s after which a run counts as silent.
     let mut samples = tokio::time::interval(Duration::from_secs(5));
@@ -1041,21 +1059,25 @@ async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
         tokio::select! {
             _ = tick.tick() => {}
             _ = samples.tick() => {
-                engine.runs().touch_samples().await;
+                let Some(store) = store.upgrade() else { return };
+                store.runs.touch_samples().await;
                 continue;
             }
             _ = leases.tick() => {
-                if let Err(e) = engine.renew().await {
+                let Some(store) = store.upgrade() else { return };
+                if let Err(e) = store.engine.renew().await {
                     tracing::warn!("could not renew leases: {e}");
                 }
                 continue;
             }
-            () = engine.pressure.notified() => {}
+            () = pressure.notified() => {}
         }
         let Some(store) = store.upgrade() else { return };
+        let engine = &store.engine;
         if let Err(e) = engine.refresh_live().await {
             tracing::warn!("could not refresh live summaries: {e}");
         }
+        engine.relieve();
         for run in engine.due() {
             if let Err(e) = store.seal(run).await {
                 tracing::error!("sealing run {run} failed and will be retried: {e}");
@@ -1065,6 +1087,19 @@ async fn maintain(store: Weak<Store>, engine: Arc<Engine>, ttl: Duration) {
             if let Err(e) = store.metrics.compact(run, 8).await {
                 tracing::error!("compacting run {run} failed and will be retried: {e}");
             }
+        }
+    }
+}
+
+/// Takes the counts that failed or never came, without waiting for the next seal of their runs.
+async fn recount(store: Weak<Store>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(store) = store.upgrade() else { return };
+        if let Err(e) = store.recount_all().await {
+            tracing::warn!("could not look for runs to count: {e}");
         }
     }
 }

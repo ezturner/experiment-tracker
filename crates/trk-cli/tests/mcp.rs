@@ -170,6 +170,7 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     let v = a.tool("straggler_summary", json!({ "run": HERO, "step": step }));
     assert_eq!((&v["verdict"], &v["slowest"]["writer"]), (&json!("ANOMALY"), &json!("r07/gpu3")));
     assert!(v["slowest"]["over_p50_pct"].as_f64().unwrap() > 20.0 && v["rows"].as_array().unwrap().len() == 5);
+    assert_eq!((&v["ranked_by"], &v["slowest"]["work_ms"]), (&json!("elapsed"), &v["slowest"]["ms"]));
     assert_eq!((&v["rows"][0][0], &v["rows"][1][0]), (&json!("ncclKernel_AllToAll"), &json!("H2D_prefetch")));
 
     // Cross-step diff via `ref_step`: compare the incident step against the calm latest step.
@@ -268,6 +269,9 @@ fn sql_only_reads_and_long_answers_have_to_be_asked_for() {
     }
     assert_eq!(a.tool("query_sql", json!({ "sql": "SELECT count(*) AS n FROM runs" }))["rows"], json!([[46]]));
 
+    let v = a.tool("query_sql", json!({ "run": HERO, "sql": "SELECT count(*) AS n FROM runs" }));
+    assert!(v["snapshot"].is_i64() && v["not_at_snapshot"] == json!(["runs"]), "{v}");
+
     // 18,432 rows match, and a handful is what an answer has room for.
     let all = json!({ "run": HERO, "sql": "SELECT layer, expert, tokens FROM routing ORDER BY layer, expert" });
     let v = a.tool("query_sql", all.clone());
@@ -284,6 +288,10 @@ fn sql_only_reads_and_long_answers_have_to_be_asked_for() {
     assert!(e["message"].as_str().unwrap().contains("name it"), "{e}");
     let e = a.mistake("run_health", json!({ "run": "marin-hero" }));
     assert_eq!((&e["error"], &e["next_hint"]), (&json!("NotFound"), &json!(r#"list_runs(filter="marin")"#)));
+    let e = a.mistake("run_health", json!({ "project": "east", "run": "marin-hero" }));
+    assert_eq!(e["next_hint"], r#"list_runs(project="east", filter="marin")"#, "the hint stays in the project");
+    let e = a.mistake("run_health", json!({ "project": "west", "run": "marin-hero" }));
+    assert_eq!(e["next_hint"], r#"list_runs(filter="marin")"#, "there is no such project to stay in");
     let e = a.mistake("run_health", json!({ "run": HERO, "snapshot": 999 }));
     assert!(e["message"].as_str().unwrap().contains("999"), "{e}");
     let e = a.mistake("straggler_summary", json!({ "run": HERO, "step": 5 }));
@@ -577,7 +585,7 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     post(&format!("/{c_name}/batches"), json!({ "attempt": c_att, "writer": c_w, "seq": 1, "points": cpts })).await;
 
     // 2. Two writers logging different values (10 and 90) at the exact same step:
-    //    lower median (10) matches Screen 7 and pinned == unpinned.
+    //    the lowest writer's (10) counts, and pinned == unpinned.
     let (tw_name, tw_att, tw_w0) = make_run("twowriter").await;
     let tw_w1 =
         post(&format!("/{tw_name}/attempts/{tw_att}/writers"), json!({ "label": "w1" })).await["writer_id"].clone();
@@ -662,10 +670,10 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     assert_eq!(r_extra_repeat["compared"][0]["summary"], r_extra["compared"][0]["summary"], "{r_extra_repeat}");
     assert_eq!(r_extra_repeat["baseline"]["snapshot"], r_extra["baseline"]["snapshot"], "{r_extra_repeat}");
 
-    // Check two writers (10 and 90 at step 1000): lower median = 10 (loss vs 30), pinned == unpinned.
+    // Check two writers (10 and 90 at step 1000): the lowest writer's 10 (loss vs 30), pinned == unpinned.
     let r_tw = a2.tool("eval_matrix", json!({ "runs": ["base", "twowriter"] }));
     let r_tw_pin = a2.tool("eval_matrix", json!({ "runs": ["base", "twowriter"], "snapshots": r_tw["snapshots"] }));
-    assert_eq!(r_tw["compared"][0]["summary"]["losses"], 1, "lower median of [10, 90] is 10 (loss): {r_tw}");
+    assert_eq!(r_tw["compared"][0]["summary"]["losses"], 1, "the lowest writer logged 10 (loss): {r_tw}");
     assert_eq!(r_tw["top_regressions"][0][2].as_f64().unwrap(), 10.0, "{r_tw}");
     assert_eq!(r_tw_pin["compared"][0]["summary"], r_tw["compared"][0]["summary"], "pinned must match unpinned");
 
@@ -683,4 +691,133 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     a2.end();
     server.kill().unwrap();
     server.wait().unwrap();
+}
+
+/// `trk serve` on a directory of its own, and what a run logs to it.
+struct Served {
+    child: Child,
+    runs: String,
+    http: reqwest::Client,
+}
+
+impl Served {
+    fn new(data: &Path) -> Self {
+        let mut child = trk(data).args(["serve", "--listen", "127.0.0.1:0"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap();
+        Self { child, runs: format!("{base}/v1/projects/p/runs"), http: reqwest::Client::new() }
+    }
+    async fn post(&self, path: &str, body: Value) -> Value {
+        let r = self.http.post(format!("{}{path}", self.runs)).json(&body).send().await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+        r.json().await.unwrap()
+    }
+    /// A run whose one writer logged `points`: metric, step and value.
+    async fn run(&self, name: &str, points: &[(&str, i64, f64)]) {
+        self.post("", json!({ "name": name })).await;
+        let attempt = self.post(&format!("/{name}/attempts"), json!({})).await["attempt_id"].clone();
+        let writers = format!("/{name}/attempts/{attempt}/writers");
+        let writer = self.post(&writers, json!({ "label": "w" })).await["writer_id"].clone();
+        let points: Vec<Value> = points
+            .iter()
+            .map(|(metric, step, value)| json!({ "metric": metric, "step": step, "value": value }))
+            .collect();
+        let batch = json!({ "attempt": attempt, "writer": writer, "seq": 1, "points": points });
+        self.post(&format!("/{name}/batches"), batch).await;
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn a_comparison_reports_the_operands_of_its_difference() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Served::new(dir.path());
+    let loss = |points: &[(i64, f64)]| points.iter().map(|(step, v)| ("train/loss", *step, *v)).collect::<Vec<_>>();
+    s.run("a", &loss(&[(0, 2.0), (1, 2.0)])).await;
+    s.run("dense", &loss(&[(0, 1.0), (1, 3.0), (2, 5.0)])).await;
+    s.run("sparse", &loss(&[(0, 1.0), (2, 5.0)])).await;
+    s.run("later", &loss(&[(50, 1.0), (51, 5.0)])).await;
+    let mut agent = Agent::greeted(dir.path());
+    // `sparse` logged nothing at step 1: 3 is halfway between its neighbours, and said to be.
+    for (b, between) in [("dense", Value::Null), ("sparse", json!(["train/loss"]))] {
+        let v = agent.tool("compare_runs", json!({ "run_a": "a", "run_b": b, "align": "step" }));
+        assert_eq!(
+            v["rows"][0].as_array().unwrap()[..5],
+            json!(["train/loss", 1, 2, 3, 1]).as_array().unwrap()[..],
+            "{v}"
+        );
+        assert_eq!(v["b_interpolated"], between, "{v}");
+    }
+    // Without a step in common there is no difference to report.
+    let v = agent.tool("compare_runs", json!({ "run_a": "a", "run_b": "later", "align": "step" }));
+    assert_eq!(v["rows"], json!([]), "{v}");
+    agent.end();
+}
+
+/// A Chinese character is three bytes of UTF-8 and an emoji four.
+#[tokio::test]
+async fn an_answer_is_short_in_every_language_and_keeps_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Served::new(dir.path());
+    s.run("r", &[("train/loss", 1, 1.0)]).await;
+    let completions = [
+        "第一步，先读取给定的时间区间，将所有的日期换算为同一个时区，再按时间从早到晚逐项排列。这里采用左闭右开的区间表示方式。\n第二步，逐项检查是否存在日期交叉的情况。如果两个区间前后紧邻，则合并后再计算天数，同时把重复出现的日期只计算一次。\n第三步，将得到的总天数与原始日历逐日对应，确认最后的日期不在区间范围之内，按照上述方式可以得到最终结果为十四天。",
+        "首先，把两个列表依照它们给出的起止日期逐项相加。为方便人工核对，在整个操作过程中将保留原有的排列次序以及各个区间的名称。\n然后按照日历检查每个区间的起止日期，认为只要一个日期写在题目里就应该计入总数。这样就把最后一天也算进了每个区间的长度。\n最后把这些时间长度全部相加，题目中的几个时间区间虽然彼此有少量交叉，仍然分别使用各自的完整时长，得到总数为十八天。",
+    ];
+    for (i, completion) in completions.iter().enumerate() {
+        let episode = json!({ "episode_id": 7, "prompt": "计算总天数。", "completion": completion, "reward": 1 - i,
+            "verifier": "calendar", "verifier_output": "Check interval endpoints." });
+        s.post("/r/rollouts", json!({ "step": i + 1, "episodes": [episode] })).await;
+    }
+    // The verifier's own words are the row, and too long for an answer.
+    let long = |id: usize| {
+        json!({ "episode_id": id, "prompt": "🧮".repeat(300), "completion": "🙂".repeat(900),
+        "reward": 0, "verifier": "日历".repeat(200), "verifier_output": "🚫".repeat(900) })
+    };
+    s.post("/r/rollouts", json!({ "step": 3, "episodes": (0..40).map(long).collect::<Vec<_>>() })).await;
+    // Six checkpoints whose names are as long as they get, and differ in the middle.
+    let names: Vec<String> = (0..6).map(|i| format!("{}lr{i}e4{}", "a-".repeat(30), "-z".repeat(30))).collect();
+    for (i, name) in names.iter().enumerate() {
+        let score = if i == 0 { 80.0 } else { 20.0 };
+        s.run(name, &[("eval/core/数学推理能力综合测评_accuracy", 1000, score), ("eval/core/piqa", 1000, score)]).await;
+    }
+    // A metric's name may be long as well.
+    let loss = format!("train/{}/loss", "损失函数".repeat(60));
+    let sides = [format!("a{}", names[0]), format!("b{}", names[0])];
+    for (run, value) in sides.iter().zip([2.0, 1.0]) {
+        s.run(run, &[(&loss, 1, value), (&loss, 2, value)]).await;
+    }
+
+    let mut a = Agent::greeted(dir.path());
+    let v = a.tool("rollout_failures", json!({ "run": "r", "step": 2 }));
+    assert_eq!((&v["episodes"]["fail"], &v["rows"][0][0], v.get("more")), (&json!(1), &json!(7), None), "{v}");
+    assert!(v["example"]["diff"].as_array().is_some_and(|d| !d.is_empty()), "{v}");
+    let v = a.tool("rollout_failures", json!({ "run": "r", "step": 3 }));
+    let shown = v["rows"].as_array().unwrap().len();
+    assert!(shown >= 1 && v["more"] == 40 - shown, "{v}");
+
+    // Names this long leave no room for a hint.
+    let r = a.call("eval_matrix", json!({ "runs": names }));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= BRIEF, "{} bytes: {text}", text.len());
+    let v: Value = serde_json::from_str(text).unwrap();
+    let compared = v["compared"].as_array().unwrap();
+    let mut shown: Vec<&str> = compared.iter().map(|c| c["run"].as_str().unwrap()).collect();
+    shown.sort_unstable();
+    shown.dedup();
+    assert_eq!(shown.len(), 5, "every checkpoint can be told from the others: {v}");
+    assert!(compared.iter().all(|c| c["summary"]["losses"] == 2), "{v}");
+    assert!(!v["top_regressions"].as_array().unwrap().is_empty(), "{v}");
+
+    let v = a.tool("compare_runs", json!({ "run_a": sides[0], "run_b": sides[1], "align": "step" }));
+    assert_eq!((&v["a"]["run"], &v["b"]["run"]), (&json!(sides[0]), &json!(sides[1])), "{v}");
+    assert_eq!((v["rows"].as_array().unwrap().len(), &v["rows"][0][4]), (1, &json!(-1)), "{v}");
+    a.end();
 }

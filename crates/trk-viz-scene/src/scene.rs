@@ -9,11 +9,13 @@ use crate::{
     moe,
     rollouts::{Rollouts, sort_word},
     router::Decision,
+    session::counts_group,
     timing::{Rolling, Sample, Sweep, SweepFrame, SweepResult},
     traces::Traces,
     tree::Section,
 };
 use trk_core::{
+    MetricKind,
     api::{RunDetail, SQL_PRESETS, ViewName},
     rollout::{self, Status},
     trace::Pick,
@@ -254,7 +256,8 @@ impl Scene {
             profiler: link.profiler || link.sweep,
             show_telemetry: link.telemetry,
             held: link.hover_step,
-            snap: link.snap,
+            // A snapshot is a number of one run's own, so the matrix keeps one per column.
+            snap: link.snap.filter(|_| screen != Screen::Evals),
             webgl: link.webgl,
             ledger: link.ledger,
             compare: Compare {
@@ -284,9 +287,26 @@ impl Scene {
                 let mut eval_runs = vec![];
                 let mut eval_errors = vec![];
                 if screen == Screen::Evals {
-                    for raw in link.runs.iter().take(crate::evals::MOST) {
+                    if !link.snaps.is_empty() && link.snaps.len() != link.runs.len() {
+                        eval_errors.push(format!(
+                            "snaps has {} entries but runs has {}; write one for each run",
+                            link.snaps.len(),
+                            link.runs.len()
+                        ));
+                    } else if link.snap.is_some() && link.runs.is_empty() {
+                        eval_errors.push("snap pins the runs in runs=, and there are none".into());
+                    }
+                    for (i, raw) in link.runs.iter().take(crate::evals::MOST).enumerate() {
+                        let snapshot = match link.snaps.get(i).map(String::as_str) {
+                            None => link.snap,
+                            Some("") => None,
+                            Some(s) => s.parse().ok().or_else(|| {
+                                eval_errors.push(format!("invalid snapshot '{s}' for '{raw}'"));
+                                None
+                            }),
+                        };
                         match RunRef::parse(raw) {
-                            Some(r) => eval_runs.push(r),
+                            Some(r) => eval_runs.push(RunRef { snapshot, ..r }),
                             None => eval_errors
                                 .push(format!("invalid run@step '{raw}'; expected non-negative integer step")),
                         }
@@ -363,6 +383,8 @@ impl Scene {
             Screen::Routing => self.window,
         };
         let text = |s: &String| (!s.is_empty()).then(|| s.clone());
+        let pins: Vec<Option<i64>> = self.evals.runs.iter().filter(|_| on_evals).map(|r| r.snapshot).collect();
+        let same = pins.first().copied().flatten().filter(|s| pins.iter().all(|p| *p == Some(*s)));
         let d = Self::default();
         Link {
             screen: Some(self.screen),
@@ -388,7 +410,12 @@ impl Scene {
             // Opening the link again should show the view, not measure it again.
             sweep: false,
             hover_step: self.held.filter(|_| self.screen == Screen::Run || on_compare),
-            snap: self.snap.filter(|_| !on_compare && !on_evals),
+            snap: same.or(self.snap.filter(|_| !on_compare && !on_evals)),
+            snaps: if same.is_none() && pins.iter().any(Option::is_some) {
+                pins.iter().map(|p| p.map_or(String::new(), |s| s.to_string())).collect()
+            } else {
+                vec![]
+            },
             filter: match self.screen {
                 Screen::Runs => text(&self.filter),
                 Screen::Traces => text(&t.filter),
@@ -643,6 +670,10 @@ impl Scene {
         self.help = false;
         !matches!(self.screen, Screen::Compare | Screen::Evals) && self.snap.take().is_some()
     }
+    /// Whether the screen stays at what it shows. Each column of the eval matrix has a pin of its own.
+    pub fn is_pinned(&self) -> bool {
+        if self.screen == Screen::Evals { self.evals.is_pinned() } else { self.snap.is_some() }
+    }
     /// From a marker on the step axis to the profile behind it.
     pub fn open_trace(&mut self, step: i64) {
         self.screen = Screen::Traces;
@@ -732,6 +763,34 @@ impl Scene {
         self.zoom_to(Viewport::around(step, MARKER_RADIUS), d);
     }
 
+    /// Shows a metric where it is drawn: a scalar in the last overview panel, expert counts on the routing
+    /// screen. `false` if nothing draws it.
+    pub fn open_metric(&mut self, d: &RunDetail, id: i32) -> bool {
+        if is_scalar(d, id) {
+            self.go(Screen::Run);
+            self.pinned_metric = Some(id);
+            return true;
+        }
+        let routed = counts_group(d).and_then(|(key, _)| d.groups.iter().find(|g| g.key == key));
+        let routed = routed.is_some_and(|g| g.metrics.iter().any(|m| m.0 == id));
+        if routed {
+            self.go(Screen::Routing);
+        }
+        routed
+    }
+
+    /// Shows a group: scalars as a heatmap, and others where [`Self::open_metric`] does.
+    pub fn open_group(&mut self, d: &RunDetail, key: &str) -> bool {
+        let Some(first) = d.groups.iter().find(|g| g.key == key).and_then(|g| g.metrics.first()) else { return false };
+        if !is_scalar(d, first.0) {
+            return self.open_metric(d, first.0);
+        }
+        self.go(Screen::Run);
+        self.heatmap = true;
+        self.group = Some(key.to_owned());
+        true
+    }
+
     /// Puts one layer of the open group into the last overview panel, or takes it out again.
     pub fn pin_layer(&mut self, d: &RunDetail) {
         let (Some(group), Some(layer)) = (&self.group, self.layer) else { return };
@@ -784,6 +843,17 @@ impl Scene {
     }
     pub fn reset_zoom(&mut self) {
         self.zoom = None;
+    }
+    /// Shows all there is on the open screen again.
+    pub fn reset_view(&mut self) {
+        match self.screen {
+            Screen::Run => self.reset_zoom(),
+            Screen::Routing => self.window = None,
+            Screen::Compare => self.compare.reset_zoom(),
+            Screen::Traces => (self.traces.zoom, self.traces.pinned) = (None, None),
+            Screen::Evals => self.evals.reset_zoom(),
+            Screen::Runs | Screen::Rollouts => {}
+        }
     }
     pub fn window(&self, d: &RunDetail) -> [i64; 2] {
         self.window.unwrap_or_else(|| moe::default_window(last_step(d)))
@@ -887,6 +957,11 @@ impl Scene {
             Compute::Cpu => &mut self.cpu_times,
         }
     }
+}
+
+/// Whether a metric holds plain numbers, which curves and heatmaps are made of.
+pub(crate) fn is_scalar(d: &RunDetail, id: i32) -> bool {
+    d.metrics.iter().any(|m| m.id.0 == id && m.kind == MetricKind::Scalar)
 }
 
 /// Newest step that can be drawn. The run's own record trails it by a moment while it is live.
@@ -999,6 +1074,47 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_is_for_the_screen_on_show() {
+        let v = Some(Viewport::new(10.0, 20.0));
+        for screen in Screen::ALL {
+            let mut s = Scene { screen, zoom: v, window: Some([10, 20]), ..Scene::default() };
+            (s.compare.zoom, s.traces.zoom, s.evals.zoom) = (v, Some(3), v);
+            s.reset_view();
+            let zoomed = [
+                (Screen::Run, s.zoom.is_some()),
+                (Screen::Routing, s.window.is_some()),
+                (Screen::Compare, s.compare.zoom.is_some()),
+                (Screen::Traces, s.traces.zoom.is_some()),
+                (Screen::Evals, s.evals.zoom.is_some()),
+            ];
+            assert!(zoomed.iter().all(|(of, on)| *on == (*of != screen)), "{screen:?}: {zoomed:?}");
+        }
+    }
+
+    #[test]
+    fn a_metric_opens_where_it_is_drawn() {
+        let layers = |what: &str| (0..4).map(|l| format!("moe/layer_{l}/{what}")).collect::<Vec<_>>();
+        let names = [vec!["train/loss".to_owned()], layers("expert_counts"), layers("slot_counts"), layers("load")];
+        let d = detail(&names.concat().iter().map(String::as_str).collect::<Vec<_>>());
+        let after = |open: &dyn Fn(&mut Scene) -> bool| {
+            let mut s = Scene { screen: Screen::Compare, heatmap: false, ..Scene::default() };
+            let opened = open(&mut s);
+            assert_eq!(opened, s.screen != Screen::Compare);
+            (s.screen, s.pinned_metric, s.group, s.heatmap)
+        };
+        assert_eq!(after(&|s| s.open_metric(&d, 1)), (Screen::Run, Some(1), None, false));
+        assert_eq!(after(&|s| s.open_metric(&d, 2)), (Screen::Routing, None, None, false));
+        // Neither a curve nor what the routing screen shows.
+        assert_eq!(after(&|s| s.open_metric(&d, 6)), (Screen::Compare, None, None, false));
+        let key = |what: &str| format!("moe/layer_N/{what}");
+        assert!(d.groups.iter().any(|g| g.key == key("load")), "{:?}", d.groups);
+        assert_eq!(after(&|s| s.open_group(&d, &key("expert_counts"))), (Screen::Routing, None, None, false));
+        assert_eq!(after(&|s| s.open_group(&d, &key("slot_counts"))), (Screen::Compare, None, None, false));
+        let load = key("load");
+        assert_eq!(after(&|s| s.open_group(&d, &load)), (Screen::Run, None, Some(load.clone()), true));
+    }
+
+    #[test]
     fn zooming_out_all_the_way_follows_the_run_again() {
         let mut d = run();
         let mut s = Scene::default();
@@ -1085,6 +1201,31 @@ mod tests {
         s.zoom_to(Viewport::around(100, 50), &d);
         s.open_run("other");
         assert!(s.is_zoomed(), "the same run keeps its zoom");
+    }
+
+    #[test]
+    fn a_matrix_link_keeps_a_snapshot_for_each_run() {
+        let open = |text: &str| Scene::open(Link::parse(&format!("screen=evals&{text}")));
+        let pins = |s: &Scene| s.evals.runs.iter().map(|r| r.snapshot).collect::<Vec<_>>();
+        for (text, want) in [
+            ("runs=a,b", vec![None, None]),
+            ("runs=a,b&snap=2", vec![Some(2); 2]),
+            ("runs=a,b@10,c&snaps=2,,7", vec![Some(2), None, Some(7)]),
+            // The baseline moves to the front, and its snapshot with it.
+            ("runs=a,b&snaps=2,7&base=1", vec![Some(7), Some(2)]),
+        ] {
+            let s = open(text);
+            assert_eq!((pins(&s), s.evals.errors.len()), (want, 0), "{text}");
+            assert_eq!(s.snap, None, "a snapshot of one run is none of another's");
+            let copy = Scene::open(Link::parse(&s.link().write()));
+            assert_eq!((&copy.evals.runs, copy.link()), (&s.evals.runs, s.link()), "{text}");
+        }
+        assert_eq!(open("runs=a,b&snap=2").link().snap, Some(2));
+        // What was asked for and cannot be had is said, not replaced by the newest.
+        for text in ["runs=a,b&snaps=2", "runs=a,b&snaps=2,x", "snap=2"] {
+            let s = open(text);
+            assert!(s.evals.runs.is_empty() && s.evals.errors.len() == 1, "{text}: {:?}", s.evals.errors);
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
-    PgConnection, PgPool, Row,
+    PgConnection, PgPool, Postgres, Row, Transaction,
     postgres::{PgConnectOptions, PgPoolOptions, PgRow},
     types::Json as Jsonb,
 };
@@ -26,7 +26,13 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 2] = [(1, include_str!("schema.sql")), (2, include_str!("schema2.sql"))];
+const MIGRATIONS: [(i32, &str); 5] = [
+    (1, include_str!("schema.sql")),
+    (2, include_str!("schema2.sql")),
+    (3, include_str!("schema3.sql")),
+    (4, include_str!("schema4.sql")),
+    (5, include_str!("schema5.sql")),
+];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
 pub(crate) fn db(e: sqlx::Error) -> Error {
@@ -35,6 +41,15 @@ pub(crate) fn db(e: sqlx::Error) -> Error {
         sqlx::Error::Database(d) if d.is_unique_violation() => Error::Conflict("the record already exists".into()),
         _ => Error::Unavailable("the catalog database is unavailable".into()),
     }
+}
+
+/// Starts a transaction, in a task that goes on when the caller is cancelled, as a request is when its
+/// client hangs up. Without that, sqlx 0.8 does not roll back a transaction that was cancelled during
+/// its `BEGIN`. The next user of the connection would write into it, and nobody would commit that.
+pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>> {
+    let pool = pool.clone();
+    let started = tokio::spawn(async move { pool.begin().await }).await;
+    started.map_err(|_| Error::Unavailable("the catalog database is unavailable".into()))?.map_err(db)
 }
 
 pub struct PgJournal {
@@ -74,7 +89,7 @@ pub(crate) async fn connect(url: &str, schema: Option<&str>, migrate: bool) -> R
             Error::Unavailable("cannot reach Postgres; start it with `docker compose up -d postgres`".into())
         })?;
     if migrate {
-        let mut tx = pool.begin().await.map_err(db)?;
+        let mut tx = begin(&pool).await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(MIGRATION_LOCK).execute(&mut *tx).await.map_err(db)?;
         if let Some(schema) = schema {
             let create = format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"");
@@ -126,7 +141,7 @@ impl PgJournal {
 #[async_trait]
 impl Journal for PgJournal {
     async fn commit(&self, _: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = begin(&self.pool).await?;
         let current: i64 =
             sqlx::query_scalar("SELECT epoch FROM trk_instance FOR SHARE").fetch_one(&mut *tx).await.map_err(db)?;
         if current != self.epoch {
@@ -241,6 +256,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "org_id": "text" => |p| p.org.as_str(),
         "slug": "text" => |p| p.slug.as_str(),
         "created_at": "bigint" => |p| p.created_at,
+        "external_name": "text" => |p| p.external_name.as_deref(),
     });
     let runs: Vec<&RunRecordV4> =
         ops.iter().filter_map(|op| if let Op::Run(r) = op { Some(&**r) } else { None }).collect();
@@ -248,6 +264,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "run_id": "bigint" => |r| r.id.0,
         "project_id": "bigint" => |r| r.project.0,
         "name": "text" => |r| r.name.as_str(),
+        "external_name": "text" => |r| r.external_name.as_deref(),
         "display_name": "text" => |r| r.display_name.as_deref(),
         "group_name": "text" => |r| r.group.as_deref(),
         "tags": "jsonb" => |r| json(&r.tags),
@@ -361,6 +378,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "head": "bigint" => |h| h.1.head,
         "covered_rev": "bigint" => |h| h.1.covered_rev,
         "snapshot_floor": "bigint" => |h| h.1.snapshot_floor,
+        "recount": "boolean" => |h| h.1.recount,
     });
     for b in pick!(ops, Receipts) {
         upsert!(tx, latest(b.entries.iter(), |e| e.seq), "trk_receipts", "attempt_id, writer_id, seq", {
@@ -401,6 +419,13 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "created_at": "bigint" => |t| t.created_at,
         "retired_at": "bigint" => |t| t.retired_at,
     });
+    for op in ops {
+        if let Op::Sample { runs, ours } = op {
+            let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
+            let sql = "UPDATE trk_runs SET sample = $2 WHERE run_id = ANY($1)";
+            sqlx::query(sql).bind(runs).bind(ours).execute(&mut *tx).await.map_err(db)?;
+        }
+    }
     if let Some(next) = pick!(ops, Next).next_back() {
         sqlx::query("UPDATE trk_instance SET next_ids = $1::jsonb")
             .bind(json(next))
@@ -436,6 +461,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             org: col(r, "org_id")?,
             slug: col(r, "slug")?,
             created_at: col(r, "created_at")?,
+            external_name: r.try_get("external_name").unwrap_or_default(),
         }));
         Ok(())
     })
@@ -449,7 +475,12 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
+    let mut samples = vec![];
     each(conn, "SELECT * FROM trk_runs ORDER BY run_id", |r| {
+        // Missing if this only inspects a catalog that an older version wrote.
+        if r.try_get("sample").unwrap_or(false) {
+            samples.push(RunId(col(r, "run_id")?));
+        }
         let state: String = col(r, "state")?;
         let parent = (
             col::<Option<i64>>(r, "history_parent_id")?,
@@ -466,6 +497,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             id: RunId(col(r, "run_id")?),
             project: ProjectId(col(r, "project_id")?),
             name: col(r, "name")?,
+            external_name: r.try_get("external_name").unwrap_or_default(),
             display_name: col(r, "display_name")?,
             group: col(r, "group_name")?,
             tags: doc(r, "tags")?,
@@ -492,11 +524,14 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
+    s.apply(Op::Sample { runs: samples, ours: true });
     each(conn, "SELECT * FROM trk_heads", |r| {
         let head = RunHead {
             head: col(r, "head")?,
             covered_rev: col(r, "covered_rev")?,
             snapshot_floor: col(r, "snapshot_floor")?,
+            // Opening a catalog for reading does not upgrade it.
+            recount: r.try_get("recount").unwrap_or_default(),
         };
         s.apply(Op::Head { run: RunId(col(r, "run_id")?), head });
         Ok(())
@@ -688,7 +723,8 @@ mod tests {
             Catalog::new(o.state, Box::new(journal))
         };
         let c = open().await;
-        let p = c.ensure_project("local", "east").await.unwrap();
+        c.ensure_project("local", "east").await.unwrap();
+        let p = c.claim_project("local", "east", "local/é st").await.unwrap();
         let sum = SummaryValues { sum: Some(f64::NAN), min: Some(-1.5), ..SummaryValues::default() };
         let run = RunRecordV4 {
             project: p.id,
@@ -724,8 +760,11 @@ mod tests {
             c.commit_seal(&seal).await.unwrap();
         }
         c.acquire_or_renew_lease(id, "me", Duration::from_secs(60)).await.unwrap();
+        c.claim_run(id, "my r").await.unwrap();
 
         let d = open().await;
+        assert_eq!(d.claim_project("x", "east", "x/east").await.unwrap(), p);
+        assert_eq!(d.claim_run(id, "r").await.unwrap().external_name.as_deref(), Some("my r"));
         let (r, _) = d.get_run(p.id, "r").await.unwrap();
         assert_eq!((r.tags, r.config), (run.tags, run.config));
         assert!(r.summary["m"].sum.unwrap().is_nan());
@@ -740,10 +779,65 @@ mod tests {
             d.acquire_or_renew_lease(id, "you", Duration::from_secs(60)).await,
             Err(Error::Conflict(_) | Error::Busy(_))
         ));
+        // A sample stays one until somebody adds to it. A catalog from before this was recorded can
+        // still be inspected, and knows of none.
+        let other = d.ensure_project("local", "sample").await.unwrap().id;
+        let samples = (50..52).map(|id| RunRecordV4 {
+            id: RunId(id),
+            project: other,
+            name: format!("s{id}"),
+            ..RunRecordV4::default()
+        });
+        d.replace_sample(other, samples.map(|r| Op::Run(Box::new(r))).collect()).await.unwrap();
+        let mut of = open().await.sample(other).await.unwrap();
+        of.sort_unstable();
+        assert_eq!(of, [RunId(50), RunId(51)]);
+        let d = open().await;
+        d.claim(RunId(51)).await.unwrap();
+        let d = open().await;
+        assert!(matches!(d.sample(other).await, Err(Error::Conflict(m)) if m.contains("'s51'")));
+        for sql in ["ALTER TABLE trk_runs DROP COLUMN sample", "DELETE FROM trk_schema_migrations WHERE version > 2"] {
+            sqlx::query(sql).execute(&connect(&pg.url, Some(&pg.schema), false).await.unwrap()).await.unwrap();
+        }
+        let old = load(&pg.url, Some(&pg.schema), false).await.unwrap().state;
+        assert!(matches!(old.sample(other), Err(Error::Conflict(m)) if m.contains("'s50'")));
+        let d = open().await;
         // The first instance lost its epoch when the second one opened.
         assert!(matches!(c.ensure_project("local", "other").await, Err(Error::Unavailable(_))));
         assert!(c.get_project("other").await.is_err(), "a refused commit leaves memory alone");
         assert!(d.ensure_project("local", "other").await.is_ok());
+        pg.close().await;
+    }
+
+    /// A catalog of an earlier release can be read as it is, and is upgraded when it is written.
+    #[tokio::test]
+    async fn an_older_catalog_is_read_as_it_is_and_then_upgraded() {
+        let Some(pg) = PgSchema::new("older").await else { return };
+        let open = |migrate| load(&pg.url, Some(&pg.schema), migrate);
+        let o = open(true).await.unwrap();
+        let c = Catalog::new(o.state, Box::new(PgJournal::take_over(o.pool.clone(), "store").await.unwrap()));
+        let p = c.ensure_project("local", "east").await.unwrap().id;
+        let run = RunRecordV4 { project: p, name: "r".into(), ..RunRecordV4::default() };
+        let id = c.put_run(&run, None).await.unwrap().0;
+        let part = SegmentPart { path: "p".into(), run: id, ..SegmentPart::default() };
+        let seal = SealCommit { run: id, covered_rev: 2, parts: vec![part], ..SealCommit::default() };
+        c.commit_seal(&seal).await.unwrap();
+        assert!(open(false).await.unwrap().state.head(id).unwrap().recount);
+        let back = "ALTER TABLE trk_heads DROP COLUMN recount;
+            ALTER TABLE trk_projects DROP COLUMN external_name;
+            ALTER TABLE trk_runs DROP COLUMN external_name;
+            DELETE FROM trk_schema_migrations WHERE version > 2";
+        sqlx::Executor::execute(&o.pool, sqlx::raw_sql(back)).await.unwrap();
+
+        let head = RunHead { head: 2, covered_rev: 2, ..RunHead::default() };
+        assert_eq!(open(false).await.unwrap().state.head(id).unwrap(), head);
+        let o = open(true).await.unwrap();
+        assert_eq!(o.state.head(id).unwrap(), head);
+        let c = Catalog::new(o.state, Box::new(PgJournal::take_over(o.pool, "store").await.unwrap()));
+        let part = SegmentPart { path: "q".into(), run: id, ..SegmentPart::default() };
+        c.commit_seal(&SealCommit { covered_rev: 3, parts: vec![part], ..seal }).await.unwrap();
+        assert!(open(false).await.unwrap().state.head(id).unwrap().recount);
+        drop(c);
         pg.close().await;
     }
 }

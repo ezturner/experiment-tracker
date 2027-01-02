@@ -8,7 +8,7 @@ use crate::{
     now_ms,
     summary::SummaryCache,
     traits::{
-        CompactionSwap, LiveSummary, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
+        CompactionSwap, LiveSummary, MOVED, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
         SegmentPart, TableFile, TableKind,
     },
 };
@@ -23,7 +23,7 @@ use std::{
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, HistoryParent, MetricDef, MetricId, MetricSpec, ProjectId,
     ProjectRecord, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord,
-    WriterSpec, check_slug, check_step, check_text,
+    WriterSpec, api::PatchRun, check_slug, check_step, check_text,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,9 @@ pub struct RunHead {
     pub covered_rev: i64,
     /// Oldest snapshot that still reads exactly.
     pub snapshot_floor: i64,
+    /// The newest segments are missing from the counts and extremes in the run's record.
+    #[serde(default)]
+    pub recount: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,9 +89,21 @@ pub enum Op {
     Purge {
         runs: Vec<RunId>,
     },
+    /// Whether these runs are the seeder's alone, see [`RunGraph::sample`].
+    Sample {
+        runs: Vec<RunId>,
+        ours: bool,
+    },
 }
 
-/// `host_meta` of a run made up by the seeder to look live: nobody else sends its heartbeats.
+/// What a new sample took the place of.
+#[derive(Debug, Default)]
+pub struct Replaced {
+    pub runs: Vec<RunId>,
+    pub files: Vec<String>,
+}
+
+/// `host_meta` of a sample that is to look live: nobody else sends its heartbeats.
 pub const LIVE_SAMPLE: (&str, &str) = ("sample", "live");
 
 /// Receipts are 48 bytes each and come by the thousand, so they are packed rather than spelled out.
@@ -156,6 +171,9 @@ pub struct RunGraph {
     pub writers: Vec<WriterRecord>,
     pub schemas: BTreeMap<u32, Arc<SchemaOrPlacementSpec>>,
     pub deleted: bool,
+    /// Made by the seeder and changed by nobody since. Only such runs are replaced by the next
+    /// seeding. Names say nothing about it: anybody may call a run `lr-sweep-00001`.
+    pub sample: bool,
 }
 
 impl RunGraph {
@@ -247,9 +265,11 @@ impl State {
                     }
                 }
             }
-            Op::Run(r) => {
+            Op::Run(mut r) => {
                 self.next.run = self.next.run.max(r.id.0 + 1);
                 let entry = self.runs.entry(r.id).or_default();
+                // An older node of the cluster does not know this field and leaves it out.
+                r.external_name = r.external_name.or(entry.record.external_name.take());
                 let graph = Arc::make_mut(&mut entry.graph);
                 (graph.run, graph.project, graph.parent) = (r.id, r.project, r.history_parent);
                 (graph.name, graph.deleted) = (r.name.as_str().into(), r.deleted_at.is_some());
@@ -331,7 +351,9 @@ impl State {
                     Entry::Occupied(mut e) => {
                         let old = e.get_mut();
                         old.min_retained_seq = b.min_retained_seq;
-                        old.entries.retain(|x| x.seq >= b.min_retained_seq);
+                        // A seal that is repeated brings its receipts again.
+                        let again: HashSet<i64> = b.entries.iter().map(|e| e.seq).collect();
+                        old.entries.retain(|x| x.seq >= b.min_retained_seq && !again.contains(&x.seq));
                         old.entries.extend(b.entries);
                     }
                 }
@@ -367,6 +389,13 @@ impl State {
                 }
                 self.runs.values_mut().for_each(|r| r.children.retain(|c| !gone.contains(&c.child)));
             }
+            Op::Sample { runs, ours } => {
+                for run in runs {
+                    if let Some(entry) = self.runs.get_mut(&run) {
+                        Arc::make_mut(&mut entry.graph).sample = ours;
+                    }
+                }
+            }
         }
     }
 
@@ -394,6 +423,10 @@ impl State {
             ops.extend(r.children.iter().copied().map(Op::LineageRef));
             ops.extend(r.lease.clone().map(Op::Lease));
             ops.extend(r.tables.values().cloned().map(Op::Table));
+        }
+        let samples: Vec<RunId> = self.runs.iter().filter(|(_, r)| r.graph.sample).map(|(id, _)| *id).collect();
+        if !samples.is_empty() {
+            ops.push(Op::Sample { runs: samples, ours: true });
         }
         ops
     }
@@ -431,11 +464,12 @@ impl State {
     pub fn all_runs(&self, project: ProjectId) -> Vec<RunRecordV4> {
         self.runs.values().map(|r| &r.record).filter(|r| r.project == project).cloned().collect()
     }
-    /// Running runs the seeder marked with [`LIVE_SAMPLE`].
+    /// Running samples the seeder marked with [`LIVE_SAMPLE`].
     pub fn live_samples(&self) -> Vec<RunId> {
         let (key, value) = LIVE_SAMPLE;
         let sample = |r: &RunRecordV4| r.host_meta.get(key).and_then(|v| v.as_str()) == Some(value);
-        let running = self.runs.values().map(|r| &r.record).filter(|r| r.state == RunState::Running);
+        let ours = self.runs.values().filter(|r| r.graph.sample);
+        let running = ours.map(|r| &r.record).filter(|r| r.state == RunState::Running);
         running.filter(|r| r.deleted_at.is_none() && sample(r)).map(|r| r.id).collect()
     }
     pub fn graph(&self, run: RunId) -> Result<Arc<RunGraph>> {
@@ -475,16 +509,83 @@ impl State {
     pub fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>> {
         Ok(self.entry(run)?.receipts.values().cloned().collect())
     }
-    /// Revisions that live forks of `parent` still read.
+    /// Revisions of `parent` that forks still read.
     pub fn fork_pins(&self, parent: RunId) -> Result<Vec<i64>> {
         Ok(self.live_children(parent)?.map(|c| c.pinned_snapshot).collect())
     }
+    /// Forks that somebody can still read, if only through a fork of their own: a hidden run stands
+    /// between its forks and `parent`.
     fn live_children(&self, parent: RunId) -> Result<impl Iterator<Item = &LineageRef>> {
-        let children = &self.entry(parent)?.children;
-        Ok(children.iter().filter(|c| self.runs.get(&c.child).is_some_and(|r| r.record.deleted_at.is_none())))
+        Ok(self.entry(parent)?.children.iter().filter(|c| self.is_read(c.child)))
+    }
+    fn is_read(&self, run: RunId) -> bool {
+        // A fork is younger than its parent, so this ends.
+        let mut next = vec![run];
+        while let Some(r) = next.pop() {
+            let Some(r) = self.runs.get(&r) else { continue };
+            if r.record.deleted_at.is_none() {
+                return true;
+            }
+            next.extend(r.children.iter().map(|c| c.child));
+        }
+        false
+    }
+
+    /// The runs of a sample project, which the next seeding may replace. Refused if the project
+    /// holds anything else.
+    pub fn sample(&self, project: ProjectId) -> Result<Vec<RunId>> {
+        let all = self.runs.values().filter(|r| r.record.project == project);
+        let (ours, others): (Vec<_>, Vec<_>) = all.partition(|r| r.graph.sample);
+        // The first one made, so that the answer is the same every time.
+        if let Some(other) = others.iter().map(|r| &r.record).min_by_key(|r| r.id) {
+            let slug = self.projects.get(&project).map_or("", |(p, _)| p.slug.as_str());
+            return Err(Error::Conflict(format!(
+                "project '{slug}' holds '{}', which somebody made or added to, or which an older trk generated without \
+                 recording that; nothing was changed. Seed an empty store instead: pass another --data, and another \
+                 --database-schema if the catalog is in Postgres",
+                other.name
+            )));
+        }
+        Ok(ours.into_iter().map(|r| r.record.id).collect())
     }
 
     // ----------------------------------------------------------------------------------- plan
+
+    /// Puts generated runs in the place of those the project holds. Checked here, where no other
+    /// change can come in between: generating takes a while, and somebody may have forked a run.
+    pub fn plan_sample(&mut self, project: ProjectId, new: Vec<Op>) -> Result<(Replaced, Vec<Op>)> {
+        let old = self.sample(project)?;
+        let mut files = vec![];
+        for r in old.iter().filter_map(|run| self.runs.get(run)) {
+            files.extend(r.parts.values().flat_map(|p| [Some(p.path.clone()), p.sidecar.clone()]).flatten());
+            files.extend(r.tables.keys().cloned());
+        }
+        let made = new.iter().filter_map(|op| if let Op::Run(r) = op { Some(r.id) } else { None }).collect();
+        let mut ops = vec![];
+        if !old.is_empty() {
+            ops.push(Op::Purge { runs: old.clone() });
+        }
+        ops.extend(self.number_events(new));
+        ops.push(Op::Sample { runs: made, ours: true });
+        Ok((Replaced { runs: old, files }, ops))
+    }
+
+    /// Gives prepared events their ids.
+    pub fn number_events(&mut self, mut ops: Vec<Op>) -> Vec<Op> {
+        for op in &mut ops {
+            if let Op::Event { event, .. } = op {
+                event.id = self.next.event;
+                self.next.event += 1;
+            }
+        }
+        ops
+    }
+
+    /// Goes with every change that somebody makes to a run: if it was a sample, it is theirs now.
+    pub fn plan_claim(&self, run: RunId) -> Option<Op> {
+        let sample = self.runs.get(&run).is_some_and(|r| r.graph.sample);
+        sample.then(|| Op::Sample { runs: vec![run], ours: false })
+    }
 
     pub fn plan_project(&mut self, org: &str, slug: &str) -> Result<Result<ProjectRecord, Op>> {
         check_slug("project", slug)?;
@@ -494,12 +595,41 @@ impl State {
         }
         let id = ProjectId(self.next.project);
         self.next.project += 1;
-        Ok(Err(Op::Project(ProjectRecord { id, org: org.into(), slug: slug.into(), created_at: now_ms() })))
+        let (org, slug) = (org.into(), slug.into());
+        Ok(Err(Op::Project(ProjectRecord { id, org, slug, created_at: now_ms(), external_name: None })))
+    }
+
+    pub fn plan_claim_project(&mut self, org: &str, slug: &str, name: &str) -> Result<(ProjectRecord, Vec<Op>)> {
+        check_text("project name", name, 1 << 20)?;
+        let mut p = match self.plan_project(org, slug)? {
+            Ok(p) | Err(Op::Project(p)) => p,
+            Err(_) => return Err(Error::Unavailable("unexpected catalog plan".into())),
+        };
+        if p.external_name.is_some() {
+            return Ok((p, vec![]));
+        }
+        p.external_name = Some(name.into());
+        Ok((p.clone(), vec![Op::Project(p)]))
+    }
+
+    pub fn plan_claim_run(&self, run: RunId, name: &str) -> Result<(RunRecordV4, Vec<Op>)> {
+        check_text("run name", name, 1 << 20)?;
+        let mut r = self.run(run)?.clone();
+        if r.deleted_at.is_some() {
+            return Err(no_run(run));
+        }
+        if r.external_name.is_some() {
+            return Ok((r, vec![]));
+        }
+        r.external_name = Some(name.into());
+        (r.version, r.updated_at) = (r.version + 1, now_ms());
+        Ok((r.clone(), vec![Op::Run(Box::new(r))]))
     }
 
     pub fn plan_put_run(&mut self, new: &RunRecordV4, expected: Option<Version>) -> Result<(RunId, Version, Vec<Op>)> {
         check_slug("run", &new.name)?;
         for (kind, text) in [
+            ("external name", &new.external_name),
             ("display name", &new.display_name),
             ("group", &new.group),
             ("notes", &new.notes),
@@ -575,6 +705,7 @@ impl State {
                     let (a, b) = (old.state.as_str(), r.state.as_str());
                     return Err(Error::Conflict(format!("a {a} run cannot become {b}")));
                 }
+                r.external_name = old.external_name.clone();
                 // Facts that follow from data may have moved since the caller read the record.
                 (r.last_step, r.last_visible_ms) = (old.last_step, old.last_visible_ms);
                 (r.spike_count, r.nan_count) = (old.spike_count, old.nan_count);
@@ -597,6 +728,39 @@ impl State {
             }
         }
         Ok((r.id, r.version, ops))
+    }
+
+    /// Changes only the fields that are in `patch`, in the newest version or in the one that is
+    /// `expected`. Returns the state the run was in and the new record.
+    pub fn plan_patch(
+        &mut self,
+        run: RunId,
+        patch: &PatchRun,
+        expected: Option<Version>,
+    ) -> Result<((RunState, RunRecordV4), Vec<Op>)> {
+        let old = self.run(run)?;
+        let (was, version) = (old.state, expected.unwrap_or(old.version));
+        let mut r = old.clone();
+        r.state = patch.state.unwrap_or(r.state);
+        r.display_name = patch.display_name.clone().or(r.display_name);
+        r.group = patch.group.clone().or(r.group);
+        r.tags = patch.tags.clone().unwrap_or(r.tags);
+        r.notes = patch.notes.clone().or(r.notes);
+        match (&mut r.config, &patch.config) {
+            (serde_json::Value::Object(old), Some(serde_json::Value::Object(new))) => {
+                old.extend(new.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            (old, Some(new)) => *old = new.clone(),
+            _ => {}
+        }
+        for (k, v) in patch.summary.iter().flatten() {
+            r.summary.entry(k.clone()).or_default().merge(v);
+        }
+        let (_, _, ops) = self.plan_put_run(&r, Some(version))?;
+        match &ops[..] {
+            [Op::Run(new), ..] => Ok(((was, (**new).clone()), ops)),
+            _ => Err(Error::Unavailable("unexpected catalog plan".into())),
+        }
     }
 
     /// Closes the newest attempt if nothing has closed it yet.
@@ -692,6 +856,8 @@ impl State {
         let now = now_ms();
         let parts = entry.parts.values().filter(|p| p.attempt == attempt && p.retired_at.is_none());
         ops.extend(parts.map(|p| Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() })));
+        // The runs table still counts its spikes, and its extremes may be among the run's.
+        ops.push(Op::Head { run, head: RunHead { recount: true, ..entry.head } });
         Ok(ops)
     }
 
@@ -825,10 +991,21 @@ impl State {
 
     pub fn plan_seal(&self, seal: &SealCommit) -> Result<Vec<Op>> {
         let entry = self.entry(seal.run)?;
+        // A seal whose reply got lost is repeated, and names the same files again.
+        let new: Vec<&SegmentPart> = seal.parts.iter().filter(|p| !entry.parts.contains_key(&p.path)).collect();
+        if !new.is_empty() && seal.from_rev.is_some_and(|rev| rev < entry.head.covered_rev) {
+            return Err(Error::Conflict(MOVED.into()));
+        }
         let covered = entry.head.covered_rev.max(seal.covered_rev);
-        let mut ops: Vec<Op> = seal.parts.iter().cloned().map(Op::Part).collect();
+        let recount = match seal.counted_rev {
+            // Another seal came in between. Its own count is still to come.
+            Some(rev) if rev < covered => return Ok(vec![]),
+            Some(_) => false,
+            None => entry.head.recount || !new.is_empty(),
+        };
+        let mut ops: Vec<Op> = new.into_iter().cloned().map(Op::Part).collect();
         ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
-        let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, ..entry.head };
+        let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, recount, ..entry.head };
         ops.push(Op::Head { run: seal.run, head });
         let mut record = entry.record.clone();
         merge_live(&mut record, &seal.live);
@@ -854,14 +1031,20 @@ impl State {
         let entry = self.entry(run)?;
         let mut ops: Vec<Op> = swap.add.iter().cloned().map(Op::Part).collect();
         let now = now_ms();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         for path in &swap.retire {
             match entry.parts.get(path) {
                 Some(p) if p.retired_at.is_none() => {
+                    (lo, hi) = (lo.min(p.rev_lo), hi.max(p.rev_hi));
                     ops.push(Op::Part(SegmentPart { retired_at: Some(now), ..p.clone() }));
                 }
                 // Someone else replaced an input: publishing this result would duplicate its rows.
-                _ => return Err(Error::Conflict("a segment being compacted is already retired".into())),
+                _ => return Err(Error::Conflict(MOVED.into())),
             }
+        }
+        // A fork may have been made since the inputs were chosen, here or through another node.
+        if self.live_children(run)?.any(|c| (lo..hi).contains(&c.pinned_snapshot)) {
+            return Err(Error::Conflict("a fork reads what this merge would replace".into()));
         }
         let floor = entry.head.snapshot_floor.max(swap.snapshot_floor);
         ops.push(Op::Head { run, head: RunHead { snapshot_floor: floor, ..entry.head } });
@@ -926,6 +1109,11 @@ fn merge_live(record: &mut RunRecordV4, live: &LiveSummary) {
     record.nan_count = live.nan_count.unwrap_or(record.nan_count);
     for (name, value) in &live.latest {
         record.summary.entry(name.clone()).or_default().lst = Some(*value);
+    }
+    for name in &live.gone {
+        if let Some(s) = record.summary.get_mut(name) {
+            (s.lst, s.min, s.max) = (None, None, None);
+        }
     }
     for (name, [min, max]) in &live.extremes {
         let s = record.summary.entry(name.clone()).or_default();

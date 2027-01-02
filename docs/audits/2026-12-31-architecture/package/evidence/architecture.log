@@ -1,0 +1,61 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== architecture ==
+
+running 7 tests
+test a_logged_score_survives_the_filter_after_sealing ... logged score after seal, bpb=1.5, bpb_ckpt=null, matches=1
+session matches=0
+
+thread 'a_logged_score_survives_the_filter_after_sealing' (4159929) panicked at target/architecture-review-0af86bf/reviewers/architecture/probe.rs:176:5:
+assertion `left == right` failed
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test analytic_strip_control ... packed bytes on CPU for one 2048-bucket analytic strip=65536
+ok
+test complete_project_reaches_both_clients_and_sql ... store total=200001, cursor=Some("200000"), second page has the only running job
+SQL output truncated=false
+(total, loaded, active) HTTP=(200001, 200000, 0), directory=(200001, 200000, 0), SQL count=200000
+
+thread 'complete_project_reaches_both_clients_and_sql' (4160072) panicked at target/architecture-review-0af86bf/reviewers/architecture/probe.rs:123:5:
+assertion `left == right` failed
+  left: ((200001, 200000, 0), (200001, 200000, 0), 200000)
+ right: ((200001, 200001, 1), (200001, 200001, 1), 200001)
+FAILED
+test mcp_compare_reports_the_inputs_to_its_delta ... B=dense, columns=["metric","step","a","b","b_minus_a","mean_after_fork","better","diverged_at"], row=["train/loss",1,2,3,1,0,null,null]
+B=sparse, columns=["metric","step","a","b","b_minus_a","mean_after_fork","better","diverged_at"], row=["train/loss",1,2,1,1,0,null,null]
+
+thread 'mcp_compare_reports_the_inputs_to_its_delta' (4160133) panicked at target/architecture-review-0af86bf/reviewers/architecture/probe.rs:260:9:
+assertion `left == right` failed
+  left: 1.0
+ right: -1.0
+FAILED
+test offset_cursor_control_for_a_concurrent_delete_and_insert ... same total 2 then 2, next id=3, existing id=2
+ok
+test same_filter_finds_latest_bpb_without_a_checkpoint ... store=[1], UI=[], additional columns=[], explicit bpb=[1]
+
+thread 'same_filter_finds_latest_bpb_without_a_checkpoint' (4160505) panicked at target/architecture-review-0af86bf/reviewers/architecture/probe.rs:54:5:
+assertion `left == right` failed
+  left: []
+ right: [1]
+FAILED
+test state_order_agrees_with_server ... state:asc store=[2, 1], UI=[1, 2]
+
+thread 'state_order_agrees_with_server' (4160506) panicked at target/architecture-review-0af86bf/reviewers/architecture/probe.rs:65:5:
+assertion `left == right` failed
+  left: [1, 2]
+ right: [2, 1]
+FAILED
+
+failures:
+
+failures:
+    a_logged_score_survives_the_filter_after_sealing
+    complete_project_reaches_both_clients_and_sql
+    mcp_compare_reports_the_inputs_to_its_delta
+    same_filter_finds_latest_bpb_without_a_checkpoint
+    state_order_agrees_with_server
+
+test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s
+
+Suites with failing assertions: architecture

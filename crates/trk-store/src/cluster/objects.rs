@@ -172,9 +172,9 @@ impl Drop for ObjectIo {
 }
 
 impl ObjectIo {
-    /// Connects and creates the bucket if there is none. `scratch` holds files until they are uploaded,
-    /// `cache` is the memory for blocks read.
-    pub fn open(cfg: &S3Config, prefix: &str, scratch: &Path, cache: u64) -> Result<Self> {
+    /// Connects to the bucket; `new` allows creating one. `scratch` holds files until they are
+    /// uploaded, `cache` is the memory for blocks read.
+    pub fn open(cfg: &S3Config, prefix: &str, scratch: &Path, cache: u64, new: bool) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("trk-s3")
@@ -193,9 +193,14 @@ impl ObjectIo {
         io.wait(async move {
             let first = store.list(Some(&Key::from("trk-probe"))).next().await;
             let Some(Err(e)) = first else { return Ok(()) };
-            // Whatever the reason, creating the bucket gives the clearest answer.
-            tracing::debug!("listing bucket '{bucket}': {e}");
-            create(&store, &bucket).await.map_err(|why| {
+            let made = if new {
+                // Whatever the reason, creating the bucket gives the clearest answer.
+                tracing::debug!("listing bucket '{bucket}': {e}");
+                create(&store, &bucket).await
+            } else {
+                Err(e.to_string())
+            };
+            made.map_err(|why| {
                 tracing::error!("S3 at {endpoint}: {why}");
                 Error::Unavailable(format!(
                     "cannot use bucket '{bucket}' at {endpoint}; start one with `docker compose --profile cluster up \

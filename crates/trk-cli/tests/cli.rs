@@ -161,6 +161,33 @@ async fn acknowledged_batches_survive_kill_9() {
     assert!(out.contains("1 segments") && out.contains("verified"), "{out}");
 }
 
+/// The smoke check of a release: `examples/log_metrics.py`, then again after a restart.
+#[tokio::test]
+async fn the_example_notices_broken_segment_storage() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/log_metrics.py");
+    let example = |s: &Served, args: &[&str]| {
+        let env = [("TRK_SERVER", s.base.as_str()), ("no_proxy", "127.0.0.1")];
+        Command::new("python3").arg(script).args(args).env_remove("TRK_TOKEN").envs(env).output().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Served::new(dir.path());
+    let out = stdout(&example(&server, &[]));
+    assert!(out.contains("recorded 10 loss samples"), "{out}");
+    let name = out.split_whitespace().next().unwrap().to_owned();
+    drop(server);
+    let server = Served::new(dir.path());
+    assert_eq!(stdout(&example(&server, &[&name])), out);
+    drop(server);
+
+    // Everything but segments still works, and the server calls itself ready.
+    std::fs::rename(dir.path().join("segments"), dir.path().join("elsewhere")).unwrap();
+    std::fs::write(dir.path().join("segments"), []).unwrap();
+    let server = Served::new(dir.path());
+    assert_eq!(reqwest::get(format!("{}/readyz", server.base)).await.unwrap().text().await.unwrap(), "ready");
+    assert!(failure(&example(&server, &[])).contains("503"));
+    assert!(failure(&example(&server, &[&name])).contains("503"));
+}
+
 #[test]
 fn queries_from_the_shell() {
     let dir = tempfile::tempdir().unwrap();
@@ -174,8 +201,13 @@ fn queries_from_the_shell() {
     assert!(lines[0].starts_with("name ") && lines[0].ends_with("forked_from"));
     assert!(lines[2].contains("fork-lr2e4") && lines[2].contains("2.000e-4") && lines[2].ends_with("marin-535b-hero"));
     assert!(t.contains('—'), "a run without a parent");
+    let note = String::from_utf8(ask("SELECT runs.name FROM runs", &[]).stderr).unwrap();
+    assert!(note.contains(", but runs as of now"), "{note}");
     let t = stdout(&ask("SELECT kind, value FROM anomalies ORDER BY kind LIMIT 1", &["--format", "tsv"]));
     assert_eq!(t, "kind\tvalue\nnan\tNaN\n");
+    // Rows of nothing but NULL are empty lines, the last ones too.
+    let nulls = "SELECT forked_from FROM runs WHERE forked_from IS NULL LIMIT 3";
+    assert_eq!(stdout(&ask(nulls, &["--format", "tsv"])), "forked_from\n\n\n\n");
     let t = stdout(&ask("SELECT count(*) AS n FROM routing", &["--format", "json", "--project", "east"]));
     assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!([{ "n": 18_432 }]));
 

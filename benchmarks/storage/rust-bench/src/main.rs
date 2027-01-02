@@ -1089,8 +1089,9 @@ async fn bench_4_ingest_topology(tmp: &Path) -> Result<serde_json::Value> {
         read_lats_b.extend(h.await?);
     }
 
-    // Verify crash recovery: replay binary WAL from disk and confirm ALL 1,600 batches survived intact!
-    let mut recovered = 0usize;
+    // Count the records of the log after a clean stop. This is not a crash test: nothing was killed, and only the
+    // lengths are read.
+    let mut counted = 0usize;
     {
         let mut f = File::open(&wal_b_path)?;
         let mut len_buf = [0u8; 4];
@@ -1098,10 +1099,10 @@ async fn bench_4_ingest_topology(tmp: &Path) -> Result<serde_json::Value> {
             let len = u32::from_le_bytes(len_buf) as usize;
             let mut rec = vec![0u8; len];
             f.read_exact(&mut rec)?;
-            recovered += 1;
+            counted += 1;
         }
     }
-    assert_eq!(recovered, n_writers * steps_per_writer, "WAL recovery count mismatch!");
+    assert_eq!(counted, n_writers * steps_per_writer, "WAL record count mismatch!");
 
     let total_samples = (n_writers * steps_per_writer * n_metrics) as f64;
     Ok(json!({
@@ -1121,7 +1122,7 @@ async fn bench_4_ingest_topology(tmp: &Path) -> Result<serde_json::Value> {
             "throughput_m_vals_per_s": ((total_samples / 1e6) / dur_b * 100.0).round() / 100.0,
             "fsync_count": wal_groups.load(Ordering::Relaxed),
             "concurrent_8_readers_50_charts_live_latency": percentiles(read_lats_b),
-            "wal_crash_recovery_verified_batches": recovered,
+            "wal_batches_counted_after_clean_stop": counted,
         }
     }))
 }

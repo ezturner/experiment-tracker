@@ -1,0 +1,24 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (tools/store-interface/target/release/deps/store_interface-649289ca9377bf1a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/shared.rs (tools/store-interface/target/release/deps/shared-fd0558c58fdabe9e)
+
+running 5 tests
+test runs_and_traces_can_be_swapped_at_startup ... ok
+test copies_between_backends ... ok
+test mistakes_are_caught ... ok
+test files_agree ... ok
+test sqlite_agrees ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.05s
+
+   Doc-tests store_interface
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

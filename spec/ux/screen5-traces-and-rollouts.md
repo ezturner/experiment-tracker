@@ -59,7 +59,8 @@ Start with the rank or episode that needs attention. Hand detailed single-rank t
 2. **Top `24%` (`130..180 px` clamp) — Rank-Duration Strip (`egui_wgpu::Callback`):**
    - For `<= 64` ranks: horizontal stacked bars sorted by rank ID (or toggle `[Sort: Rank | Slowest ↓]`). For `> 64` ranks (e.g., 256–704 GPUs): vertical compact column strip (`1–3 px` per rank grouped by node hairlines) with horizontal `p50` / `p99` reference lines so all 704 GPUs fit at once with zero scrolling!
    - Phase palette (muted, zero neon): `Compute` (`series[0] @ 65%`), `NCCL Comm` (`series[1] @ 80%`), `Dataloader / H2D` (`series[3] @ 80%`), `Checkpoint / Idle` (`ink_muted @ 50%`). Ranks exceeding `p50 × 1.15` display a crisp `2 px` `spike_amber` / `nan_vermilion` outlier cap.
-   - **Click mechanics:** Left-click any GPU selects it as `Target`; `Shift+Click` selects it as `Ref`; hover shows `gpu_07 (node-01) │ total 842ms (+36.2% vs p50) │ comm 412ms │ comp 360ms │ io 70ms`.
+   - **Click mechanics:** Left-click any GPU selects it as `Target`; `Shift+Click` selects it as `Ref`; hover shows `gpu_07 (node-01) │ elapsed 842ms (+36.2% vs p50) │ comm 412ms │ comp 360ms │ io 70ms`, with the accumulated work in front of its parts when calls overlapped.
+   - **What a bar measures:** its length is the rank's elapsed time, from the start of its first call to the end of its last, and ranks are ordered and flagged by it. The colors split it the way the work was split. A profile from before elapsed time was kept shows work instead, and the strip says `work`.
 3. **Bottom `76%` — Split `72%` Diff Flame Graph / `28%` Top Straggler Spans Table:**
    - **Diff Flame Graph (`egui_wgpu::Callback`):**
      - Bar width = `target_dur_ns` (shows real wall-time share); bar fill color encodes signed delta `Δ = target_self_ns − ref_self_ns`:

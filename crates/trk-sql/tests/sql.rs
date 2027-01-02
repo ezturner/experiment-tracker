@@ -6,8 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 use trk_core::{
-    Error,
-    api::{Health, SqlRequest},
+    AttemptSpec, Counts, Error, FixedCountsBatch, FixedCountsSeries, MetricSpec, ProjectId, RunId, ScalarColumns,
+    SchemaOrPlacementSpec, WriterSpec,
+    api::{CreateRun, Health, SqlRequest},
+    frame::Key,
+    rollout::{Rollout, RolloutUpload},
     table::{Cell, cell, is_plain, json},
 };
 use trk_sql::{Limits, PRESETS, Sql};
@@ -19,6 +22,11 @@ async fn seeded(dir: &std::path::Path) -> Arc<Store> {
     let store = Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) }).await.unwrap();
     seed::marin(&store, seed::SeedConfig { runs: RUNS, steps: 32_768 }).await.unwrap();
     store
+}
+
+/// With a deadline that no query here comes near, however busy the machine is.
+fn patient(store: Arc<Store>) -> Sql {
+    Sql::with_limits(store, Limits { time: Duration::from_secs(120), ..Limits::default() })
 }
 
 fn ask(sql: &str) -> SqlRequest {
@@ -38,7 +46,7 @@ fn number(b: &RecordBatch, name: &str, row: usize) -> f64 {
 async fn the_tables_say_what_the_ui_says() {
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path()).await;
-    let sql = Sql::new(store.clone());
+    let sql = patient(store.clone());
     let hero = store.run(seed::PROJECT, seed::HERO).await.unwrap();
     let health: Health = store.health(hero.id, None).await.unwrap();
 
@@ -91,9 +99,38 @@ async fn the_tables_say_what_the_ui_says() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_writer_goes_by_its_newest_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let store = Store::open(cfg).await.unwrap();
+    let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+    let new = CreateRun { name: "r".into(), ..CreateRun::default() };
+    let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+    let attempt = store.create_attempt(run, AttemptSpec::default()).await.unwrap().attempt_id;
+    let register = async |label: &str| {
+        let spec = WriterSpec { label: label.into(), rank: Some(0), ..WriterSpec::default() };
+        store.runs.register_writer(run, &spec).await.unwrap().id.0
+    };
+    let writer = register("old machine").await;
+    let batch = serde_json::json!({ "attempt": attempt, "writer": writer, "seq": 1,
+        "points": [{ "metric": "loss", "step": 0, "value": null }] });
+    let receipt = store.append_json(project, run, serde_json::from_value(batch).unwrap()).await.unwrap();
+    let sql = patient(store.clone());
+    let label = async || {
+        let q = "SELECT writer FROM anomalies";
+        let q = SqlRequest { run: Some("r".into()), snapshot: Some(receipt.snapshot), ..ask(q) };
+        json(&sql.query(&q).await.unwrap().batch)[0]["writer"].clone()
+    };
+    assert_eq!(label().await, "old machine");
+    // Registering a rank again keeps its id and makes no new snapshot.
+    assert_eq!(register("new machine").await, writer);
+    assert_eq!(label().await, "new machine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn presets_run_as_they_are() {
     let dir = tempfile::tempdir().unwrap();
-    let sql = Sql::new(seeded(dir.path()).await);
+    let sql = patient(seeded(dir.path()).await);
     let [top, layers, anomalies] = PRESETS;
     let b = table(&sql, top.sql).await;
     assert_eq!(b.num_rows(), 50);
@@ -120,7 +157,7 @@ async fn presets_run_as_they_are() {
 async fn nothing_can_be_written_or_read_from_outside() {
     let dir = tempfile::tempdir().unwrap();
     let store = seeded(dir.path()).await;
-    let sql = Sql::new(store.clone());
+    let sql = patient(store.clone());
     let out = dir.path().join("out.csv");
     for q in [
         "DROP TABLE runs".to_owned(),
@@ -168,6 +205,12 @@ async fn a_runaway_query_ends() {
     let limits = Limits { time: Duration::from_millis(700), memory: 8 << 20, slots: 2, ..Limits::default() };
     let sql = Arc::new(Sql::with_limits(store, limits));
 
+    // Loading a table counts as well. It goes on without the query, so another try finds the table.
+    let mut tries = 0;
+    while sql.query(&ask("SELECT count(*) FROM routing")).await.is_err() {
+        tries += 1;
+        assert!(tries < 50);
+    }
     // More rows than the cap: the first 10,000 of 18,432, and a note that there were more.
     let a = sql.query(&ask("SELECT * FROM routing")).await.unwrap();
     assert_eq!((a.batch.num_rows(), a.truncated), (10_000, true));
@@ -200,4 +243,313 @@ async fn a_runaway_query_ends() {
     for one in all.collect::<Vec<_>>() {
         assert_eq!(one.await.unwrap().unwrap(), 1);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_at_once_answer_for_their_own_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = Arc::new(patient(seeded(dir.path()).await));
+    let of = |run: &str| SqlRequest {
+        run: Some(run.into()),
+        ..ask("SELECT count(*) n, min(name) a, max(name) z, sum(samples) s FROM metrics")
+    };
+    let runs = [of(seed::HERO), of("lr-sweep-00000")];
+    let mut alone = vec![];
+    for q in &runs {
+        let a = sql.query(q).await.unwrap();
+        alone.push((a.snapshot, json(&a.batch)));
+    }
+    assert_ne!(alone[0].1, alone[1].1);
+    for _ in 0..64 {
+        let start = Arc::new(tokio::sync::Barrier::new(4));
+        let all = [0, 1, 0, 1].map(|i| {
+            let (sql, q, start) = (sql.clone(), runs[i].clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                let a = sql.query(&q).await.unwrap();
+                (i, (a.snapshot, json(&a.batch)))
+            })
+        });
+        for one in all {
+            let (i, got) = one.await.unwrap();
+            assert_eq!(got, alone[i]);
+        }
+    }
+}
+
+/// A store with the run `alpha`, an attempt and a writer.
+struct Lab {
+    store: Arc<Store>,
+    project: ProjectId,
+    run: RunId,
+    key: Key,
+}
+
+impl Lab {
+    async fn new(dir: &std::path::Path) -> Self {
+        let store = Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) }).await.unwrap();
+        let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+        let new = CreateRun { name: "alpha".into(), ..CreateRun::default() };
+        let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+        let attempt = store.create_attempt(run, AttemptSpec::default()).await.unwrap().attempt_id;
+        let spec = WriterSpec { label: "r0".into(), ..WriterSpec::default() };
+        let writer = store.runs.register_writer(run, &spec).await.unwrap().id.0;
+        Self { store, project, run, key: Key { attempt, writer, seq: 0 } }
+    }
+    async fn log(&mut self, scalars: ScalarColumns, counts: Vec<FixedCountsSeries>) {
+        self.key.seq += 1;
+        let counts = FixedCountsBatch { series: counts };
+        self.store.append_columns(self.project, self.run, self.key, scalars, counts).await.unwrap();
+    }
+    async fn metrics(&self, specs: &[MetricSpec]) -> Vec<i32> {
+        self.store.runs.intern_metrics(self.project, specs).await.unwrap().iter().map(|m| m.id.0).collect()
+    }
+    async fn ask(&self, q: &str) -> trk_core::Result<Vec<serde_json::Value>> {
+        let q = SqlRequest { sql: q.into(), run: Some("alpha".into()), ..SqlRequest::default() };
+        Ok(json(&patient(self.store.clone()).query(&q).await?.batch))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_anomaly_is_in_the_table_or_the_table_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(dir.path()).await;
+    let ids = lab.metrics(&["a", "z"].map(MetricSpec::scalar)).await;
+    let (batch, mut step) = (50_000, 0);
+    let mut nans = async |lab: &mut Lab, batches: i64| {
+        for _ in 0..batches {
+            let mut c = ScalarColumns::default();
+            for s in step..step + batch {
+                c.push(ids[0], Some(s), None, None, f64::NAN);
+                if s < 2048 {
+                    c.push(ids[1], Some(s), None, None, if s == 1000 { 50.0 } else { 1.0 });
+                }
+            }
+            step += batch;
+            lab.log(c, vec![]).await;
+        }
+    };
+    nans(&mut lab, 3).await;
+    let kinds = "SELECT kind, metric, count(*) AS n FROM anomalies GROUP BY 1, 2 ORDER BY 1";
+    let want = [
+        serde_json::json!({ "kind": "nan", "metric": "a", "n": 150_000 }),
+        serde_json::json!({ "kind": "spike", "metric": "z", "n": 1 }),
+    ];
+    assert_eq!(lab.ask(kinds).await.unwrap(), want);
+    nans(&mut lab, 8).await;
+    let e = lab.ask(kinds).await.unwrap_err();
+    assert!(matches!(&e, Error::TooLarge(m) if m.contains("more than 500000 spikes and NaNs")), "{e}");
+    let n = lab.ask("SELECT nan_count AS n FROM metrics WHERE name = 'a'").await.unwrap();
+    assert_eq!(n, [serde_json::json!({ "n": 550_000 })]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_run_is_left_out_of_a_large_project() {
+    use trk_core::{RunRecordV4, RunState};
+    let dir = tempfile::tempdir().unwrap();
+    let lab = Lab::new(dir.path()).await;
+    let n = 200_001_i64;
+    let first = lab.store.runs.reserve(trk_store::IdKind::Run, n as i32).await.unwrap();
+    let op = |i: i64| {
+        let state = if i == n - 1 { RunState::Running } else { RunState::Finished };
+        let (id, name) = (RunId(first + i), format!("r{i}"));
+        trk_store::catalog::Op::Run(Box::new(RunRecordV4 {
+            id,
+            project: lab.project,
+            name,
+            state,
+            version: 1,
+            ..RunRecordV4::default()
+        }))
+    };
+    lab.store.runs.import((0..n).map(op).collect()).await.unwrap();
+    let q = "SELECT count(*) AS n FROM runs WHERE name <> 'alpha'";
+    assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "n": n })]);
+    let q = "SELECT name FROM runs WHERE state = 'running' AND name <> 'alpha'";
+    assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "name": format!("r{}", n - 1) })]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routing_counts_experts_and_keeps_groups_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(dir.path()).await;
+    let names = ["a/layer_0/expert_bins", "b/layer_0/experts", "b/layer_1/experts", "c/layer_0/experts"];
+    let ids = lab.metrics(&names.map(MetricSpec::fixed_counts)).await;
+    let mut schemas = vec![];
+    for spec in
+        [SchemaOrPlacementSpec::Histogram { edges: vec![0.0, 1.0, 2.0] }, SchemaOrPlacementSpec::Routing { experts: 2 }]
+    {
+        schemas.push(lab.store.runs.register_schema(lab.run, &spec).await.unwrap());
+    }
+    let rows = [(0, 0, [15, 75]), (1, 1, [9, 1]), (2, 1, [5, 5]), (3, 1, [300, 100])];
+    let series = rows.map(|(metric, schema, counts): (usize, usize, [u32; 2])| FixedCountsSeries {
+        metric: ids[metric],
+        schema_id: schemas[schema],
+        placement_id: 0,
+        width: 2,
+        times_ms: vec![1],
+        counts: Counts::U32(counts.to_vec()),
+        steps: vec![1],
+    });
+    lab.log(ScalarColumns::default(), series.into()).await;
+    let q = "SELECT layer, expert, tokens, share_pct FROM routing WHERE tokens < 100 ORDER BY layer, expert";
+    let row = |layer: i32, expert: i32, tokens: i64, share: f64| serde_json::json!({ "layer": layer, "expert": expert, "tokens": tokens, "share_pct": share });
+    let want = [row(0, 0, 9, 90.0), row(0, 1, 1, 10.0), row(1, 0, 5, 50.0), row(1, 1, 5, 50.0)];
+    assert_eq!(lab.ask(q).await.unwrap(), want);
+    let q = "SELECT count(DISTINCT metric_group) AS g, sum(share_pct) AS s FROM routing WHERE layer = 0";
+    assert_eq!(lab.ask(q).await.unwrap(), [serde_json::json!({ "g": 2, "s": 200.0 })]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_byte_limit_measures_the_rows_of_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let sql = Sql::with_limits(store, Limits { bytes: 40 << 10, ..Limits::default() });
+    // 24 kB in two batches, both of which share the buffers of the whole table.
+    let b = table(&sql, "SELECT samples FROM metrics LIMIT 3000").await;
+    assert_eq!(b.num_rows(), 3000);
+    assert!(b.get_array_memory_size() < 40 << 10, "{} bytes are kept", b.get_array_memory_size());
+    let few = table(&sql, "SELECT name, samples FROM metrics LIMIT 2").await;
+    assert!(few.get_array_memory_size() < 2 << 10, "{} bytes are kept", few.get_array_memory_size());
+    let e = sql.query(&ask("SELECT samples, samples + 1 AS more FROM metrics LIMIT 3000")).await.unwrap_err();
+    assert!(matches!(&e, Error::TooLarge(m) if m.contains("the result is larger than")), "{e}");
+}
+
+/// A run with 128 episodes at every step from 1 to `steps`, whose reward is the step.
+async fn with_rollouts(dir: &std::path::Path, steps: i64) -> (Arc<Store>, SqlRequest) {
+    let store = Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir) }).await.unwrap();
+    let project = store.runs.ensure_project("local", "lab").await.unwrap().id;
+    let new = CreateRun { name: "alpha".into(), ..CreateRun::default() };
+    let run = RunId(store.create_run(project, new).await.unwrap().run_id);
+    for step in 1..=steps {
+        let episode = |episode_id| Rollout { episode_id, reward: step as f64, ..Rollout::default() };
+        let up = RolloutUpload { step, episodes: (0..128).map(episode).collect(), max_tokens: None };
+        store.put_rollouts(run, up).await.unwrap();
+    }
+    // Known from here on, so that only rollouts are left to read.
+    store.run_detail(run).await.unwrap();
+    (store, SqlRequest { run: Some("alpha".into()), ..SqlRequest::default() })
+}
+
+#[tokio::test]
+async fn a_query_opens_only_the_rollouts_it_can_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, request) = with_rollouts(dir.path(), 16).await;
+    for (rest, files, rows) in [
+        ("WHERE step = 16", 1, 128),
+        ("WHERE step IN (2, 4) AND reward > 2", 2, 128),
+        ("WHERE step BETWEEN 3 AND 5 AND step % 2 = 1", 2, 256),
+        ("WHERE 12 < step OR step = 1", 5, 5 * 128),
+        ("WHERE step > 99", 0, 0),
+        ("LIMIT 3", 1, 3),
+        // These take looking at the rows.
+        ("WHERE reward = 7", 16, 128),
+        ("WHERE step = 1 OR reward = 2", 16, 256),
+        ("WHERE step = (SELECT max(step) FROM rollouts)", 16, 128),
+        ("", 16, 16 * 128),
+    ] {
+        // One that has read nothing yet.
+        let cfg = StoreConfig { read_only: true, background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+        let store = Store::open(cfg).await.unwrap();
+        let sql = patient(store.clone());
+        let q = SqlRequest { sql: format!("SELECT step FROM rollouts {rest}"), ..request.clone() };
+        let io = store.engine().io();
+        let mut reads = vec![];
+        for _ in 0..2 {
+            let before = io.counters().0;
+            assert_eq!(sql.query(&q).await.unwrap().batch.num_rows(), rows, "{rest}");
+            reads.push(io.counters().0 - before);
+        }
+        // The footer, then the columns without transcripts.
+        assert_eq!(reads, [files * 2, 0], "{rest}");
+    }
+}
+
+/// Runs `test` while the only thread that may read files is busy. It is until `release` is called.
+fn with_a_busy_disk<F: Future<Output = ()>>(test: impl FnOnce(Box<dyn FnOnce()>) -> F) {
+    let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    rt.block_on(async {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (send, started) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            send.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        });
+        started.await.unwrap();
+        test(Box::new(move || release.send(()).unwrap())).await;
+    });
+}
+
+#[test]
+fn time_spent_on_reading_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Runtime::new().unwrap();
+    let (store, request) = setup.block_on(with_rollouts(dir.path(), 1));
+    for what in ["rollouts", "anomalies"] {
+        let (store, request) = (store.clone(), request.clone());
+        with_a_busy_disk(|release| async move {
+            let time = Duration::from_millis(50);
+            let sql = Sql::with_limits(store.clone(), Limits { time, ..Limits::default() });
+            let start = Instant::now();
+            let q = SqlRequest { sql: format!("SELECT count(*) FROM {what}"), ..request.clone() };
+            let e = sql.query(&q).await.unwrap_err();
+            assert!(matches!(&e, Error::TooLarge(m) if m.contains("ran longer than 0.05 s")), "{what}: {e}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{what} took {:?}", start.elapsed());
+            release();
+        });
+    }
+}
+
+#[test]
+fn a_slot_is_taken_until_the_last_read_has_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Runtime::new().unwrap();
+    let (store, request) = setup.block_on(with_rollouts(dir.path(), 1));
+    with_a_busy_disk(|release| async move {
+        let sql = Sql::with_limits(store.clone(), Limits { slots: 1, ..Limits::default() });
+        let io = store.engine().io();
+        let before = io.counters().0;
+        let q = |text: &str| SqlRequest { sql: text.into(), ..request.clone() };
+        let reading = q("SELECT reward FROM rollouts");
+        // The caller leaves while the file waits to be read.
+        assert!(tokio::time::timeout(Duration::from_millis(500), sql.query(&reading)).await.is_err());
+        let next = q("SELECT 1");
+        let early = tokio::time::timeout(Duration::from_secs(1), sql.query(&next)).await;
+        assert!(early.is_err(), "the slot was free while a read was still to come");
+        assert_eq!(io.counters().0, before);
+        release();
+        assert_eq!(sql.query(&next).await.unwrap().batch.num_rows(), 1);
+        let after = io.counters().0;
+        assert!(after > before);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(io.counters().0, after, "a read came after the next query");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_is_checked_and_tables_without_one_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut request) = with_rollouts(dir.path(), 1).await;
+    let head = store.run("lab", "alpha").await.unwrap();
+    let head = store.metrics.head(head.id).await.unwrap();
+    let sql = patient(store.clone());
+    for (from, live) in [
+        ("metrics", &[][..]),
+        ("runs", &["runs"]),
+        ("rollouts", &["rollouts"]),
+        ("rollouts CROSS JOIN metrics CROSS JOIN runs", &["runs", "rollouts"]),
+        ("(SELECT 1)", &[]),
+    ] {
+        request.sql = format!("SELECT count(*) AS n FROM {from}");
+        for snapshot in [None, Some(head)] {
+            let a = sql.query(&SqlRequest { snapshot, ..request.clone() }).await.unwrap();
+            assert_eq!((a.snapshot, &a.live[..]), (Some(head), live), "{from}");
+        }
+        for snapshot in [head + 1, -1] {
+            let e = sql.query(&SqlRequest { snapshot: Some(snapshot), ..request.clone() }).await.unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m.contains(&format!("the run is at snapshot {head}"))), "{e}");
+        }
+    }
+    let of_none = SqlRequest { sql: "SELECT name FROM runs".into(), snapshot: Some(head), ..SqlRequest::default() };
+    assert_eq!(sql.query(&of_none).await.unwrap_err().http_status(), 400);
 }

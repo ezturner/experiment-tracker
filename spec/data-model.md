@@ -30,7 +30,7 @@ Project
 ```
 
 - **Separate history lineage from checkpoint provenance.** Marin's 535B launcher forks history at step `390,250`, resumes training at global step `390,251`, averages **11 checkpoints** for model weights, and restores optimizer state from the final checkpoint. History lineage (`history_parent`) controls curve stitching; `checkpoint_inputs` records every artifact that initialized weights (`weights`), optimizer (`optimizer`), data loader (`dataloader`), or RL environment (`env_state`), along with optional blend `weight` and `source_step`.
-- **Inclusive `fork_step` & cross-run `Piece` addressing:** `fork_step` (`cutoff_step`) is strictly **inclusive**, so the parent's half-open step piece ends at `parent_end = fork_step + 1` (e.g., `fork_step = 390,250` → parent `0..390251`, child `390251..∞`). Every `Piece` addresses a globally unique `(run_id, attempt_id)` alongside both `step_range: Option<Range<i64>>` and `time_range_ms: Option<Range<i64>>` (for wall-time-only series under `Lineage`, derived from `[attempt.started_at, next_rewinding_attempt_cutoff_time_ms)`).
+- **Inclusive `fork_step` & cross-run `Piece` addressing:** `fork_step` (`cutoff_step`) is strictly **inclusive**, so the parent's half-open step piece ends at `parent_end = fork_step + 1` (e.g., `fork_step = 390,250` → parent `0..390251`, child `390251..∞`). Along a chain of forks, every ancestor ends at the lowest such boundary on the way to the queried run. Every `Piece` addresses a globally unique `(run_id, attempt_id)` alongside both `step_range: Option<Range<i64>>` and `time_range_ms: Option<Range<i64>>` (for wall-time-only series under `Lineage`, derived from `[attempt.started_at, next_rewinding_attempt_cutoff_time_ms)`).
 - **Pin parent revisions and prevent dangling deletes.** When a child run forks from `parent_run_id` at `fork_step`, the catalog pins `pinned_snapshot` on the parent and reference-counts parent segments (`trk_lineage_refs`) so deleting or compacting the parent cannot corrupt the child's history.
 
 ## Attempts and view modes
@@ -39,7 +39,7 @@ Restarts often rewind several hundred steps to an earlier checkpoint. One defaul
 
 | `ViewMode` | Semantics | Primary use |
 | --- | --- | --- |
-| **`Lineage`** *(default for charts & comparison)* | Resolves `history_parent` recursively and stitches ordered, non-overlapping half-open `Piece { attempt, start, end }` ranges. A rewind masks the entire abandoned suffix of older attempts, including metrics the new attempt has not emitted yet. | Loss curves, eval progression across forks, comparing two branches from their split point |
+| **`Lineage`** *(default for charts & comparison)* | Resolves `history_parent` recursively and stitches ordered, non-overlapping half-open `Piece { attempt, start, end }` ranges. A rewind masks the entire abandoned suffix of older attempts, including metrics the new attempt has not emitted yet. It starts at the attempt's `resume_step` from the moment the attempt exists, or else at its first logged step from the revision that made that step visible; older snapshots keep the full suffix. | Loss curves, eval progression across forks, comparing two branches from their split point |
 | **`Execution(attempt_id)`** | Restricts strictly to one attempt (and wall-time range). No inherited parent history, no older attempts. | Live health alerts (skipped steps, throughput drops, stall detection) where a retry must start fresh |
 | **`AllAttempts`** | Returns every attempt's raw ranges separately without masking abandoned suffixes. | Post-mortem debugging of crashes, NaN divergences before a rewind, and checkpoint regressions |
 
@@ -68,7 +68,7 @@ Scalar tables cannot efficiently store Marin's 48 layers × 384 experts (`18,432
 
 A run carries three distinct summary concepts that must never be silently conflated:
 
-1. **`latest_sample`**: The winning sample at the highest step (lowest `writer_id` breaks ties).
+1. **`latest_sample`**: The winning sample at the highest step of the current lineage (lowest `writer_id` breaks ties). A backfill of earlier steps does not change it. A rewind does: the value goes back to the newest sample that is still visible, and is empty if none is.
 2. **`explicit_summary`**: Values supplied by the user or explicitly aggregated by the client.
 3. **`checkpoint_score`**: Evaluation metrics explicitly bound to a saved checkpoint artifact.
 
@@ -90,7 +90,7 @@ Engines disagree on IEEE-754 edge cases. Every storage format, cache, and SQL qu
 ## MVCC snapshots, idempotency, and visibility watermarks
 
 - **Idempotency key & bounded receipt retention:** `(project, run, attempt, writer, seq)` with a BLAKE3 payload digest. Retrying identical bytes returns the original `Receipt { snapshot, duplicate: true }` even across restarts or sealing; mismatched bytes at the same key fail with `409 Conflict`. To prevent multi-hundred-million-row receipt index bloat on 704-GPU runs, each `(attempt, writer)` tracks a monotonic `min_retained_seq` watermark retaining at least the last `4,096` receipts (or 24h TTL); retries below `min_retained_seq` return `409 Conflict` (`ReceiptExpired`).
-- **Snapshot isolation & retention:** Each committed batch advances the run's monotonic `revision: i64`. Readers omit `snapshot` to pin the current head once per dashboard load, then pass that `snapshot` across all panels and SQL queries for a consistent view. Snapshots older than the compaction retention window (and not pinned by `trk_lineage_refs`) return `410 SnapshotExpired`.
+- **Snapshot isolation & retention:** Each committed batch advances the run's monotonic `revision: i64`. Readers omit `snapshot` to pin the current head once per dashboard load, then pass that `snapshot` across all panels and SQL queries for a consistent view of metric data. Run attributes and rollout files are not versioned and always read as current. Snapshots older than the compaction retention window (and not pinned by `trk_lineage_refs`) return `410 SnapshotExpired`. Describing a run at a snapshot follows it too: metrics, writers, sample and NaN counts and the first and last step leave out everything newer, and a step that was logged twice counts once.
 - **Deduplicate before filtering:** At the same `(attempt, writer, metric, step)` visible at `revision <= snapshot`, the highest `seq` wins regardless of arrival time. **No value predicate (`WHERE value > X`), aggregation, or `LIMIT` may execute before sequence deduplication.** If `seq=2` replaces `99.0` with `1.0`, `WHERE value > 50` must return zero rows.
 - **Four visibility watermarks:** Run status exposes separate monotonic watermarks so UIs and automated monitors can distinguish network lag, client buffering, and stalled training:
   1. `received_step` — accepted by server memory

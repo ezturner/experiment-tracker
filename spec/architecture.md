@@ -82,9 +82,9 @@ Server, wire, and browser budgets are measured separately so network transfer ne
 | **Client** `log()` time for 1,000 metrics (buffered WAL) | ≤ 0.15 ms | `1.8 µs` raw 4 KB WAL append; `0.13 ms` logging prototype |
 | **Client** steps lost after `kill -9` | 0 | `0` across repeated `kill -9` WAL tests |
 | **Storage** disk per scalar value (all 7 columns, realistic ML noise) | ≤ 5.5 B *(Parquet)* / ≤ 4.5 B *(Vortex)* | `5.31 B` Parquet `BSS+Delta+Zstd1` (`4.75 B` native `f32`); `4.08 B` Vortex Compact |
-| **Server** durable live write ack (64 concurrent writers × 1k metrics) | ≤ 10 ms p95 *(local)* / ≤ 60 ms *(cloud GC)* | `1.54 ms p50 / 2.59 ms p95` local binary group-commit WAL (`37.4 M/s`) |
+| **Server** durable live write ack (64 concurrent writers × 1k metrics) | ≤ 10 ms p95 *(local)* / ≤ 60 ms *(cloud GC)* | `1.54 ms p50 / 2.59 ms p95` (`37.4 M/s`) for group commit alone, in a [prototype](../benchmarks/storage/README.md#52-bench-4-results-binary-group-commit-wal--live-ring-buffer--singleflight) without HTTP or receipts |
 | **Server** 50-chart band overview (whole 393k-step Marin run, 1.26B values) | ≤ 10 ms p95 | `0.081 ms p50 / 0.139 ms p95` precomputed dyadic band pyramid; `10.4 ms` custom rank subset |
-| **Server** 50-chart live dashboard under 64 concurrent writers + 8 readers | ≤ 15 ms p95 | `0.57 ms p50 / 0.98 ms p95` from live ring buffer + singleflight |
+| **Server** 50-chart live dashboard under 64 concurrent writers + 8 readers | ≤ 15 ms p95 | `0.57 ms p50 / 0.98 ms p95` inside the same prototype, without HTTP |
 | **Server** 1-metric zoom (exact byte-range out of 500 metrics × 64 writers) | ≤ 10 ms p95 *(warm)* | `0.85 ms p50 / 1.32 ms p95` (`247×` less I/O than whole-file reads) |
 | **Server** 127,114-run project table filter + sort (top 50) | ≤ 25 ms p95 | `0.17 ms p50 / 0.20 ms p95` in-memory columnar summary cache (`5.36 ms` indexed SQLite) |
 | **Server** MoE expert routing exact range sum (48 layers × 384 experts) | ≤ 10 ms p95 | `1.17 ms` via 256-step `u64` prefix blocks (`46.3 ms` full scan) |

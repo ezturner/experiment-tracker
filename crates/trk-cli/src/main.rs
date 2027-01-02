@@ -332,9 +332,10 @@ async fn check_store(args: &StoreArgs, rounds: usize) -> Result<bool> {
         r.problems.iter().for_each(|p| say!("DAMAGED {p}"));
         ok = r.problems.is_empty();
         say!(
-            "{place}: {} segments, {:.1} M rows, {}: {}",
+            "{place}: {} segments, {:.1} M rows, {} profile and rollout files, {}: {}",
             r.segments,
             r.rows as f64 / 1e6,
+            r.tables,
             mib(r.bytes),
             if ok { "every row, index and tile verified".into() } else { format!("{} damaged", r.problems.len()) }
         );

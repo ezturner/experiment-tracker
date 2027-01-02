@@ -330,6 +330,37 @@ both_modes!(groups_are_answered_from_the_cache, env, {
     api.server.stop().await.unwrap();
 });
 
+both_modes!(a_rank_registered_later_renames_what_was_cached, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    api.frame(RUN, key, &series(ids.metrics[0], 0..10, |_| 1.0), &FixedCountsBatch::default()).await.ok();
+    let fork = json!({ "name": "child", "history_parent": { "parent_run": "r1", "fork_step_inclusive": 9 } });
+    assert_eq!(api.post("/v1/projects/demo/runs", fork).await.status, StatusCode::CREATED);
+    let child = "/v1/projects/demo/runs/child";
+    let attempt = api.post(&format!("{child}/attempts"), json!({})).await.ok().json();
+    let ask = json!({ "kind": "scan", "metric": "loss", "snapshot": attempt["snapshot"] });
+    let asked = async || {
+        let r = api.query(child, ask.clone()).await;
+        (ints::<Int32Type>(&r.table(), "writer")[0], r.header(headers::PATH) == "cache")
+    };
+    let join = async |rank: i32| {
+        let path = format!("{child}/attempts/{}/writers", attempt["attempt_id"]);
+        let w = api.post(&path, json!({ "label": format!("rank {rank}"), "rank": rank })).await.ok().json();
+        w["writer_id"].as_i64().unwrap() as i32
+    };
+    assert_eq!(asked().await, (ids.writers[0], false));
+    assert_eq!(asked().await, (ids.writers[0], true));
+    // A rank the parent never had changes nothing about what it logged.
+    join(1).await;
+    assert_eq!(asked().await, (ids.writers[0], true));
+    let renamed = join(0).await;
+    assert_ne!(renamed, ids.writers[0]);
+    assert_eq!(asked().await, (renamed, false));
+    assert_eq!(asked().await, (renamed, true));
+    api.server.stop().await.unwrap();
+});
+
 both_modes!(sql_reads_and_never_writes, env, {
     let api = env.serve(Options::default()).await;
     let ids =
@@ -361,6 +392,21 @@ both_modes!(sql_reads_and_never_writes, env, {
     let r = api.request(Method::POST, "/v1/query/sql").header("accept", "application/json").json(&ask);
     let r = api.send(r).await.ok().json();
     assert_eq!((&r["rows"][0]["name"], &r["truncated"]), (&json!("r1"), &json!(false)));
+    // Two columns of one name are both there, under the labels `columns` lists.
+    let twice = "SELECT runs.name, metrics.name FROM runs CROSS JOIN metrics WHERE metrics.name = 'train/loss'";
+    let ask = json!({ "sql": twice, "project": "demo", "run": "r1" });
+    let r = api.request(Method::POST, "/v1/query/sql").header("accept", "application/json").json(&ask);
+    let r = api.send(r).await.ok().json();
+    assert_eq!(r["columns"], json!(["name", "name_2"]));
+    assert_eq!(r["rows"], json!([{ "name": "r1", "name_2": "train/loss" }]));
+    // What does not follow the snapshot is named; a snapshot still to come is no snapshot.
+    assert_eq!((&r["live_tables"], &r["snapshot"]), (&json!(["runs"]), &detail["snapshot"]));
+    let r = sql("SELECT runs.name, reward FROM rollouts CROSS JOIN runs").await;
+    assert_eq!(r.headers[headers::LIVE_TABLES], "runs,rollouts");
+    assert!(!sql("SELECT name FROM metrics").await.headers.contains_key(headers::LIVE_TABLES));
+    let next = detail["snapshot"].as_i64().unwrap() + 1;
+    let ask = json!({ "sql": "SELECT name FROM runs", "project": "demo", "run": "r1", "snapshot": next });
+    api.post("/v1/query/sql", ask).await.error(400, "Invalid");
 
     for write in [
         "DROP TABLE runs",
@@ -403,6 +449,12 @@ both_modes!(sql_reads_and_never_writes, env, {
     assert!((1000..1010).contains(&gap[0]) && (4990..5000).contains(&gap[1]), "{gap:?}");
     let old = api.get(&format!("{RUN}/health?snapshot={}", h["snapshot"])).await.ok().json();
     assert_eq!((&old["loss"], &old["live"]), (&h["loss"], &json!(false)));
+    // So does the run itself, and a snapshot that it has not reached is refused.
+    let steps = |d: &Value| d["metrics"].as_array().unwrap().iter().map(|m| m["last"].as_i64()).max().unwrap();
+    let then = api.get(&format!("{RUN}?snapshot={}", h["snapshot"])).await.ok().json();
+    let now = api.get(RUN).await.ok().json();
+    assert_eq!((&then["snapshot"], steps(&then), steps(&now)), (&h["snapshot"], Some(999), Some(5999)));
+    api.get(&format!("{RUN}?snapshot=1000000")).await.error(400, "Invalid");
     api.server.stop().await.unwrap();
 });
 
@@ -508,6 +560,17 @@ async fn bad_input_gets_a_clear_answer() {
     raw("application/json", b"{".to_vec()).await.error(400, "Invalid");
     raw(trk_core::ipc::STREAM_TYPE, b"ARROW1".to_vec()).await.error(400, "Invalid");
     raw("application/json", vec![b' '; trk_server::MAX_BODY + 1]).await.error(413, "TooLarge");
+    // Well within the limit as JSON, but not as the frame it is logged as.
+    let routing = api.post(&format!("{RUN}/schemas"), json!({ "type": "routing", "experts": 384 })).await.ok().json();
+    let counts = |step| {
+        json!({ "metric": "moe/layer_0/expert_counts", "step": step, "schema_id": routing["schema_id"],
+                "counts": vec![1; 384] })
+    };
+    let wide: Vec<Value> = (0..11_000).map(counts).collect();
+    let body = json!({ "attempt": key.attempt, "writer": key.writer, "seq": 2, "fixed_counts": wide });
+    let body = serde_json::to_vec(&body).unwrap();
+    assert!(body.len() < trk_server::MAX_BODY);
+    raw("application/json", body).await.error(413, "TooLarge");
     let mut big = ScalarColumns::default();
     big.push(ids.metrics[0], Some(1 << 60), None, None, 1.0);
     api.frame(RUN, Key { seq: 2, ..key }, &big, &FixedCountsBatch::default()).await.error(400, "Invalid");
@@ -697,11 +760,17 @@ both_modes!(profiles_and_rollouts_go_in_and_come_out, env, {
     let s = r.json();
     assert_eq!((&s["p50_ms"], &s["p99_ms"], &s["straggler_rank"]), (&31.0.into(), &51.0.into(), &1.into()));
     let slow = &s["ranks"][1];
-    for (name, want) in
-        [("compute_ms", 20.0), ("nccl_comm_ms", 30.0), ("h2d_ms", 0.0), ("ckpt_idle_ms", 1.0), ("total_ms", 51.0)]
-    {
+    for (name, want) in [
+        ("compute_ms", 20.0),
+        ("nccl_comm_ms", 30.0),
+        ("h2d_ms", 0.0),
+        ("ckpt_idle_ms", 1.0),
+        ("total_ms", 51.0),
+        ("elapsed_ms", 51.0),
+    ] {
         assert_eq!(slow[name], want, "{name} in {slow}");
     }
+    assert_eq!((&s["ranked_by"], &list.json()[0]["ranked_by"]), (&"elapsed".into(), &"elapsed".into()));
     assert_eq!((&slow["label"], &slow["temp_c"], &slow["node"]), (&"gpu_01".into(), &83.0.into(), &"node-00".into()));
 
     let f = get("/traces/flame?step=40&target=1&ref=median").await.ok().json();
@@ -834,6 +903,41 @@ both_modes!(profiles_and_rollouts_go_in_and_come_out, env, {
     );
     assert_eq!(cross_run["delta_ms"], 30.0);
 });
+
+/// An upload that stalls while the server stops is cut off, and the caller hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_cuts_off_a_request_says_so() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let points = json!({ "attempt": ids.attempt, "writer": ids.writers[0], "seq": 1,
+        "points": [{ "metric": "loss", "step": 1, "value": 1.0 }] })
+    .to_string();
+    let mut tcp = tokio::net::TcpStream::connect(api.server.addr).await.unwrap();
+    let head = format!(
+        "POST {RUN}/batches HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        points.len()
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut accepted = [0; 25];
+    tcp.read_exact(&mut accepted).await.unwrap();
+    assert_eq!(&accepted, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    let stopped = api.server.stop().await;
+    assert!(matches!(stopped, Err(trk_core::Error::Unavailable(_))), "{stopped:?}");
+    // Even so the directory is free, and the rest of the upload changes nothing.
+    let store = trk_store::Store::open(env.config()).await.unwrap();
+    let run = store.run("demo", "r1").await.unwrap().id;
+    let head = store.metrics.head(run).await.unwrap();
+    let _ = tcp.write_all(points.as_bytes()).await;
+    let mut late = vec![];
+    let _ = tcp.read_to_end(&mut late).await;
+    assert!(late.is_empty(), "{}", String::from_utf8_lossy(&late));
+    assert_eq!(store.metrics.head(run).await.unwrap(), head);
+    store.close().await.unwrap();
+}
 
 both_modes!(no_cache_recomputes_every_query, env, {
     let mut cfg = env.config();

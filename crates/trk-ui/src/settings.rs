@@ -772,7 +772,9 @@ fn row_hints(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
 
 fn row_snapshot(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
     let t = cx.t;
-    let per_column = matches!(cx.scene.screen, Screen::Compare | Screen::Evals);
+    let compare = cx.scene.screen == Screen::Compare;
+    let evals = cx.scene.screen == Screen::Evals;
+    let is_pinned = cx.scene.is_pinned();
     let pinned = cx.scene.snap;
     let live_snap = cx.session.snapshot(cx.scene);
     let mut toggle = false;
@@ -784,17 +786,32 @@ fn row_snapshot(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
             id: "snapshot",
             title: "Snapshot Pinning",
             description: "Freeze reads at a single snapshot ID so curves, tables, and SQL stay reproducible.",
-            modified: !per_column && pinned.is_some(),
+            modified: !compare && is_pinned,
             divider,
         },
         |ui, rect| {
-            if per_column {
+            if compare {
                 place(
                     ui.painter(),
                     rect,
                     Align2::RIGHT_CENTER,
                     Spans::new("Per-column snapshots", font::mono(), t.ink_secondary),
                 );
+            } else if evals {
+                let (status, status_color, btn_id, btn_label, accent) = if is_pinned {
+                    ("Pinned · per-column", t.spike_amber, "btn_snap_resume", "Resume live", Some(t.spike_amber))
+                } else {
+                    ("Live · per-column", t.ink_secondary, "btn_snap_pin", "Pin", None)
+                };
+                let btn_w = Spans::new(btn_label, font::small(), accent.unwrap_or(t.ink_primary))
+                    .galley(ui.painter())
+                    .size()
+                    .x
+                    .ceil()
+                    + 18.0;
+                let status_r = Rect::from_min_max(rect.min, pos2(rect.right() - btn_w - 10.0, rect.bottom()));
+                place(ui.painter(), status_r, Align2::RIGHT_CENTER, Spans::new(status, font::mono(), status_color));
+                toggle = action_button(ui, t, rect, btn_id, btn_label, accent);
             } else if let Some(s) = pinned {
                 let btn_label = "Resume live";
                 let btn_w =
@@ -829,12 +846,8 @@ fn row_snapshot(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
             }
         },
     );
-    if reset {
-        cx.scene.snap = None;
-        cx.session.refresh_run();
-    } else if toggle {
-        cx.scene.snap = if pinned.is_some() { None } else { live_snap };
-        cx.session.refresh_run();
+    if (reset && is_pinned) || toggle {
+        cx.session.toggle_pin(cx.scene);
     }
 }
 

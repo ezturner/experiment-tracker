@@ -1,0 +1,68 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== durability ==
+
+running 11 tests
+test damaged_interior_commit_must_fail_closed ... Journal ends [101, 202, 305], now 101 bytes. First/third project visible true/false
+
+thread 'damaged_interior_commit_must_fail_closed' (4161528) panicked at target/architecture-review-0af86bf/reviewers/durability/probe.rs:162:5:
+Preserve later commits on a CRC failure
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test http::batch_over_frame_limit_must_be_rejected_or_replay ... HTTP 200, 9492963 JSON bytes, WAL file 17424128 bytes, due [], {"duplicate":false,"snapshot":2,"watermarks":{"durable_step":10999,"received_step":10999,"remote_step":null,"visible_step":10999}}
+store check (exit status: 1): trk: corrupt: WAL record: too large: frame is over 16 MiB
+
+thread 'http::batch_over_frame_limit_must_be_rejected_or_replay' (4161532) panicked at target/architecture-review-0af86bf/reviewers/durability/http.rs:86:43:
+an acknowledged batch must allow unsealed restart: Corrupt("WAL record: too large: frame is over 16 MiB")
+FAILED
+test http::explicitly_sealed_batch_reopens ... HTTP 200, 9492963 JSON bytes, WAL file 17424128 bytes, due [], {"duplicate":false,"snapshot":2,"watermarks":{"durable_step":10999,"received_step":10999,"remote_step":null,"visible_step":10999}}
+POST /seal {"sealed":1}
+store check (exit status: 0): <tempdir>: 1 segments, 0.0 M rows, 0.2 MiB: every row, index and tile verified
+ok
+test http::largest_fitting_batch_reopens ... HTTP 200, 9139587 JSON bytes, WAL file 16776272 bytes, due [], {"duplicate":false,"snapshot":2,"watermarks":{"durable_step":10590,"received_step":10590,"remote_step":null,"visible_step":10590}}
+store check (exit status: 0): <tempdir>: 0 segments, 0.0 M rows, 0.0 MiB: every row, index and tile verified
+store check (exit status: 0): 2027-01-01T01:02:17.072619Z  INFO replaying 2 WAL records
+ok
+test interrupted_final_commit_can_be_discarded ... ok
+test latest_wal_must_reject_interior_damage ... WAL ends [176, 312, 448], now 176 bytes, sidelined 272 bytes. Visible rows 1/3
+
+thread 'latest_wal_must_reject_interior_damage' (4161778) panicked at target/architecture-review-0af86bf/reviewers/durability/probe.rs:186:5:
+A later intact WAL record follows a damaged frame
+FAILED
+test malformed_current_is_refused_without_truncation ... ok
+test missing_current_must_not_reset_identity ... store check (exit status: 0): <tempdir>: 1 segments, 0.0 M rows, 0.0 MiB: every row, index and tile verified
+store check (exit status: 0): <tempdir>: 0 segments, 0.0 M rows, 0.0 MiB: every row, index and tile verified
+store check (exit status: 0): 2027-01-01T01:02:17.440792Z  WARN skipping a WAL record of unknown run 1
+2027-01-01T01:02:17.440805Z  WARN skipping a WAL record of unknown run 1
+2027-01-01T01:02:17.440806Z  WARN skipping a WAL record of unknown run 1
+2027-01-01T01:02:17.440806Z  WARN skipping a WAL record of unknown run 1
+Old run ID 1, unrelated run ID 1, unrelated rows before restart 0, values after restart [1.0, 2.0, 3.0]
+Generation 1 journal before/after open: 3285 / 0 bytes
+
+thread 'missing_current_must_not_reset_identity' (4161785) panicked at target/architecture-review-0af86bf/reviewers/durability/probe.rs:109:5:
+An existing store lost its catalog pointer. Stop before reinitializing.
+FAILED
+test older_wal_rejects_interior_damage ... ok
+test rotation_must_preserve_acks_when_retries_fail ... CURRENT after rotation {"generation":2}, old journal lengths 67137385 -> 67137488 -> 67137591, acked [true, true], visible [true, false]
+
+thread 'rotation_must_preserve_acks_when_retries_fail' (4161960) panicked at target/architecture-review-0af86bf/reviewers/durability/probe.rs:231:5:
+A successful commit must survive rotation and restart
+FAILED
+test writable_catalog_must_retain_lock_or_refuse_stale_write ... Assigned IDs 1, 1, after restart one -> two, two -> two
+
+thread 'writable_catalog_must_retain_lock_or_refuse_stale_write' (4161965) panicked at target/architecture-review-0af86bf/reviewers/durability/probe.rs:263:5:
+a retained writable handle allocated the same project ID as a second writer
+FAILED
+
+failures:
+
+failures:
+    damaged_interior_commit_must_fail_closed
+    http::batch_over_frame_limit_must_be_rejected_or_replay
+    latest_wal_must_reject_interior_damage
+    missing_current_must_not_reset_identity
+    rotation_must_preserve_acks_when_retries_fail
+    writable_catalog_must_retain_lock_or_refuse_stale_write
+
+test result: FAILED. 5 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.42s
+
+Suites with failing assertions: durability

@@ -391,7 +391,9 @@ fn metric_tree_sidebar(s: &AppState, c: &Colors) -> El {
                     .fill(if pinned { c.bg_selected } else { c.bg_panel })
                     .hover(c.bg_hover)
                     .on_press(move |s: &mut AppState| {
-                        s.scene.pinned_metric = if s.scene.pinned_metric == Some(m_id) { None } else { Some(m_id) };
+                        if s.scene.pinned_metric.take_if(|m| *m == m_id).is_none() {
+                            s.open(|scene, d| scene.open_metric(d, m_id));
+                        }
                         s.mark_dirty();
                     })
                     .child(el().size(6.0, 6.0).fill(dot_col))
@@ -419,9 +421,7 @@ fn metric_tree_sidebar(s: &AppState, c: &Colors) -> El {
                     .hover(c.bg_hover)
                     .on_press(move |s: &mut AppState| {
                         if is_layers {
-                            s.scene.group = Some(gkey.clone());
-                            s.scene.heatmap = true;
-                            s.mark_dirty();
+                            s.open(|scene, d| scene.open_group(d, &gkey));
                         }
                     })
                     .child(

@@ -1,0 +1,69 @@
+    Finished `release` profile [optimized] target(s) in 0.12s
+== integrations ==
+
+running 9 tests
+test brief_rollout_fits_after_multilingual_diff ... default response 1601 bytes, rows=[], more=1, diff lines=6
+
+thread 'brief_rollout_fits_after_multilingual_diff' (4171326) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:244:5:
+assertion failed: size < 1500
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test cli_tsv_keeps_trailing_null_rows ... json 2 rows · 2.3ms · RO
+tsv 2 rows · 1.1ms · RO
+tsv 2 rows · 1.7ms · RO
+
+thread 'cli_tsv_keeps_trailing_null_rows' (4171562) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:216:5:
+assertion `left == right` failed
+  left: "run_group\n"
+ right: "run_group\n\n\n"
+FAILED
+test client_supplied_step_overrides_the_line_number ... ok
+test distinct_project_names_keep_distinct_runs ... original native record after second startup has 2 attempts, state "running"
+first={"bucket":{"displayName":"first","id":"run-1"},"inserted":true} second={"bucket":{"displayName":"second","id":"run-1"},"inserted":false} original name after second="second"
+
+thread 'distinct_project_names_keep_distinct_runs' (4171885) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:105:5:
+assertion `left == right` failed
+  left: String("second")
+ right: "first"
+FAILED
+test mcp_run_typo_hint_keeps_project ... following the unscoped hint yields "the store holds several projects; pass project: team--demo, other"
+with a configured default the same unscoped call returns project "other"
+
+thread 'mcp_run_typo_hint_keeps_project' (4171987) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:269:5:
+{"error":"NotFound","message":"run 'r-typo' not found","next_hint":"list_runs(filter=\"r\")"}
+FAILED
+test nonfinite_summary_round_trips ... 
+thread 'nonfinite_summary_round_trips' (4172193) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:162:5:
+assertion `left == right` failed
+  left: (Null, Null)
+ right: (String("NaN"), String("-Infinity"))
+FAILED
+test normal_resume_and_overlapping_stream_retries_are_stable ... ok
+test replayed_resume_starts_one_attempt ... 
+thread 'replayed_resume_starts_one_attempt' (4172370) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:124:5:
+assertion `left == right` failed
+  left: (3, 2)
+ right: (2, 1)
+FAILED
+test shorter_replacement_resumes_from_its_own_offset ... history tail step=0, returned offset=3, next stored automatic step=3
+
+thread 'shorter_replacement_resumes_from_its_own_offset' (4172478) panicked at target/architecture-review-0af86bf/reviewers/integrations/probe.rs:147:5:
+assertion `left == right` failed
+  left: (3, 3)
+ right: (1, 1)
+FAILED
+
+failures:
+
+failures:
+    brief_rollout_fits_after_multilingual_diff
+    cli_tsv_keeps_trailing_null_rows
+    distinct_project_names_keep_distinct_runs
+    mcp_run_typo_hint_keeps_project
+    nonfinite_summary_round_trips
+    replayed_resume_starts_one_attempt
+    shorter_replacement_resumes_from_its_own_offset
+
+test result: FAILED. 2 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
+
+Suites with failing assertions: integrations

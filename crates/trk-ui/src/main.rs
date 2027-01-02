@@ -11,6 +11,8 @@ mod evals;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod gpu;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod headless;
 mod ledger;
 mod paint;
 mod plot;
@@ -71,7 +73,7 @@ mod native {
         #[arg(long, env = "TRK_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Read a data directory directly, without any server.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", hide = cfg!(not(feature = "directory")))]
         dir: Option<PathBuf>,
         /// runs, run, routing, compare, traces, rollouts or evals
         #[arg(long)]

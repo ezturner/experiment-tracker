@@ -209,7 +209,7 @@ impl Plan {
             Op::Attempt(attempt),
             Op::Writer(writer),
             Op::Event { run: self.run, event: alert },
-            Op::Head { run: self.run, head: RunHead { head, covered_rev: head, snapshot_floor: 0 } },
+            Op::Head { run: self.run, head: RunHead { head, covered_rev: head, ..RunHead::default() } },
         ]
     }
 }

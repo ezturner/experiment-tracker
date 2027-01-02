@@ -96,8 +96,8 @@ const TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "straggler_summary",
-        about: "The slowest GPU of a profiled step against the median, p99, or another step/run, and the 5 spans that \
-                cost it the most.",
+        about: "The GPU that took longest over a profiled step, against the median, p99, or another step/run, and the \
+                5 spans it spent the most extra work on.",
         args: &[
             PROJECT,
             RUN,
@@ -355,14 +355,19 @@ impl Tools {
         let run = given.get("run").or(given.get("run_a")).and_then(Value::as_str);
         // The first word of a mistyped name still finds its relatives.
         let word = run.and_then(|r| r.split(['-', '_', '/', ' ']).find(|w| !w.is_empty()));
+        // Without the project that was asked about, a list may be refused or show another one's runs.
+        // A project that does not exist is left out, and the refusal names those that do.
+        let project = given.get("project").filter(|p| p.is_string() && !message.starts_with("project '"));
+        let list = |word: Option<&str>| {
+            let args = [("project", project.cloned()), ("filter", word.map(|w| json!(w)))];
+            call("list_runs", &args.into_iter().filter_map(|(k, v)| Some((k, v?))).collect::<Vec<_>>())
+        };
         let hint = match (e, tool.name) {
-            (Error::NotFound(m), _) if m.starts_with("this run has no") => call("list_runs", &[]),
+            (Error::NotFound(m), _) if m.starts_with("this run has no") => list(None),
             (Error::NotFound(m), _) if m.contains(" at step ") => {
                 format!("{} without step reads the newest", tool.name)
             }
-            (Error::NotFound(_), _) => {
-                call("list_runs", &word.map(|w| ("filter", json!(w))).into_iter().collect::<Vec<_>>())
-            }
+            (Error::NotFound(_), _) => list(word),
             (Error::Invalid(_), "query_sql") => sql::HINT.to_owned(),
             (Error::Busy(_) | Error::Unavailable(_), _) => "try again in a moment".to_owned(),
             (Error::TooLarge(_), _) => "ask for less: aggregate, or add a WHERE".to_owned(),

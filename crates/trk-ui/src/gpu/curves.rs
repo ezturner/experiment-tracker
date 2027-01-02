@@ -187,6 +187,15 @@ struct Scratch {
 struct Panels(HashMap<egui::Id, Panel>);
 
 impl Curves {
+    /// Where the buffers of a plot are kept. `place` says where it is drawn and not what it shows: they
+    /// are used again for what comes next, and never freed.
+    pub fn place(ui: &egui::Ui, place: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
+        let id = ui.scope_id().with(place);
+        #[cfg(test)]
+        tests::SEEN.with_borrow_mut(|s| s.insert(id));
+        id
+    }
+
     fn plan(&self) -> Plan {
         match &self.source {
             Source::Band(s) => Plan::new(s.visible(self.viewport), s.gpu.len(), self.size[0]),
@@ -537,8 +546,14 @@ impl CallbackTrait for Curves {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::{cell::RefCell, collections::HashSet};
+
+    thread_local! {
+        /// Every place asked for so far.
+        pub static SEEN: RefCell<HashSet<egui::Id>> = RefCell::default();
+    }
 
     #[test]
     fn every_pixel_covers_as_many_buckets_and_the_same_ones_while_panning() {

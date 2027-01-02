@@ -2,6 +2,7 @@
 
 use super::{
     counts::{CountRow, CountSource},
+    query::Tally,
     rows::Rows,
     write::{SeriesSource, SeriesSpec},
 };
@@ -19,21 +20,39 @@ pub struct LiveSeries {
     pub rows: Rows,
     /// `(at, seq)` never went backwards.
     sorted: bool,
+    /// Every sample came at a later step than the one before, so none replaced another.
+    rising: bool,
     pub first: i64,
     pub last: i64,
     pub nans: i64,
 }
 
 impl LiveSeries {
-    /// Sample at the highest step; the highest `seq` if it was corrected.
-    pub fn latest(&self) -> Option<(i64, f64)> {
+    /// `(at, seq, value)` of the sample at the highest step in `clip`; the highest `seq` if it was
+    /// corrected.
+    pub fn latest(&self, clip: Range<i64>) -> Option<(i64, i64, f64)> {
         let r = &self.rows;
         let i = if self.sorted {
-            r.len().checked_sub(1)?
+            r.at.partition_point(|at| *at < clip.end).checked_sub(1).filter(|i| r.at[*i] >= clip.start)?
         } else {
-            (0..r.len()).max_by_key(|i| (r.at[*i], r.seq[*i], *i))?
+            (0..r.len()).filter(|i| clip.contains(&r.at[*i])).max_by_key(|i| (r.at[*i], r.seq[*i], *i))?
         };
-        Some((r.at[i], r.val[i]))
+        Some((r.at[i], r.seq[i], r.val[i]))
+    }
+
+    /// The part that `clip` and `snapshot` show, unless telling takes a sort.
+    pub(super) fn tally(&self, clip: &Range<i64>, snapshot: i64) -> Option<Tally> {
+        let r = &self.rows;
+        if !self.rising {
+            return None;
+        }
+        // Rows are in arrival order, so the visible ones come first.
+        let at = &r.at[..r.rev.partition_point(|rev| *rev <= snapshot)];
+        let (from, to) = (at.partition_point(|a| *a < clip.start), at.partition_point(|a| *a < clip.end));
+        let (Some(first), Some(last)) = (at[..to].get(from), at[..to].last()) else { return Some(Tally::NONE) };
+        let nan =
+            if to - from == r.len() { self.nans } else { r.val[from..to].iter().filter(|v| v.is_nan()).count() as i64 };
+        Some(Tally { samples: (to - from) as i64, nan, first: *first, last: *last })
     }
 }
 
@@ -44,13 +63,20 @@ pub struct MemTable {
     pub counts: FxHashMap<(i32, i32), BTreeMap<i32, Vec<CountRow>>>,
     pub bytes: usize,
     pub rows: u64,
-    /// When the oldest row arrived.
+    /// When the oldest revision arrived. It may have brought no rows. 0 if there is none.
     pub since_ms: i64,
 }
 
 impl MemTable {
     pub fn is_empty(&self) -> bool {
         self.rows == 0
+    }
+
+    /// A revision arrived that has to be sealed.
+    pub fn pending(&mut self, received_ms: i64) {
+        if self.since_ms == 0 {
+            self.since_ms = received_ms;
+        }
     }
 
     /// Adds one batch; returns the bytes it occupies.
@@ -76,6 +102,7 @@ impl MemTable {
             let s = writers.entry(writer).or_insert_with(|| LiveSeries {
                 rows: Rows::default(),
                 sorted: true,
+                rising: true,
                 first: i64::MAX,
                 last: i64::MIN,
                 nans: 0,
@@ -90,6 +117,7 @@ impl MemTable {
                 let r = &mut s.rows;
                 if let (Some(a), Some(q)) = (r.at.last(), r.seq.last()) {
                     s.sorted &= (*a, *q) <= (at[k], seq);
+                    s.rising &= *a < at[k];
                 }
                 if scalars.source_step[k] != NULL || !r.src.is_empty() {
                     r.src.resize(r.at.len(), NULL);
@@ -155,6 +183,27 @@ impl MemTable {
         out
     }
 
+    /// Smallest and largest step an attempt had logged here by `snapshot`.
+    pub fn steps(&self, attempt: i32, snapshot: i64) -> Option<[i64; 2]> {
+        let mut out: Option<[i64; 2]> = None;
+        let mut widen = |lo: i64, hi: i64| out = Some(out.map_or([lo, hi], |[a, b]| [a.min(lo), b.max(hi)]));
+        let scalars = self.scalars.iter().filter(|((a, _), (clock, _))| *a == attempt && *clock == Clock::Step);
+        for s in scalars.flat_map(|(_, (_, writers))| writers.values()) {
+            // Rows are in arrival order, so the visible ones come first.
+            let n = s.rows.rev.partition_point(|rev| *rev <= snapshot);
+            if n == s.rows.len() {
+                widen(s.first, s.last);
+            } else {
+                s.rows.at[..n].iter().for_each(|at| widen(*at, *at));
+            }
+        }
+        let counts = self.counts.iter().filter(|((a, _), _)| *a == attempt).flat_map(|(_, writers)| writers.values());
+        for r in counts.flat_map(|rows| rows.iter().take_while(|r| r.rev <= snapshot)) {
+            widen(r.at, r.at);
+        }
+        out
+    }
+
     pub fn attempts(&self) -> Vec<i32> {
         let mut ids: Vec<i32> = self.scalars.keys().chain(self.counts.keys()).map(|k| k.0).collect();
         ids.sort_unstable();
@@ -162,13 +211,16 @@ impl MemTable {
         ids
     }
 
-    pub fn remove_attempt(&mut self, attempt: i32) {
+    /// Returns how many bytes that frees.
+    pub fn remove_attempt(&mut self, attempt: i32) -> usize {
+        let before = self.bytes;
         self.scalars.retain(|k, _| k.0 != attempt);
         self.counts.retain(|k, _| k.0 != attempt);
         let scalars = self.scalars.values().flat_map(|(_, w)| w.values()).map(|s| s.rows.len()).sum::<usize>();
         let counts = || self.counts.values().flat_map(|w| w.values()).flatten();
         self.bytes = scalars * ROW_BYTES + counts().map(CountRow::weight).sum::<usize>();
         self.rows = (scalars + counts().count()) as u64;
+        before - self.bytes
     }
 }
 

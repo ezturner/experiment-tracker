@@ -169,6 +169,8 @@ pub struct Link {
     pub hover_step: Option<i64>,
     /// Pinned snapshot.
     pub snap: Option<i64>,
+    /// One for each of `runs`, where they are pinned to different ones. Empty follows the run.
+    pub snaps: Vec<String>,
     pub filter: Option<String>,
     pub sort: Option<String>,
     /// Active Fleet morning-coffee triage preset on Screen 1.
@@ -320,6 +322,7 @@ impl Link {
                 "sweep" => l.sweep = flag(&v) == Some(true),
                 "hover_step" => l.hover_step = v.parse().ok().filter(|s: &i64| *s >= 0),
                 "snap" => l.snap = v.parse().ok(),
+                "snaps" => l.snaps = v.split(',').map(str::to_owned).collect(),
                 "q" => l.filter = text(),
                 "sort" => l.sort = text(),
                 "fleet" => l.fleet = flag(&v) == Some(true),
@@ -475,6 +478,9 @@ impl Link {
             let names: Vec<String> = self.runs.iter().map(|r| trk_viz_data::client::encode(r)).collect();
             out.push(format!("runs={}", names.join(",")));
         }
+        if !self.snaps.is_empty() {
+            out.push(format!("snaps={}", self.snaps.join(",")));
+        }
         if self.webgl {
             let mut put = |k: &str, v: &str| out.push(format!("{k}={v}"));
             put("renderer", "webgl2");
@@ -547,6 +553,7 @@ mod tests {
             sweep: true,
             hover_step: Some(352_318),
             snap: Some(1428),
+            snaps: vec!["3".into(), String::new()],
             filter: Some("lr <= 3e-4 loss < 2.2".into()),
             sort: Some("loss_lst:asc".into()),
             fleet: true,

@@ -10,8 +10,8 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 - Use `Authorization: Bearer <token>` for authenticated requests. The server requires a token for non-loopback listeners. Project scopes are proposed for shared deployments.
 - **Standard response headers on queries:**
   - `X-Trk-Snapshot`: pinned monotonic run revision (`i64`)
-  - `X-Trk-Lineage-Epoch`: increments on any rewind/fork change (clients invalidate cached buckets when changed)
-  - `X-Trk-Truncate-From`: optional step cutoff when a rewind masked earlier cached buckets
+  - `X-Trk-Lineage-Epoch`: increments on any rewind/fork change, including the first step sample of an attempt that declared no `resume_step` (clients invalidate cached buckets when changed)
+  - `X-Trk-Truncate-From`: present on a `since_snapshot` query when some attempt took over, or moved back where it takes over, after that snapshot. The answer is then a full one, and clients replace every cached bucket from this step on
   - `X-Trk-Path`: `live_ring | pyramid_band | pyramid_writer | byte_range_exact | mixed | cache`
   - `X-Trk-Width`: chosen power-of-two bucket width (`i64`)
   - `X-Trk-Rows`: returned Arrow row count
@@ -31,10 +31,10 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `POST /v1/projects/{project}/runs/{run}/attempts` | `json` / `json` | Create/join an attempt (idempotent on `client_attempt_token` so 64 ranks attach to **one** attempt) → `{ attempt_id, attempt_number }` |
 | `POST /v1/projects/{project}/runs/{run}/attempts/{attempt}/writers` | `json` / `json` | Register `Writer { label, cluster?, node?, rank?, local_rank?, gpu?, role }` → `{ writer_id, logical_slot }` |
 | `POST /v1/projects/{project}/runs/{run}/schemas` | `json` / `json` | Register `HistogramSchema` (bin edges) or MoE `Placement` (physical-to-logical expert permutation `Vec<u32>`) → `{ schema_id?, placement_id? }` |
-| `GET /v1/projects/{project}/runs/{run}` | — / `json` | Run metadata, attempts, writers, lineage DAG, checkpoint provenance, visibility `watermarks`, metric dictionary |
+| `GET /v1/projects/{project}/runs/{run}` | — / `json` | Run metadata, attempts, writers, lineage DAG, checkpoint provenance, visibility `watermarks`, metric dictionary. `?snapshot=N` gives the attempts, metrics and last visible step as of that snapshot; one past the head is `400` |
 | `PATCH /v1/projects/{project}/runs/{run}` | `json` / `json` | Optimistic-versioned state/config/summary/tag update (`If-Match: <version>`) |
 | `DELETE /v1/projects/{project}/runs/{run}` | — / `json` | Soft-delete run (`409 Conflict` while live child forks depend on it unless `?force=detach`) |
-| `GET /v1/projects/{project}/runs/columns` | — / `arrow` | Columnar summary slice for 10k–127k runs table (`?filter=...&sort=...&limit=...&cursor=...&cols=...`) |
+| `GET /v1/projects/{project}/runs/columns` | — / `arrow` | Columnar summary slice for 10k–127k runs table (`?filter=...&sort=...&limit=...&cursor=...&cols=...`). A page has at most 200,000 rows; `x-trk-total`, `x-trk-matched` and `x-trk-next-cursor` tell whether there are more. A cursor is an offset, so runs deleted between two pages shift the rest. To read every run, sort by `run_id:asc`, continue with `filter=run_id>{last}` and compare the number of rows with `x-trk-total` |
 | `GET /v1/projects/{project}/runs/{run}/events` | — / `json` | Lifecycle events (restarts, forks, checkpoints, alerts, notes, traces); `POST` appends an event |
 
 ### Ingestion (Binary Columnar Primary + JSON Fallback)
@@ -58,7 +58,7 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `POST /v1/projects/{project}/blobs/presign` | Org-scoped content-addressed check (`blake3` + `size`): atomically pins `pending_refs` if `{ exists: true }`, or returns presigned S3 PUT URL (Mode 3) / signed local `PUT /v1/blobs/upload/{token}` URL (Modes 1–2) |
 | `PUT /v1/blobs/upload/{token}` · `GET /v1/projects/{project}/blobs/{blake3}` | Local/Mode 1–2 direct blob upload & download parity when no external S3 exists |
 | `POST /v1/projects/{project}/artifacts` / `GET .../{name}/{version_or_alias}` | Register immutable artifact version, move mutable aliases (`latest`, `best`), inspect producer/consumer run DAG |
-| `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) pinned to `snapshot` with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON |
+| `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON. `anomalies`, `routing` and `metrics` are pinned to `snapshot`; `runs` and `rollouts` have no history, and an answer that read them as they are now says so in `x-trk-live-tables` / `live_tables` |
 | `POST /v1/mcp` | Compact JSON-RPC / MCP tool surface for coding agents (`list_runs`, `run_health`, `query_sql`, `diff_runs`, `find_spikes`) |
 | `GET /livez` · `GET /readyz` · `GET /v1/stats` | Unauthenticated liveness/readiness probes + storage mode & telemetry counters |
 
@@ -104,7 +104,7 @@ Layout 0 — SeriesBlocks (repeated n_items times, each block padded to 8-byte b
                      counts: (u32 * width * count) | (u64 * width * count)
 ```
 
-Max request body: `16 MiB` (`1,048,576` scalar samples per batch).
+Max request body: `16 MiB` (`1,048,576` scalar samples per batch). JSON and Arrow are logged as a frame too, and a batch whose frame would be larger than that gets `413`.
 
 ## 4. Arrow Response Schemas (`POST /query` & `/runs/columns`)
 

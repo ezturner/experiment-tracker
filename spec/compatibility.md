@@ -25,7 +25,22 @@ settings = {"base_url": "http://127.0.0.1:8080", "api_key": "local-" + "a" * 40}
 ```
 
 A project called `demo` under the local entity stays `demo`. Other entities
-become part of the project slug, such as `team--demo`.
+become part of the project slug, such as `team--demo`. A name that is not a path
+segment, such as `my run`, is stored as `my-run-7dcbb3`.
+
+Different names can lead to the same slug, such as the local project `team--demo`
+and the project `demo` of `team`. The tracker therefore keeps the exact names
+with the project and the run (`external_name` in the run's details), and the slug
+belongs to the first of them. Any other name that leads to it is refused with a
+`Conflict` before anything is written. The message says which name holds the
+slug; the client has to use another one. The native API addresses slugs, so it is
+not affected.
+
+Projects and runs without an exact name come from the native API or from a build
+before names were kept. They take the name of the first client that starts there.
+There is one exception. If such a project has runs from this adapter and belongs
+to another entity, they may be somebody else's. The start is then refused, and
+the message names the entity and project that continue them.
 
 ## Interoperability contract
 
@@ -39,8 +54,18 @@ the persisted writer labels needed to resume runs from earlier builds.
 | Log | Flatten nested scalar keys with dots and preserve non-finite values |
 | Retry | Assign a sequence number per line so an overlapping retry can append new records without duplicating the earlier ones |
 | Monitor | Record hardware samples on a separate writer and accept heartbeats and alerts |
-| Finish and resume | Store the summary and exit state, then resume at the recorded history offset in a new attempt |
+| Finish and resume | Store the summary and exit state, then resume at the newest attempt's history offset in a new attempt |
 | Upload | Save run files on the tracker server |
+
+A process that resumes is told how many lines the newest attempt with any has.
+An attempt that starts over from line 0 replaces the lines of those before it,
+even if it has fewer.
+
+The client sends no id for a process, so a startup that arrives again cannot be
+told from a new process. Until the newest attempt has a line of history or a
+hardware sample, every startup joins it. This makes a retry harmless, and a
+process that dies before its first line leaves no attempt of its own. A startup
+that arrives after the first line counts as a restart.
 
 The adapter skips unsupported values such as images, tables and histograms in the
 scalar stream and reports a warning. Artifact creation, sweeps and concurrent

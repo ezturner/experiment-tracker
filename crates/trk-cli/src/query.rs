@@ -52,13 +52,21 @@ pub async fn run(q: Query) -> Result<bool> {
     let a = trk_sql::Sql::new(store).query(&request).await?;
     let took = start.elapsed().as_secs_f64() * 1e3;
     match q.format {
-        Format::Tsv => say!("{}", table::tsv(&a.batch).trim_end_matches('\n')),
+        Format::Tsv => {
+            // `say!` ends the last line again. Any newline before that one is an empty row.
+            let t = table::tsv(&a.batch);
+            say!("{}", t.strip_suffix('\n').unwrap_or(&t));
+        }
         Format::Json => say!("{:#}", serde_json::Value::Array(table::json(&a.batch))),
         Format::Table => print(&a.batch),
     }
     // Beside the data, so that a pipe gets the data alone.
     let rows = a.batch.num_rows();
-    let snap = a.snapshot.map_or(String::new(), |s| format!(" · snap={s}"));
+    let snap = match (a.snapshot, &a.live[..]) {
+        (None, _) => String::new(),
+        (Some(s), []) => format!(" · snap={s}"),
+        (Some(s), live) => format!(" · snap={s}, but {} as of now", live.join(" and ")),
+    };
     let more = if a.truncated { format!(" (stopped at the cap of {MAX_SQL_ROWS})") } else { String::new() };
     eprintln!("{rows} rows · {took:.1}ms{snap} · RO{more}");
     Ok(true)

@@ -35,6 +35,9 @@ TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
 docker stop tracker
 ```
 
+The example fails unless its samples reach a Parquet segment and read back unchanged.
+See [Verify a release](#verify-a-release) for the same check after a restart.
+
 Or build, seed the Marin sample, and run everything with Docker Compose:
 
 ```sh
@@ -50,6 +53,10 @@ the key `trk_token` with the server's token as its value, then reload the page.
 Compose uses your exported `TRK_TOKEN` if set and otherwise defaults to
 `trk-local-dev-token`, which is only for loopback use. Remove the `trk_token`
 entry when you are done.
+
+A server that is stopped finishes open requests first. One that takes longer than
+five seconds is cut off without an answer, so its client sends it again. The
+server then still seals what it has and exits with status 1.
 
 The named volume survives the container. The image and chart default to `file`.
 The standalone CLI defaults to `local`. Set `TRK_MODE` and supply the variables
@@ -141,7 +148,8 @@ Use a dedicated database or set `databaseSchema`. The server creates and migrate
 its tables on startup. Allow up to eight PostgreSQL connections per tracker pod
 and leave headroom for replacements and administration. Use an S3 endpoint
 with read-after-write consistency, list, read and write access. Pre-create
-the bucket or grant permission to create it. Use TLS for remote storage.
+the bucket or grant permission to create it on the first start. Later starts
+only accept the bucket that holds the cluster's objects. Use TLS for remote storage.
 
 For example, to install with external stores, place a protected `KEY=value`
 file outside the checkout, set `TRK_ENV_FILE` to its path and run the following.
@@ -171,7 +179,8 @@ kubectl -n "$ns" port-forward svc/tracker 8080:8080
 ```
 
 In another terminal using the same kubeconfig, verify readiness and write a
-small run. The example retries a batch and checks for exactly ten samples via SQL.
+small run. The example retries a batch, seals the run into segment storage, then
+checks for exactly ten samples via SQL and compares their values with the segment.
 
 ```sh
 ns=trk-cluster
@@ -181,10 +190,22 @@ TRK_TOKEN="$(kubectl -n "$ns" get secret trk-credentials -o jsonpath='{.data.TRK
   TRK_SERVER=http://127.0.0.1:8080 python3 examples/log_metrics.py
 ```
 
+It prints the run, such as `demo/example-0123456789ab`. Restart the servers, start
+the port forward again and pass that name to check what outlived the processes.
+
+```sh
+kubectl -n "$ns" rollout restart statefulset/tracker
+kubectl -n "$ns" rollout status statefulset/tracker
+# with TRK_TOKEN and TRK_SERVER as above
+python3 examples/log_metrics.py demo/example-0123456789ab
+```
+
 The Service is cluster-internal. The bearer token grants access to all projects.
 Keep the endpoint private and terminate TLS at a trusted gateway for remote
 clients. `/livez`, `/readyz` and `/v1/stats` are open. Readiness checks the
-catalog. The write example also exercises the data path.
+catalog alone, so that an outage of shared storage does not take every server out
+of the router at once. A server whose segment storage is broken still reports
+ready. The example is what catches that, with a `503` from the seal.
 
 ## Scale and operate
 
@@ -206,8 +227,9 @@ kubectl -n trk-cluster get pods -o wide
   routing update. During rollouts or failures a run can move while the prior
   lease is still valid. Honor `503` and `Retry-After`, resending the original
   writer, sequence number and batch. A silent owner's lease expires after
-  15 seconds. A healthy owner can keep an idle run for about a minute before
-  releasing it. See [cluster behavior](guide.md#run-a-cluster).
+  15 seconds. A healthy owner releases a run that nobody has written for a
+  minute, once its last batches are sealed: five minutes after they arrived.
+  Reading the run does not delay that. See [cluster behavior](guide.md#run-a-cluster).
 - **Capacity.** Each replica holds the catalog and its own caches. Tune
   `liveRingMiB` and `cacheMiB` with the pod memory limit, leaving space for
   queries and compaction. Cluster pods use temporary disk for staging. Schedule

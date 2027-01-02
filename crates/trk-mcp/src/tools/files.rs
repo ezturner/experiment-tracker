@@ -45,7 +45,7 @@ pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
             Outlier::Bad => Verdict::Anomaly,
         }
     } else {
-        match outlier(slow.total_ms, sum.p50_ms) {
+        match outlier(slow.took_ms(), sum.p50_ms) {
             Outlier::No => Verdict::Verified,
             Outlier::Slow => Verdict::Warn,
             Outlier::Bad => Verdict::Anomaly,
@@ -84,8 +84,9 @@ pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
         "writer": writer,
         "gpu": slow.label,
         "rank": slow.facts.rank,
-        "ms": rounded(slow.total_ms),
-        "over_p50_pct": rounded(100.0 * (slow.total_ms / sum.p50_ms - 1.0)),
+        "ms": rounded(slow.took_ms()),
+        "over_p50_pct": rounded(100.0 * (slow.took_ms() / sum.p50_ms - 1.0)),
+        "work_ms": rounded(slow.total_ms),
     });
     if slow.facts.throttled {
         slowest["throttled"] = json!(true);
@@ -93,7 +94,11 @@ pub async fn stragglers(s: &Scope<'_>) -> Result<String> {
     if let Some(t) = slow.facts.temp_c {
         slowest["temp_c"] = exact(f64::from(t));
     }
-    out.put("slowest", slowest).put("p50_ms", rounded(sum.p50_ms)).put("p99_ms", rounded(sum.p99_ms));
+    // Times are elapsed, except in a profile from before that was kept.
+    out.put("ranked_by", json!(sum.ranked_by))
+        .put("slowest", slowest)
+        .put("p50_ms", rounded(sum.p50_ms))
+        .put("p99_ms", rounded(sum.p99_ms));
     out.put("gpus", sum.ranks.len()).put("against", flame.reference.clone());
     let spans: Vec<Vec<Value>> = flame
         .top
@@ -200,7 +205,7 @@ pub async fn rollouts(s: &Scope<'_>) -> Result<String> {
     let columns = ["episode", "status", "verifier", "reward", "kl", "tokens", "env"];
     out.table(&columns, found.iter().take(limit).map(row).collect(), found.len());
     if let Some(r) = found.iter().find(|r| r.status != Some(Status::Pass)) {
-        out.put("example", example(s, run, step, r.episode_id).await?);
+        out.example("example", example(s, run, step, r.episode_id).await?);
     }
     let sql = "SELECT step, verifier, count(*) AS n FROM rollouts WHERE status <> 'pass' GROUP BY step, verifier \
                ORDER BY step DESC, n DESC";

@@ -1,6 +1,7 @@
 //! The virtual tables. Each is built from the query the UI would send for the same facts, so the
 //! two cannot disagree.
 
+use crate::rollouts::Files;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
     cast::AsArray,
@@ -8,38 +9,47 @@ use arrow_array::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
 };
 use trk_core::{
     Clock, Error, MetricId, MetricKind, Result, RunId,
-    api::{DEAD_BELOW, MAX_FIND, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
-    rollout::Rollout,
+    api::{CountKind, DEAD_BELOW, QueryKind, QueryRequest, RunDetail, RunsTableQuery, Spike, SqlRequest, Test},
 };
 use trk_store::Store;
 
 /// Tables of the project, then those of one run.
 pub const NAMES: [&str; 5] = ["runs", "anomalies", "routing", "metrics", "rollouts"];
+/// Those without a history. They show what there is now, whatever the snapshot of a query.
+pub const LIVE: [&str; 2] = ["runs", "rollouts"];
 
 pub struct Loaded {
+    /// Without `rollouts`, which are read while the query runs.
     pub tables: Vec<(&'static str, RecordBatch)>,
+    pub run: Option<RunId>,
     pub snapshot: Option<i64>,
 }
 
-/// Run, snapshot, lineage epoch and table. Rollouts do not follow snapshots, so theirs is the state
-/// of the files instead.
-type Key = (RunId, i64, i64, &'static str);
+/// Run, snapshot, lineage epoch, names of the writers and table.
+type Key = (RunId, i64, i64, u64, &'static str);
 
-/// Tables of runs, kept per snapshot. `runs` itself changes all the time and is built each time.
+/// Tables of runs, kept per snapshot, and of files of rollouts, which do not follow snapshots. `runs`
+/// itself changes all the time and is built each time.
+#[derive(Clone)]
 pub struct Tables {
     enabled: bool,
-    cache: moka::sync::Cache<Key, RecordBatch>,
+    of_runs: moka::sync::Cache<Key, RecordBatch>,
+    pub(crate) of_files: Files,
 }
 
 impl Tables {
     pub fn new(enabled: bool) -> Self {
-        let weigh = |_: &Key, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
-        let cap = if enabled { 64 << 20 } else { 0 };
-        Self { enabled, cache: moka::sync::Cache::builder().max_capacity(cap).weigher(weigh).build() }
+        fn cache<K: std::hash::Hash + Eq + Send + Sync + 'static>(enabled: bool) -> moka::sync::Cache<K, RecordBatch> {
+            let weigh = |_: &K, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
+            let cap = if enabled { 64 << 20 } else { 0 };
+            moka::sync::Cache::builder().max_capacity(cap).weigher(weigh).build()
+        }
+        Self { enabled, of_runs: cache(enabled), of_files: cache(enabled) }
     }
 }
 
@@ -49,14 +59,14 @@ impl Default for Tables {
     }
 }
 
-fn table(columns: Vec<(&str, ArrayRef)>) -> Result<RecordBatch> {
+pub(crate) fn table(columns: Vec<(&str, ArrayRef)>) -> Result<RecordBatch> {
     Ok(RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(n, a)| (n, a, true)))?)
 }
 
-fn floats(values: impl IntoIterator<Item = Option<f64>>) -> ArrayRef {
+pub(crate) fn floats(values: impl IntoIterator<Item = Option<f64>>) -> ArrayRef {
     Arc::new(values.into_iter().collect::<Float64Array>())
 }
-fn longs(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
+pub(crate) fn longs(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
     Arc::new(values.into_iter().collect::<Int64Array>())
 }
 fn ints(values: impl IntoIterator<Item = i32>) -> ArrayRef {
@@ -64,7 +74,7 @@ fn ints(values: impl IntoIterator<Item = i32>) -> ArrayRef {
 }
 
 impl Tables {
-    /// Builds the tables a query reads, all from one snapshot.
+    /// Builds the tables a query reads, all but those in [`LIVE`] from one snapshot.
     pub async fn load(&self, store: &Store, request: &SqlRequest, wanted: &BTreeSet<String>) -> Result<Loaded> {
         let project = match &request.project {
             Some(p) => store.project(p).await?,
@@ -81,13 +91,17 @@ impl Tables {
         let run = match (&request.run, of_run) {
             (Some(name), _) => Some(store.run(&project.slug, name).await?.id),
             (None, Some(t)) => return Err(Error::Invalid(format!("table '{t}' describes one run; name it"))),
+            (None, None) if request.snapshot.is_some() => {
+                return Err(Error::invalid("a snapshot is one of a run; name the run as well"));
+            }
             (None, None) => None,
         };
-        let mut out = Loaded { tables: vec![], snapshot: None };
+        let mut out = Loaded { tables: vec![], run, snapshot: None };
         let detail = match (run, of_run) {
             (Some(run), Some(_)) => Some(store.run_detail_at(run, request.snapshot).await?),
             (Some(run), None) => {
-                out.snapshot = Some(request.snapshot.unwrap_or(store.metrics.head(run).await?));
+                let q = QueryRequest { snapshot: request.snapshot, ..QueryRequest::new(QueryKind::Summary) };
+                out.snapshot = Some(store.resolve(run, &q).await?.scope.snapshot);
                 None
             }
             _ => None,
@@ -97,24 +111,20 @@ impl Tables {
         }
         let Some(d) = detail else { return Ok(out) };
         out.snapshot = Some(d.snapshot);
+        let named = names(&d);
         let use_cache = self.enabled && store.cache_enabled();
-        for name in NAMES[1..].iter().copied().filter(|n| wanted.contains(*n)) {
-            let version = match name {
-                "rollouts" => store.rollout_version(d.run.id).await?,
-                _ => d.snapshot,
-            };
-            let key = (d.run.id, version, d.lineage_epoch, name);
-            let batch = match use_cache.then(|| self.cache.get(&key)).flatten() {
+        for name in NAMES[1..4].iter().copied().filter(|n| wanted.contains(*n)) {
+            let key = (d.run.id, d.snapshot, d.lineage_epoch, named, name);
+            let batch = match use_cache.then(|| self.of_runs.get(&key)).flatten() {
                 Some(b) => b,
                 None => {
                     let b = match name {
                         "anomalies" => anomalies(store, &d).await?,
                         "routing" => routing(store, &d).await?,
-                        "rollouts" => rollouts(store, &d).await?,
                         _ => metrics(&d)?,
                     };
                     if use_cache {
-                        self.cache.insert(key, b.clone());
+                        self.of_runs.insert(key, b.clone());
                     }
                     b
                 }
@@ -177,15 +187,29 @@ fn writers(d: &RunDetail) -> HashMap<i32, String> {
     d.writers.iter().map(|w| (w.record.id.0, w.record.spec.label.clone())).collect()
 }
 
-/// Spikes and NaNs the lineage shows.
+/// Changes with what the writers are called, which registering one again does without a new snapshot.
+fn names(d: &RunDetail) -> u64 {
+    let mut h = DefaultHasher::new();
+    d.writers.iter().for_each(|w| (w.record.id.0, w.canonical, &w.record.spec.label).hash(&mut h));
+    h.finish()
+}
+
+/// Most spikes and NaNs of a run that fit in a table, at some 150 bytes each.
+const MAX_ANOMALIES: usize = 500_000;
+
+/// Every spike and NaN the lineage shows. Sums over a part of them would be wrong without a sign of
+/// it, so a run with too many has no such table.
 async fn anomalies(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
-    let q = QueryRequest {
-        snapshot: Some(d.snapshot),
-        test: Some(Test::Anomaly(Spike::default())),
-        limit: Some(MAX_FIND),
-        ..QueryRequest::new(QueryKind::Find)
-    };
-    let b = store.query(d.run.id, &q).await?.1.batch;
+    let test = Test::Anomaly(Spike::default());
+    let q = QueryRequest { snapshot: Some(d.snapshot), test: Some(test), ..QueryRequest::new(QueryKind::Find) };
+    let scope = store.resolve(d.run.id, &q).await?.scope;
+    let b = store.metrics.find(&scope, test, MAX_ANOMALIES + 1).await?.batch;
+    if b.num_rows() > MAX_ANOMALIES {
+        return Err(Error::TooLarge(format!(
+            "the run has more than {MAX_ANOMALIES} spikes and NaNs, too many for the table 'anomalies'; \
+             'runs' counts them, and 'metrics' counts the NaNs of every metric"
+        )));
+    }
     let bad = || Error::Corrupt("unexpected columns in a find result".into());
     let get = |n: &str| b.column_by_name(n).ok_or_else(bad);
     let small = |n: &str| -> Result<Vec<i32>> {
@@ -224,30 +248,36 @@ async fn anomalies(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
     ])
 }
 
-/// Tokens per layer and logical expert over all steps of the lineage.
+/// Tokens per layer and logical expert over all steps of the lineage. Groups of metrics that count
+/// experts stay apart: two of them may number their layers alike.
 async fn routing(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
-    let counts: BTreeSet<MetricId> =
-        d.metrics.iter().filter(|m| m.kind == MetricKind::FixedCounts).map(|m| m.id).collect();
-    let groups: Vec<String> =
-        d.groups.iter().filter(|g| g.metrics.iter().any(|m| counts.contains(m))).map(|g| g.key.clone()).collect();
-    let (mut layer, mut expert, mut tokens) = (vec![], vec![], vec![]);
-    if !groups.is_empty() {
+    let counts: BTreeSet<MetricId> = d
+        .metrics
+        .iter()
+        .filter(|m| m.kind == MetricKind::FixedCounts && m.counts != Some(CountKind::Histogram))
+        .map(|m| m.id)
+        .collect();
+    let (mut group, mut layer, mut expert, mut tokens) = (vec![], vec![], vec![], vec![]);
+    for g in d.groups.iter().filter(|g| g.metrics.iter().any(|m| counts.contains(m))) {
+        let groups = vec![g.key.clone()];
         let q = QueryRequest { snapshot: Some(d.snapshot), groups, ..QueryRequest::new(QueryKind::RoutingSum) };
         let b = store.query(d.run.id, &q).await?.1.batch;
         let bad = || Error::Corrupt("unexpected columns in a routing result".into());
         let get = |n: &str| b.column_by_name(n).ok_or_else(bad);
-        layer = get("layer")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values().to_vec();
-        expert = get("expert")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values().to_vec();
-        tokens = get("count")?.as_primitive_opt::<UInt64Type>().ok_or_else(bad)?.values().to_vec();
+        layer.extend_from_slice(get("layer")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values());
+        expert.extend_from_slice(get("expert")?.as_primitive_opt::<Int32Type>().ok_or_else(bad)?.values());
+        tokens.extend_from_slice(get("count")?.as_primitive_opt::<UInt64Type>().ok_or_else(bad)?.values());
+        group.resize(layer.len(), g.key.as_str());
     }
-    let mut totals: HashMap<i32, (f64, f64)> = HashMap::new();
-    for (l, t) in layer.iter().zip(&tokens) {
-        let e = totals.entry(*l).or_default();
+    let mut totals: HashMap<(&str, i32), (f64, f64)> = HashMap::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let e = totals.entry((group[i], layer[i])).or_default();
         *e = (e.0 + *t as f64, e.1 + 1.0);
     }
     // A layer that saw no tokens at all was not routed to; its experts are not dead.
-    let ratio = |i: usize| totals.get(&layer[i]).filter(|t| t.0 > 0.0).map(|t| tokens[i] as f64 / (t.0 / t.1));
-    let share = |i: usize| totals.get(&layer[i]).filter(|t| t.0 > 0.0).map(|t| 100.0 * tokens[i] as f64 / t.0);
+    let total = |i: usize| totals.get(&(group[i], layer[i])).filter(|t| t.0 > 0.0);
+    let ratio = |i: usize| total(i).map(|t| tokens[i] as f64 / (t.0 / t.1));
+    let share = |i: usize| total(i).map(|t| 100.0 * tokens[i] as f64 / t.0);
     let rows = 0..layer.len();
     table(vec![
         ("layer", ints(layer.iter().copied())),
@@ -257,25 +287,7 @@ async fn routing(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
         ("ratio_to_layer_mean", floats(rows.clone().map(ratio))),
         ("share_pct", floats(rows.clone().map(share))),
         ("is_dead", Arc::new(BooleanArray::from_iter(rows.map(|i| Some(ratio(i).is_some_and(|r| r < DEAD_BELOW)))))),
-    ])
-}
-
-/// Every logged episode, without its transcript.
-async fn rollouts(store: &Store, d: &RunDetail) -> Result<RecordBatch> {
-    let all = store.rollout_index(d.run.id).await?;
-    let text = |f: fn(&Rollout) -> &str| -> ArrayRef {
-        Arc::new(StringArray::from_iter_values(all.iter().map(|(_, r)| f(r))))
-    };
-    table(vec![
-        ("step", longs(all.iter().map(|(step, _)| Some(*step)))),
-        ("episode_id", longs(all.iter().map(|(_, r)| Some(r.episode_id)))),
-        ("prompt_hash", text(|r| &r.prompt_hash)),
-        ("env_id", text(|r| &r.env_id)),
-        ("reward", floats(all.iter().map(|(_, r)| Some(r.reward)))),
-        ("kl_mean", floats(all.iter().map(|(_, r)| r.kl_mean))),
-        ("tokens", longs(all.iter().map(|(_, r)| Some(r.tokens)))),
-        ("status", text(|r| r.status.unwrap_or_default().as_str())),
-        ("verifier", text(|r| &r.verifier)),
+        ("metric_group", Arc::new(StringArray::from_iter_values(&group))),
     ])
 }
 

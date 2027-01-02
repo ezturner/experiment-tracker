@@ -50,7 +50,7 @@ fn drawable(m: &MetricInfo) -> bool {
     m.kind == MetricKind::Scalar && m.clock == Clock::Step
 }
 
-/// Up to six panels. `pinned` takes the last place.
+/// Up to six panels. `pinned` takes the last place, if it is a scalar: nothing else has a curve.
 pub fn overview(d: &RunDetail, pinned: Option<i32>) -> Vec<Panel> {
     let find = |name: &str| d.metrics.iter().find(|m| m.name == name && drawable(m));
     let mut picked: Vec<&MetricInfo> =
@@ -69,7 +69,7 @@ pub fn overview(d: &RunDetail, pinned: Option<i32>) -> Vec<Panel> {
         .map(|(color, m)| Panel { metric: m.id.0, name: m.name.clone(), color, pinned: false })
         .collect();
     let pinned = pinned.filter(|id| !out.iter().any(|p| p.metric == *id));
-    if let Some(m) = pinned.and_then(|id| d.metrics.iter().find(|m| m.id.0 == id)) {
+    if let Some(m) = pinned.and_then(|id| d.metrics.iter().find(|m| m.id.0 == id && m.kind == MetricKind::Scalar)) {
         out.truncate(PANELS - 1);
         out.push(Panel { metric: m.id.0, name: m.name.clone(), color: out.len(), pinned: true });
     }
@@ -333,8 +333,10 @@ pub(crate) mod tests {
             id: MetricId(i as i32 + 1),
             name: n.into(),
             kind: if n.contains("counts") { MetricKind::FixedCounts } else { MetricKind::Scalar },
+            counts: None,
             clock: Clock::Step,
             unit: None,
+            goal: None,
             writers: 64,
             samples: 100,
             nan_count: 0,
@@ -410,6 +412,8 @@ pub(crate) mod tests {
         assert_eq!(p[..5], overview(&d, None)[..5]);
         assert_eq!(overview(&d, Some(1)), overview(&d, None), "already shown");
         assert_eq!(overview(&d, Some(99)), overview(&d, None), "unknown");
+        let d = detail(&["loss", "moe/expert_counts"]);
+        assert_eq!(overview(&d, Some(2)), overview(&d, None), "counts have no curve");
     }
 
     pub fn band(attempt: Option<i32>, points: &[(i64, f64, f64, f64)]) -> Band {

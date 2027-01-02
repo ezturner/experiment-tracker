@@ -226,9 +226,13 @@ async fn create_run(
     Ok((status, Json(made)).into_response())
 }
 
-async fn run_detail(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<RunDetail>> {
+async fn run_detail(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(at): Params<At>,
+) -> ApiResult<Json<RunDetail>> {
     let (_, run) = find(&app, &path).await?;
-    Ok(Json(app.store.run_detail(run).await?))
+    Ok(Json(app.store.run_detail_at(run, at.snapshot).await?))
 }
 
 async fn patch_run(
@@ -395,6 +399,7 @@ async fn columns(
     let start = Instant::now();
     let compression = query::compression(&request)?;
     let project = app.store.project(&project).await?.id;
+    let q = RunsTableQuery { limit: q.limit.map(|n| n.min(MAX_RUNS)), ..q };
     let page = app.store.runs.query_runs_columns(project, &q).await?;
     let mut response = query::arrow(ipc::write_file(&page.batch, compression, &[])?)?;
     let h = response.headers_mut();
@@ -623,15 +628,21 @@ async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlReq
     let accept = request.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
         let rows = trk_core::table::json(&a.batch);
-        let columns: Vec<String> = a.batch.schema().fields().iter().map(|f| f.name().clone()).collect();
-        Json(json!({ "columns": columns, "rows": rows, "snapshot": a.snapshot, "truncated": a.truncated }))
-            .into_response()
+        let columns = trk_core::table::labels(&a.batch.schema());
+        let (snapshot, live, truncated) = (a.snapshot, &a.live, a.truncated);
+        let body = json!({
+            "columns": columns, "rows": rows, "snapshot": snapshot, "live_tables": live, "truncated": truncated,
+        });
+        Json(body).into_response()
     } else {
         query::arrow(ipc::write_file(&a.batch, compression, &[])?)?
     };
     let h = response.headers_mut();
     if let Some(s) = a.snapshot {
         h.insert(headers::SNAPSHOT, header(s));
+    }
+    if !a.live.is_empty() {
+        h.insert(headers::LIVE_TABLES, header(a.live.join(",")));
     }
     if a.truncated {
         h.insert(headers::TRUNCATED, header(1));

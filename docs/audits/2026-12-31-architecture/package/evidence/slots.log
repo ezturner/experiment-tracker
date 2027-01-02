@@ -1,0 +1,21 @@
+    Finished `release` profile [optimized] target(s) in 0.13s
+== slots ==
+
+running 1 test
+test audit_curve_resource_keys ... After 72 scalar pins, 2 distinct plot positions generated 73 distinct nonempty curve IDs. With rendering disabled 64 sources remain live.
+
+thread 'audit_curve_resource_keys' (4192251) panicked at target/architecture-review-0af86bf/reviewers/ui/slots.rs:251:5:
+assertion `left == right` failed: renderer cache keys for two visible plots
+  left: 73
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    audit_curve_resource_keys
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.35s
+
+Suites with failing assertions: slots
