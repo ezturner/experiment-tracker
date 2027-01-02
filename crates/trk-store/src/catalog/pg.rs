@@ -263,7 +263,7 @@ macro_rules! pick {
 }
 
 /// Everything that refers to a run, before the run itself. `$1` is the list of runs.
-const PURGE: [&str; 14] = [
+const PURGE: [&str; 15] = [
     "DELETE FROM trk_receipts WHERE attempt_id IN (SELECT attempt_id FROM trk_attempts WHERE run_id = ANY($1))",
     "DELETE FROM trk_receipt_marks WHERE run_id = ANY($1)",
     "DELETE FROM trk_run_leases WHERE run_id = ANY($1)",
@@ -277,6 +277,7 @@ const PURGE: [&str; 14] = [
     "DELETE FROM trk_heads WHERE run_id = ANY($1)",
     "DELETE FROM trk_writers WHERE run_id = ANY($1)",
     "DELETE FROM trk_attempts WHERE run_id = ANY($1)",
+    "UPDATE trk_runs SET history_parent_id = NULL WHERE history_parent_id = ANY($1)",
     "DELETE FROM trk_runs WHERE run_id = ANY($1)",
 ];
 

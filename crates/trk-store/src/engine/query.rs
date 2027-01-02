@@ -107,10 +107,9 @@ impl Engine {
             let graph = graphs.get(&piece.run).ok_or_else(missing)?.clone();
             let writers = maps.get(&piece.run).ok_or_else(missing)?.clone();
             let view = self.hot_at(piece.run, piece.snapshot).await?.view();
-            // An inherited piece reads at its fork's pin, which compaction preserves.
-            if piece.run == scope.run {
-                self.retained(piece.run, piece.snapshot, view.floor).await?;
-            }
+            // Verify snapshot retention on every piece, including inherited ones (whose pins are
+            // exempted by `retained` while live descendants exist).
+            self.retained(piece.run, piece.snapshot, view.floor).await?;
             pieces.push(PieceView { piece: piece.clone(), graph, writers, view });
         }
         let dict = self.runs.metrics(scope.project).await?;

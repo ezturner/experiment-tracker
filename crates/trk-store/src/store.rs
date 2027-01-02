@@ -442,8 +442,12 @@ impl Store {
             // An aborted task still holds the engine until it next yields.
             let _ = task.await;
         }
+        let mut first_err = None;
         for run in self.engine.unsealed() {
-            self.seal(run).await?;
+            if let Err(e) = self.seal(run).await {
+                tracing::warn!("sealing run {run} on close failed: {e}");
+                first_err.get_or_insert(e);
+            }
         }
         // What no seal has recorded, such as the newest values once an attempt is deleted.
         if !self.read_only
@@ -451,7 +455,16 @@ impl Store {
         {
             tracing::warn!("could not refresh live summaries: {e}");
         }
-        self.engine.leave().await
+        // Always release leases even if sealing failed so another pod can take over immediately.
+        let left = self.engine.leave().await;
+        match (first_err, left) {
+            (Some(e), Err(leave_err)) => {
+                tracing::warn!("leaving cluster after seal failure also failed: {leave_err}");
+                Err(e)
+            }
+            (Some(e), Ok(())) => Err(e),
+            (None, res) => res,
+        }
     }
 
     // ----------------------------------------------------------------------------------- runs

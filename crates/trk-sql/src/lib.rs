@@ -121,8 +121,10 @@ impl ObjectStoreRegistry for NoFiles {
     }
 }
 
-/// Functions that build arbitrarily long values out of nothing.
-const LEFT_OUT: [&str; 3] = ["repeat", "lpad", "rpad"];
+/// Functions that build arbitrarily long values out of nothing or amplify strings/arrays outside
+/// the memory pool.
+const LEFT_OUT: [&str; 9] =
+    ["repeat", "lpad", "rpad", "replace", "regexp_replace", "array_repeat", "range", "generate_series", "array_fill"];
 
 fn session(limits: &Limits) -> Result<SessionState> {
     let runtime = RuntimeEnvBuilder::new()
@@ -142,7 +144,14 @@ fn session(limits: &Limits) -> Result<SessionState> {
         .with_config(config)
         .with_runtime_env(runtime)
         .with_expr_planners(SessionStateDefaults::default_expr_planners())
-        .with_scalar_functions(scalar.into_iter().filter(|f| !LEFT_OUT.contains(&f.name())).collect())
+        .with_scalar_functions(
+            scalar
+                .into_iter()
+                .filter(|f| {
+                    !LEFT_OUT.contains(&f.name()) && !f.aliases().iter().any(|a| LEFT_OUT.contains(&a.as_str()))
+                })
+                .collect(),
+        )
         .with_aggregate_functions(SessionStateDefaults::default_aggregate_functions())
         .with_window_functions(SessionStateDefaults::default_window_functions())
         .build())

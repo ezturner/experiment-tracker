@@ -718,7 +718,8 @@ impl Bench {
             self.check(&what, &q, &r, &a, &names)?;
             self.comparisons += 1;
             if matches!(q.kind, QueryKind::Bands | QueryKind::Chart) && q.snapshot.is_none() && head > floor {
-                self.check_delta(&what, run, &q, floor + self.rng.0 as i64 % (head - floor).max(1), &a).await?;
+                let since = floor + self.rng.below((head - floor) as u64) as i64;
+                self.check_delta(&what, run, &q, since, &a).await?;
             }
         }
         self.check_tally(run, head, stage).await

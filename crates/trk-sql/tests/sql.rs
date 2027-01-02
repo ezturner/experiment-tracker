@@ -184,6 +184,9 @@ async fn nothing_can_be_written_or_read_from_outside() {
         ("SELECT name, group FROM runs", "double quotes"),
         ("SELECT * FROM runs WHERE", "end of input"),
         ("SELECT repeat('x', 2000000000)", "repeat"),
+        ("SELECT replace('x', 'x', 'xx')", "replace"),
+        ("SELECT regexp_replace('x', 'x', 'xx')", "regexp_replace"),
+        ("SELECT array_repeat('x', 1000000)", "array_repeat"),
         ("SELECT 1/0", "zero"),
     ] {
         let e = sql.query(&ask(q)).await.unwrap_err();
