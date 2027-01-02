@@ -1219,23 +1219,30 @@ async fn authorize_mcp_item(
 /// JSON-RPC 2.0 MCP endpoint over HTTP.
 async fn mcp(State(app): State<Shared>, Auth(principal): Auth, Body(message): Body<Value>) -> ApiResult<Response> {
     const MAX_MCP_BATCH: usize = 32;
+    let bad_request = |msg: String| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": msg }
+        })
+    };
     let mut cached_default = None;
     match message {
-        Value::Array(items) if items.is_empty() => Ok(Json(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": { "code": -32600, "message": "a batch request must not be empty" }
-        }))
-        .into_response()),
-        Value::Array(items) if items.len() > MAX_MCP_BATCH => Ok(Json(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": { "code": -32600, "message": format!("a batch holds at most {MAX_MCP_BATCH} requests") }
-        }))
-        .into_response()),
+        Value::Array(items) if items.is_empty() => {
+            Ok(Json(bad_request("a batch request must not be empty".into())).into_response())
+        }
+        Value::Array(items) if items.len() > MAX_MCP_BATCH => {
+            Ok(Json(bad_request(format!("a batch holds at most {MAX_MCP_BATCH} requests"))).into_response())
+        }
         Value::Array(items) => {
             let mut replies = Vec::with_capacity(items.len());
             for mut item in items {
+                // Only JSON-RPC request objects may pass to `app.mcp.handle`; reject nested arrays
+                // (`[[...]]`) and primitives directly so a nested batch can never bypass per-item RBAC.
+                if !item.is_object() {
+                    replies.push(bad_request("a message is an object".into()));
+                    continue;
+                }
                 let id = item.get("id").cloned();
                 match authorize_mcp_item(&app, &principal, &mut cached_default, &mut item).await {
                     Ok(()) => {
@@ -1266,12 +1273,13 @@ async fn mcp(State(app): State<Shared>, Auth(principal): Auth, Body(message): Bo
                 Ok(Json(Value::Array(replies)).into_response())
             }
         }
-        mut single => {
+        mut single @ Value::Object(_) => {
             authorize_mcp_item(&app, &principal, &mut cached_default, &mut single).await?;
             Ok(match app.mcp.handle(single).await {
                 Some(reply) => Json(reply).into_response(),
                 None => StatusCode::ACCEPTED.into_response(),
             })
         }
+        _ => Ok(Json(bad_request("a message is an object".into())).into_response()),
     }
 }

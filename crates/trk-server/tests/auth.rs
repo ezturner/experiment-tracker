@@ -714,6 +714,25 @@ async fn rbac_project_memberships_scoped_api_keys_sql_mcp_and_compat() {
     let oversized_resp = api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&oversized)).await.ok().json();
     assert_eq!(oversized_resp["error"]["code"], -32600, "oversized batch rejected: {oversized_resp}");
     assert!(oversized_resp.get("result").is_none(), "oversized batch must not execute tools: {oversized_resp}");
+    // Nested batches `[[tools/call]]` and non-object items must be rejected directly with -32600 (never bypassing RBAC).
+    let nested = api
+        .send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!([
+            [{
+                "jsonrpc": "2.0", "id": 200, "method": "tools/call",
+                "params": { "name": "list_runs", "arguments": { "project": "beta" } }
+            }],
+            42
+        ])))
+        .await
+        .ok()
+        .json();
+    let nested_arr = nested.as_array().expect("nested batch returns JSON-RPC error array");
+    assert_eq!(nested_arr.len(), 2, "each non-object item returns -32600: {nested}");
+    assert_eq!(nested_arr[0]["error"]["code"], -32600, "nested array rejected: {nested}");
+    assert!(nested_arr[0].get("result").is_none(), "nested array must not execute tools: {nested}");
+    assert_eq!(nested_arr[1]["error"]["code"], -32600, "primitive item rejected: {nested}");
+    let primitive_top = api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!("hello"))).await.ok().json();
+    assert_eq!(primitive_top["error"]["code"], -32600, "non-object top-level rejected: {primitive_top}");
     // Non-string `arguments.project` is rejected as Invalid rather than silently falling back to default project.
     api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!({
         "jsonrpc": "2.0", "id": 12, "method": "tools/call",
