@@ -585,10 +585,95 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::Cli;
-    use clap::CommandFactory;
+    use clap::{Args, Command, CommandFactory, Parser};
+    use std::collections::HashSet;
+
+    /// Unconditional CLI conflict check that runs even when `clap_builder` is built
+    /// with `debug-assertions = false` (e.g. `--profile ci` or `--release`).
+    fn assert_no_clap_conflicts(
+        cmd: &Command,
+        path: &str,
+        inherited_ids: &HashSet<String>,
+        inherited_longs: &HashSet<String>,
+        inherited_shorts: &HashSet<char>,
+    ) {
+        let mut ids = inherited_ids.clone();
+        let mut longs = inherited_longs.clone();
+        let mut shorts = inherited_shorts.clone();
+        let mut next_inherited_ids = inherited_ids.clone();
+        let mut next_inherited_longs = inherited_longs.clone();
+        let mut next_inherited_shorts = inherited_shorts.clone();
+
+        for arg in cmd.get_arguments() {
+            let is_global = arg.is_global_set();
+            let id = arg.get_id().as_str();
+            assert!(ids.insert(id.to_owned()), "duplicate clap arg id `{id}` in `{path}`");
+            if is_global {
+                next_inherited_ids.insert(id.to_owned());
+            }
+
+            let arg_longs = arg.get_long().into_iter().chain(arg.get_all_aliases().into_iter().flatten());
+            for long in arg_longs {
+                assert!(longs.insert(long.to_owned()), "duplicate clap flag `--{long}` in `{path}`");
+                if is_global {
+                    next_inherited_longs.insert(long.to_owned());
+                }
+            }
+
+            let arg_shorts = arg.get_short().into_iter().chain(arg.get_all_short_aliases().into_iter().flatten());
+            for short in arg_shorts {
+                assert!(shorts.insert(short), "duplicate clap flag `-{short}` in `{path}`");
+                if is_global {
+                    next_inherited_shorts.insert(short);
+                }
+            }
+        }
+
+        let mut sub_names = HashSet::new();
+        for sub in cmd.get_subcommands() {
+            for name in std::iter::once(sub.get_name()).chain(sub.get_all_aliases()) {
+                assert!(sub_names.insert(name.to_owned()), "duplicate clap subcommand `{name}` in `{path}`");
+            }
+            let sub_path = format!("{path} {}", sub.get_name());
+            assert_no_clap_conflicts(
+                sub,
+                &sub_path,
+                &next_inherited_ids,
+                &next_inherited_longs,
+                &next_inherited_shorts,
+            );
+        }
+    }
 
     #[test]
     fn cli_definition_has_no_clap_conflicts() {
-        Cli::command().debug_assert();
+        let cmd = Cli::command();
+        let empty = HashSet::new();
+        assert_no_clap_conflicts(&cmd, cmd.get_name(), &empty, &empty, &HashSet::new());
+        cmd.debug_assert();
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate clap")]
+    fn clap_conflict_check_catches_duplicate_flattened_long_flag() {
+        #[derive(Args)]
+        #[allow(dead_code)]
+        struct Shared {
+            #[arg(long)]
+            catalog: Option<String>,
+        }
+
+        #[derive(Parser)]
+        #[allow(dead_code)]
+        struct Colliding {
+            #[arg(long)]
+            catalog: Option<String>,
+            #[command(flatten)]
+            shared: Shared,
+        }
+
+        let cmd = Colliding::command();
+        let empty = HashSet::new();
+        assert_no_clap_conflicts(&cmd, cmd.get_name(), &empty, &empty, &HashSet::new());
     }
 }
