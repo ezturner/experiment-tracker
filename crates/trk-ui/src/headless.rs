@@ -342,8 +342,8 @@ fn whatever_pins_the_eval_matrix_pins_its_columns() {
     link(&mut ui, true);
     ui.click(ui.at("Unpin"));
     link(&mut ui, false);
-    // In the settings, and back in the header.
-    ui.click(ui.at("Settings"));
+    // In the settings (bottom of the left navigation rail), and back in the header.
+    ui.click(crate::chrome::rail_button_center(ui.size, false, "nav_settings"));
     ui.wait(|s| s == "Snapshot Pinning");
     ui.click(ui.at("Pin"));
     ui.key(K::Escape, Modifiers::NONE);
@@ -406,15 +406,19 @@ fn enter_and_space_press_the_focused_button() {
     let dir = data();
     for key in [K::Enter, K::Space] {
         let mut ui = Headless::open(dir.path(), "screen=runs&project=lab");
-        ui.wait(|s| s == "SQL");
+        ui.wait(|s| s == "sparse");
+        let sql_pos = crate::chrome::rail_button_center(ui.size, false, "nav_sql");
+        let mut found = false;
         for _ in 0..32 {
             ui.key(K::Tab, Modifiers::NONE);
             ui.draw(vec![]);
             let focused = ui.ctx.memory(|m| m.focused()).and_then(|id| ui.ctx.read_response(id));
-            if focused.is_some_and(|r| r.rect.contains(ui.at("SQL"))) {
+            if focused.is_some_and(|r| r.rect.contains(sql_pos)) {
+                found = true;
                 break;
             }
         }
+        assert!(found, "Tab never reached the SQL rail button");
         ui.key(key, Modifiers::NONE);
         ui.draw(vec![]);
         assert!(ui.sees(|s| s == "SQL>") && ui.link.borrow().contains("screen=runs"), "{key:?}: {}", ui.link.borrow());

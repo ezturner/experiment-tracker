@@ -28,13 +28,13 @@ use trk_viz_scene::{
     session::Versus,
 };
 
-/// Share of the screen the configuration takes at most, and its limits.
+/// Share of the screen the configuration takes at most, and its whole-point `REM` limits.
 const CONFIG: f32 = 0.22;
-const CONFIG_HEIGHT: std::ops::RangeInclusive<f32> = 110.0..=190.0;
-const TITLE: f32 = 20.0;
-const HEADER: f32 = 22.0;
-const ROW: f32 = 20.0;
-const KEY: f32 = 230.0;
+const CONFIG_HEIGHT: std::ops::RangeInclusive<f32> = 119.0..=206.0;
+const TITLE: f32 = size::TREE_ROW;
+const HEADER: f32 = size::TABLE_HEADER;
+const ROW: f32 = size::TREE_ROW;
+const KEY: f32 = 238.0;
 /// Share of a cell's plots that the difference takes.
 const DELTA: f32 = 0.26;
 /// Where labels of vertical lines start below the plot's top, and how far a second one gives way.
@@ -69,7 +69,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         let height = if cx.scene.compare.config {
             let wanted = TITLE + HEADER + ROW * rows.max(1) as f32 + 2.0;
             // Of the whole screen: the SQL drawer takes its room from the plots.
-            let workspace = ui.ctx().content_rect().height() - size::TOP_BAR - size::FOOTER;
+            let workspace = ui.ctx().content_rect().height() - cx.m.top_bar - crate::chrome::footer_height(cx);
             wanted.min(workspace * CONFIG).clamp(*CONFIG_HEIGHT.start(), *CONFIG_HEIGHT.end()).round()
         } else {
             TITLE
@@ -198,15 +198,20 @@ fn add_run(cx: &mut Cx<'_>, ui: &Ui, at: Pos2, just_opened: bool) {
         let note = |r: usize| table.text("group", r).unwrap_or_default().to_owned();
         found.extend(order.filter(fits).take(8).map(|r| (table.name(r).to_owned(), note(r))));
     }
-    let r = Rect::from_min_size(at.round(), vec2(320.0, 30.0 + 20.0 * found.len().max(1) as f32 + 4.0));
+    let head_h = size::TOP_BAR + 4.0;
+    let row_h = size::TREE_ROW;
+    let screen = ui.ctx().content_rect();
+    let fit = ((screen.bottom() - at.round().y - head_h - 4.0 - cx.m.pad_sm) / row_h).floor().max(1.0) as usize;
+    found.truncate(8.min(fit));
+    let r = Rect::from_min_size(at.round(), vec2(320.0, head_h + row_h * found.len().max(1) as f32 + 4.0));
     let mut picked = cx.keys.enter.then(|| found.first().map(|f| f.0.clone())).flatten();
     Area::new(Id::unique("add run")).order(Order::Foreground).fixed_pos(r.min).show(ui.ctx(), |ui| {
         ui.allocate_rect(r, Sense::click());
         paint::box_(ui.painter(), t, r);
-        let field = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(r.width() - 8.0, 22.0));
+        let field = Rect::from_min_size(r.min + vec2(5.0, 5.0), vec2(r.width() - 10.0, row_h));
         paint::input(ui, t, field, Id::unique("add run input"), &mut text, "run name…", fresh);
         for (i, (name, note)) in found.iter().enumerate() {
-            let line = Rect::from_min_size(r.min + vec2(1.0, 30.0 + 20.0 * i as f32), vec2(r.width() - 2.0, 20.0));
+            let line = Rect::from_min_size(r.min + vec2(1.0, head_h + row_h * i as f32), vec2(r.width() - 2.0, row_h));
             let response =
                 ui.interact(line, ui.scope_id().with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if response.hovered() {
@@ -214,13 +219,13 @@ fn add_run(cx: &mut Cx<'_>, ui: &Ui, at: Pos2, just_opened: bool) {
             }
             let inner = line.shrink2(vec2(9.0, 0.0));
             place(ui.painter(), inner, Align2::LEFT_CENTER, Spans::new(name, font::mono(), t.ink_primary));
-            place(ui.painter(), inner, Align2::RIGHT_CENTER, Spans::new(note, font::tick(), t.ink_muted));
+            place(ui.painter(), inner, Align2::RIGHT_CENTER, Spans::new(note, font::tick(), t.ink_secondary));
             if response.clicked() {
                 picked = Some(name.clone());
             }
         }
         if found.is_empty() {
-            let line = Rect::from_min_size(r.min + vec2(10.0, 30.0), vec2(300.0, 20.0));
+            let line = Rect::from_min_size(r.min + vec2(10.0, head_h), vec2(300.0, row_h));
             place(ui.painter(), line, Align2::LEFT_CENTER, Spans::new("nothing matches", font::mono(), t.ink_muted));
         }
     });
@@ -563,8 +568,9 @@ fn curve(cx: &Cx<'_>, ui: &Ui, axis: &Axis, run: usize, strip: &Arc<Strip>, axes
 fn spikes(cx: &Cx<'_>, plot: &egui::Painter, axis: &Axis, axes: Axes, p: &Panel, runs: usize, range: &YRange) {
     let t = cx.t;
     let mut seen: Vec<(f32, f64)> = vec![];
-    for i in 0..runs {
-        let hits = cx.session.side_hits(i).iter().filter(|h| Some(h.metric) == p.metrics[i] && !h.is_nan);
+    debug_assert!(runs <= p.metrics.len());
+    for (i, metric) in p.metrics.iter().copied().enumerate().take(runs) {
+        let hits = cx.session.side_hits(i).iter().filter(|h| Some(h.metric) == metric && !h.is_nan);
         seen.extend(hits.map(|h| (axes.x(axis.place(i, h.step as f64)), h.value)));
     }
     seen.retain(|s| axes.rect.x_range().contains(s.0));
@@ -832,7 +838,7 @@ mod tests {
         let (over, under) = areas(cell, true);
         let under = under.unwrap();
         assert_eq!((over.left(), over.right()), (under.left(), under.right()));
-        assert_eq!(over.left(), cell.left() + 52.0);
+        assert_eq!(over.left(), cell.left() + size::GUTTER_LEFT);
         let share = under.height() / (over.height() + under.height());
         assert!((share - 0.26).abs() < 0.01, "{share}");
         assert_eq!(areas(cell, false), (plot::area(cell), None));

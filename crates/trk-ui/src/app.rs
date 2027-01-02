@@ -4,7 +4,7 @@ use crate::{
     chrome, compare, evals,
     gpu::{self, Gpu},
     rollouts, routing, run, runs, settings, sql,
-    theme::{self, WireframeTheme},
+    theme::{self, Metrics, WireframeTheme},
     traces,
 };
 use eframe::egui::{self, Key, Modifiers, Pos2, Ui};
@@ -27,6 +27,7 @@ const RECENT: f64 = 2.0;
 /// Everything a screen may read and change while drawing one frame.
 pub struct Cx<'a> {
     pub t: &'static WireframeTheme,
+    pub m: Metrics,
     pub scene: &'a mut Scene,
     pub session: &'a mut Session,
     pub gpu: &'a Gpu,
@@ -73,6 +74,7 @@ impl Cx<'_> {
         }
     }
     pub fn open_palette(&mut self) {
+        self.scene.display_menu = false;
         self.scene.palette = true;
         self.local.palette_text.clear();
         self.local.palette_row = 0;
@@ -131,6 +133,9 @@ pub struct Local {
     pub palette_text: String,
     pub palette_row: usize,
     pub palette_fresh: bool,
+    pub sidebar_expanded: bool,
+    /// Last drawn `Display ▾` button rect in `top_bar`, used to anchor `display_popover`.
+    pub display_btn: Option<eframe::egui::Rect>,
     pub start_sweep: bool,
     /// Holds the checkpoint popover open.
     pub provenance: bool,
@@ -179,6 +184,8 @@ impl Local {
             palette_text: String::new(),
             palette_row: 0,
             palette_fresh: false,
+            sidebar_expanded: false,
+            display_btn: None,
             start_sweep: false,
             provenance: false,
             menu: None,
@@ -294,6 +301,7 @@ impl App {
     /// The app on a context and a device that are there already, which a test makes up.
     pub fn with(ctx: &egui::Context, gpu: Gpu, launch: Launch) -> Self {
         theme::install_fonts(ctx);
+        egui_extras::install_image_loaders(ctx);
         // The browser's and the desktop's zoom are enough.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let settled = (launch.link.sweep && gpu.compute).then_some(0);
@@ -322,6 +330,8 @@ impl App {
                 palette_text: String::new(),
                 palette_row: 0,
                 palette_fresh: false,
+                sidebar_expanded: false,
+                display_btn: None,
                 start_sweep: false,
                 provenance: launch.provenance,
                 menu: None,
@@ -405,6 +415,9 @@ impl App {
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         if pressed(Modifiers::COMMAND, Key::K) {
             self.scene.palette = !palette;
+            if self.scene.palette {
+                self.scene.display_menu = false;
+            }
             self.local.palette_text.clear();
             self.local.palette_row = 0;
         }
@@ -452,16 +465,7 @@ impl App {
             }
         }
         if pressed(Modifiers::SHIFT, Key::S) {
-            if self.scene.settings {
-                self.scene.close_settings();
-                if !self.scene.sql.open {
-                    sql::toggle(&mut self.scene, &mut self.local);
-                } else {
-                    self.local.focus_sql = true;
-                }
-            } else {
-                sql::toggle(&mut self.scene, &mut self.local);
-            }
+            sql::open_or_toggle(&mut self.scene, &mut self.local);
         }
         if pressed(Modifiers::NONE, Key::Slash) {
             self.local.focus_filter = true;
@@ -642,8 +646,10 @@ impl eframe::App for App {
         if palette {
             keys = Keys::default();
         }
+        let m = Metrics::for_viewport(ctx.content_rect().width());
         let mut cx = Cx {
             t: WireframeTheme::of(self.scene.theme),
+            m,
             scene: &mut self.scene,
             session: &mut self.session,
             gpu: &self.gpu,
@@ -665,6 +671,7 @@ impl eframe::App for App {
                 _ => {}
             }
         }
+        chrome::sidebar(&mut cx, ui);
         chrome::top_bar(&mut cx, ui);
         chrome::problem(&mut cx, ui);
         if cx.scene.show_telemetry || cx.scene.help {
@@ -814,5 +821,58 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!app.scene.settings, "Ctrl+, must toggle Settings off even while search is focused");
+    }
+
+    #[test]
+    fn keyboard_before_sidebar_activates_focused_rail_item_and_consumes_enter() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let mut app = test_app("screen=compare&project=east&run=hero");
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+
+        let step = |app: &mut App, events: Vec<egui::Event>| -> bool {
+            let input = egui::RawInput { screen_rect: Some(viewport), events, ..Default::default() };
+            let mut leftover_enter = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                // Exact App::ui frame order: keyboard() runs before sidebar() and top_bar().
+                let keys = app.keyboard(ui.ctx(), 0.1);
+                let mut cx = Cx {
+                    t: WireframeTheme::of(app.scene.theme),
+                    m: Metrics::for_viewport(ui.ctx().content_rect().width()),
+                    scene: &mut app.scene,
+                    session: &mut app.session,
+                    gpu: &app.gpu,
+                    local: &mut app.local,
+                    keys,
+                    frame: 1,
+                    repeat: None,
+                    now_ms: 0,
+                    time: 0.1,
+                };
+                chrome::sidebar(&mut cx, ui);
+                chrome::top_bar(&mut cx, ui);
+                egui::CentralPanel::default().show(ui, |_| {});
+                leftover_enter = cx.keys.enter;
+            });
+            out.textures_delta.clear();
+            leftover_enter
+        };
+
+        step(&mut app, vec![]);
+        step(&mut app, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        assert!(ctx.memory(|m| m.focused().is_some()), "Tab must focus first rail button");
+
+        let leftover = step(&mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.scene.screen, Screen::Runs, "Enter on focused rail item must navigate even after App::keyboard");
+        assert!(!leftover, "Enter must be consumed so underlying screen does not also open a row");
+
+        // Tab past the remaining 9 rail items + top-bar search pill onto the project/run selector on Runs.
+        for _ in 0..11 {
+            step(&mut app, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        }
+        let leftover = step(&mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(app.scene.palette, "Enter on focused top-bar selector must open palette");
+        assert!(!leftover, "Enter on focused selector must be consumed");
     }
 }

@@ -28,7 +28,10 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         return crate::chrome::missing_run(cx, ui);
     };
     if cx.scene.tree {
-        let panel = Panel::left("trk_metrics").resizable(true).default_size(240.0).size_range(190.0..=320.0);
+        let default_w = (cx.m.rem * 20.0).round();
+        let min_w = (cx.m.rem * 15.5).round();
+        let max_w = (cx.m.rem * 28.0).round();
+        let panel = Panel::left("trk_metrics").resizable(true).default_size(default_w).size_range(min_w..=max_w);
         panel.frame(Frame::new().fill(t.bg_panel)).show_separator_line(false).show(ui, |ui| {
             let r = ui.max_rect();
             vline(ui.painter(), r.right() - 1.0, r.y_range().into(), t.hairline);
@@ -465,7 +468,10 @@ fn provenance(cx: &Cx<'_>, ui: &Ui, d: &RunDetail, at: eframe::egui::Pos2) {
 
 fn metric_tree(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, r: Rect) {
     let t = cx.t;
-    let mut head = Bar::new(ui, t, Rect::from_min_size(r.min, vec2(r.width(), 24.0)));
+    let m = cx.m;
+    let head_h = (m.rem * 2.1).round();
+    let field_h = (m.rem * 2.0).round();
+    let mut head = Bar::new(ui, t, Rect::from_min_size(r.min, vec2(r.width(), head_h)));
     let counts = format!("({} → {} grp)", format::steps(d.metrics.len() as i64), d.groups.len());
     head.text(
         Side::Left,
@@ -477,7 +483,7 @@ fn metric_tree(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, r: Rect) {
     {
         cx.scene.tree = false;
     }
-    let field = Rect::from_min_size(r.min + vec2(size::PAD, 24.0), vec2(r.width() - 2.0 * size::PAD, 22.0));
+    let field = Rect::from_min_size(r.min + vec2(size::PAD, head_h), vec2(r.width() - 2.0 * size::PAD, field_h));
     let focus = std::mem::take(&mut cx.local.focus_filter);
     let id = ui.scope_id().with("tree filter");
     let search =
@@ -488,7 +494,7 @@ fn metric_tree(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, r: Rect) {
 
     let open = cx.scene.sections.clone();
     let rows = tree::rows(d, &cx.session.panels(), cx.session.hits(), &cx.scene.tree_search, |s| open.contains(&s));
-    let list = Rect::from_min_max(pos2(r.left(), field.bottom() + 4.0), r.max);
+    let list = Rect::from_min_max(pos2(r.left(), field.bottom() + m.pad_xs), r.max);
     paint::hline(ui.painter(), r.left()..=r.right(), list.top() - 1.0, t.hairline);
 
     // Highlight with j and k, open with Enter.
@@ -722,6 +728,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             let mut cx = Cx {
                 t: &crate::theme::WireframeTheme::DARK,
+                m: crate::theme::Metrics::for_viewport(960.0),
                 scene: &mut scene,
                 session: &mut session,
                 gpu: &gpu,

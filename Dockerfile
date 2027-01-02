@@ -52,4 +52,7 @@ CMD ["serve"]
 FROM runtime-api AS runtime
 COPY --from=build-web /usr/share/trk/web /usr/share/trk/web
 COPY crates/trk-ui/fonts/*.txt /usr/share/doc/experiment-tracker/fonts/
+COPY crates/trk-ui/icons/lucide/LICENSE-ISC.txt /usr/share/doc/experiment-tracker/icons/lucide-LICENSE-ISC.txt
+COPY crates/trk-ui/icons/tabler/LICENSE-MIT.txt /usr/share/doc/experiment-tracker/icons/tabler-LICENSE-MIT.txt
+COPY crates/trk-ui/icons/phosphor/LICENSE-MIT.txt /usr/share/doc/experiment-tracker/icons/phosphor-LICENSE-MIT.txt
 ENV TRK_WEB_DIR=/usr/share/trk/web

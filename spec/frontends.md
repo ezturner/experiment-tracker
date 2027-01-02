@@ -58,6 +58,11 @@ Browser WebGPU consumes **WGSL**, while native `wgpu` consumes SPIR-V or WGSL. T
    - Browser WebGPU quantizes hardware timestamps to `100 µs` (or hides `TIMESTAMP_QUERY`). The HUD separately labels **CPU encode/upload µs** and **GPU execute µs** (displaying `n/a` when hardware timestamp queries are unavailable, or averaged per-dispatch time across repeated dispatches in the 100-frame A/B sweep).
    - MVP keeps WASM single-threaded / transferable-`ArrayBuffer` without requiring `COOP`/`COEP` headers, avoiding cross-origin embed conflicts with Perfetto.
 
+## Navigation chrome across frontends
+
+- **`trk-ui` (egui desktop & web):** uses a full-height collapsible left navigation rail (`Panel::left("trk_sidebar")`) with vendored SVG icons (Screens 1–7, SQL drawer, bottom-docked expand toggle and full-page Settings), a simplified context top bar (page title, project/run selector, `Display ▾`, command palette pill), and `REM`-derived sizing tokens (`crates/trk-ui/src/theme.rs`).
+- **`trk-rune` (native Rune desktop):** currently retains top-bar screen tabs, SQL, and Settings button over the shared `trk_viz_scene::theme::size` tokens (`apps/trk-rune/src/chrome.rs`); both frontends share `trk_viz_scene::Scene` and full-page Settings semantics.
+
 ## Traces and Perfetto
 
 - **Cross-GPU flame graphs & slow-GPU diffs** render natively in the `wgpu` canvas via `trk-viz-data`.

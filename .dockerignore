@@ -9,5 +9,6 @@
 !crates/trk-ui/Trunk.toml
 !crates/trk-ui/index.html
 !crates/trk-ui/fonts/**
+!crates/trk-ui/icons/**
 !compat/Cargo.toml
 !compat/src/**

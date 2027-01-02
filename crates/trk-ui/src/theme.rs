@@ -12,7 +12,27 @@ use trk_viz_scene::{
     theme::{Palette, Rgba},
 };
 
-pub use trk_viz_scene::theme::{radius, size};
+pub use trk_viz_scene::theme::{Metrics, REM, radius};
+
+/// `trk-ui` bar heights, gutters, and padding expressed as whole-point `REM` ratios (`REM = 12.5 pt`).
+///
+/// Kept separate from `trk_viz_scene::theme::size` so `apps/trk-rune` retains its own density tokens.
+pub mod size {
+    pub const TOP_BAR: f32 = 32.0; // 2.56 rem
+    pub const TOOLBAR: f32 = 30.0; // 2.40 rem
+    pub const SCRUBBER: f32 = 28.0; // 2.24 rem
+    pub const FLEET_STRIP: f32 = 22.0; // 1.76 rem
+    pub const TABLE_HEADER: f32 = 28.0; // 2.24 rem
+    pub const TABLE_ROW: f32 = 26.0; // 2.08 rem
+    pub const TREE_ROW: f32 = 24.0; // 1.92 rem
+    pub const PLOT_HEADER: f32 = 23.0; // 1.84 rem
+    pub const GUTTER_LEFT: f32 = 56.0; // 4.48 rem
+    pub const GUTTER_BOTTOM: f32 = 18.0; // 1.44 rem
+    /// Space right of a plot, so its last tick label has room.
+    pub const GUTTER_RIGHT: f32 = 8.0; // 0.64 rem
+    pub const COLOR_BAR: f32 = 14.0; // 1.12 rem
+    pub const PAD: f32 = 10.0; // 0.80 rem
+}
 
 const fn c32(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied_const(c[0], c[1], c[2], c[3])
@@ -56,31 +76,31 @@ pub struct WireframeTheme {
     pub flame_hot_border: bool,
 }
 
-/// Type sizes.
+/// Type sizes derived as ratios of the root `REM` unit (scales natively with OS UI DPI).
 pub mod font {
-    use super::{FontFamily, FontId};
+    use super::{FontFamily, FontId, REM};
 
     pub fn ui() -> FontId {
-        FontId::proportional(12.0)
+        FontId::proportional(REM)
     }
     pub fn small() -> FontId {
-        FontId::proportional(11.0)
+        FontId::proportional(REM * 0.90)
     }
     pub fn mono() -> FontId {
-        FontId::monospace(11.5)
+        FontId::monospace(REM * 0.96)
     }
     pub fn footer() -> FontId {
-        FontId::monospace(11.0)
+        FontId::monospace(REM * 0.90)
     }
-    /// The readout above a plot. Digits are exactly six pixels wide.
+    /// The readout above a plot: compact yet crisp above the hairline.
     pub fn readout() -> FontId {
-        FontId::monospace(10.0)
+        FontId::monospace(REM * 0.88)
     }
     pub fn tick() -> FontId {
-        FontId::monospace(10.5)
+        FontId::monospace(REM * 0.88)
     }
     pub fn brand() -> FontId {
-        FontId::new(12.0, FontFamily::Name("bold".into()))
+        FontId::new(REM * 1.08, FontFamily::Name("bold".into()))
     }
 }
 
@@ -226,14 +246,14 @@ impl WireframeTheme {
         }
         ctx.all_styles_mut(|s| {
             s.spacing.item_spacing = Vec2::ZERO;
-            s.spacing.button_padding = Vec2::new(4.0, 1.0);
-            s.spacing.interact_size = Vec2::new(16.0, 16.0);
-            s.spacing.scroll.bar_width = 6.0;
+            s.spacing.button_padding = Vec2::new((REM * 0.50).round(), (REM * 0.24).round());
+            s.spacing.interact_size = Vec2::splat((REM * 1.75).round());
+            s.spacing.scroll.bar_width = (REM * 0.50).round();
             s.spacing.scroll.floating = true;
-            s.spacing.scroll.floating_width = 3.0;
+            s.spacing.scroll.floating_width = (REM * 0.25).round();
             // No gradient over the last row: a table ends where its rows do.
             s.spacing.scroll.fade.strength = 0.0;
-            s.interaction.tooltip_delay = 0.2;
+            s.interaction.tooltip_delay = 0.18;
             s.animation_time = 0.0;
         });
     }
@@ -331,10 +351,34 @@ mod tests {
 
         // Secondary ink used for Settings descriptions, subtitles, and rail navigation must pass WCAG AA (>= 4.5:1).
         for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
-            for bg in [t.bg_canvas, t.bg_panel] {
+            for bg in [t.bg_canvas, t.bg_panel, t.bg_hover, t.bg_input] {
                 let ratio = contrast(rgba(t.ink_secondary), rgba(bg));
                 assert!(ratio >= 4.5, "ink_secondary contrast {ratio:.2} < 4.5:1 over {bg:?}");
             }
         }
+    }
+
+    #[test]
+    fn trk_ui_size_tokens_are_whole_and_match_standard_metrics() {
+        for val in [
+            size::TOP_BAR,
+            size::TOOLBAR,
+            size::SCRUBBER,
+            size::FLEET_STRIP,
+            size::TABLE_HEADER,
+            size::TABLE_ROW,
+            size::TREE_ROW,
+            size::PLOT_HEADER,
+            size::GUTTER_LEFT,
+            size::GUTTER_BOTTOM,
+            size::GUTTER_RIGHT,
+            size::COLOR_BAR,
+            size::PAD,
+        ] {
+            assert_eq!(val.fract(), 0.0, "size token {val} must be an integer logical point");
+        }
+        let std_m = Metrics::for_viewport(1280.0);
+        assert_eq!(std_m.top_bar, size::TOP_BAR);
+        assert_eq!(std_m.footer, 25.0);
     }
 }

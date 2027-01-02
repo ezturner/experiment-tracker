@@ -28,10 +28,6 @@ impl Screen {
     pub fn name(self) -> &'static str {
         ["Runs", "Curves", "Routing", "Compare", "Traces", "Rollouts", "Evals"][self as usize]
     }
-    /// Compact label for narrow viewports so the top bar never wraps.
-    pub fn short_name(self) -> &'static str {
-        ["Runs", "Crv", "MoE", "Cmp", "Trc", "RL", "Eval"][self as usize]
-    }
     /// Whether this screen exposes contextual toggles in the top-bar `Display` popover.
     pub fn has_display_options(self) -> bool {
         matches!(self, Self::Run | Self::Routing | Self::Compare | Self::Evals)

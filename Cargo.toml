@@ -41,7 +41,7 @@ datafusion = { version = "56.1", default-features = false, features = [
     "datetime_expressions", "math_expressions",
 ] }
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "wgpu", "wayland", "x11"] }
-egui_extras = { version = "0.38.1", default-features = false }
+egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] }
 # `ring` spares native builds the C toolchain that `aws-lc` needs.
 ehttp = { version = "0.8", default-features = false, features = ["rustls-ring"] }
 flate2 = "1"

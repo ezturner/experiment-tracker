@@ -23,6 +23,8 @@ Every user-visible state serializes deterministically into a URL (Web WASM) or c
 
 ## 2. Exact `egui` Frame Shell & Pixel Proportions
 
+> **Current implementation note:** `trk-ui` now uses a full-height collapsible left navigation rail (`Panel::left("trk_sidebar")`, compact `48 pt` / expanded `163 pt` at the standard `12.5 pt` `REM` breakpoint) for Screens 1–7, SQL, and bottom-docked Settings, paired with a context top bar (`trk_top`, `32 pt`) carrying the active page title, project/run selector, `Display ▾`, and command palette pill. Authoritative sizing tokens live in [`crates/trk-ui/src/theme.rs`](../../crates/trk-ui/src/theme.rs) and [`crates/trk-viz-scene/src/theme.rs`](../../crates/trk-viz-scene/src/theme.rs).
+
 Every screen mounts inside the exact same outer frame so switching Tabs `1` / `2` / `3` never shifts the header or telemetry footer.
 
 | Region | `egui` Container | Exact Dimension | Padding / Hairline Rule |
