@@ -863,13 +863,17 @@ async fn batched_release_and_parallel_takeover_across_many_runs() {
 async fn unleased_recount_succeeds_and_fences_once_leased() {
     let Some(c) = Cluster::new("unleased_recount").await else { return };
     let (a, b) = (c.node().await, c.node().await);
-    let t = target(&a, "seeded-like").await;
+    // `create_run` creates catalog metadata without acquiring a run lease (like `seed::marin`).
+    let project = a.runs.ensure_project("local", "lab").await.unwrap().id;
+    let run = RunId(
+        a.create_run(project, CreateRun { name: "seeded-like".into(), ..CreateRun::default() }).await.unwrap().run_id,
+    );
     // Never leased: `recount` succeeds under `LeaseFence::Exact(None)`.
-    a.recount(t.run).await.unwrap();
+    a.recount(run).await.unwrap();
     // Another node acquires a lease (`lease_epoch = 1`): node A's unleased recount must be fenced.
-    let epoch = b.runs.acquire_or_renew_lease(t.run, "other-node", Duration::from_secs(30)).await.unwrap();
+    let epoch = b.runs.acquire_or_renew_lease(run, "other-node", Duration::from_secs(30)).await.unwrap();
     assert_eq!(epoch, 1);
-    let err = a.recount(t.run).await.unwrap_err();
+    let err = a.recount(run).await.unwrap_err();
     assert!(matches!(err, Error::Conflict(ref m) if m == trk_store::cluster::FENCED), "got {err:?}");
     a.close().await.unwrap();
     b.close().await.unwrap();
@@ -940,7 +944,8 @@ async fn stale_exchange_cannot_overwrite_trk_live_after_takeover() {
     reader.engine().refresh_live().await.unwrap();
     let seen = reader.runs.get_run_by_id(t.run).await.unwrap();
     assert_eq!(seen.summary["loss"].lst, Some(99.0));
-    a.close().await.unwrap();
+    // Node A was overtaken while holding unsealed data, so its final seal on close is fenced.
+    let _ = a.close().await;
     b.close().await.unwrap();
     reader.close().await.unwrap();
     drop((a, b, reader));
