@@ -59,6 +59,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         snapshot,
         live: cx.scene.snap.is_none(),
         mode: &mode,
+        data_dir: cx.local.data_dir.as_deref(),
         project: cx.scene.project.as_deref().unwrap_or_default(),
         several,
         now_ms: cx.now_ms,
@@ -72,8 +73,8 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         text.size().x <= WIDTH - 2.0 - 2.0 * size::PAD - 10.0
     };
     let small = [font::tick(), font::readout()].into_iter().find(fits);
-    let command = match l.cli.split_once(" --snap ") {
-        Some((a, b)) if small.is_none() => vec![a.to_owned(), format!("    --snap {b}")],
+    let command = match l.cli.split_once(" --snap=") {
+        Some((a, b)) if small.is_none() => vec![a.to_owned(), format!("    --snap={b}")],
         _ => vec![l.cli.clone()],
     };
     let command_font = small.unwrap_or(font::tick());

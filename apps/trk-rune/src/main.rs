@@ -1009,4 +1009,48 @@ mod tests {
             assert_eq!(rt.state.scene.screen, Screen::Run);
         }
     }
+
+    #[test]
+    fn settings_clears_hidden_menus_and_escape_closes_project_menu_before_settings() {
+        let dir = seeded_dir().to_path_buf();
+        let cfg = LaunchConfig { source: DataSource::Dir(dir.clone()), link: Link::parse("run=marin-535b-hero") };
+        let state = AppState::from_config(cfg).expect("open seeded store");
+        let mut rt = build_app(state).headless_runtime((1280.0, 800.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+
+        // Ledger CLI for a direct --dir store emits --mode=file and --data=<dir>.
+        click(&mut rt, "btn-ledger");
+        rt.frame(0.3);
+        let ledger = rt.state.derived.run.ledger.as_ref().expect("ledger built");
+        assert!(ledger.cli.contains("--mode=file"), "expected --mode=file in `{}`", ledger.cli);
+        assert!(
+            ledger.cli.contains(&format!("--data={}", trk_viz_scene::ledger::shell_quote(&dir.display().to_string()))),
+            "expected --data=<dir> in `{}`",
+            ledger.cli
+        );
+        click(&mut rt, "btn-ledger");
+        rt.frame(0.3);
+
+        // Opening Settings while Runs' State menu is open must clear state_menu_open so a single Esc exits Settings.
+        rt.state.go(Screen::Runs);
+        rt.state.state_menu_open = true;
+        rt.frame(0.3);
+        press_key(&mut rt, Key::Text(",".into()), Mods::default());
+        assert!(rt.state.scene.settings);
+        assert!(!rt.state.state_menu_open, "opening Settings must dismiss hidden state menu");
+        assert!(!rt.state.project_menu_open, "opening Settings must dismiss hidden project menu");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.settings, "single Escape must close Settings without being swallowed by hidden menu");
+
+        // Opening the project menu *over* Settings: first Escape closes the menu, second Escape closes Settings.
+        press_key(&mut rt, Key::Text(",".into()), Mods::default());
+        assert!(rt.state.scene.settings);
+        rt.state.project_menu_open = true;
+        rt.frame(0.3);
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.project_menu_open, "first Escape closes project menu");
+        assert!(rt.state.scene.settings, "Settings stays open after closing project menu");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.settings, "second Escape closes Settings");
+    }
 }

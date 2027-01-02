@@ -403,6 +403,10 @@ impl AppState {
 
     pub fn toggle_settings(&mut self) {
         self.scene.toggle_settings();
+        if self.scene.settings {
+            self.project_menu_open = false;
+            self.state_menu_open = false;
+        }
         self.sync_all_edits();
         self.mark_dirty();
     }
@@ -843,6 +847,7 @@ impl AppState {
                         snapshot,
                         live: self.scene.snap.is_none(),
                         mode: &mode,
+                        data_dir: self.data_dir(),
                         project: self.scene.project.as_deref().unwrap_or_default(),
                         several,
                         now_ms: self.now_ms,
