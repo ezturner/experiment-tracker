@@ -3,7 +3,7 @@
 Deploys `experiment-tracker` in **cluster mode** backed by **Cloudflare R2** (zero egress fees) and an external PostgreSQL 17 primary:
 
 - **`modules/cloudflare-r2`**:
-  - Creates the `cloudflare_r2_bucket` with placement location hint, optional data-residency `jurisdiction` (`default`, `eu`, `fedramp`, `us`), and automatic 7-day incomplete multipart upload abort lifecycle (`cloudflare_r2_bucket_lifecycle`).
+  - Creates the `cloudflare_r2_bucket` with placement location hint, optional data-residency `jurisdiction` (`default`, `eu`, `fedramp`), and automatic 7-day incomplete multipart upload abort lifecycle (`cloudflare_r2_bucket_lifecycle`).
   - Computes the jurisdiction-aware HTTPS endpoint (`https://<account_id>.r2.cloudflarestorage.com` or `https://<account_id>.<jurisdiction>.r2.cloudflarestorage.com`), `region = "auto"`, `virtual_hosted_style = false`, and `create_bucket = false`.
 - **`modules/s3-compatible`**:
   - Provisions the Kubernetes namespace and `trk-credentials` `Secret` with all 7 `TRK_*` keys required by `charts/experiment-tracker`.

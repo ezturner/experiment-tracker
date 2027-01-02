@@ -15,6 +15,10 @@ locals {
     var.router_resources.limits.cpu != null ? { cpu = var.router_resources.limits.cpu } : {},
   )
 
+  effective_backend_catalog        = var.backends.catalog != null ? var.backends.catalog : ""
+  effective_backend_blobs          = var.backends.blobs != null ? var.backends.blobs : ""
+  effective_backend_nvme_cache_mib = var.backends.nvme_cache_mib != null ? var.backends.nvme_cache_mib : 0
+
   base_values = {
     mode         = var.mode
     replicaCount = var.replica_count
@@ -33,9 +37,9 @@ locals {
     liveRingMiB = var.live_ring_mib
     cacheMiB    = var.cache_mib
     backends = {
-      catalog      = var.backends.catalog
-      blobs        = var.backends.blobs
-      nvmeCacheMiB = var.backends.nvme_cache_mib
+      catalog      = local.effective_backend_catalog
+      blobs        = local.effective_backend_blobs
+      nvmeCacheMiB = local.effective_backend_nvme_cache_mib
     }
     resources = {
       requests = {
@@ -88,6 +92,22 @@ resource "helm_release" "experiment_tracker" {
     precondition {
       condition     = var.mode == "cluster" || var.replica_count == 1
       error_message = "Single-writer storage modes ('file', 'sqlite', 'local') require replica_count = 1."
+    }
+    precondition {
+      condition = (
+        (var.mode == "cluster" || var.replica_count > 1)
+        ? contains(["", "postgres"], local.effective_backend_catalog)
+        : true
+      )
+      error_message = "Cluster mode or replica_count > 1 requires a shared PostgreSQL catalog (backends.catalog must be '' or 'postgres', never 'file' or 'sqlite')."
+    }
+    precondition {
+      condition = (
+        var.mode == "cluster"
+        ? local.effective_backend_blobs != "local"
+        : true
+      )
+      error_message = "Cluster mode uses ephemeral pod storage and cannot use backends.blobs = 'local'."
     }
   }
 }

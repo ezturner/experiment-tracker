@@ -30,13 +30,13 @@ variable "location" {
 }
 
 variable "jurisdiction" {
-  description = "Cloudflare R2 data residency jurisdiction ('default', 'eu', 'fedramp', 'us')."
+  description = "Cloudflare R2 data residency jurisdiction ('default', 'eu', or 'fedramp'; 'us' awaits upstream cloudflare/cloudflare lifecycle and CORS schema support)."
   type        = string
   default     = "default"
 
   validation {
-    condition     = contains(["default", "eu", "fedramp", "us"], var.jurisdiction)
-    error_message = "jurisdiction must be one of: default, eu, fedramp, us."
+    condition     = contains(["default", "eu", "fedramp"], var.jurisdiction)
+    error_message = "jurisdiction must be one of: default, eu, fedramp."
   }
 }
 

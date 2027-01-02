@@ -16,9 +16,14 @@ variable "r2_location" {
 }
 
 variable "r2_jurisdiction" {
-  description = "Cloudflare R2 jurisdiction ('default', 'eu', 'fedramp', 'us')."
+  description = "Cloudflare R2 jurisdiction ('default', 'eu', or 'fedramp'; 'us' awaits upstream cloudflare/cloudflare lifecycle and CORS schema support)."
   type        = string
   default     = "default"
+
+  validation {
+    condition     = contains(["default", "eu", "fedramp"], var.r2_jurisdiction)
+    error_message = "r2_jurisdiction must be one of: default, eu, fedramp."
+  }
 }
 
 variable "r2_access_key_id" {

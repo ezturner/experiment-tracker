@@ -42,6 +42,17 @@ locals {
     var.labels,
   )
 
+  secret_names = var.create_secret_manager_secrets ? toset(concat(
+    [
+      "${var.name_prefix}-trk-database-url",
+      "${var.name_prefix}-trk-token",
+    ],
+    var.create_hmac_key ? [
+      "${var.name_prefix}-trk-s3-access-key",
+      "${var.name_prefix}-trk-s3-secret-key",
+    ] : [],
+  )) : toset([])
+
   secrets_to_store = var.create_secret_manager_secrets ? merge(
     {
       "${var.name_prefix}-trk-database-url" = local.database_url
@@ -204,7 +215,7 @@ resource "google_storage_hmac_key" "s3_interop" {
 # ------------------------------------------------------------------------------
 
 resource "google_secret_manager_secret" "trk" {
-  for_each  = nonsensitive(toset(keys(local.secrets_to_store)))
+  for_each  = local.secret_names
   project   = var.project_id
   secret_id = each.key
   labels    = local.common_labels
