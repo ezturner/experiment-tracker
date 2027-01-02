@@ -473,6 +473,10 @@ struct TraceQuery {
     step: Option<i64>,
     target: Option<String>,
     r#ref: Option<String>,
+    /// Optional earlier/other step to compare against.
+    ref_step: Option<i64>,
+    /// Optional other run (in the same project) to compare against.
+    ref_run: Option<String>,
     rank: Option<String>,
 }
 
@@ -519,7 +523,15 @@ async fn trace_flame(
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let (target, reference) = (TraceQuery::pick(&q.target, Pick::Slowest)?, TraceQuery::pick(&q.r#ref, Pick::Median)?);
-    let f = app.store.trace_flame(run, q.step, target, reference).await?;
+    let ref_run = match q.ref_run.as_deref().filter(|s| !s.is_empty()) {
+        Some(name) if name != path.1 => {
+            trk_core::check_slug("ref_run", name)?;
+            let id = app.store.run(&path.0, name).await?.id;
+            Some((id, name.to_owned()))
+        }
+        _ => None,
+    };
+    let f = app.store.trace_flame_against(run, q.step, target, ref_run, q.ref_step, reference).await?;
     let rows = f.nodes.len();
     Ok(timed(&app, f, rows, start))
 }

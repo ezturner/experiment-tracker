@@ -29,7 +29,7 @@ use std::{
 };
 use uploader::{
     SharedProgress, WorkerCommand, WorkerHandle, normalize_server, spawn_worker, sync_spool_async_inner,
-    validate_server_url,
+    upload_trace_async_inner, validate_server_url,
 };
 
 /// Default background flush cadence.
@@ -622,6 +622,17 @@ pub async fn sync_spool_async_with_options(
     opts: SyncOptions,
 ) -> Result<SyncStats> {
     sync_spool_async_inner(spool_dir.as_ref(), server, token.map(str::to_owned), opts).await
+}
+
+/// Uploads a [`trk_core::trace::TraceUpload`] over HTTP/HTTPS (`rustls + ring`) with timeouts.
+pub async fn upload_trace_async(
+    server: &str,
+    token: Option<&str>,
+    project: &str,
+    run: &str,
+    upload: &trk_core::trace::TraceUpload,
+) -> Result<trk_core::trace::TraceInfo> {
+    upload_trace_async_inner(server, token.map(str::to_owned), project, run, upload).await
 }
 
 fn validate_config(cfg: &ClientConfig) -> Result<()> {

@@ -4,6 +4,7 @@
 //! path, which is all the rank strip and the flame graph need: the 48 calls of a kernel in
 //! `layer_0` … `layer_47` become one frame. Every number a query returns comes from that profile.
 
+pub use crate::trace_import as import;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -367,11 +368,67 @@ impl Profile {
 
     /// The call tree of `target`, with what `reference` spent in each frame.
     pub fn flame(&self, target: Pick, reference: Pick) -> Result<Flame> {
+        self.flame_against(target, self, reference, None)
+    }
+
+    /// The call tree of `target` in `self`, compared against `reference` in `other_profile`
+    /// (which may be an earlier step of the same run or a step of another run `ref_run`).
+    pub fn flame_against(
+        &self,
+        target: Pick,
+        other_profile: &Profile,
+        reference: Pick,
+        ref_run: Option<&str>,
+    ) -> Result<Flame> {
         let (own, calls, target_label) = self.side(target)?;
-        let (other, _, ref_label) = self.side(reference)?;
+        let (raw_other, _, raw_ref_label) = other_profile.side(reference)?;
+        let same_profile = std::ptr::eq(self, other_profile) && ref_run.is_none();
+
         let n = self.frames.len();
+        // Align frames from `other_profile` onto `self`'s call tree by canonical path from root.
+        let mut other = vec![0i64; n];
+        let mut extra_ref_total = vec![0i64; n];
+        let mut unmatched_other: Vec<(String, Category, i64)> = vec![];
+
+        if same_profile {
+            other.copy_from_slice(&raw_other);
+        } else {
+            // Canonical path id of every frame in `self` (`0` = root).
+            let mut self_path_id: HashMap<(Option<u32>, &str, Category), usize> = HashMap::with_capacity(n);
+            for k in 1..n {
+                self_path_id.insert((self.frames[k].parent, self.frames[k].name.as_str(), self.frames[k].category), k);
+            }
+            // Walk `other_profile` in topological order (callers before callees) and map onto `self`.
+            let mut map_to_self: Vec<Option<usize>> = vec![None; other_profile.frames.len()];
+            let mut deepest_self: Vec<usize> = vec![0; other_profile.frames.len()];
+            if !other_profile.frames.is_empty() && n > 0 {
+                map_to_self[0] = Some(0);
+                deepest_self[0] = 0;
+                other[0] = raw_other[0];
+            }
+            for ok in 1..other_profile.frames.len() {
+                let of = &other_profile.frames[ok];
+                let parent_mapped = of.parent.and_then(|p| map_to_self.get(p as usize).copied().flatten());
+                let matched = parent_mapped
+                    .and_then(|sp| self_path_id.get(&(Some(sp as u32), of.name.as_str(), of.category)).copied());
+                if let Some(sk) = matched {
+                    map_to_self[ok] = Some(sk);
+                    deepest_self[ok] = sk;
+                    other[sk] += raw_other[ok];
+                } else {
+                    let anc = of.parent.map_or(0, |p| deepest_self[p as usize]);
+                    deepest_self[ok] = anc;
+                    if raw_other[ok] > 0 {
+                        extra_ref_total[anc] += raw_other[ok];
+                        unmatched_other.push((of.name.clone(), of.category, raw_other[ok]));
+                    }
+                }
+            }
+        }
+
         // Callers come first, so one backwards pass adds everything up.
-        let (mut total, mut ref_total) = (own.clone(), other.clone());
+        let mut total = own.clone();
+        let mut ref_total: Vec<i64> = other.iter().zip(&extra_ref_total).map(|(a, b)| a + b).collect();
         for k in (0..n).rev() {
             if let Some(p) = self.frames[k].parent {
                 total[p as usize] += total[k];
@@ -419,21 +476,34 @@ impl Profile {
             .collect();
         // The same kernel may be called from several places; a table of culprits names it once.
         let mut top: Vec<Straggler> = vec![];
+        let mut top_idx: HashMap<(String, Category), usize> = HashMap::new();
         for f in &nodes {
-            match top.iter_mut().find(|t| t.name == f.name && t.category == f.category) {
-                Some(t) => {
-                    t.target_ms += f.self_target_ms;
-                    t.ref_ms += f.self_ref_ms;
-                    t.nodes.push(f.id);
-                }
-                None => top.push(Straggler {
+            let key = (f.name.clone(), f.category);
+            if let Some(&i) = top_idx.get(&key) {
+                top[i].target_ms += f.self_target_ms;
+                top[i].ref_ms += f.self_ref_ms;
+                top[i].nodes.push(f.id);
+            } else {
+                top_idx.insert(key, top.len());
+                top.push(Straggler {
                     name: f.name.clone(),
                     category: f.category,
                     target_ms: f.self_target_ms,
                     ref_ms: f.self_ref_ms,
                     nodes: vec![f.id],
                     ..Straggler::default()
-                }),
+                });
+            }
+        }
+        // Include spans that existed only in the reference step so improvements appear accurately.
+        for (uname, cat, ns) in unmatched_other {
+            let ref_ms = ms(ns);
+            let key = (uname.clone(), cat);
+            if let Some(&i) = top_idx.get(&key) {
+                top[i].ref_ms += ref_ms;
+            } else {
+                top_idx.insert(key, top.len());
+                top.push(Straggler { name: uname, category: cat, ref_ms, ..Straggler::default() });
             }
         }
         for t in &mut top {
@@ -443,8 +513,16 @@ impl Profile {
         top.retain(|t| t.target_ms > 0.0 || t.ref_ms > 0.0);
         // Among those that did not change, the longest first.
         top.sort_by(|a, b| b.delta_ms.total_cmp(&a.delta_ms).then(b.target_ms.total_cmp(&a.target_ms)));
+        let cross = other_profile.step != self.step || ref_run.is_some();
+        let ref_label = match (cross, ref_run) {
+            (false, _) => raw_ref_label,
+            (true, Some(r)) => format!("{raw_ref_label}@{r}@step_{}", other_profile.step),
+            (true, None) => format!("{raw_ref_label}@step_{}", other_profile.step),
+        };
         Ok(Flame {
             step: self.step,
+            ref_step: cross.then_some(other_profile.step),
+            ref_run: ref_run.map(str::to_owned),
             target: target_label,
             reference: ref_label,
             target_ms: ms(total[0]),
@@ -558,6 +636,12 @@ pub struct Straggler {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Flame {
     pub step: i64,
+    /// Set when comparing against a different step (or run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_step: Option<i64>,
+    /// Set when comparing against a different run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_run: Option<String>,
     pub target: String,
     #[serde(rename = "ref")]
     pub reference: String,
@@ -778,5 +862,33 @@ mod tests {
         assert!(named("main") && named("stream 13 (nccl)"));
         assert_eq!((&v["otherData"]["temp_c"], &v["otherData"]["step"]), (&83.0.into(), &9.into()));
         assert_eq!(file_name("hero", 9, 7), "hero-step9-gpu07.perfetto.json");
+    }
+
+    #[test]
+    fn cross_step_flame_aligns_paths_and_accounts_for_added_and_removed_spans() {
+        let ms = 1_000_000;
+        let fast = Profile::fold(100, &[rank(0, 5)]).unwrap();
+        // Step 200 has slower all_to_all (25ms vs 5ms) plus a new `extra_sync` span.
+        let mut slow_rank = rank(0, 25);
+        slow_rank.spans[0].dur_ns += 10 * ms;
+        slow_rank.spans.push(span("extra_sync", Category::Ckpt, Some(0), 60 * ms, 10 * ms));
+        let slow = Profile::fold(200, &[slow_rank]).unwrap();
+
+        let f = slow.flame_against(Pick::Rank(0), &fast, Pick::Rank(0), None).unwrap();
+        assert_eq!((f.step, f.ref_step, f.ref_run.as_deref()), (200, Some(100), None));
+        assert_eq!(f.reference, "gpu_00@step_100");
+        assert!((f.target_ms - 80.0).abs() < 1e-6);
+        assert!((f.ref_ms - 30.0).abs() < 1e-6);
+        assert!((f.delta_ms - 50.0).abs() < 1e-6);
+        assert_eq!(f.top[0].name, "all_to_all");
+        assert!((f.top[0].delta_ms - 40.0).abs() < 1e-6);
+        assert!(f.top.iter().any(|t| t.name == "extra_sync" && (t.delta_ms - 10.0).abs() < 1e-6));
+
+        // Reverse direction: `extra_sync` disappeared in fast step and must show as -10ms in `top`.
+        let rev = fast.flame_against(Pick::Rank(0), &slow, Pick::Rank(0), Some("slow-run")).unwrap();
+        assert_eq!(rev.ref_run.as_deref(), Some("slow-run"));
+        assert_eq!(rev.reference, "gpu_00@slow-run@step_200");
+        assert!((rev.delta_ms - (-50.0)).abs() < 1e-6);
+        assert!(rev.top.iter().any(|t| t.name == "extra_sync" && (t.delta_ms - (-10.0)).abs() < 1e-6));
     }
 }

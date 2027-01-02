@@ -145,14 +145,26 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, r: Rect) {
         let Some(rank) = traces::rank_of(p, s) else { return Some(s.p50_ms) };
         s.ranks.iter().find(|r| r.facts.rank == rank).map(|r| r.took_ms())
     };
-    for (name, id, pick, menu) in [
-        ("Tgt: ", "target", cx.scene.traces.target, Menu::Target),
-        ("Ref: ", "ref", cx.scene.traces.reference, Menu::Reference),
+    let eff_ref_step = step.and_then(|st| cx.scene.traces.effective_ref_step(st));
+    let (ref_label, ref_value) = match eff_ref_step {
+        Some(rs) => {
+            let v = if cx.scene.traces.reference == Pick::Median {
+                d.traces.iter().find(|t| t.step == rs).map(|t| t.p50_ms)
+            } else {
+                cx.session.flame().map(|f| f.ref_ms)
+            };
+            (format!("{}@{}", label(cx.scene.traces.reference), format::steps(rs)), v)
+        }
+        None => (label(cx.scene.traces.reference), took(cx.scene.traces.reference)),
+    };
+    for (name, id, text_label, value, menu) in [
+        ("Tgt: ", "target", label(cx.scene.traces.target), took(cx.scene.traces.target), Menu::Target),
+        ("Ref: ", "ref", ref_label, ref_value, Menu::Reference),
     ] {
         bar.gap(Side::Left, 10.0);
         bar.text(Side::Left, word(name));
         if let Some(b) =
-            bar.chip(Side::Left, id, choice(ms(&label(pick), took(pick))), cx.local.menu.is_some_and(|m| m.0 == menu))
+            bar.chip(Side::Left, id, choice(ms(&text_label, value)), cx.local.menu.is_some_and(|m| m.0 == menu))
         {
             open = open.or(b.clicked().then_some((menu, b.rect.left_bottom())));
         }
@@ -166,7 +178,9 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, r: Rect) {
     let row = |r: &trk_core::trace::RankTime, p50: f64| {
         (format!("{}  {:.1}ms", r.label, r.took_ms()), format!("{:+.1}%", 100.0 * (r.took_ms() / p50 - 1.0)))
     };
-    let (items, picks): (Vec<(String, String)>, Vec<Pick>) = match (menu, s) {
+    type MenuRow = (String, String);
+    type RefChoice = (Pick, Option<i64>);
+    let (items, picks): (Vec<MenuRow>, Vec<RefChoice>) = match (menu, s) {
         (Menu::Step, _) => {
             let line = |i: &trk_core::trace::TraceInfo| {
                 let note = format!("{} {:+.1}%", gpu(i.straggler_rank), traces::spread(i));
@@ -181,25 +195,35 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, r: Rect) {
         }
         (Menu::Target, Some(s)) => {
             let order = traces::order(s, true);
-            let slowest =
-                order.iter().take(12).map(|i| (row(&s.ranks[*i], s.p50_ms), Pick::Rank(s.ranks[*i].facts.rank)));
-            let auto = (("slowest rank".into(), "auto".into()), Pick::Slowest);
+            let slowest = order
+                .iter()
+                .take(12)
+                .map(|i| (row(&s.ranks[*i], s.p50_ms), (Pick::Rank(s.ranks[*i].facts.rank), None)));
+            let auto = (("slowest rank".into(), "auto".into()), (Pick::Slowest, None));
             std::iter::once(auto).chain(slowest).unzip()
         }
         (Menu::Reference, Some(s)) => {
             let order = traces::order(s, true);
-            let fastest =
-                order.iter().rev().take(12).map(|i| (row(&s.ranks[*i], s.p50_ms), Pick::Rank(s.ranks[*i].facts.rank)));
-            let auto = (("median of all ranks".into(), "auto".into()), Pick::Median);
-            std::iter::once(auto).chain(fastest).unzip()
+            let mut pairs: Vec<(MenuRow, RefChoice)> =
+                vec![(("median of all ranks".into(), "same step".into()), (Pick::Median, None))];
+            // Cross-step baselines (median at other profiled steps).
+            for info in d.traces.iter().rev().filter(|t| t.step != s.step).take(12) {
+                let lbl = format!("median @ step {}", format::steps(info.step));
+                let note = format!("p50 {:.0}ms", info.p50_ms);
+                pairs.push(((lbl, note), (Pick::Median, Some(info.step))));
+            }
+            for i in order.iter().rev().take(12) {
+                pairs.push((row(&s.ranks[*i], s.p50_ms), (Pick::Rank(s.ranks[*i].facts.rank), None)));
+            }
+            pairs.into_iter().unzip()
         }
         _ => return,
     };
-    if let Some(i) = cx.menu(ui, at, 250.0, &items) {
+    if let Some(i) = cx.menu(ui, at, 270.0, &items) {
         let now = &mut cx.scene.traces;
         match menu {
-            Menu::Target => now.compare(picks[i], now.reference),
-            _ => now.compare(now.target, picks[i]),
+            Menu::Target => now.compare(picks[i].0, now.reference),
+            _ => now.compare_step(now.target, picks[i].0, picks[i].1),
         }
     }
 }

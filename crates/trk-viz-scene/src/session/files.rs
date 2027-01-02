@@ -235,9 +235,13 @@ impl Session {
             self.files.summary.send(seq, base.clone(), now);
         }
         let (target, reference) = (scene.traces.target, scene.traces.reference);
-        let key = Key { more: vec![target.to_string(), reference.to_string()], ..base };
+        let ref_step = scene.traces.effective_ref_step(step);
+        let key = Key {
+            more: vec![target.to_string(), reference.to_string(), ref_step.map_or_else(String::new, |s| s.to_string())],
+            ..base
+        };
         if self.files.flame.due(&key, Pace::Now, now, wake) {
-            let seq = self.send_of(Part::Flame, &key, Of::Flame { step, target, reference });
+            let seq = self.send_of(Part::Flame, &key, Of::Flame { step, target, reference, ref_step });
             self.files.flame.send(seq, key, now);
         }
     }

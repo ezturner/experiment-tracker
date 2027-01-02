@@ -269,6 +269,7 @@ impl Scene {
             },
             traces: Traces {
                 step: link.trace_step,
+                ref_step: link.ref_step,
                 target: link.target.unwrap_or(Pick::Slowest),
                 reference: link.reference.unwrap_or(Pick::Median),
                 absolute: link.absolute.unwrap_or(false),
@@ -429,6 +430,7 @@ impl Scene {
             },
             fleet: self.fleet && self.screen == Screen::Runs,
             trace_step: t.step.filter(|_| on_traces),
+            ref_step: t.ref_step.filter(|_| on_traces),
             target: (on_traces && t.target != Pick::Slowest).then_some(t.target),
             reference: (on_traces && t.reference != Pick::Median).then_some(t.reference),
             absolute: (on_traces && t.absolute).then_some(true),

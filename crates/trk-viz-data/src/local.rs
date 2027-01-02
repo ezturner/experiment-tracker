@@ -137,9 +137,9 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
             let id = store.run(&project, &run).await?.id;
             let answer = match of {
                 Of::Summary { step } => Answer::Summary(Box::new(store.trace_summary(id, Some(step)).await?)),
-                Of::Flame { step, target, reference } => {
-                    Answer::Flame(Box::new(store.trace_flame(id, Some(step), target, reference).await?))
-                }
+                Of::Flame { step, target, reference, ref_step } => Answer::Flame(Box::new(
+                    store.trace_flame_against(id, Some(step), target, None, ref_step, reference).await?,
+                )),
                 Of::Perfetto { step, rank } => {
                     let (name, step, t) = store.rank_trace(id, Some(step), Pick::Rank(rank)).await?;
                     Answer::File(File::perfetto(&run, step, rank, trace::perfetto(&name, step, &t)))

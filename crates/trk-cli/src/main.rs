@@ -13,6 +13,7 @@ macro_rules! say {
     }};
 }
 
+mod import;
 mod query;
 
 #[derive(Parser)]
@@ -86,6 +87,8 @@ enum Command {
         #[arg(long)]
         retry_rejected: bool,
     },
+    /// Import real GPU profiler traces (torch.profiler/kineto, JAX/XLA xprof, TraceML, nsys stats) into a run.
+    ImportTrace(import::ImportTrace),
 }
 
 #[derive(Subcommand)]
@@ -203,6 +206,7 @@ async fn run(cli: Cli) -> Result<bool> {
             trk_server::serve(store.config(), options).await?;
         }
         Command::Query(q) => return query::run(q).await,
+        Command::ImportTrace(args) => return import::run(args).await,
         Command::Mcp { store, project } => {
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 eprintln!("trk mcp talks JSON-RPC to an agent, not to a terminal; Ctrl-D ends it");
