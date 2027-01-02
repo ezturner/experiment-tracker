@@ -216,8 +216,8 @@ impl Session {
             let seq = self.send_of(Part::Summary, &base, Of::Summary { step });
             self.files.summary.send(seq, base.clone(), now);
         }
-        let (target, reference, ref_step) = (scene.traces.target, scene.traces.reference, scene.traces.ref_step);
-        let ref_step = ref_step.filter(|rs| *rs != step);
+        let (target, reference) = (scene.traces.target, scene.traces.reference);
+        let ref_step = scene.traces.effective_ref_step(step);
         let key = Key {
             more: vec![target.to_string(), reference.to_string(), ref_step.map_or_else(String::new, |s| s.to_string())],
             ..base

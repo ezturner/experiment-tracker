@@ -470,6 +470,11 @@ mod tests {
             request("", None, &of(flame)).url,
             "/v1/projects/p/runs/r%201/traces/flame?step=9&target=7&ref=median"
         );
+        let flame_cross = Of::Flame { step: 9, target: Pick::Rank(7), reference: Pick::Median, ref_step: Some(5) };
+        assert_eq!(
+            request("", None, &of(flame_cross)).url,
+            "/v1/projects/p/runs/r%201/traces/flame?step=9&target=7&ref=median&ref_step=5"
+        );
         let ask = of(Of::Perfetto { step: 9, rank: 7 });
         let Ok(Answer::File(f)) = read(&ask, Ok(response(200, b"{}", &[]))).1 else { panic!() };
         assert_eq!(

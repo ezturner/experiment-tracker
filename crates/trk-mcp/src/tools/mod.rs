@@ -103,7 +103,11 @@ const TOOLS: [Tool; 8] = [
             RUN,
             arg("step", Kind::Int(0), "A profiled step; default the newest"),
             arg("ref_step", Kind::Int(0), "Optional earlier/other step to diff against"),
-            arg("ref_run", Kind::Text, "Optional other run in the same project to diff against"),
+            arg(
+                "ref_run",
+                Kind::Text,
+                "Optional other run in the same project to diff against (defaults to nearest profiled step <= `step` when `ref_step` is omitted)",
+            ),
             arg("target", Kind::Text, "Rank (`0`, `gpu_07`) or `slowest` (default)"),
             arg("ref", Kind::Text, "Rank (`0`, `gpu_00`), `slowest`, or `median` (default)"),
         ],

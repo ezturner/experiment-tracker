@@ -150,7 +150,7 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
         (Pick::Slowest, None) => "slowest".into(),
         (Pick::Median, _) => "median".into(),
     };
-    let ref_label = match cx.scene.traces.ref_step.filter(|rs| Some(*rs) != step) {
+    let ref_label = match step.and_then(|st| cx.scene.traces.effective_ref_step(st)) {
         Some(rs) => format!("{}@{}", label(cx.scene.traces.reference), format::steps(rs)),
         None => label(cx.scene.traces.reference),
     };
@@ -202,7 +202,7 @@ fn selectors(cx: &mut Cx<'_>, ui: &mut Ui, s: Option<&TraceSummary>, f: Option<&
             let mut pairs: Vec<(MenuRow, RefChoice)> =
                 vec![(("median of all ranks".into(), "same step".into()), (Pick::Median, None))];
             // Cross-step baselines (median at other profiled steps).
-            for info in d.traces.iter().rev().filter(|t| t.step != s.step).take(6) {
+            for info in d.traces.iter().rev().filter(|t| t.step != s.step).take(12) {
                 let lbl = format!("median @ step {}", format::steps(info.step));
                 let note = format!("p50 {:.0}ms", info.p50_ms);
                 pairs.push(((lbl, note), (Pick::Median, Some(info.step))));

@@ -668,7 +668,21 @@ impl Store {
             Some((id, name)) => (*id, Some(name.as_str())),
             None => (run, None),
         };
-        let other_step = ref_step.or(Some(target_profile.step));
+        // When comparing against another run without an explicit `ref_step`, pick the reference run's
+        // nearest profile at or before `target_profile.step` (falling back to its newest profile).
+        let other_step = match ref_step {
+            Some(s) => Some(s),
+            None if ref_run.is_some() => {
+                let files = self.table_files(other_run_id, TableKind::Trace).await?;
+                files
+                    .iter()
+                    .rev()
+                    .find(|f| f.file.step <= target_profile.step)
+                    .or_else(|| files.last())
+                    .map(|f| f.file.step)
+            }
+            None => Some(target_profile.step),
+        };
         let (_, ref_profile) = self.profile(other_run_id, other_step).await?;
         target_profile.flame_against(target, &ref_profile, reference, other_run_name)
     }

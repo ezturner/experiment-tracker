@@ -125,12 +125,13 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
     let mut right = row().items_center().gap(6.0);
     if detail.traces.len() > 1 {
         let cur_step = s.derived.traces.step;
+        let active_ref = cur_step.and_then(|st| s.scene.traces.effective_ref_step(st));
         let other_steps: Vec<i64> = detail.traces.iter().map(|t| t.step).filter(|st| Some(*st) != cur_step).collect();
-        let next_ref = match s.scene.traces.ref_step {
+        let next_ref = match active_ref {
             None => other_steps.first().copied(),
             Some(cur) => other_steps.iter().position(|x| *x == cur).and_then(|i| other_steps.get(i + 1).copied()),
         };
-        let label = match s.scene.traces.ref_step {
+        let label = match active_ref {
             Some(rs) => format!("[vs step {}]", format::steps(rs)),
             None => "[vs same step]".into(),
         };
@@ -141,12 +142,13 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
                 .h(20.0)
                 .px(6.0)
                 .items_center()
-                .fill(if s.scene.traces.ref_step.is_some() { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if s.scene.traces.ref_step.is_some() { c.accent_active } else { c.hairline })
+                .fill(if active_ref.is_some() { c.bg_selected } else { c.bg_canvas })
+                .border(1.0, if active_ref.is_some() { c.accent_active } else { c.hairline })
                 .hover(c.bg_hover)
                 .on_press(move |s: &mut AppState| {
                     let target = s.scene.traces.target;
-                    s.scene.traces.compare_step(target, Pick::Median, next_ref);
+                    let reference = s.scene.traces.reference;
+                    s.scene.traces.compare_step(target, reference, next_ref);
                     s.mark_dirty();
                 })
                 .child(text(label).font(font::SMALL).color(c.ink_primary)),

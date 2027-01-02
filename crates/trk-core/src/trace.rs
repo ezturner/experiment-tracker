@@ -446,29 +446,34 @@ impl Profile {
             .collect();
         // The same kernel may be called from several places; a table of culprits names it once.
         let mut top: Vec<Straggler> = vec![];
+        let mut top_idx: HashMap<(String, Category), usize> = HashMap::new();
         for f in &nodes {
-            match top.iter_mut().find(|t| t.name == f.name && t.category == f.category) {
-                Some(t) => {
-                    t.target_ms += f.self_target_ms;
-                    t.ref_ms += f.self_ref_ms;
-                    t.nodes.push(f.id);
-                }
-                None => top.push(Straggler {
+            let key = (f.name.clone(), f.category);
+            if let Some(&i) = top_idx.get(&key) {
+                top[i].target_ms += f.self_target_ms;
+                top[i].ref_ms += f.self_ref_ms;
+                top[i].nodes.push(f.id);
+            } else {
+                top_idx.insert(key, top.len());
+                top.push(Straggler {
                     name: f.name.clone(),
                     category: f.category,
                     target_ms: f.self_target_ms,
                     ref_ms: f.self_ref_ms,
                     nodes: vec![f.id],
                     ..Straggler::default()
-                }),
+                });
             }
         }
         // Include spans that existed only in the reference step so improvements appear accurately.
         for (uname, cat, ns) in unmatched_other {
             let ref_ms = ms(ns);
-            match top.iter_mut().find(|t| t.name == uname && t.category == cat) {
-                Some(t) => t.ref_ms += ref_ms,
-                None => top.push(Straggler { name: uname, category: cat, ref_ms, ..Straggler::default() }),
+            let key = (uname.clone(), cat);
+            if let Some(&i) = top_idx.get(&key) {
+                top[i].ref_ms += ref_ms;
+            } else {
+                top_idx.insert(key, top.len());
+                top.push(Straggler { name: uname, category: cat, ref_ms, ..Straggler::default() });
             }
         }
         for t in &mut top {

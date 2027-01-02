@@ -60,9 +60,12 @@ impl Traces {
             ..Self::default()
         };
     }
+    /// Updates `(target, reference)` on the current step (clearing cross-step `ref_step` when
+    /// the caller explicitly changed `reference`).
     pub fn compare(&mut self, target: Pick, reference: Pick) {
-        if (target, reference) != (self.target, self.reference) {
-            (self.target, self.reference) = (target, reference);
+        let ref_step = if reference != self.reference { None } else { self.ref_step };
+        if (target, reference, ref_step) != (self.target, self.reference, self.ref_step) {
+            (self.target, self.reference, self.ref_step) = (target, reference, ref_step);
             self.zoom = None;
         }
     }
@@ -72,6 +75,10 @@ impl Traces {
             (self.target, self.reference, self.ref_step) = (target, reference, ref_step);
             self.zoom = None;
         }
+    }
+    /// Effective cross-step reference (`None` when unset or equal to `current_step`).
+    pub fn effective_ref_step(&self, current_step: i64) -> Option<i64> {
+        self.ref_step.filter(|rs| *rs != current_step)
     }
     /// The step on screen, out of the ones there are.
     pub fn step_of(&self, all: &[TraceInfo]) -> Option<i64> {
