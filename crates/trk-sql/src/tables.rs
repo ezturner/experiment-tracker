@@ -30,12 +30,22 @@ pub struct Loaded {
 type Key = (RunId, i64, i64, &'static str);
 
 /// Tables of runs, kept per snapshot. `runs` itself changes all the time and is built each time.
-pub struct Tables(moka::sync::Cache<Key, RecordBatch>);
+pub struct Tables {
+    enabled: bool,
+    cache: moka::sync::Cache<Key, RecordBatch>,
+}
+
+impl Tables {
+    pub fn new(enabled: bool) -> Self {
+        let weigh = |_: &Key, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
+        let cap = if enabled { 64 << 20 } else { 0 };
+        Self { enabled, cache: moka::sync::Cache::builder().max_capacity(cap).weigher(weigh).build() }
+    }
+}
 
 impl Default for Tables {
     fn default() -> Self {
-        let weigh = |_: &Key, b: &RecordBatch| u32::try_from(b.get_array_memory_size()).unwrap_or(u32::MAX);
-        Self(moka::sync::Cache::builder().max_capacity(64 << 20).weigher(weigh).build())
+        Self::new(true)
     }
 }
 
@@ -87,13 +97,14 @@ impl Tables {
         }
         let Some(d) = detail else { return Ok(out) };
         out.snapshot = Some(d.snapshot);
+        let use_cache = self.enabled && store.cache_enabled();
         for name in NAMES[1..].iter().copied().filter(|n| wanted.contains(*n)) {
             let version = match name {
                 "rollouts" => store.rollout_version(d.run.id).await?,
                 _ => d.snapshot,
             };
             let key = (d.run.id, version, d.lineage_epoch, name);
-            let batch = match self.0.get(&key) {
+            let batch = match use_cache.then(|| self.cache.get(&key)).flatten() {
                 Some(b) => b,
                 None => {
                     let b = match name {
@@ -102,7 +113,9 @@ impl Tables {
                         "rollouts" => rollouts(store, &d).await?,
                         _ => metrics(&d)?,
                     };
-                    self.0.insert(key, b.clone());
+                    if use_cache {
+                        self.cache.insert(key, b.clone());
+                    }
                     b
                 }
             };
