@@ -15,6 +15,7 @@ directory = ["trk-viz-data/directory"]
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "42247a112c69bbe14f2b37263fff36341c73709b", features = ["tooling"] }
+# Keep `.github/workflows/ci.yml` (`changes` -> `rune` filter) in sync if adding new workspace path deps.
 trk-core = { path = "../../crates/trk-core" }
 trk-shaders = { path = "../../crates/trk-shaders" }
 trk-viz-data = { path = "../../crates/trk-viz-data", default-features = false, features = ["http"] }

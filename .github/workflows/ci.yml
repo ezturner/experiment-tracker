@@ -75,11 +75,12 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only HEAD^1 HEAD)"
+          changed="$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)"
           echo "Changed files:"
           printf '%s\n' "$changed"
 
-          if grep -Eq '^\.github/workflows/ci\.yml$' <<<"$changed"; then
+          # Fail open on workflow edits or any C-quoted path (literal quotes/tabs/backslashes/newlines).
+          if grep -Eq '^"|^\.github/workflows/ci\.yml$' <<<"$changed"; then
             emit_all
             exit 0
           fi
@@ -94,7 +95,7 @@ jobs:
 
           {
             echo "lint=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.cargo/|crates/|compat/|benchmarks/continuous/)')"
-            echo "deny=$(has_match '^(deny\.toml$|Cargo\.toml$|Cargo\.lock$|apps/trk-rune/Cargo\.toml$|apps/trk-rune/Cargo\.lock$|crates/.*/Cargo\.toml$|compat/.*/Cargo\.toml$)')"
+            echo "deny=$(has_match '^(deny\.toml$|Cargo\.toml$|Cargo\.lock$|apps/trk-rune/Cargo\.toml$|apps/trk-rune/Cargo\.lock$|crates/.*/Cargo\.toml$|compat/Cargo\.toml$)')"
             echo "web=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|crates/trk-(core|shaders|viz-data|viz-scene|ui)/)')"
             echo "miri=$(has_match '^(Cargo\.toml$|Cargo\.lock$|crates/trk-client/)')"
             echo "test=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|crates/|compat/|docker-compose\.yml$|examples/|tools/store-interface/|spec/data-access\.md$)')"
@@ -106,7 +107,8 @@ jobs:
   lint:
     name: Format and clippy
     needs: changes
-    if: needs.changes.outputs.lint == 'true'
+    # Fail open if `changes` fails so a transient checkout/runner error cannot turn required checks `skipped` (passing).
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.lint == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -158,7 +160,7 @@ jobs:
   deny:
     name: Supply-chain policy (cargo-deny)
     needs: changes
-    if: needs.changes.outputs.deny == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.deny == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -169,8 +171,23 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustc --version && cargo --version
 
+      - name: Restore cached cargo-deny binary
+        id: deny-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-0.20.2-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-deny --version 0.20.2
+
+      - name: Save cargo-deny binary cache
+        if: steps.deny-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-0.20.2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Check workspace dependencies
         run: cargo deny check
@@ -181,7 +198,7 @@ jobs:
   web:
     name: WebAssembly bundle validation & size gate
     needs: changes
-    if: needs.changes.outputs.web == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -197,10 +214,29 @@ jobs:
           key: web-release
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
+      - name: Restore cached trunk and wasm-tools binaries
+        id: web-tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/trunk
+            ~/.cargo/bin/wasm-tools
+          key: web-tools-trunk-0.22.3-wasm-tools-1.264.0-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install trunk and wasm-tools
+        if: steps.web-tools-cache.outputs.cache-hit != 'true'
         run: |
           cargo install --locked trunk --version 0.22.3
           cargo install --locked wasm-tools --version 1.264.0
+
+      - name: Save trunk and wasm-tools binary cache
+        if: steps.web-tools-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/trunk
+            ~/.cargo/bin/wasm-tools
+          key: web-tools-trunk-0.22.3-wasm-tools-1.264.0-${{ runner.os }}-${{ runner.arch }}
 
       - name: Build release WebAssembly bundle
         working-directory: crates/trk-ui
@@ -210,7 +246,9 @@ jobs:
         run: |
           wasm="$(find /tmp/trk-web-dist -maxdepth 1 -name '*.wasm' | head -n1)"
           test -n "$wasm"
-          wasm-tools validate --features=-all,bulk-memory,mutable-globals,sign-extension,saturating-float-to-int,multi-value,reference-types "$wasm"
+          # Match index.html's baseline wasm-opt flags (`mvp` keeps floats/gc-types required by wasmparser 0.264+;
+          # `wasm-tools` spells `mutable-global` singular, unlike Binaryen's `--enable-mutable-globals`).
+          wasm-tools validate --features=mvp,bulk-memory,mutable-global,sign-extension,saturating-float-to-int,multi-value,reference-types "$wasm"
           gz_bytes="$(gzip -9 -c "$wasm" | wc -c)"
           echo "WASM raw: $(wc -c < "$wasm") bytes, gzipped: ${gz_bytes} bytes"
           # Guard against accidental bloat (e.g. pulling native/Arrow/TLS stacks into wasm32).
@@ -219,7 +257,7 @@ jobs:
   miri:
     name: Miri unsafe audit (trk-client ForkSlot)
     needs: changes
-    if: needs.changes.outputs.miri == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.miri == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -238,7 +276,7 @@ jobs:
   test:
     name: Test workspace and services
     needs: changes
-    if: needs.changes.outputs.test == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.test == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -288,7 +326,7 @@ jobs:
   chart:
     name: Helm chart contracts
     needs: changes
-    if: needs.changes.outputs.chart == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.chart == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -312,7 +350,7 @@ jobs:
   docker:
     name: Docker image smoke test
     needs: changes
-    if: needs.changes.outputs.docker == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.docker == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -358,7 +396,7 @@ jobs:
   rune:
     name: Rune native desktop app
     needs: changes
-    if: needs.changes.outputs.rune == 'true'
+    if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.rune == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -370,7 +408,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rune toolchain
-        run: rustc --version && cargo --version
+        run: |
+          rustc --version && cargo --version
+          # Pin RUSTUP_TOOLCHAIN for `uses:` steps (e.g. Swatinem/rust-cache), which run at the repo
+          # root and would otherwise resolve root rust-toolchain.toml (including wasm32 target).
+          echo "RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
