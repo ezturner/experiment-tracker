@@ -7,6 +7,10 @@
 # Mode 3 (`trk serve --mode cluster`) also needs an S3 server; the `cluster` profile adds one:
 #   docker compose --profile cluster up -d --wait
 # `trk` reads the same TRK_S3_ACCESS_KEY and TRK_S3_SECRET_KEY, with the same defaults.
+# Opt-in MinIO S3-compatible profile (alternative to `rustfs`, pre-creating bucket `trk`):
+#   docker compose --profile minio up -d --wait
+# Opt-in local observability stack (Prometheus on 127.0.0.1:9091, Grafana on 127.0.0.1:3000):
+#   docker compose --profile observability up -d --wait
 name: trk
 
 services:
@@ -54,7 +58,92 @@ services:
     ports: ["127.0.0.1:${TRK_S3_PORT:-9000}:9000"]
     volumes: ["objects:/data"]
 
+  minio:
+    profiles: ["minio"]
+    # Pinned MinIO release tag (override TRK_MINIO_IMAGE for internal/enterprise registry mirrors).
+    image: ${TRK_MINIO_IMAGE:-minio/minio:RELEASE.2025-10-15T17-29-55Z}
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${TRK_S3_ACCESS_KEY:-trkstore}
+      MINIO_ROOT_PASSWORD: ${TRK_S3_SECRET_KEY:-${TRK_S3_SECRET:-trk-local-only}}
+    # Loopback only: local development S3 credentials must never be exposed on external interfaces.
+    ports:
+      - "127.0.0.1:${TRK_MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${TRK_MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes: ["minio-data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    profiles: ["minio"]
+    image: ${TRK_MC_IMAGE:-minio/mc:RELEASE.2025-08-13T08-35-41Z}
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${TRK_S3_ACCESS_KEY:-trkstore}
+      MINIO_ROOT_PASSWORD: ${TRK_S3_SECRET_KEY:-${TRK_S3_SECRET:-trk-local-only}}
+      TRK_S3_BUCKET: ${TRK_S3_BUCKET:-trk}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >-
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null &&
+        mc mb --ignore-existing "local/$$TRK_S3_BUCKET"
+
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.17.0
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Loopback only: Prometheus UI and query API stay strictly local on 127.0.0.1:9091.
+    ports: ["127.0.0.1:${TRK_PROMETHEUS_PORT:-9091}:9090"]
+    volumes:
+      - "./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      - "./deploy/monitoring/prometheus-alerts.yaml:/etc/prometheus/prometheus-alerts.yaml:ro"
+      - "prometheus-data:/prometheus"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:13.4.1
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${TRK_GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${TRK_GRAFANA_PASSWORD:-trk-local-only}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    # Loopback only: Grafana web UI stays strictly local on 127.0.0.1:3000.
+    ports: ["127.0.0.1:${TRK_GRAFANA_PORT:-3000}:3000"]
+    volumes:
+      - "./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro"
+      - "./deploy/monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/grafana-dashboard.json:ro"
+      - "grafana-data:/var/lib/grafana"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
 volumes:
   postgres:
   objects:
   tracker-data:
+  minio-data:
+  prometheus-data:
+  grafana-data:

@@ -1,0 +1,40 @@
+# Standalone Prometheus configuration for local Docker Compose (`--profile observability`)
+# and single-host deployments.
+#
+# Alerting note:
+#   `deploy/monitoring/prometheus-alerts.yaml` is a Kubernetes `PrometheusRule` CRD
+#   (`apiVersion: monitoring.coreos.com/v1`, `kind: PrometheusRule`) whose rule groups live under
+#   `spec.groups`. Standalone Prometheus `rule_files:` expects top-level `groups:` and will refuse
+#   to start if pointed directly at a Kubernetes CRD manifest.
+#
+#   To load the bundled alert rules into standalone Prometheus outside Kubernetes, extract `.spec`
+#   once before starting Prometheus:
+#     python3 -c 'import sys,yaml; yaml.safe_dump(yaml.safe_load(sys.stdin)["spec"], sys.stdout)' \
+#       < deploy/monitoring/prometheus-alerts.yaml > /tmp/trk-alerts.rules.yml
+#   and mount `/tmp/trk-alerts.rules.yml` under `rule_files:`.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    service: experiment-tracker
+
+scrape_configs:
+  # Scrape `trk serve --metrics-listen 0.0.0.0:9090` running either as the Compose `tracker`
+  # service (`--profile app`) or natively on the developer host (`host.docker.internal:9090`).
+  - job_name: experiment-tracker
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - tracker:9090
+          - host.docker.internal:9090
+
+  # Optional HAProxy 3.2 built-in `prometheus-exporter` (`:8404/metrics`) in cluster mode.
+  - job_name: experiment-tracker-router
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - router:8404
+          - host.docker.internal:8404
