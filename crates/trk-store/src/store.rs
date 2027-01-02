@@ -547,6 +547,16 @@ impl Store {
     /// Cooperatively requests a running job to stop cleanly (`stop_requested = true`) and logs an
     /// audit event. Clients observe this via `POST .../heartbeat` -> `RunHandle::should_stop()`.
     pub async fn request_stop(self: &Arc<Self>, run: RunId, reason: Option<String>) -> Result<RunRecordV4> {
+        if let Some(r) = reason.as_deref() {
+            trk_core::check_text("stop reason", r, 1024)?;
+        }
+        let cur = self.runs.get_run_by_id(run).await?;
+        if cur.state.is_terminal() {
+            return Err(Error::Conflict(format!("run '{}' is already {}", cur.name, cur.state.as_str())));
+        }
+        if cur.stop_requested {
+            return Ok(cur);
+        }
         let clean_reason = reason.as_deref().map(trk_core::redact::text);
         let updated = self.patch_run(run, PatchRun { stop_requested: Some(true), ..PatchRun::default() }, None).await?;
         let ev = trk_core::Event {
@@ -1260,8 +1270,9 @@ impl Store {
         let parts = self.runs.all_parts().await?;
         let io = self.engine.io().clone();
         let cutoff = now_ms() - grace.as_millis() as i64;
-        let files = blocking(move || Ok([io.list("segments")?, io.list("tables")?].concat())).await?;
+        let files = blocking(move || Ok([io.list("segments")?, io.list("tables")?, io.list("logs")?].concat())).await?;
         let tables = self.runs.all_tables().await?;
+        let logs = self.runs.all_console_chunks().await?;
         let mut known: HashMap<&str, Option<i64>> = HashMap::new();
         for p in &parts {
             known.insert(&p.path, p.retired_at);
@@ -1270,6 +1281,7 @@ impl Store {
             }
         }
         known.extend(tables.iter().map(|t| (t.path.as_str(), t.retired_at)));
+        known.extend(logs.iter().map(|c| (c.path.as_str(), None)));
         let mut out = Garbage::default();
         for (path, bytes, modified) in files {
             let item = GarbageFile { path: path.clone(), bytes };

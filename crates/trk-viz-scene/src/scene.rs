@@ -553,6 +553,8 @@ impl Scene {
         self.window = None;
         self.snap = None;
         self.ledger = false;
+        self.logs = false;
+        self.logs_filter.clear();
         self.tree_search.clear();
         self.anomaly_filter.clear();
         self.kept = None;
@@ -580,6 +582,8 @@ impl Scene {
         self.window = None;
         self.snap = None;
         self.ledger = false;
+        self.logs = false;
+        self.logs_filter.clear();
         self.anomaly_filter.clear();
         self.kept = None;
         self.traces = Traces { absolute: self.traces.absolute, table: self.traces.table, ..Traces::default() };
@@ -631,6 +635,7 @@ impl Scene {
         }
         self.screen = screen;
         self.ledger &= screen == Screen::Run;
+        self.logs &= screen == Screen::Run;
         self.display_menu = false;
         self.close_settings();
     }
@@ -685,6 +690,7 @@ impl Scene {
     pub fn open_trace(&mut self, step: i64) {
         self.screen = Screen::Traces;
         self.ledger = false;
+        self.logs = false;
         self.close_settings();
         self.traces.open(step);
     }
@@ -692,6 +698,7 @@ impl Scene {
     pub fn open_rollouts(&mut self, step: i64, status: Option<Status>) {
         self.screen = Screen::Rollouts;
         self.ledger = false;
+        self.logs = false;
         self.close_settings();
         self.rollouts.open(step);
         self.rollouts.filter_by(status);
@@ -707,6 +714,7 @@ impl Scene {
         self.kinds = kinds;
         self.anomaly_filter.clear();
         self.ledger = false;
+        self.logs = false;
         self.close_settings();
         self.screen = Screen::Routing;
     }

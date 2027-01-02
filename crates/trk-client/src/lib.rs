@@ -727,8 +727,18 @@ impl RunHandle {
     }
 
     /// Lock-free O(1) cooperative stop check, updated automatically on every background heartbeat.
+    /// Safe to call in a forked child without triggering post-fork spool initialization.
     pub fn should_stop(&self) -> bool {
-        self.current_inner().is_ok_and(|inner| inner.progress.stop_requested.load(Ordering::Acquire))
+        if self.owner_pid.load(Ordering::Acquire) != current_pid() {
+            return false;
+        }
+        let ptr = self.inner.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `owner_pid == current_pid()` guarantees `ptr` belongs to this process and stays
+        // valid until `Drop(&mut self)`.
+        unsafe { &*ptr }.progress.stop_requested.load(Ordering::Acquire)
     }
 
     /// Actively polls the server heartbeat (up to `timeout`) and returns whether stop has been requested.

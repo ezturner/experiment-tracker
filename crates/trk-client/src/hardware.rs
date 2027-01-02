@@ -48,8 +48,27 @@ pub struct HostProbe {
 
 impl Default for HostProbe {
     fn default() -> Self {
-        Self::new("/sys/fs/cgroup", "/proc")
+        Self::new(detect_cgroup_v2_dir(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup")), "/proc")
     }
+}
+
+/// Resolves the process's actual cgroup v2 directory from `/proc/self/cgroup` (`0::<rel_path>`),
+/// falling back to `cgroup_root` when running at root or without cgroup v2.
+pub fn detect_cgroup_v2_dir(proc_self_cgroup: &Path, cgroup_root: &Path) -> PathBuf {
+    if let Ok(text) = std::fs::read_to_string(proc_self_cgroup) {
+        for line in text.lines() {
+            if let Some(rel) = line.strip_prefix("0::") {
+                let rel = rel.trim().trim_start_matches('/');
+                if !rel.is_empty() {
+                    let cand = cgroup_root.join(rel);
+                    if cand.is_dir() {
+                        return cand;
+                    }
+                }
+            }
+        }
+    }
+    cgroup_root.to_path_buf()
 }
 
 impl HostProbe {
@@ -87,7 +106,7 @@ impl HostProbe {
                     .unwrap_or_else(|| self.host_cores())
                     .max(1e-6);
                 let delta_secs = (usage_usec - prev) as f64 / 1_000_000.0;
-                let pct = ((delta_secs / (dt * cores)) * 100.0).clamp(0.0, 100.0 * cores.max(1.0));
+                let pct = ((delta_secs / (dt * cores)) * 100.0).clamp(0.0, 100.0);
                 out.push(("sys/cpu_util_pct".into(), pct));
             }
             self.prev_cg_cpu_usec = Some(usage_usec);
@@ -353,6 +372,16 @@ mod nvml_dyn {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    union NvmlValue {
+        d_val: f64,
+        ui_val: c_uint,
+        ul_val: libc::c_ulong,
+        ull_val: u64,
+        sll_val: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct NvmlFieldValue {
         field_id: c_uint,
         scope_id: c_uint,
@@ -360,12 +389,20 @@ mod nvml_dyn {
         latency_usec: i64,
         value_type: c_uint,
         nvml_return: NvmlReturn,
-        value: u64,
+        value: NvmlValue,
     }
 
     impl Default for NvmlFieldValue {
         fn default() -> Self {
-            Self { field_id: 0, scope_id: 0, timestamp: 0, latency_usec: 0, value_type: 0, nvml_return: -1, value: 0 }
+            Self {
+                field_id: 0,
+                scope_id: 0,
+                timestamp: 0,
+                latency_usec: 0,
+                value_type: 0,
+                nvml_return: -1,
+                value: NvmlValue { ull_val: 0 },
+            }
         }
     }
 
@@ -396,7 +433,7 @@ mod nvml_dyn {
         pcie: Option<FnPcie>,
         field_values: Option<FnFieldValues>,
         local_gpu_idx: u32,
-        prev_nvlink: Vec<(u64, u64)>,
+        prev_nvlink: Vec<Option<(u64, u64)>>,
         prev_at: Option<Instant>,
         latest_thermals: Option<DeviceThermals>,
     }
@@ -417,8 +454,14 @@ mod nvml_dyn {
             let candidates = [c"libnvidia-ml.so.1", c"libnvidia-ml.so"];
             let mut lib = std::ptr::null_mut();
             for cand in candidates {
-                // SAFETY: `cand` is a valid static NUL-terminated string.
-                lib = unsafe { libc::dlopen(cand.as_ptr() as *const c_char, libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+                // SAFETY: `cand` is a valid static NUL-terminated string. `RTLD_NODELETE` prevents
+                // unloading `libnvidia-ml` while CUDA/PyTorch may share process-wide driver state.
+                lib = unsafe {
+                    libc::dlopen(
+                        cand.as_ptr() as *const c_char,
+                        libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                    )
+                };
                 if !lib.is_null() {
                     break;
                 }
@@ -466,7 +509,7 @@ mod nvml_dyn {
                 pcie: unsafe { sym(lib, c"nvmlDeviceGetPcieThroughput") },
                 field_values: unsafe { sym(lib, c"nvmlDeviceGetFieldValues") },
                 local_gpu_idx,
-                prev_nvlink: vec![(0, 0); count as usize],
+                prev_nvlink: vec![None; count as usize],
                 prev_at: None,
                 latest_thermals: None,
             })
@@ -475,10 +518,11 @@ mod nvml_dyn {
 
     impl Drop for NvmlProbe {
         fn drop(&mut self) {
-            // SAFETY: initialized in `try_open` and paired 1:1 with `shutdown` + `dlclose`.
+            // SAFETY: initialized in `try_open`; `lib` was opened with `RTLD_NODELETE` so we only
+            // pair `nvmlInit` with `nvmlShutdown` without unloading the driver DSO.
+            let _ = self.lib;
             unsafe {
                 (self.shutdown)();
-                libc::dlclose(self.lib);
             }
         }
     }
@@ -498,7 +542,7 @@ mod nvml_dyn {
                 return Vec::new();
             }
             if self.prev_nvlink.len() < count as usize {
-                self.prev_nvlink.resize(count as usize, (0, 0));
+                self.prev_nvlink.resize(count as usize, None);
             }
             let mut out = Vec::with_capacity(count as usize * 10);
             for i in 0..count {
@@ -564,29 +608,36 @@ mod nvml_dyn {
                 }
                 if let Some(f) = self.field_values {
                     let mut fields = [
-                        NvmlFieldValue { field_id: NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, ..Default::default() },
-                        NvmlFieldValue { field_id: NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, ..Default::default() },
+                        NvmlFieldValue {
+                            field_id: NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX,
+                            scope_id: u32::MAX,
+                            ..Default::default()
+                        },
+                        NvmlFieldValue {
+                            field_id: NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX,
+                            scope_id: u32::MAX,
+                            ..Default::default()
+                        },
                     ];
                     if unsafe { f(dev, 2, fields.as_mut_ptr()) } == NVML_SUCCESS {
                         let read_u64 = |fv: &NvmlFieldValue| -> Option<u64> {
-                            if fv.nvml_return == NVML_SUCCESS
-                                && matches!(
-                                    fv.value_type,
-                                    NVML_VALUE_TYPE_UNSIGNED_LONG_LONG
-                                        | NVML_VALUE_TYPE_UNSIGNED_LONG
-                                        | NVML_VALUE_TYPE_UNSIGNED_INT
-                                )
-                            {
-                                Some(fv.value)
-                            } else {
-                                None
+                            if fv.nvml_return != NVML_SUCCESS {
+                                return None;
+                            }
+                            // SAFETY: read the exact union arm matching `fv.value_type` set by NVML.
+                            unsafe {
+                                match fv.value_type {
+                                    NVML_VALUE_TYPE_UNSIGNED_LONG_LONG => Some(fv.value.ull_val),
+                                    #[allow(clippy::unnecessary_cast)]
+                                    NVML_VALUE_TYPE_UNSIGNED_LONG => Some(fv.value.ul_val as u64),
+                                    NVML_VALUE_TYPE_UNSIGNED_INT => Some(u64::from(fv.value.ui_val)),
+                                    _ => None,
+                                }
                             }
                         };
                         if let (Some(tx_kib), Some(rx_kib)) = (read_u64(&fields[0]), read_u64(&fields[1])) {
-                            let (ptx, prx) = self.prev_nvlink[i as usize];
-                            if let Some(dt) = dt
+                            if let (Some((ptx, prx)), Some(dt)) = (self.prev_nvlink[i as usize], dt)
                                 && dt > 1e-6
-                                && (ptx > 0 || prx > 0)
                             {
                                 out.push((
                                     format!("{prefix}.nvlink_tx_mb_s"),
@@ -597,7 +648,7 @@ mod nvml_dyn {
                                     rx_kib.saturating_sub(prx) as f64 / (dt * 1024.0),
                                 ));
                             }
-                            self.prev_nvlink[i as usize] = (tx_kib, rx_kib);
+                            self.prev_nvlink[i as usize] = Some((tx_kib, rx_kib));
                         }
                     }
                 }

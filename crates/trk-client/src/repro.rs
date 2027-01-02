@@ -2,11 +2,22 @@
 //! list, secret-redacted size-capped `git diff`, redacted CLI args, hostname, and SLURM/K8s env.
 
 use serde_json::{Map, Value, json};
-use std::{path::Path, process::Command};
+use std::{
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 use trk_core::{GIT_DIFF, GIT_DIRTY_FILES, redact};
 
 /// Maximum bytes retained from `git diff HEAD` (256 KiB) after redaction.
 pub const MAX_GIT_DIFF_BYTES: usize = 256 << 10;
+/// Maximum bytes read from a `git` subprocess before stopping (2 MiB).
+const MAX_GIT_STDOUT_BYTES: usize = 2 << 20;
+/// Maximum wall time allowed for a single `git` capture subprocess on `RunHandle::open()`.
+const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum length retained for captured command line (64 KiB).
+const MAX_COMMAND_BYTES: usize = 64 << 10;
 /// Maximum dirty file paths captured from `git status --porcelain`.
 const MAX_DIRTY_FILES: usize = 256;
 
@@ -57,7 +68,8 @@ pub fn capture_repro_in(dir: Option<&Path>, args: &[String], env: &[(String, Str
 
     if !args.is_empty() {
         let joined = args.join(" ");
-        snap.command = Some(redact::text(&joined));
+        let clean = redact::text(&joined);
+        snap.command = Some(truncate_utf8(&clean, MAX_COMMAND_BYTES));
     }
 
     if let Some(dir) = dir {
@@ -86,8 +98,31 @@ pub fn capture_repro_in(dir: Option<&Path>, args: &[String], env: &[(String, Str
             && let Some(raw_diff) = run_git(dir, &["diff", "HEAD"])
             && !raw_diff.trim().is_empty()
         {
-            let truncated = truncate_utf8(&raw_diff, MAX_GIT_DIFF_BYTES);
-            let clean = redact::text(&truncated);
+            // Redact whole lines (including PEM blocks and `+SECRET=...` diff lines) BEFORE truncating
+            // on a line boundary so a credential split at 256 KiB can never leak partially unredacted.
+            let mut lines: Vec<String> = raw_diff.split('\n').map(str::to_owned).collect();
+            redact::pem_lines(&mut lines);
+            let mut clean = String::new();
+            let mut truncated = false;
+            for line in lines {
+                let redacted_line = redact::text(&line);
+                if !clean.is_empty() && clean.len() + 1 + redacted_line.len() > MAX_GIT_DIFF_BYTES {
+                    truncated = true;
+                    break;
+                }
+                if !clean.is_empty() {
+                    clean.push('\n');
+                }
+                if redacted_line.len() > MAX_GIT_DIFF_BYTES {
+                    clean.push_str(&truncate_utf8(&redacted_line, MAX_GIT_DIFF_BYTES));
+                    truncated = false;
+                    break;
+                }
+                clean.push_str(&redacted_line);
+            }
+            if truncated {
+                clean.push_str("\n... [truncated]");
+            }
             meta.insert(GIT_DIFF.into(), Value::String(clean.clone()));
             snap.git_diff = Some(clean);
         }
@@ -129,11 +164,43 @@ pub fn capture_repro_in(dir: Option<&Path>, args: &[String], env: &[(String, Str
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().ok()?;
-    if !out.status.success() {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take((MAX_GIT_STDOUT_BYTES + 1) as u64).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let buf = reader.join().ok()?;
+    if !status.is_some_and(|s| s.success()) && buf.len() <= MAX_GIT_STDOUT_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn detect_hostname(env: &[(String, String)]) -> Option<String> {

@@ -460,20 +460,33 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "created_at": "bigint" => |t| t.created_at,
         "retired_at": "bigint" => |t| t.retired_at,
     });
-    upsert!(tx, latest(pick!(ops, ConsoleChunk), |c| (c.run, c.attempt, c.writer, c.stream, c.chunk_seq)), "trk_console_chunks", "run_id, attempt_id, writer_id, stream, chunk_seq", {
-        "run_id": "bigint" => |c| c.run.0,
-        "attempt_id": "integer" => |c| c.attempt.0,
-        "writer_id": "integer" => |c| c.writer.0,
-        "writer_label": "text" => |c| c.writer_label.as_str(),
-        "stream": "text" => |c| c.stream.as_str(),
-        "chunk_seq": "bigint" => |c| c.chunk_seq,
-        "path": "text" => |c| c.path.as_str(),
-        "line_count": "integer" => |c| c.lines,
-        "bytes": "bigint" => |c| c.bytes,
-        "time_ms": "bigint" => |c| c.time_ms,
-        "blake3": "text" => |c| c.blake3.as_str(),
-        "created_at": "bigint" => |c| c.created_at,
-    });
+    for c in latest(pick!(ops, ConsoleChunk), |c| (c.run, c.attempt, c.writer, c.stream, c.chunk_seq)) {
+        // Console chunks are immutable once written; DO NOTHING prevents concurrent cluster overwrites.
+        sqlx::query(
+            "INSERT INTO trk_console_chunks \
+             (run_id, attempt_id, writer_id, writer_label, stream, chunk_seq, ingest_seq, base_line, \
+              path, line_count, bytes, time_ms, blake3, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+             ON CONFLICT (run_id, attempt_id, writer_id, stream, chunk_seq) DO NOTHING",
+        )
+        .bind(c.run.0)
+        .bind(c.attempt.0)
+        .bind(c.writer.0)
+        .bind(c.writer_label.as_str())
+        .bind(c.stream.as_str())
+        .bind(c.chunk_seq)
+        .bind(c.ingest_seq)
+        .bind(c.base_line)
+        .bind(c.path.as_str())
+        .bind(c.lines)
+        .bind(c.bytes)
+        .bind(c.time_ms)
+        .bind(c.blake3.as_str())
+        .bind(c.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
     for op in ops {
         if let Op::Sample { runs, ours } = op {
             let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
@@ -744,9 +757,9 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
     let has_chunks: bool = sqlx::query_scalar("SELECT to_regclass('trk_console_chunks') IS NOT NULL")
         .fetch_one(&mut *conn)
         .await
-        .unwrap_or(false);
+        .map_err(db)?;
     if has_chunks {
-        each(conn, "SELECT * FROM trk_console_chunks ORDER BY run_id, attempt_id, chunk_seq", |r| {
+        each(conn, "SELECT * FROM trk_console_chunks ORDER BY run_id, attempt_id, ingest_seq, chunk_seq", |r| {
             let stream_s: &str = col(r, "stream")?;
             s.apply(Op::ConsoleChunk(ConsoleChunkRecord {
                 path: col(r, "path")?,
@@ -755,6 +768,8 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
                 writer: WriterId(col(r, "writer_id")?),
                 writer_label: col(r, "writer_label")?,
                 chunk_seq: col(r, "chunk_seq")?,
+                ingest_seq: r.try_get("ingest_seq").unwrap_or(0),
+                base_line: r.try_get("base_line").unwrap_or(0),
                 stream: trk_core::console::ConsoleStream::parse(stream_s)?,
                 lines: col(r, "line_count")?,
                 bytes: col(r, "bytes")?,

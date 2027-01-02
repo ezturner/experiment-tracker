@@ -198,6 +198,8 @@ struct RunEntry {
     lease: Option<Lease>,
     tables: BTreeMap<String, TableFile>,
     console_chunks: BTreeMap<(GlobalAttemptId, WriterId, trk_core::console::ConsoleStream, i64), ConsoleChunkRecord>,
+    next_console_ingest_seq: i64,
+    next_console_line: i64,
     /// Value of [`State::changes`] when the manifest or an attempt last changed.
     version: u64,
 }
@@ -372,6 +374,8 @@ impl State {
             }
             Op::ConsoleChunk(c) => {
                 if let Some(entry) = self.runs.get_mut(&c.run) {
+                    entry.next_console_ingest_seq = entry.next_console_ingest_seq.max(c.ingest_seq + 1);
+                    entry.next_console_line = entry.next_console_line.max(c.base_line + i64::from(c.lines.max(0)));
                     entry.console_chunks.insert((c.attempt, c.writer, c.stream, c.chunk_seq), c);
                 }
             }
@@ -519,6 +523,9 @@ impl State {
     }
     pub fn console_chunks(&self, run: RunId) -> Result<Vec<ConsoleChunkRecord>> {
         Ok(self.entry(run)?.console_chunks.values().cloned().collect())
+    }
+    pub fn all_console_chunks(&self) -> Vec<ConsoleChunkRecord> {
+        self.runs.values().flat_map(|r| r.console_chunks.values().cloned()).collect()
     }
     pub fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>> {
         Ok(self.entry(run)?.receipts.values().cloned().collect())
@@ -849,9 +856,10 @@ impl State {
             let detail = json!({ "attempt_number": number, "abandoned_to": new.previous_last_step });
             ops.push(self.event(run, Some(id), a.resume_step, kind, detail));
         }
-        if record.state != RunState::Running {
+        if record.state != RunState::Running || record.stop_requested {
             record.state = RunState::Running;
             record.finished_at = None;
+            record.stop_requested = false;
             record.version += 1;
             record.updated_at = now_ms();
             ops.push(Op::Run(Box::new(record)));
@@ -1066,7 +1074,10 @@ impl State {
                 c.chunk_seq
             )));
         }
-        Ok((true, vec![Op::ConsoleChunk(c.clone())]))
+        let mut record = c.clone();
+        record.ingest_seq = entry.next_console_ingest_seq.max(1);
+        record.base_line = entry.next_console_line;
+        Ok((true, vec![Op::ConsoleChunk(record)]))
     }
 
     pub fn plan_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<Vec<Op>> {

@@ -467,14 +467,25 @@ impl Session {
         }
         let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
         let q = scene.logs_filter.trim().to_owned();
+        let is_live = self.detail().is_some_and(|d| d.run.state == RunState::Running) && scene.snap.is_none();
+        let live_tick = if is_live {
+            let period = 2.0;
+            let tick = (now / period).floor();
+            let next_wake = (tick + 1.0) * period;
+            *wake = wake.min(next_wake);
+            tick as u64
+        } else {
+            0
+        };
         let key = Key {
             project: project.clone(),
             run: run.clone(),
             more: if q.is_empty() { vec![] } else { vec![q.clone()] },
-            refresh: scene.logs_refresh,
+            refresh: scene.logs_refresh.wrapping_add(live_tick),
             ..Key::default()
         };
-        let pace = if self.logs.have.is_some() { Pace::Settle } else { Pace::Now };
+        let filter_changed = self.logs.want.as_ref().is_some_and(|w| w.0.more != key.more);
+        let pace = if filter_changed || (!q.is_empty() && self.logs.have.is_none()) { Pace::Settle } else { Pace::Now };
         if self.logs.due(&key, pace, now, wake) {
             let seq = self.next();
             self.logs.send(seq, key, now);

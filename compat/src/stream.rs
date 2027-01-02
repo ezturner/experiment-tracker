@@ -260,34 +260,10 @@ impl Adapter {
         history.and(system)?;
         let writer = self.store.runs.register_writer(run.id, &history_writer()).await?.id;
         if let Some((offset, lines)) = p.console {
-            // Handle both exact retries and extended-suffix retries cleanly without duplicating lines.
-            let existing = self.store.runs.console_chunks(run.id).await?;
-            let covered = existing
-                .iter()
-                .filter(|c| {
-                    c.attempt == attempt && c.writer == writer && c.stream == trk_core::console::ConsoleStream::Combined
-                })
-                .map(|c| c.chunk_seq + i64::from(c.lines))
-                .max()
-                .unwrap_or(0);
-            let skip = (covered - offset).max(0) as usize;
-            if skip < lines.len() {
-                let fresh: Vec<String> = lines.into_iter().skip(skip).collect();
-                let seq = offset + skip as i64;
-                self.store
-                    .put_console_chunk(
-                        run.id,
-                        trk_core::console::ConsoleChunkUpload {
-                            attempt: Some(attempt.0),
-                            writer: Some(writer.0),
-                            writer_label: Some(wire::HISTORY_WRITER.into()),
-                            chunk_seq: seq,
-                            stream: trk_core::console::ConsoleStream::Combined,
-                            time_ms: None,
-                            lines: fresh,
-                        },
-                    )
-                    .await?;
+            // Never let console log issues fail history/summary/exit persistence.
+            if let Err(e) = self.store_console_lines(&run, attempt, writer, offset, lines).await {
+                tracing::warn!(run = %run.name, error = %e, "compat output.log chunk skipped");
+                self.warn_once(&run, format!("some output.log lines were skipped: {e}"));
             }
         }
         self.store.heartbeat(run.id, writer, last_step).await?;
@@ -305,6 +281,111 @@ impl Adapter {
             self.store
                 .patch_run(run.id, PatchRun { state, summary: Some(summary), ..PatchRun::default() }, None)
                 .await?;
+        }
+        Ok(())
+    }
+
+    async fn store_console_lines(
+        &self,
+        run: &RunRecordV4,
+        attempt: GlobalAttemptId,
+        writer: trk_core::WriterId,
+        offset: i64,
+        lines: Vec<String>,
+    ) -> Result<()> {
+        use trk_core::console::{
+            ConsoleChunkUpload, ConsoleStream, MAX_CONSOLE_CHUNK_BYTES, MAX_CONSOLE_LINES_PER_CHUNK,
+        };
+        if lines.is_empty() {
+            return Ok(());
+        }
+        // Leave headroom below the 1 MiB ingest cap for redaction expansion & newline separators.
+        let byte_budget = MAX_CONSOLE_CHUNK_BYTES / 2;
+
+        // Expand any embedded newlines up front so line offsets stay exact.
+        let flat: Vec<String> = lines
+            .into_iter()
+            .flat_map(|l| l.split('\n').map(|p| p.trim_end_matches('\r').to_owned()).collect::<Vec<_>>())
+            .collect();
+
+        let mut cursor_offset = offset;
+        let mut slice = &flat[..];
+        let mut retries = 0usize;
+
+        while !slice.is_empty() {
+            let existing = self.store.runs.console_chunks(run.id).await?;
+            // Skip any leading lines already covered by an existing chunk interval `[start, end)`.
+            let mut covered: Vec<(i64, i64)> = existing
+                .iter()
+                .filter(|c| c.attempt == attempt && c.writer == writer && c.stream == ConsoleStream::Combined)
+                .map(|c| (c.chunk_seq, c.chunk_seq.saturating_add(i64::from(c.lines.max(0)))))
+                .collect();
+            covered.sort_unstable();
+
+            let mut skip = 0usize;
+            while skip < slice.len() {
+                let pos = cursor_offset + skip as i64;
+                if let Some(&(_, end)) = covered.iter().find(|&&(s, e)| pos >= s && pos < e) {
+                    let advance = (end - pos).max(1) as usize;
+                    skip = (skip + advance).min(slice.len());
+                } else {
+                    break;
+                }
+            }
+            if skip >= slice.len() {
+                break;
+            }
+            cursor_offset += skip as i64;
+            slice = &slice[skip..];
+
+            // Stop this sub-chunk before any later already-covered interval, and stay within line/byte caps.
+            let next_covered = covered.iter().find(|&&(s, _)| s > cursor_offset).map(|&(s, _)| s);
+            let mut take = 0usize;
+            let mut bytes = 0usize;
+            while take < slice.len() && take < MAX_CONSOLE_LINES_PER_CHUNK {
+                if let Some(limit) = next_covered
+                    && cursor_offset + take as i64 >= limit
+                {
+                    break;
+                }
+                let line_len = slice[take].len().saturating_add(1);
+                if take > 0 && bytes.saturating_add(line_len) > byte_budget {
+                    break;
+                }
+                bytes = bytes.saturating_add(line_len);
+                take += 1;
+            }
+            if take == 0 {
+                break;
+            }
+            let chunk_lines = slice[..take].to_vec();
+            let res = self
+                .store
+                .put_console_chunk(
+                    run.id,
+                    ConsoleChunkUpload {
+                        attempt: Some(attempt.0),
+                        writer: Some(writer.0),
+                        writer_label: Some(wire::HISTORY_WRITER.into()),
+                        chunk_seq: cursor_offset,
+                        stream: ConsoleStream::Combined,
+                        time_ms: None,
+                        lines: chunk_lines,
+                    },
+                )
+                .await;
+            match res {
+                Ok(_) => {
+                    cursor_offset += take as i64;
+                    slice = &slice[take..];
+                    retries = 0;
+                }
+                Err(Error::Conflict(_)) if retries < 2 => {
+                    // Concurrent extended retry won this offset: re-read covered intervals and advance.
+                    retries += 1;
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }

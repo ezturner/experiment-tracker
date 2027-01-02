@@ -69,7 +69,8 @@ pub fn text(s: &str) -> String {
                 return format!("{MASK}{space}");
             }
             if let Some((key, value)) = word.split_once('=')
-                && (is_secret_key(key.trim_start_matches('-')) || is_secret_value(value))
+                && (is_secret_key(key.trim_start_matches(['-', '+']))
+                    || is_secret_value(value.trim_matches(['"', '\'', ','])))
             {
                 return format!("{key}={MASK}{space}");
             }
@@ -83,7 +84,7 @@ pub fn text(s: &str) -> String {
         .collect()
 }
 
-/// Masks secrets in a whole file: JSON by structure, anything else as text.
+/// Masks secrets in a whole file: JSON by structure, anything else as text (including PEM key blocks).
 pub fn document(s: &str) -> String {
     match serde_json::from_str::<Value>(s) {
         Ok(mut v) if v.is_object() || v.is_array() => {
@@ -91,7 +92,32 @@ pub fn document(s: &str) -> String {
             json(&mut v);
             if v == old { s.to_owned() } else { format!("{v:#}") }
         }
-        _ => text(s),
+        _ => {
+            let mut lines: Vec<String> = s.split('\n').map(str::to_owned).collect();
+            pem_lines(&mut lines);
+            text(&lines.join("\n"))
+        }
+    }
+}
+
+/// Masks multi-line PEM private key blocks across a slice of lines (including unified-diff `+`/`-` prefixes).
+pub fn pem_lines(lines: &mut [String]) {
+    let mut in_pem = false;
+    for line in lines {
+        let s = line.trim_start();
+        let trimmed = if s.starts_with("+-----") || s.starts_with("------") { &s[1..] } else { s };
+        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+            in_pem = true;
+            *line = MASK.to_owned();
+            continue;
+        }
+        if in_pem {
+            let is_end = trimmed.starts_with("-----END ") && trimmed.contains("PRIVATE KEY");
+            *line = MASK.to_owned();
+            if is_end {
+                in_pem = false;
+            }
+        }
     }
 }
 

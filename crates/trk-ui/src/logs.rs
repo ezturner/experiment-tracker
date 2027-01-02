@@ -67,7 +67,8 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, at: Pos2) {
                 pos2(rect.right() - size::PAD, rect.bottom() - 4.0),
             );
             ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(body), |ui| {
-                ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                ui.set_clip_rect(body);
+                ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                     match cx.session.logs() {
                         Err(f) => {
                             ui.colored_label(t.nan_vermilion, format!("{}: {}", f.title(), f.message));
@@ -76,7 +77,12 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, at: Pos2) {
                             ui.colored_label(t.ink_muted, "Loading console logs…");
                         }
                         Ok(Some(page)) if page.lines.is_empty() => {
-                            ui.colored_label(t.ink_muted, "No console logs captured for this run yet.");
+                            let msg = if !cx.scene.logs_filter.trim().is_empty() && page.total_lines > 0 {
+                                "No lines match the current filter."
+                            } else {
+                                "No console logs captured for this run yet."
+                            };
+                            ui.colored_label(t.ink_muted, msg);
                         }
                         Ok(Some(page)) => {
                             for line in &page.lines {

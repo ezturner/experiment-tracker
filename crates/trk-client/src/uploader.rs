@@ -1356,24 +1356,6 @@ impl UploadEngine {
                                 self.switch_to_store(Some(new_sid))?;
                                 continue;
                             }
-                            if is_uninterned_metric_error(&pe) && !reintern_once {
-                                reintern_once = true;
-                                self.meta.metric_ids.clear();
-                                self.meta.schema_ids.clear();
-                                save_meta(&self.spool_dir, &self.meta)?;
-                                continue;
-                            }
-                            if is_trk_server_invalid(&pe) {
-                                self.quarantine_wal_range(
-                                    start_offset,
-                                    end_offset,
-                                    last_seq,
-                                    1,
-                                    0,
-                                    &pe.err.to_string(),
-                                )?;
-                                return Ok(true);
-                            }
                             return Err(pe.into_client_error());
                         }
                     }
@@ -1384,6 +1366,19 @@ impl UploadEngine {
                     && let Some(extra) = batch.records[0].extra.clone()
                 {
                     let rec_seq = batch.records[0].seq;
+                    // Sync WAL and persist batch boundary BEFORE transmitting so power loss after
+                    // server ACK cannot discard `spool.wal` and cause `rec_seq` reuse -> 409.
+                    sync_wal_file(&self.spool_dir)?;
+                    let planned = PlannedBatch { start_offset, end_offset, last_seq };
+                    let plan_key = self.plan_key();
+                    if self.store_batch_plan.get(&start_offset).copied() != Some(planned) {
+                        append_batch_plan(&self.spool_dir, Some(&plan_key), planned)?;
+                        self.store_batch_plan.insert(start_offset, planned);
+                    }
+                    if self.batch_plan.get(&start_offset).copied() != Some(planned) {
+                        append_batch_plan(&self.spool_dir, None, planned)?;
+                        self.batch_plan.insert(start_offset, planned);
+                    }
                     match self.upload_extra_record(rec_seq, extra).await {
                         Ok(snap) => {
                             if let Some(s) = snap {
@@ -1395,6 +1390,7 @@ impl UploadEngine {
                                 self.cursor.store_id = self.meta.store_id.clone();
                             }
                             self.uploaded_records += 1;
+                            self.last_error = self.effective_last_error_without_transient();
                             self.snapshot_current_store_progress();
                             save_cursor(&self.spool_dir, &self.cursor)?;
                             self.sync_shared();
@@ -1407,6 +1403,60 @@ impl UploadEngine {
                                 store_reset_once = true;
                                 self.switch_to_store(Some(new_sid))?;
                                 continue;
+                            }
+                            if matches!(&pe.err, ClientError::Server { status: 404, .. }) && !store_reset_once {
+                                match self.http.fetch_store_id().await {
+                                    Ok(Some(remote_sid))
+                                        if self.meta.store_id.as_deref() != Some(remote_sid.as_str()) =>
+                                    {
+                                        store_reset_once = true;
+                                        self.switch_to_store(Some(remote_sid))?;
+                                        continue;
+                                    }
+                                    Ok(Some(_)) => {
+                                        match self
+                                            .http
+                                            .fetch_remote_run_detail(&self.meta, self.meta.store_id.as_deref())
+                                            .await
+                                        {
+                                            Ok(Some(remote))
+                                                if self.meta.run_id.is_some_and(|old| old != remote.run_id) =>
+                                            {
+                                                store_reset_once = true;
+                                                self.confirmed_store_tokens.clear();
+                                                self.merged_tokens.clear();
+                                                self.meta.run_id = Some(remote.run_id);
+                                                self.meta.attempt_id = None;
+                                                self.meta.writer_id = None;
+                                                self.meta.hw_writer_id = None;
+                                                self.meta.schema_ids.clear();
+                                                save_meta(&self.spool_dir, &self.meta)?;
+                                                continue;
+                                            }
+                                            Ok(None) => {
+                                                return Err(ClientError::Server {
+                                                    status: StatusCode::NOT_FOUND.as_u16(),
+                                                    code: "RunDeleted".into(),
+                                                    message: format!(
+                                                        "run '{}/{}' no longer exists on server",
+                                                        self.meta.project, self.meta.run_name
+                                                    ),
+                                                    retry_after: None,
+                                                });
+                                            }
+                                            Ok(Some(_)) => {
+                                                return Err(ClientError::Server {
+                                                    status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                                                    code: "TransientNotFound".into(),
+                                                    message: "transient 404 while run exists on server".into(),
+                                                    retry_after: None,
+                                                });
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
+                                    _ => return Err(pe.into_client_error()),
+                                }
                             }
                             if is_uninterned_metric_error(&pe) && !reintern_once {
                                 reintern_once = true;
@@ -1627,6 +1677,8 @@ impl UploadEngine {
                                     self.meta.run_id = Some(remote.run_id);
                                     self.meta.attempt_id = None;
                                     self.meta.writer_id = None;
+                                    self.meta.hw_writer_id = None;
+                                    self.meta.schema_ids.clear();
                                     save_meta(&self.spool_dir, &self.meta)?;
                                 }
                                 Ok(Some(_)) => {
@@ -1762,9 +1814,12 @@ impl UploadEngine {
                     chunk.writer_label = Some(self.meta.writer_label.clone());
                 }
                 let path = format!("/v1/projects/{}/runs/{}/logs", self.meta.project, self.meta.run_name);
-                let (_info, sid): (ConsoleChunkInfo, Option<String>) =
+                let (info, sid): (ConsoleChunkInfo, Option<String>) =
                     self.http.send_json(Method::POST, &path, self.meta.store_id.as_deref(), &chunk).await?;
                 self.update_store_id(sid).await?;
+                if info.duplicate {
+                    self.duplicates += 1;
+                }
                 Ok(None)
             }
             WalExtra::HardwareScalars { time_ms, points } => {
@@ -1848,6 +1903,12 @@ impl UploadEngine {
         if let Err(pe) = self.upload_hw_samples_inner(None, time_ms, points).await {
             if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
                 self.switch_to_store(Some(new_sid))?;
+                return Ok(());
+            }
+            if is_uninterned_metric_error(&pe) || matches!(&pe.err, ClientError::Server { status: 404, .. }) {
+                self.meta.metric_ids.clear();
+                self.meta.hw_writer_id = None;
+                let _ = save_meta(&self.spool_dir, &self.meta);
                 return Ok(());
             }
             return Err(pe.into_client_error());
@@ -2039,7 +2100,9 @@ fn is_uninterned_metric_error(pe: &ParsedServerError) -> bool {
         && matches!(
             &pe.err,
             ClientError::Server { status: 400, message, .. }
-                if message.contains("not interned") || message.contains("is not registered")
+                if message.contains("not interned")
+                    || message.contains("is not registered")
+                    || message.contains("does not fit this schema")
         )
 }
 
@@ -2235,8 +2298,9 @@ async fn worker_loop(
             }
         }
 
-        // 2) Drain queued off-thread hardware telemetry samples (best-effort, WriterRole::Hardware).
-        if (!has_unacked || state.pending.is_empty())
+        // 2) Drain queued off-thread hardware telemetry samples (best-effort, WriterRole::Hardware)
+        // without starving pending WAL flushes or cadence-due batches.
+        if (!has_unacked || (state.pending.is_empty() && cadence_target_seq.is_none()))
             && state.bo.can_try(now)
             && let Some((time_ms, points)) = state.hw_queue.pop_front()
         {

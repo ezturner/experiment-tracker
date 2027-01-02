@@ -491,6 +491,10 @@ impl RunStoreV4 for Catalog {
         self.read(|s| s.console_chunks(run))
     }
 
+    async fn all_console_chunks(&self) -> Result<Vec<ConsoleChunkRecord>> {
+        self.read(|s| Ok(s.all_console_chunks()))
+    }
+
     async fn sync(&self) -> Result<()> {
         let _ = self.sync_changed().await?;
         Ok(())

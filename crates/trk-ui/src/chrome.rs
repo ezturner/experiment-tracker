@@ -1331,6 +1331,9 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
             cx.go(Screen::Run);
             cx.scene.ledger = if from_settings { true } else { !on };
+            if cx.scene.ledger {
+                cx.scene.logs = false;
+            }
         }
         Command::Sql(None) => crate::sql::open_or_toggle(cx.scene, cx.local),
         Command::Sql(Some(i)) => {
@@ -1547,6 +1550,9 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
                         .is_some_and(|b| b.clicked())
                     {
                         cx.scene.ledger = !cx.scene.ledger;
+                        if cx.scene.ledger {
+                            cx.scene.logs = false;
+                        }
                         close = true;
                     }
                 }

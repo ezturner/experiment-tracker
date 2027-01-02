@@ -350,6 +350,10 @@ pub struct ConsoleChunkRecord {
     pub writer: WriterId,
     pub writer_label: String,
     pub chunk_seq: i64,
+    #[serde(default)]
+    pub ingest_seq: i64,
+    #[serde(default)]
+    pub base_line: i64,
     pub stream: trk_core::console::ConsoleStream,
     pub lines: i32,
     pub bytes: i64,
@@ -482,6 +486,8 @@ pub trait RunStoreV4: Send + Sync {
     async fn put_console_chunk(&self, chunk: &ConsoleChunkRecord) -> Result<bool>;
     /// Console log chunks recorded for `run`.
     async fn console_chunks(&self, run: RunId) -> Result<Vec<ConsoleChunkRecord>>;
+    /// Every console log chunk across all runs, for GC and integrity checks.
+    async fn all_console_chunks(&self) -> Result<Vec<ConsoleChunkRecord>>;
 
     /// Catches up with what other nodes committed. Nothing to do when this is the only one.
     async fn sync(&self) -> Result<()> {

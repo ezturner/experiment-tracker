@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum uncompressed payload size per uploaded console log chunk (1 MiB).
 pub const MAX_CONSOLE_CHUNK_BYTES: usize = 1 << 20;
+/// Maximum byte length of a single normalized console log line (16 KiB).
+pub const MAX_CONSOLE_LINE_BYTES: usize = 16 << 10;
 /// Maximum lines in a single uploaded console log chunk.
 pub const MAX_CONSOLE_LINES_PER_CHUNK: usize = 16_384;
 /// Default number of tail lines returned by `GET .../logs` when `tail` is omitted.
@@ -67,7 +69,8 @@ pub struct ConsoleChunkUpload {
 }
 
 impl ConsoleChunkUpload {
-    /// Validates bounds, strips NUL characters, and redacts credentials from every line.
+    /// Validates bounds (checking raw size first), normalizes embedded newlines / ANSI control
+    /// sequences / per-line length, and redacts single-line and multi-line PEM credentials.
     pub fn validate_and_redact(&mut self) -> Result<usize> {
         if self.chunk_seq < 0 {
             return Err(Error::invalid("chunk_seq must be >= 0"));
@@ -78,22 +81,44 @@ impl ConsoleChunkUpload {
         if self.lines.is_empty() {
             return Err(Error::invalid("console log chunk must contain at least one line"));
         }
-        if self.lines.len() > MAX_CONSOLE_LINES_PER_CHUNK {
+        // Check raw uncompressed size BEFORE scanning or redacting (prevents CPU DoS on huge payloads).
+        let raw_bytes: usize = self.lines.iter().fold(0usize, |acc, l| acc.saturating_add(l.len() + 1));
+        if raw_bytes > MAX_CONSOLE_CHUNK_BYTES {
             return Err(Error::TooLarge(format!(
-                "console log chunk has {} lines, exceeding max {MAX_CONSOLE_LINES_PER_CHUNK}",
-                self.lines.len()
+                "console log chunk exceeds {} KiB limit",
+                MAX_CONSOLE_CHUNK_BYTES >> 10
             )));
         }
-        let mut total_bytes = 0usize;
-        for line in &mut self.lines {
-            if line.contains('\0') {
-                *line = line.replace('\0', "");
+
+        // Split embedded `\n` so stored line count always equals `\n`-split lines on read, strip
+        // `\r`, `\0`, and ANSI escape/control sequences, and cap individual line length.
+        let mut normalized = Vec::with_capacity(self.lines.len());
+        for raw in std::mem::take(&mut self.lines) {
+            for part in raw.split('\n') {
+                if normalized.len() >= MAX_CONSOLE_LINES_PER_CHUNK {
+                    return Err(Error::TooLarge(format!(
+                        "console log chunk exceeds max {MAX_CONSOLE_LINES_PER_CHUNK} lines"
+                    )));
+                }
+                let cleaned = sanitize_line(part);
+                normalized.push(truncate_line(&cleaned, MAX_CONSOLE_LINE_BYTES));
             }
+        }
+        if normalized.is_empty() {
+            return Err(Error::invalid("console log chunk must contain at least one line"));
+        }
+
+        // Redact multi-line PEM private keys first, then per-line tokens/credentials.
+        redact::pem_lines(&mut normalized);
+        let mut total_bytes = 0usize;
+        for line in &mut normalized {
             let clean = redact::text(line);
             if clean != *line {
                 *line = clean;
             }
-            // Count newline separator too.
+            if line.len() > MAX_CONSOLE_LINE_BYTES {
+                *line = truncate_line(line, MAX_CONSOLE_LINE_BYTES);
+            }
             total_bytes = total_bytes.saturating_add(line.len() + 1);
             if total_bytes > MAX_CONSOLE_CHUNK_BYTES {
                 return Err(Error::TooLarge(format!(
@@ -102,8 +127,54 @@ impl ConsoleChunkUpload {
                 )));
             }
         }
+        self.lines = normalized;
         Ok(total_bytes)
     }
+}
+
+fn sanitize_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Strip ANSI CSI sequences (`ESC [ ... final_byte`).
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == 0x1b {
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '\r' || ch == '\0' {
+            continue;
+        }
+        if ch.is_control() && ch != '\t' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn truncate_line(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    const SUFFIX: &str = " [truncated]";
+    let mut end = max_bytes.saturating_sub(SUFFIX.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{SUFFIX}", &s[..end])
 }
 
 /// Receipt returned by `POST /v1/projects/{project}/runs/{run}/logs`.
@@ -157,6 +228,8 @@ pub struct ConsoleLogPage {
     pub lines: Vec<ConsoleLine>,
     pub total_chunks: usize,
     pub total_lines: usize,
+    #[serde(default)]
+    pub matched_lines: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_seq: Option<i64>,
     #[serde(default)]
@@ -201,5 +274,28 @@ mod tests {
             ..ConsoleChunkUpload::default()
         };
         assert!(matches!(huge.validate_and_redact(), Err(Error::TooLarge(_))));
+    }
+
+    #[test]
+    fn splits_embedded_newlines_strips_ansi_and_redacts_pem_and_diff_secrets() {
+        let mut up = ConsoleChunkUpload {
+            chunk_seq: 0,
+            stream: ConsoleStream::Stdout,
+            lines: vec![
+                "\x1b[31merror\x1b[0m line1\n+PASSWORD=hunter2\n+KEY=\"hf_1234567890abcdefghij\"".into(),
+                "-----BEGIN RSA PRIVATE KEY-----".into(),
+                "MIIEpAIBAAKCAQEAsupersecretkeybody".into(),
+                "-----END RSA PRIVATE KEY-----".into(),
+            ],
+            ..ConsoleChunkUpload::default()
+        };
+        up.validate_and_redact().unwrap();
+        assert_eq!(up.lines.len(), 6);
+        assert_eq!(up.lines[0], "error line1");
+        assert!(!up.lines[1].contains("hunter2"), "{}", up.lines[1]);
+        assert!(!up.lines[2].contains("hf_1234567890"), "{}", up.lines[2]);
+        assert_eq!(up.lines[3], redact::MASK);
+        assert_eq!(up.lines[4], redact::MASK);
+        assert_eq!(up.lines[5], redact::MASK);
     }
 }
