@@ -563,6 +563,19 @@ class ChartTest(unittest.TestCase):
         s3_rule = custom_objs["NetworkPolicy", "tracker-server"]["spec"]["egress"][-1]
         self.assertEqual([p["port"] for p in s3_rule["ports"]], [443, 9443])
 
+        # Caller-supplied networkPolicy.s3.ports and networkPolicy.postgres.port are honored when egress.* is unset.
+        override_objs = render(
+            "cluster",
+            "--set", "networkPolicy.enabled=true",
+            "--set", "networkPolicy.s3.ports[0]=8443",
+            "--set", "networkPolicy.postgres.port=15432",
+        )
+        override_egress = override_objs["NetworkPolicy", "tracker-server"]["spec"]["egress"]
+        pg_rule = override_egress[-2]
+        s3_override_rule = override_egress[-1]
+        self.assertEqual([p["port"] for p in pg_rule["ports"]], [15432])
+        self.assertEqual([p["port"] for p in s3_override_rule["ports"]], [8443])
+
     def test_servicemonitor_requires_and_matches_open_metrics_ports(self):
         # Server metrics only -> only server ServiceMonitor and peers metrics port.
         server_only = render(
@@ -707,6 +720,30 @@ class ChartTest(unittest.TestCase):
             with self.subTest(kind=kind, name=name):
                 self.assertLessEqual(len(name), 63)
                 self.assertFalse(name.endswith("-"))
+
+        # Explicitly supplied external ServiceAccount names (>63 chars DNS-1123 subdomain) must NOT be truncated.
+        external_sa = "external-irsa-service-account-managed-by-platform-team.us-west-2.prod"
+        external_backup_sa = "external-backup-service-account-managed-by-platform-team.us-west-2.prod"
+        self.assertGreater(len(external_sa), 63)
+        self.assertGreater(len(external_backup_sa), 63)
+        ext_objs = render_values(
+            "--set", "mode=cluster",
+            "--set", "replicaCount=2",
+            "--set", "serviceAccount.create=false",
+            "--set", f"serviceAccount.name={external_sa}",
+            "--set", "backup.enabled=true",
+            "--set", "backup.schedule=0 2 * * *",
+            "--set", "backup.command={/usr/local/bin/trk}",
+            "--set", f"backup.serviceAccountName={external_backup_sa}",
+        )
+        self.assertEqual(
+            ext_objs["StatefulSet", "tracker"]["spec"]["template"]["spec"]["serviceAccountName"],
+            external_sa,
+        )
+        self.assertEqual(
+            ext_objs["CronJob", "tracker-backup"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["serviceAccountName"],
+            external_backup_sa,
+        )
 
     def test_irsa_token_mount_asymmetry_and_legacy_secret_fallback(self):
         # IRSA preset: server mounts projected SA token and omits static S3 keys; router keeps automount=false.

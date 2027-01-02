@@ -17,9 +17,9 @@
 {{- $repo := default $image.repository $bImg.repository -}}
 {{- $tag := default (default .Chart.AppVersion $image.tag) $bImg.tag -}}
 {{- $pullPolicy := default (default "IfNotPresent" $image.pullPolicy) $bImg.pullPolicy -}}
-{{- $saName := default (include "trk.serviceAccountName" .) $backup.serviceAccountName -}}
+{{- $saName := include "trk.serviceAccountName" . -}}
 {{- if ne (default "" $backup.serviceAccountName | toString) "" -}}
-  {{- $saName = trunc 63 ($backup.serviceAccountName | toString) | trimSuffix "-" -}}
+  {{- $saName = $backup.serviceAccountName | toString -}}
 {{- end -}}
 {{- $mountPath := default "/backup" $bPersist.mountPath | toString -}}
 {{- $sourcePvc := default (printf "data-%s-0" (include "trk.fullname" .)) $backup.sourcePvcName | toString -}}

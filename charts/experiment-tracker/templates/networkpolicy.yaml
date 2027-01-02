@@ -7,7 +7,10 @@
 {{- $egress := default (dict) $np.egress -}}
 {{- $pg := default (dict) $np.postgres -}}
 {{- $npS3 := default (dict) $np.s3 -}}
-{{- $pgPort := int (default (default 5432 $pg.port) $egress.postgresPort) -}}
+{{- $pgPort := int (default 5432 $pg.port) -}}
+{{- if not (kindIs "invalid" $egress.postgresPort) -}}
+  {{- $pgPort = int $egress.postgresPort -}}
+{{- end -}}
 {{- $pgTo := default $pg.to $egress.postgresTo -}}
 {{- $s3To := default $npS3.to $egress.s3To -}}
 {{- $metrics := default (dict) .Values.metrics -}}

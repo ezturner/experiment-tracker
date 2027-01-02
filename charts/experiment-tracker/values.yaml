@@ -223,11 +223,11 @@ networkPolicy:
   # Optional explicit DNS egress peers (empty allows UDP/TCP 53 to cluster DNS).
   dnsTo: []
   egress:
+    # Optional overrides (when empty/null, falls back to networkPolicy.s3.ports / networkPolicy.postgres.port).
     # Explicit ports on s3.endpoint (e.g. :9000, :7480) are also merged automatically.
-    s3Ports:
-      - 443
+    s3Ports: []
     s3To: []
-    postgresPort: 5432
+    postgresPort: null
     postgresTo: []
   postgres:
     port: 5432

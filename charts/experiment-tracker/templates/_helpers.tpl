@@ -124,7 +124,7 @@ true
 {{- $rawName := default "" $sa.name | toString -}}
 {{- if $create -}}
   {{- if ne $rawName "" -}}
-    {{- trunc 63 $rawName | trimSuffix "-" -}}
+    {{- $rawName -}}
   {{- else -}}
     {{- include "trk.fullname" . -}}
   {{- end -}}
@@ -133,7 +133,7 @@ true
     {{- fail "s3.authMode requires serviceAccount.create=true or a non-empty serviceAccount.name" -}}
   {{- end -}}
   {{- if ne $rawName "" -}}
-    {{- trunc 63 $rawName | trimSuffix "-" -}}
+    {{- $rawName -}}
   {{- else -}}
     {{- "default" -}}
   {{- end -}}
