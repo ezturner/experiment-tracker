@@ -146,6 +146,8 @@ pub enum TableBackend {
     Parquet,
     #[cfg(feature = "clickhouse")]
     ClickHouse(ClickHouseConfig),
+    #[cfg(feature = "lance")]
+    Lance,
 }
 
 impl TableBackend {
@@ -154,6 +156,8 @@ impl TableBackend {
             Self::Parquet => "parquet",
             #[cfg(feature = "clickhouse")]
             Self::ClickHouse(_) => "clickhouse",
+            #[cfg(feature = "lance")]
+            Self::Lance => "lance",
         }
     }
 }

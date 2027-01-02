@@ -13,13 +13,19 @@
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse_engine;
 mod deadline;
+#[cfg(feature = "duckdb-worker")]
+pub mod duckdb_engine;
 pub mod engine;
 pub mod guard;
+pub mod scalars_provider;
 pub mod tables;
 
 #[cfg(feature = "clickhouse")]
 pub use clickhouse_engine::{ClickHouseSqlEngine, HybridSqlEngine};
+#[cfg(feature = "duckdb-worker")]
+pub use duckdb_engine::DuckDbSqlEngine;
 pub use engine::{SqlBackend, SqlCapabilities, SqlConfig, SqlEngine, open};
+pub use scalars_provider::ScalarsTableProvider;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema};
@@ -166,21 +172,59 @@ impl Sql {
         let slot = slot.map_err(|_| Error::Unavailable("the SQL engine has stopped".into()))?;
         let sql = request.sql.clone();
         let checked = apart(move || guard::check(&sql)).await?;
-        let known: BTreeSet<&str> = tables::NAMES.into();
+        let mut known: BTreeSet<&str> = tables::NAMES.into();
+        known.insert("scalars");
         if let Some(t) = checked.tables.iter().find(|t| !known.contains(t.as_str())) {
-            let names = tables::NAMES.join(", ");
+            let names = [tables::NAMES.as_slice(), &["scalars"]].concat().join(", ");
             return Err(Error::Invalid(format!("table '{t}' not found; there are {names}")));
         }
         let started = Instant::now();
-        let found = tokio::time::timeout(self.limits.time, self.tables.load(&self.store, request, &checked.tables))
+        let wants_scalars = checked.tables.contains("scalars");
+        let mem_wanted: BTreeSet<String> = checked.tables.iter().filter(|t| *t != "scalars").cloned().collect();
+        let found = tokio::time::timeout(self.limits.time, self.tables.load(&self.store, request, &mem_wanted))
             .await
             .map_err(|_| late(&self.limits))??;
+
+        let mut snapshot = found.snapshot;
+        let scalars_provider: Option<Arc<dyn datafusion::catalog::TableProvider>> = if wants_scalars {
+            let project = match &request.project {
+                Some(p) => self.store.project(p).await?,
+                None => {
+                    let mut all = self.store.runs.list_projects().await?;
+                    match (all.pop(), all.is_empty()) {
+                        (Some((p, _)), true) => p,
+                        (None, _) => return Err(Error::NotFound("the store holds no project yet".into())),
+                        _ => return Err(Error::invalid("the store holds several projects; name one")),
+                    }
+                }
+            };
+            let run_name = request
+                .run
+                .as_deref()
+                .ok_or_else(|| Error::Invalid("table 'scalars' describes one run; name it".into()))?;
+            let run = self.store.run(&project.slug, run_name).await?;
+            let snap = match snapshot.or(request.snapshot) {
+                Some(s) => s,
+                None => self.store.metrics.head(run.id).await?,
+            };
+            snapshot = Some(snap);
+            let remaining_for_scan = self.limits.time.saturating_sub(started.elapsed());
+            if remaining_for_scan.is_zero() {
+                return Err(late(&self.limits));
+            }
+            let p =
+                ScalarsTableProvider::try_new(self.store.clone(), run, snap, self.limits.memory, remaining_for_scan)
+                    .await?;
+            Some(Arc::new(p))
+        } else {
+            None
+        };
+
         let remaining = self.limits.time.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(late(&self.limits));
         }
         let (base, limits) = (self.base.clone()?, self.limits);
-        let snapshot = found.snapshot;
         let work = apart(move || {
             // Held until the query has really ended, whoever still waits for it.
             let _slot = slot;
@@ -188,7 +232,7 @@ impl Sql {
             let runtime = runtime.map_err(|e| Error::Unavailable(format!("cannot start a query: {e}")))?;
             let deadline = Instant::now() + remaining;
             runtime.block_on(async {
-                let run = execute(base, checked.statement, found.tables, limits, deadline);
+                let run = execute(base, checked.statement, found.tables, scalars_provider, limits, deadline);
                 tokio::time::timeout(remaining, run).await.unwrap_or_else(|_| Err(late(&limits)))
             })
         });
@@ -205,7 +249,7 @@ impl SqlEngine for Sql {
     }
 
     fn capabilities(&self) -> SqlCapabilities {
-        SqlCapabilities { raw_scalars: false, cross_run: false, traces: false, exact_pinned_snapshot: true }
+        SqlCapabilities { raw_scalars: true, cross_run: false, traces: false, exact_pinned_snapshot: true }
     }
 
     async fn query(&self, request: &SqlRequest) -> Result<Answer> {
@@ -231,6 +275,7 @@ async fn execute(
     base: SessionState,
     statement: datafusion::sql::parser::Statement,
     tables: Vec<(&'static str, RecordBatch)>,
+    scalars: Option<Arc<dyn datafusion::catalog::TableProvider>>,
     limits: Limits,
     ends: Instant,
 ) -> Result<(RecordBatch, bool)> {
@@ -239,6 +284,9 @@ async fn execute(
         let parts = (0..batch.num_rows()).step_by(BATCH).map(|at| batch.slice(at, BATCH.min(batch.num_rows() - at)));
         let table = MemTable::try_new(batch.schema(), vec![parts.collect()]).map_err(|e| explain(&e))?;
         schema.register_table(name.into(), Arc::new(table)).map_err(|e| explain(&e))?;
+    }
+    if let Some(provider) = scalars {
+        schema.register_table("scalars".into(), provider).map_err(|e| explain(&e))?;
     }
     let catalog = MemoryCatalogProvider::new();
     catalog.register_schema(SCHEMA, schema).map_err(|e| explain(&e))?;

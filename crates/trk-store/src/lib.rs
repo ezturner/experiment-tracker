@@ -14,6 +14,8 @@ pub mod copy;
 pub mod engine;
 pub mod events;
 mod health;
+#[cfg(feature = "lance")]
+pub mod lance_tables;
 pub mod lineage;
 pub mod log;
 pub mod seed;
@@ -38,6 +40,8 @@ pub use config::{
 pub use copy::{CopyReport, copy_store};
 pub use engine::EngineOptions;
 pub use events::{EventBus, StoreEvent};
+#[cfg(feature = "lance")]
+pub use lance_tables::LanceTableStore;
 pub use store::{Garbage, Resolved, Store};
 pub use traits::*;
 

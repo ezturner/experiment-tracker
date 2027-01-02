@@ -727,6 +727,12 @@ impl SqlEngine for HybridSqlEngine {
                         mrev = mrev.max(head.mirrored_rev);
                         if mrev < snap && snap <= head.covered_rev {
                             let _ = self.store.metrics.flush_mirror(run.id).await;
+                            mrev = self.store.metrics.mirrored_revision(run.id).unwrap_or(mrev);
+                        }
+                        // Unsealed live tail not yet in ClickHouse: serve exact snapshot via
+                        // DataFusion's streaming `ScalarsTableProvider`.
+                        if mrev < snap {
+                            return self.datafusion.query(request).await;
                         }
                     }
                 }

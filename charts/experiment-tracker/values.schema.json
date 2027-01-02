@@ -23,8 +23,8 @@
         "blobs": { "enum": ["", "local", "s3", "gcs", "azure"] },
         "metrics": { "enum": ["", "parquet", "clickhouse", "parquet-clickhouse"] },
         "traces": { "enum": ["", "parquet", "clickhouse"] },
-        "tables": { "enum": ["", "parquet", "clickhouse"] },
-        "sql": { "enum": ["", "datafusion", "clickhouse", "hybrid"] },
+        "tables": { "enum": ["", "parquet", "clickhouse", "lance"] },
+        "sql": { "enum": ["", "datafusion", "clickhouse", "hybrid", "duckdb"] },
         "nvmeCacheMiB": { "type": "integer", "minimum": 0 },
         "clickhouse": {
           "type": "object",

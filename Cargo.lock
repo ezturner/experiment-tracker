@@ -5809,6 +5809,7 @@ dependencies = [
  "datafusion",
  "futures",
  "moka",
+ "parquet",
  "serde",
  "serde_json",
  "tempfile",

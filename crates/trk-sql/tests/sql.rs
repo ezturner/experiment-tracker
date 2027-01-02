@@ -413,3 +413,186 @@ async fn clickhouse_and_hybrid_sql_engines() {
     store.close().await.unwrap();
     ch.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn datafusion_streaming_scalars_table_provider_pushdown_and_lineage() {
+    use trk_core::{AttemptSpec, FixedCountsBatch, MetricSpec, ScalarColumns, WriterSpec, api::CreateRun, frame::Key};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let store = Store::open(cfg).await.unwrap();
+
+    let proj = store.runs.ensure_project("org", "p").await.unwrap();
+    let defs = store
+        .runs
+        .intern_metrics(proj.id, &[MetricSpec::scalar("train/loss"), MetricSpec::scalar("eval/bpb")])
+        .await
+        .unwrap();
+    let (m_loss, m_bpb) = (defs[0].id, defs[1].id);
+    let run = store.create_run(proj.id, CreateRun { name: "r1".into(), ..CreateRun::default() }).await.unwrap();
+    let run_id = trk_core::RunId(run.run_id);
+    let w0 = store
+        .runs
+        .register_writer(run_id, &WriterSpec { label: "gpu_00".into(), rank: Some(0), ..WriterSpec::default() })
+        .await
+        .unwrap();
+    let a1 = store.create_attempt(run_id, AttemptSpec::default()).await.unwrap();
+    let a2 = store.create_attempt(run_id, AttemptSpec::default()).await.unwrap();
+
+    let mut sc = ScalarColumns::default();
+    for step in 0..20 {
+        let v = if step == 10 { f64::NAN } else { 1.0 + step as f64 };
+        sc.push(m_loss.0, Some(step), None, None, v);
+        sc.push(m_bpb.0, Some(step), None, None, 0.5 + step as f64);
+    }
+    store
+        .append_columns(
+            proj.id,
+            run_id,
+            Key { attempt: a1.attempt_id, writer: w0.id.0, seq: 1 },
+            sc,
+            FixedCountsBatch::default(),
+        )
+        .await
+        .unwrap();
+    // Deleted attempt must never appear in streaming `scalars`.
+    let mut sc_del = ScalarColumns::default();
+    sc_del.push(m_loss.0, Some(7), None, None, 9999.0);
+    store
+        .append_columns(
+            proj.id,
+            run_id,
+            Key { attempt: a2.attempt_id, writer: w0.id.0, seq: 1 },
+            sc_del,
+            FixedCountsBatch::default(),
+        )
+        .await
+        .unwrap();
+    store.metrics.delete_attempt(run_id, trk_core::GlobalAttemptId(a2.attempt_id)).await.unwrap();
+
+    let engine = trk_sql::open(store.clone(), trk_sql::SqlConfig::default()).unwrap();
+    assert!(engine.capabilities().raw_scalars);
+
+    // Pushed-down metric + step range + projection + NaN handling + canonical writer label + attempt number.
+    let q = SqlRequest {
+        project: Some("p".into()),
+        run: Some("r1".into()),
+        snapshot: None,
+        sql: "SELECT metric, writer, attempt, count(*) AS n, min(value) AS lo, max(value) AS hi, \
+                     sum(CASE WHEN is_nan THEN 1 ELSE 0 END) AS nans \
+              FROM scalars \
+              WHERE metric = 'train/loss' AND step >= 5 AND step < 15 \
+              GROUP BY metric, writer, attempt"
+            .into(),
+    };
+    let ans = engine.query(&q).await.unwrap();
+    assert_eq!(ans.batch.num_rows(), 1);
+    assert_eq!(number(&ans.batch, "attempt", 0), 1.0);
+    assert_eq!(number(&ans.batch, "n", 0), 10.0);
+    assert_eq!(number(&ans.batch, "lo", 0), 6.0);
+    assert_eq!(number(&ans.batch, "hi", 0), 15.0);
+    assert_eq!(number(&ans.batch, "nans", 0), 1.0);
+
+    // Non-existent metric short-circuits to 0 rows cleanly.
+    let empty = engine
+        .query(&SqlRequest {
+            project: Some("p".into()),
+            run: Some("r1".into()),
+            snapshot: None,
+            sql: "SELECT count(*) AS n FROM scalars WHERE metric = 'does/not/exist'".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(number(&empty.batch, "n", 0), 0.0);
+
+    // Missing run name produces 400 Invalid.
+    let err = engine
+        .query(&SqlRequest {
+            project: Some("p".into()),
+            run: None,
+            snapshot: None,
+            sql: "SELECT * FROM scalars".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 400);
+
+    store.close().await.unwrap();
+}
+
+#[cfg(all(feature = "duckdb-worker", unix))]
+#[tokio::test(flavor = "multi_thread")]
+async fn duckdb_engine_guards_missing_binary_and_bounded_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+
+    // 1. Missing binary -> Error::Unsupported (501).
+    let missing = trk_sql::open(
+        store.clone(),
+        trk_sql::SqlConfig {
+            backend: trk_sql::SqlBackend::DuckDb { binary: Some(dir.path().join("no-such-duckdb")) },
+            limits: Limits::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(missing.name(), "duckdb");
+    let err = missing.query(&ask("SELECT name FROM runs LIMIT 1")).await.unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+
+    // 2. Guard rejects write statements BEFORE spawning DuckDB.
+    let err = missing.query(&ask("DROP TABLE runs")).await.unwrap_err();
+    assert_eq!(err.http_status(), 403);
+
+    // 3. Mock DuckDB CLI verifying script safety (enable_external_access=false, no COPY /dev/stdout,
+    //    newline-guarded trailing `--` comment) and JSONLines decoding + truncation.
+    let mock_ok = dir.path().join("mock-duckdb-ok.sh");
+    std::fs::write(
+        &mock_ok,
+        "#!/bin/sh\n\
+         SCRIPT=$(cat)\n\
+         echo \"$SCRIPT\" | grep -q 'SET enable_external_access = false;' || { echo 'missing lock' >&2; exit 2; }\n\
+         echo \"$SCRIPT\" | grep -qi 'COPY ' && { echo 'unexpected COPY' >&2; exit 3; }\n\
+         echo \"$SCRIPT\" | grep -q 'trailing note' || { echo 'missing query' >&2; exit 4; }\n\
+         echo '{\"name\":\"r1\",\"step\":10}'\n\
+         echo '{\"name\":\"r2\",\"step\":20}'\n\
+         echo '{\"name\":\"r3\",\"step\":30}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let engine_ok = trk_sql::open(
+        store.clone(),
+        trk_sql::SqlConfig {
+            backend: trk_sql::SqlBackend::DuckDb { binary: Some(mock_ok) },
+            limits: Limits { rows: 2, ..Limits::default() },
+        },
+    )
+    .unwrap();
+    let ans = engine_ok.query(&ask("SELECT name, step FROM runs -- trailing note")).await.unwrap();
+    assert_eq!(ans.batch.num_rows(), 2);
+    assert!(ans.truncated);
+    assert_eq!(number(&ans.batch, "step", 0), 10.0);
+    assert_eq!(number(&ans.batch, "step", 1), 20.0);
+
+    // 4. Mock DuckDB CLI emitting excess stdout -> bounded reader kills child and returns Error::TooLarge!
+    let mock_big = dir.path().join("mock-duckdb-big.sh");
+    std::fs::write(
+        &mock_big,
+        "#!/bin/sh\n\
+         cat >/dev/null\n\
+         i=0; while [ $i -lt 200 ]; do echo '{\"x\":\"0123456789abcdef0123456789abcdef\"}'; i=$((i+1)); done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_big, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let engine_big = trk_sql::open(
+        store.clone(),
+        trk_sql::SqlConfig {
+            backend: trk_sql::SqlBackend::DuckDb { binary: Some(mock_big) },
+            limits: Limits { bytes: 512, ..Limits::default() },
+        },
+    )
+    .unwrap();
+    let err = engine_big.query(&ask("SELECT name FROM runs")).await.unwrap_err();
+    assert!(matches!(err, Error::TooLarge(_)), "{err:?}");
+}

@@ -3,15 +3,15 @@
 use clap::{Args, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 use trk_core::Result;
+#[cfg(any(feature = "clickhouse", feature = "lance"))]
+use trk_store::TableBackend;
 use trk_store::{
     BlobBackend, CatalogBackend, Mode, NvmeCacheConfig, Store, StoreConfig, check,
     cluster::{AzureConfig, GcsConfig, S3Config},
     seed,
 };
 #[cfg(feature = "clickhouse")]
-use trk_store::{
-    ClickHouseConfig, ClickHouseConsistency, ClickHouseEngineKind, MetricBackend, TableBackend, TraceBackend,
-};
+use trk_store::{ClickHouseConfig, ClickHouseConsistency, ClickHouseEngineKind, MetricBackend, TraceBackend};
 
 /// `println!` that does not panic when the reader, such as `head`, has seen enough.
 macro_rules! say {
@@ -207,7 +207,7 @@ struct StoreArgs {
     /// Override trace store backend (`parquet`, `clickhouse`).
     #[arg(long, env = "TRK_TRACES_BACKEND", hide_short_help = true)]
     traces_backend: Option<String>,
-    /// Override rollout/table store backend (`parquet`, `clickhouse`).
+    /// Override rollout/table store backend (`parquet`, `clickhouse`, `lance`).
     #[arg(long, env = "TRK_TABLES_BACKEND", hide_short_help = true)]
     tables_backend: Option<String>,
     /// OSS ClickHouse HTTP URL [default: http://127.0.0.1:8123].
@@ -228,9 +228,12 @@ struct StoreArgs {
     /// Optional OSS ClickHouse `storage_policy` (e.g. NVMe + S3 cold tier).
     #[arg(long, env = "TRK_CLICKHOUSE_STORAGE_POLICY", hide_short_help = true)]
     clickhouse_storage_policy: Option<String>,
-    /// SQL query engine (`datafusion`, `clickhouse`, `hybrid`).
+    /// SQL query engine (`datafusion`, `clickhouse`, `hybrid`, `duckdb`).
     #[arg(long, env = "TRK_SQL_BACKEND", hide_short_help = true)]
     sql_backend: Option<String>,
+    /// Path to DuckDB CLI binary when `--sql-backend duckdb` is selected.
+    #[arg(long, env = "TRK_DUCKDB_BINARY", hide_short_help = true)]
+    duckdb_binary: Option<PathBuf>,
 }
 
 fn parse_mode(s: &str) -> Result<Mode, String> {
@@ -300,9 +303,19 @@ impl StoreArgs {
                 cfg.backends.tables = match t.as_str() {
                     "parquet" => TableBackend::Parquet,
                     "clickhouse" => TableBackend::ClickHouse(ch),
+                    #[cfg(feature = "lance")]
+                    "lance" => TableBackend::Lance,
                     _ => cfg.backends.tables,
                 };
             }
+        }
+        #[cfg(all(feature = "lance", not(feature = "clickhouse")))]
+        if let Some(t) = &self.tables_backend {
+            cfg.backends.tables = match t.as_str() {
+                "parquet" => TableBackend::Parquet,
+                "lance" => TableBackend::Lance,
+                _ => cfg.backends.tables,
+            };
         }
         cfg.engine.live_ring_bytes = self.live_ring_mib << 20;
         cfg.engine.tile_cache_bytes = self.cache_mib << 20;
@@ -334,16 +347,19 @@ impl StoreArgs {
     }
 
     pub(crate) fn sql_config(&self) -> trk_sql::SqlConfig {
-        #[cfg(feature = "clickhouse")]
         if let Some(b) = &self.sql_backend {
             let backend = match b.as_str() {
+                #[cfg(feature = "clickhouse")]
                 "clickhouse" => trk_sql::SqlBackend::ClickHouse(self.clickhouse_config()),
+                #[cfg(feature = "clickhouse")]
                 "hybrid" => trk_sql::SqlBackend::Hybrid(self.clickhouse_config()),
+                #[cfg(feature = "duckdb-worker")]
+                "duckdb" => trk_sql::SqlBackend::DuckDb { binary: self.duckdb_binary.clone() },
                 _ => trk_sql::SqlBackend::DataFusion,
             };
             return trk_sql::SqlConfig { backend, ..trk_sql::SqlConfig::default() };
         }
-        let _ = &self.sql_backend;
+        let _ = &self.duckdb_binary;
         trk_sql::SqlConfig::default()
     }
 }

@@ -16,6 +16,8 @@ compat = ["trk-server/compat"]
 sqlite = ["trk-store/sqlite"]
 clickhouse = ["trk-store/clickhouse", "trk-sql/clickhouse"]
 cloud-storage = ["trk-store/cloud-storage"]
+lance = ["trk-store/lance"]
+duckdb-worker = ["trk-sql/duckdb-worker"]
 
 [dependencies]
 trk-client.workspace = true

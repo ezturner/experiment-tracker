@@ -12,6 +12,7 @@ default = []
 sqlite = ["sqlx/sqlite"]
 clickhouse = ["dep:arrow-ipc"]
 cloud-storage = ["object_store/gcp-base", "object_store/azure-base"]
+lance = []
 
 [dependencies]
 trk-core = { workspace = true, features = ["zstd"] }

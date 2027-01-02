@@ -9,6 +9,8 @@ use crate::clickhouse::{
     MirroredMetricStore, ensure_schema,
 };
 pub use crate::config::{Mode, StoreConfig};
+#[cfg(feature = "lance")]
+use crate::lance_tables::LanceTableStore;
 use crate::{
     blocking,
     cache_io::CachedBlobStore,
@@ -378,6 +380,8 @@ impl Store {
                 let client = ch_pool.get_or_init(ch, !cfg.read_only).await?;
                 Arc::new(ClickHouseTableStore::new(runs.clone(), blobs.clone(), client, cfg.read_only))
             }
+            #[cfg(feature = "lance")]
+            TableBackend::Lance => Arc::new(LanceTableStore::new(runs.clone(), blobs.clone(), cfg.read_only)),
         };
         #[cfg(feature = "clickhouse")]
         let clickhouse = ch_pool.primary();

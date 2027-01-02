@@ -1360,3 +1360,125 @@ async fn clickhouse_cluster_lease_fencing_and_follower_sync() {
     let clean_dir = tempfile::tempdir().unwrap();
     pg.close_cluster(clean_dir.path()).await;
 }
+
+#[cfg(feature = "lance")]
+#[tokio::test(flavor = "multi_thread")]
+async fn lance_table_store_random_access_and_parity() {
+    use trk_core::rollout::{Rollout, RolloutQuery, RolloutUpload, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.backends.tables = trk_store::TableBackend::Lance;
+    let store = Store::open(cfg).await.unwrap();
+    let lab = Lab::new(store.clone(), 1).await;
+
+    // 40 episodes at step 10 with distinct incompressible-ish transcripts so O(1) random take is measurable.
+    let mut eps10 = Vec::with_capacity(40);
+    for i in 0..40i64 {
+        let mut comp = String::with_capacity(12_000);
+        for k in 0..400 {
+            comp.push_str(&format!("ep{i}_tok{k}_{:x} ", (i * 2654435761 + k * 40503) & 0xffff));
+        }
+        eps10.push(Rollout {
+            episode_id: i,
+            prompt_hash: format!("ph-{i}"),
+            env_id: if i % 2 == 0 { "math".into() } else { "code".into() },
+            reward: if i % 4 == 0 { 1.0 } else { 0.0 },
+            kl_mean: Some(0.01 * (i + 1) as f64),
+            tokens: 400,
+            status: Some(if i % 4 == 0 { Status::Pass } else { Status::Fail }),
+            verifier: if i % 4 == 0 { "ok".into() } else { "wrong".into() },
+            prompt: format!("prompt for episode {i}"),
+            completion: comp,
+            ..Rollout::default()
+        });
+    }
+    let n10 = store
+        .put_rollouts(lab.run, RolloutUpload { step: 10, max_tokens: Some(4096), episodes: eps10.clone() })
+        .await
+        .unwrap();
+    assert_eq!(n10, 40);
+
+    // Step 20 has episode 12 failing on the same prompt_hash `ph-12` that passed at step 10.
+    store
+        .put_rollouts(
+            lab.run,
+            RolloutUpload {
+                step: 20,
+                max_tokens: Some(4096),
+                episodes: vec![Rollout {
+                    episode_id: 12,
+                    prompt_hash: "ph-12".into(),
+                    env_id: "math".into(),
+                    reward: 0.0,
+                    tokens: 50,
+                    status: Some(Status::Fail),
+                    verifier: "wrong".into(),
+                    prompt: "prompt for episode 12".into(),
+                    completion: "needle_magic_phrase wrong answer".into(),
+                    ..Rollout::default()
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. rollout_steps & rollout_index work cleanly from metadata only.
+    let steps = store.rollout_steps(lab.run).await.unwrap();
+    assert_eq!(steps.len(), 2);
+    let idx = store.rollout_index(lab.run).await.unwrap();
+    assert_eq!(idx.len(), 41);
+
+    // 2. Measure O(1) random row take on healthy_rollout: reads a tiny fraction of the .lance file!
+    let files = store.live_table_files(lab.run, trk_store::TableKind::Rollouts).await.unwrap();
+    let step10_bytes = files.iter().find(|(_, f)| f.step == 10).unwrap().1.bytes as u64;
+    let (_, bytes_before) = store.blobs().counters();
+    let healthy = store.healthy_rollout(lab.run, 20, 12).await.unwrap();
+    let (_, bytes_after) = store.blobs().counters();
+    assert_eq!(healthy.matched_by, "prompt_hash");
+    assert_eq!(healthy.episode.step, 10);
+    assert_eq!(healthy.episode.rollout.episode_id, 12);
+    assert_eq!(healthy.episode.rollout.completion, eps10[12].completion);
+    let read_delta = bytes_after.saturating_sub(bytes_before);
+    assert!(
+        read_delta < step10_bytes / 4,
+        "expected O(1) random take to read < 25% of file ({step10_bytes} B), read {read_delta} B"
+    );
+
+    // 3. Filtered + sorted + limited rollouts() and free-text needle search.
+    let page = store
+        .rollouts(
+            lab.run,
+            &RolloutQuery {
+                step: Some(10),
+                status: Some("pass".into()),
+                sort: Some("kl_desc".into()),
+                limit: Some(2),
+                ..RolloutQuery::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.matched, 10);
+    assert_eq!(page.episodes.len(), 2);
+    assert_eq!(page.episodes[0].rollout.episode_id, 36);
+    assert_eq!(page.episodes[0].rollout.completion, eps10[36].completion);
+
+    let search = store
+        .rollouts(
+            lab.run,
+            &RolloutQuery { step: Some(20), q: Some("needle_magic_phrase".into()), ..RolloutQuery::default() },
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.matched, 1);
+
+    // 4. Parquet export parity.
+    let (exp_step, pq_bytes) = store
+        .export_rollouts(lab.run, &RolloutQuery { step: Some(10), limit: Some(3), ..RolloutQuery::default() })
+        .await
+        .unwrap();
+    assert_eq!(exp_step, 10);
+    assert!(pq_bytes.starts_with(b"PAR1"));
+
+    store.close().await.unwrap();
+}

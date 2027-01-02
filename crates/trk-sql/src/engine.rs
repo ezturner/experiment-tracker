@@ -3,9 +3,13 @@
 
 #[cfg(feature = "clickhouse")]
 use crate::clickhouse_engine::{ClickHouseSqlEngine, HybridSqlEngine};
+#[cfg(feature = "duckdb-worker")]
+use crate::duckdb_engine::DuckDbSqlEngine;
 use crate::{Answer, Limits, Sql};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "duckdb-worker")]
+use std::path::PathBuf;
 use std::sync::Arc;
 use trk_core::{Result, api::SqlRequest};
 #[cfg(feature = "clickhouse")]
@@ -46,6 +50,9 @@ pub enum SqlBackend {
     /// Hybrid router: embedded DataFusion for fast virtual tables + ClickHouse for `scalars`/`traces`/cross-run.
     #[cfg(feature = "clickhouse")]
     Hybrid(ClickHouseConfig),
+    /// Sandboxed DuckDB CLI worker (`SET enable_external_access = false`, native `-jsonlines` stdout).
+    #[cfg(feature = "duckdb-worker")]
+    DuckDb { binary: Option<PathBuf> },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,5 +69,7 @@ pub fn open(store: Arc<Store>, cfg: SqlConfig) -> Result<Arc<dyn SqlEngine>> {
         SqlBackend::ClickHouse(ch) => Ok(Arc::new(ClickHouseSqlEngine::new(store, ch, cfg.limits)?)),
         #[cfg(feature = "clickhouse")]
         SqlBackend::Hybrid(ch) => Ok(Arc::new(HybridSqlEngine::new(store, ch, cfg.limits)?)),
+        #[cfg(feature = "duckdb-worker")]
+        SqlBackend::DuckDb { binary } => Ok(Arc::new(DuckDbSqlEngine::new(store, binary, cfg.limits))),
     }
 }
