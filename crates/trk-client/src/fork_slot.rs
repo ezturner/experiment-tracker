@@ -35,6 +35,17 @@ impl<T> ForkSlot<T> {
         self.owner_pid.load(Ordering::Acquire)
     }
 
+    /// Returns `Some(&T)` iff the slot is already initialized for `now_pid`, without
+    /// reinitializing or allocating on a PID mismatch (side-effect-free inspection).
+    pub(crate) fn get_if_owned(&self, now_pid: u32) -> Option<&T> {
+        if self.owner_pid.load(Ordering::Acquire) == now_pid {
+            // SAFETY: `owner_pid == now_pid` was stored with `Release` after `ptr` was initialized
+            // for `now_pid`, and `ptr` is never freed until `Drop(&mut self)`.
+            return Some(unsafe { &*self.ptr.load(Ordering::Acquire) });
+        }
+        None
+    }
+
     /// Returns the current process's `&T`, or initializes a fresh child-owned `T` if `now_pid`
     /// differs from `owner_pid`.
     pub(crate) fn get_or_reinit<E>(&self, now_pid: u32, reinit: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
@@ -222,6 +233,22 @@ mod tests {
 
         assert!(!slot.drop_if_owned(200));
         assert_eq!(drops.load(AOrd::SeqCst), 0);
+
+        // SAFETY: `old_parent_ptr` was allocated in this test process and is no longer referenced.
+        drop(unsafe { Box::from_raw(old_parent_ptr) });
+        assert_eq!(drops.load(AOrd::SeqCst), 1);
+    }
+
+    #[test]
+    fn get_if_owned_returns_none_after_pid_change_without_reinit() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut slot = ForkSlot::new(Tracked { id: 7, drops: Arc::clone(&drops) }, 100);
+        assert_eq!(slot.get_if_owned(100).map(|t| t.id), Some(7));
+
+        let old_parent_ptr = slot.set_owner_pid_for_test(99);
+        assert!(slot.get_if_owned(200).is_none());
+        assert_eq!(slot.owner_pid(), 99);
+        assert!(!slot.drop_if_owned(200));
 
         // SAFETY: `old_parent_ptr` was allocated in this test process and is no longer referenced.
         drop(unsafe { Box::from_raw(old_parent_ptr) });

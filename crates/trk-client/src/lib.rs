@@ -452,12 +452,20 @@ impl RunHandle {
 
     /// Waits up to `timeout` for all currently logged records to be acknowledged by the server.
     pub fn flush(&self, timeout: Duration) -> Result<SyncStats> {
+        let now_pid = current_pid();
         if self.closed.load(Ordering::Acquire) {
-            let inner = self.current_inner()?;
-            let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
-            return Ok(inner.progress.snapshot(target_seq, None));
+            return Ok(match self.inner.get_if_owned(now_pid) {
+                Some(inner) => {
+                    let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+                    inner.progress.snapshot(target_seq, None)
+                }
+                None => SyncStats::default(),
+            });
         }
-        let inner = self.current_inner()?;
+        // A forked child that has not logged anything yet has no child spool to flush.
+        let Some(inner) = self.inner.get_if_owned(now_pid) else {
+            return Ok(SyncStats::default());
+        };
         let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
         if inner.config.offline || inner.closed.load(Ordering::Acquire) {
             return Ok(inner.progress.snapshot(target_seq, None));
@@ -517,7 +525,13 @@ impl RunHandle {
     }
 
     fn shutdown_ref(&self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
-        let inner = self.current_inner()?;
+        let now_pid = current_pid();
+        // Never spawn a `fork-<pid>` spool directory or background Tokio thread merely to close,
+        // finish, or inspect an uninitialized child handle (or a handle closed before `fork()`).
+        let Some(inner) = self.inner.get_if_owned(now_pid) else {
+            self.closed.store(true, Ordering::Release);
+            return Ok(SyncStats::default());
+        };
         // Serialize concurrent shutdown callers so the spool lock is never dropped while another
         // thread is still draining the background uploader.
         let mut state_guard = inner.shutdown_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -584,16 +598,19 @@ impl RunHandle {
     /// Reads current local WAL and cursor progress in O(1) without touching the network or
     /// rescanning `spool.wal`.
     pub fn stats(&self) -> Result<SyncStats> {
-        let inner = self.current_inner()?;
+        let Some(inner) = self.inner.get_if_owned(current_pid()) else {
+            return Ok(SyncStats::default());
+        };
         let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
         Ok(inner.progress.snapshot(target_seq, None))
     }
 
-    /// Path to this handle's active local spool directory (isolated in forked children).
+    /// Path to this handle's active local spool directory (isolated in forked children once they
+    /// begin logging; never creates a child spool directory or background thread on inspection).
     pub fn spool_dir(&self) -> &Path {
-        match self.current_inner() {
-            Ok(inner) => &inner.config.spool_dir,
-            Err(_) => &self.base_config.spool_dir,
+        match self.inner.get_if_owned(current_pid()) {
+            Some(inner) => &inner.config.spool_dir,
+            None => &self.base_config.spool_dir,
         }
     }
 
@@ -869,5 +886,31 @@ mod tests {
         assert_eq!(handle2.log_point(1, "loss", 1.0).unwrap(), 2);
         drop(handle2);
         drop(handle);
+    }
+
+    #[test]
+    fn post_fork_readonly_and_closed_calls_never_create_child_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClientConfig::new("http://127.0.0.1:1", "proj", "no-side-effect", dir.path());
+        let handle = RunHandle::open(cfg).unwrap();
+        let child_dir = dir.path().join(format!("fork-{}", current_pid()));
+
+        // Simulate a forked child that inspects spool_dir / stats / flush without logging.
+        let fake_parent_pid = current_pid().wrapping_add(1).max(1);
+        let old_parent_ptr = handle.inner.set_owner_pid_for_test(fake_parent_pid);
+        handle.lock_fd.store(-1, Ordering::Release);
+
+        assert_eq!(handle.spool_dir(), dir.path());
+        assert_eq!(handle.stats().unwrap(), SyncStats::default());
+        assert_eq!(handle.flush(Duration::from_millis(50)).unwrap(), SyncStats::default());
+        assert!(!child_dir.exists(), "spool_dir/stats/flush in child must not create fork-<pid>");
+
+        // Closing an uninitialized child handle must also create no fork-<pid> directory.
+        assert_eq!(handle.close_in_place(Duration::from_millis(50)).unwrap(), SyncStats::default());
+        assert!(handle.is_closed());
+        assert!(!child_dir.exists(), "close_in_place in uninitialized child must not create fork-<pid>");
+
+        // SAFETY: reclaim parent allocation in this single-process test.
+        drop(unsafe { Box::from_raw(old_parent_ptr) });
     }
 }
