@@ -472,12 +472,18 @@ mod nvml_dyn {
 
     // SAFETY: NVML library handle and function pointers are process-wide and thread-safe per NVIDIA docs.
     unsafe impl Send for NvmlProbe {}
+    // SAFETY: NVML APIs are documented thread-safe and `&NvmlProbe` only exposes read-only thermals.
     unsafe impl Sync for NvmlProbe {}
 
     unsafe fn sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
         // SAFETY: `lib` is a valid dlopen handle and `name` is NUL-terminated.
         let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-        if p.is_null() { None } else { Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) }) }
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: caller guarantees `T` is the exact C function-pointer ABI matching `name` in `libnvidia-ml`.
+            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
+        }
     }
 
     impl NvmlProbe {
@@ -501,29 +507,52 @@ mod nvml_dyn {
             if lib.is_null() {
                 return None;
             }
-            // SAFETY: resolving standard NVML C symbols from loaded `libnvidia-ml`.
-            let init: Option<FnInit> = unsafe { sym(lib, c"nvmlInit_v2").or_else(|| sym(lib, c"nvmlInit")) };
-            let shutdown: Option<FnShutdown> = unsafe { sym(lib, c"nvmlShutdown") };
-            let device_count: Option<FnDeviceCount> =
-                unsafe { sym(lib, c"nvmlDeviceGetCount_v2").or_else(|| sym(lib, c"nvmlDeviceGetCount")) };
-            let device_handle: Option<FnDeviceHandle> = unsafe {
-                sym(lib, c"nvmlDeviceGetHandleByIndex_v2").or_else(|| sym(lib, c"nvmlDeviceGetHandleByIndex"))
+            // SAFETY: `lib` is a valid `libnvidia-ml` handle and every symbol name matches NVIDIA's C ABI.
+            let (
+                init,
+                shutdown,
+                device_count,
+                device_handle,
+                utilization,
+                memory,
+                power,
+                temperature,
+                clock,
+                throttle,
+                pcie,
+                field_values,
+            ) = unsafe {
+                (
+                    sym::<FnInit>(lib, c"nvmlInit_v2").or_else(|| sym(lib, c"nvmlInit")),
+                    sym::<FnShutdown>(lib, c"nvmlShutdown"),
+                    sym::<FnDeviceCount>(lib, c"nvmlDeviceGetCount_v2").or_else(|| sym(lib, c"nvmlDeviceGetCount")),
+                    sym::<FnDeviceHandle>(lib, c"nvmlDeviceGetHandleByIndex_v2")
+                        .or_else(|| sym(lib, c"nvmlDeviceGetHandleByIndex")),
+                    sym::<FnUtil>(lib, c"nvmlDeviceGetUtilizationRates"),
+                    sym::<FnMem>(lib, c"nvmlDeviceGetMemoryInfo"),
+                    sym::<FnPower>(lib, c"nvmlDeviceGetPowerUsage"),
+                    sym::<FnTemp>(lib, c"nvmlDeviceGetTemperature"),
+                    sym::<FnClock>(lib, c"nvmlDeviceGetClockInfo"),
+                    sym::<FnThrottle>(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons"),
+                    sym::<FnPcie>(lib, c"nvmlDeviceGetPcieThroughput"),
+                    sym::<FnFieldValues>(lib, c"nvmlDeviceGetFieldValues"),
+                )
             };
             let (Some(init), Some(shutdown), Some(device_count), Some(device_handle)) =
                 (init, shutdown, device_count, device_handle)
             else {
-                unsafe { libc::dlclose(lib) };
                 return None;
             };
+            // SAFETY: `init` was resolved from `libnvidia-ml` with matching `nvmlInit_v2` C ABI.
             if unsafe { init() } != NVML_SUCCESS {
-                unsafe { libc::dlclose(lib) };
                 return None;
             }
             let mut count = 0u32;
+            // SAFETY: NVML is initialized and `&mut count` is a valid writable `u32` pointer.
             if unsafe { device_count(&mut count) } != NVML_SUCCESS || count == 0 {
+                // SAFETY: balances the successful `init()` call above before returning `None`.
                 unsafe {
                     shutdown();
-                    libc::dlclose(lib);
                 }
                 return None;
             }
@@ -532,14 +561,14 @@ mod nvml_dyn {
                 shutdown,
                 device_count,
                 device_handle,
-                utilization: unsafe { sym(lib, c"nvmlDeviceGetUtilizationRates") },
-                memory: unsafe { sym(lib, c"nvmlDeviceGetMemoryInfo") },
-                power: unsafe { sym(lib, c"nvmlDeviceGetPowerUsage") },
-                temperature: unsafe { sym(lib, c"nvmlDeviceGetTemperature") },
-                clock: unsafe { sym(lib, c"nvmlDeviceGetClockInfo") },
-                throttle: unsafe { sym(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons") },
-                pcie: unsafe { sym(lib, c"nvmlDeviceGetPcieThroughput") },
-                field_values: unsafe { sym(lib, c"nvmlDeviceGetFieldValues") },
+                utilization,
+                memory,
+                power,
+                temperature,
+                clock,
+                throttle,
+                pcie,
+                field_values,
                 local_gpu_idx,
                 prev_nvlink: vec![None; count as usize],
                 prev_at: None,
@@ -550,9 +579,9 @@ mod nvml_dyn {
 
     impl Drop for NvmlProbe {
         fn drop(&mut self) {
+            let _ = self.lib;
             // SAFETY: initialized in `try_open`; `lib` was opened with `RTLD_NODELETE` so we only
             // pair `nvmlInit` with `nvmlShutdown` without unloading the driver DSO.
-            let _ = self.lib;
             unsafe {
                 (self.shutdown)();
             }
@@ -570,6 +599,7 @@ mod nvml_dyn {
             self.prev_at = Some(now);
 
             let mut count = 0u32;
+            // SAFETY: NVML is initialized for the lifetime of `self` and `&mut count` is valid.
             if unsafe { (self.device_count)(&mut count) } != NVML_SUCCESS || count == 0 {
                 return Vec::new();
             }
@@ -579,18 +609,21 @@ mod nvml_dyn {
             let mut out = Vec::with_capacity(count as usize * 10);
             for i in 0..count {
                 let mut dev: NvmlDevice = std::ptr::null_mut();
+                // SAFETY: `i < count` and `&mut dev` is a valid out-pointer for `nvmlDeviceGetHandleByIndex`.
                 if unsafe { (self.device_handle)(i, &mut dev) } != NVML_SUCCESS || dev.is_null() {
                     continue;
                 }
                 let prefix = format!("sys/gpu.{i}");
                 if let Some(f) = self.utilization {
                     let mut u = NvmlUtilization::default();
+                    // SAFETY: `dev` is a valid NVML device handle and `u` is a `#[repr(C)]` out-struct.
                     if unsafe { f(dev, &mut u) } == NVML_SUCCESS {
                         out.push((format!("{prefix}.util_pct"), f64::from(u.gpu)));
                     }
                 }
                 if let Some(f) = self.memory {
                     let mut m = NvmlMemory::default();
+                    // SAFETY: `dev` is a valid NVML device handle and `m` is a `#[repr(C)]` out-struct.
                     if unsafe { f(dev, &mut m) } == NVML_SUCCESS {
                         out.push((format!("{prefix}.mem_used_gib"), m.used as f64 / (1024.0 * 1024.0 * 1024.0)));
                         if m.total > 0 {
@@ -600,6 +633,7 @@ mod nvml_dyn {
                 }
                 if let Some(f) = self.power {
                     let mut mw = 0u32;
+                    // SAFETY: `dev` is a valid NVML device handle and `&mut mw` is a valid out-pointer.
                     if unsafe { f(dev, &mut mw) } == NVML_SUCCESS {
                         out.push((format!("{prefix}.power_w"), f64::from(mw) / 1000.0));
                     }
@@ -607,6 +641,7 @@ mod nvml_dyn {
                 let mut temp_c = None;
                 if let Some(f) = self.temperature {
                     let mut t = 0u32;
+                    // SAFETY: `dev` is a valid NVML device handle and `&mut t` is a valid out-pointer.
                     if unsafe { f(dev, NVML_TEMPERATURE_GPU, &mut t) } == NVML_SUCCESS {
                         temp_c = Some(t as f32);
                         out.push((format!("{prefix}.temp_c"), f64::from(t)));
@@ -615,6 +650,7 @@ mod nvml_dyn {
                 let mut clock_mhz = None;
                 if let Some(f) = self.clock {
                     let mut mhz = 0u32;
+                    // SAFETY: `dev` is a valid NVML device handle and `&mut mhz` is a valid out-pointer.
                     if unsafe { f(dev, NVML_CLOCK_SM, &mut mhz) } == NVML_SUCCESS {
                         clock_mhz = Some(mhz as f32);
                         out.push((format!("{prefix}.sm_clock_mhz"), f64::from(mhz)));
@@ -623,6 +659,7 @@ mod nvml_dyn {
                 let mut throttled = false;
                 if let Some(f) = self.throttle {
                     let mut reasons = 0u64;
+                    // SAFETY: `dev` is a valid NVML device handle and `&mut reasons` is a valid out-pointer.
                     if unsafe { f(dev, &mut reasons) } == NVML_SUCCESS {
                         throttled = is_nvml_throttled(reasons);
                         out.push((format!("{prefix}.throttled"), if throttled { 1.0 } else { 0.0 }));
@@ -630,10 +667,12 @@ mod nvml_dyn {
                 }
                 if let Some(f) = self.pcie {
                     let mut kb = 0u32;
+                    // SAFETY: `dev` is a valid NVML device handle and `&mut kb` is a valid out-pointer.
                     if unsafe { f(dev, NVML_PCIE_UTIL_TX_BYTES, &mut kb) } == NVML_SUCCESS {
                         out.push((format!("{prefix}.pcie_tx_mb_s"), f64::from(kb) / 1024.0));
                     }
                     let mut kb = 0u32;
+                    // SAFETY: `dev` is a valid NVML device handle and `&mut kb` is a valid out-pointer.
                     if unsafe { f(dev, NVML_PCIE_UTIL_RX_BYTES, &mut kb) } == NVML_SUCCESS {
                         out.push((format!("{prefix}.pcie_rx_mb_s"), f64::from(kb) / 1024.0));
                     }
@@ -651,6 +690,7 @@ mod nvml_dyn {
                             ..Default::default()
                         },
                     ];
+                    // SAFETY: `fields` is a 2-element `#[repr(C)]` array matching `valuesCount = 2`.
                     if unsafe { f(dev, 2, fields.as_mut_ptr()) } == NVML_SUCCESS {
                         let read_u64 = |fv: &NvmlFieldValue| -> Option<u64> {
                             if fv.nvml_return != NVML_SUCCESS {

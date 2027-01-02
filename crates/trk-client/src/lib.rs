@@ -251,6 +251,10 @@ struct HandleInner {
 
 impl Drop for HandleInner {
     fn drop(&mut self) {
+        #[cfg(feature = "hardware")]
+        if let Some(mut sampler) = self.hw_sampler.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            sampler.stop();
+        }
         if let Some(mut worker) = self.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             worker.stop_and_wait(Duration::from_millis(200));
         }
@@ -442,18 +446,6 @@ impl HandleInner {
             progress,
             _lock: lock,
         })
-    }
-}
-
-impl Drop for HandleInner {
-    fn drop(&mut self) {
-        #[cfg(feature = "hardware")]
-        if let Some(mut sampler) = self.hw_sampler.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            sampler.stop();
-        }
-        if let Some(mut worker) = self.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            worker.stop_and_wait(Duration::from_millis(200));
-        }
     }
 }
 
@@ -729,16 +721,9 @@ impl RunHandle {
     /// Lock-free O(1) cooperative stop check, updated automatically on every background heartbeat.
     /// Safe to call in a forked child without triggering post-fork spool initialization.
     pub fn should_stop(&self) -> bool {
-        if self.owner_pid.load(Ordering::Acquire) != current_pid() {
-            return false;
-        }
-        let ptr = self.inner.load(Ordering::Acquire);
-        if ptr.is_null() {
-            return false;
-        }
-        // SAFETY: `owner_pid == current_pid()` guarantees `ptr` belongs to this process and stays
-        // valid until `Drop(&mut self)`.
-        unsafe { &*ptr }.progress.stop_requested.load(Ordering::Acquire)
+        self.inner
+            .get_if_owned(current_pid())
+            .is_some_and(|inner| inner.progress.stop_requested.load(Ordering::Acquire))
     }
 
     /// Actively polls the server heartbeat (up to `timeout`) and returns whether stop has been requested.

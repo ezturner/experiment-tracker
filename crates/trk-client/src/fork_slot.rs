@@ -35,6 +35,21 @@ impl<T> ForkSlot<T> {
         self.owner_pid.load(Ordering::Acquire)
     }
 
+    /// Returns `Some(&T)` iff this slot is already owned by `now_pid`, without triggering
+    /// post-fork reinitialization.
+    pub(crate) fn get_if_owned(&self, now_pid: u32) -> Option<&T> {
+        if self.owner_pid.load(Ordering::Acquire) != now_pid {
+            return None;
+        }
+        let ptr = self.ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `owner_pid == now_pid` was stored with `Release` after `ptr` was initialized
+        // for `now_pid`, and `ptr` is never freed until `Drop(&mut self)`.
+        Some(unsafe { &*ptr })
+    }
+
     /// Returns the current process's `&T`, or initializes a fresh child-owned `T` if `now_pid`
     /// differs from `owner_pid`.
     pub(crate) fn get_or_reinit<E>(&self, now_pid: u32, reinit: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
