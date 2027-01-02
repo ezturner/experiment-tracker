@@ -1,7 +1,7 @@
 # Supply-chain and dependency hygiene policy enforced by `cargo deny check`.
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]
@@ -12,6 +12,9 @@ ignore = [
     # Re-evaluate when upstream Arrow/DataFusion migrates off `chrono` (reviewed 2027-01-01).
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained via arrow/datafusion/object_store; no upstream replacement yet (reviewed 2027-01-01)" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained via arrow/datafusion; no upstream replacement yet (reviewed 2027-01-01)" },
+    # `sqlx-sqlite 0.8.6` pins `libsqlite3-sys ^0.30` (bundled SQLite < 3.54.0). `sqlite::load`
+    # validates `.db` and `-wal` header page sizes before opening SQLite to block the attack vector.
+    { id = "RUSTSEC-2026-0459", reason = "sqlx-sqlite 0.8.6 pins libsqlite3-sys ^0.30; mitigated by pre-open WAL page-size validation in catalog/sqlite.rs (reviewed 2027-01-02)" },
 ]
 
 [licenses]

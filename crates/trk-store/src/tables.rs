@@ -3,13 +3,10 @@
 
 use crate::{
     blocking,
-    engine::{
-        io::SegmentIo,
-        segment::{load_meta, read_rows},
-    },
+    engine::segment::{load_meta, read_rows},
     io_err, now_ms,
     store::Store,
-    traits::{TableFile, TableKind},
+    traits::{BlobStore, RunStoreV4, TableFile, TableKind, TableStoreV4, TraceStoreV4},
 };
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
@@ -19,6 +16,7 @@ use arrow_array::{
     types::{ArrowPrimitiveType, Float32Type, Float64Type, Int32Type, Int64Type},
 };
 use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
 use parquet::{
     arrow::ArrowWriter,
     basic::{Compression, Encoding, ZstdLevel},
@@ -221,7 +219,7 @@ fn trace_head(meta: &parquet::arrow::arrow_reader::ArrowReaderMetadata) -> Resul
     head.and_then(|h| serde_json::from_str(h).ok()).ok_or_else(|| corrupt(HEAD))
 }
 
-fn read_profile(io: &dyn SegmentIo, file: &TableFile) -> Result<Profile> {
+fn read_profile(io: &dyn BlobStore, file: &TableFile) -> Result<Profile> {
     let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
     let head = trace_head(&meta)?;
     let cells = head.ranks.len() * head.frames.len();
@@ -243,7 +241,7 @@ fn read_profile(io: &dyn SegmentIo, file: &TableFile) -> Result<Profile> {
 }
 
 /// The calls of one rank, from the byte ranges that hold them.
-fn read_rank(io: &dyn SegmentIo, file: &TableFile, rank: i32) -> Result<RankTrace> {
+fn read_rank(io: &dyn BlobStore, file: &TableFile, rank: i32) -> Result<RankTrace> {
     let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
     let head = trace_head(&meta)?;
     let mut at = (head.ranks.len() * head.frames.len()) as u64;
@@ -366,7 +364,7 @@ fn rollout_batch(step: i64, rows: &[&Rollout]) -> Result<RecordBatch> {
 }
 
 /// Episodes as a Parquet file; the same columns whether stored or exported.
-fn encode_rows(step: i64, max_tokens: Option<i64>, rows: &[&Rollout]) -> Result<Vec<u8>> {
+pub(crate) fn encode_rows(step: i64, max_tokens: Option<i64>, rows: &[&Rollout]) -> Result<Vec<u8>> {
     let batch = rollout_batch(step, rows)?;
     let failed = io_err::<parquet::errors::ParquetError>("write rollouts");
     let p = props(TableKind::Rollouts)?.build();
@@ -389,7 +387,7 @@ pub(crate) fn encode_rollouts(up: RolloutUpload) -> Result<(Vec<u8>, i64, serde_
     Ok((data, up.episodes.len() as i64, facts))
 }
 
-fn read_rollouts(io: &dyn SegmentIo, file: &TableFile, full: bool) -> Result<Rollouts> {
+fn read_rollouts(io: &dyn BlobStore, file: &TableFile, full: bool) -> Result<Rollouts> {
     let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
     let kv = meta.metadata().file_metadata().key_value_metadata();
     let max = kv.and_then(|kv| kv.iter().find(|k| k.key == MAX_TOKENS)).and_then(|k| k.value.as_ref()?.parse().ok());
@@ -447,7 +445,7 @@ fn read_rollouts(io: &dyn SegmentIo, file: &TableFile, full: bool) -> Result<Rol
 }
 
 /// Reads a whole file and compares it with what the catalog says about it.
-pub(crate) fn verify(io: &dyn SegmentIo, file: &TableFile) -> Result<()> {
+pub(crate) fn verify(io: &dyn BlobStore, file: &TableFile) -> Result<()> {
     if io.size(&file.path)? != file.bytes as u64 {
         return Err(Error::Corrupt("the size differs from the manifest".into()));
     }
@@ -465,7 +463,7 @@ pub(crate) fn verify(io: &dyn SegmentIo, file: &TableFile) -> Result<()> {
 }
 
 /// Whether any column or the transcript holds `needle`, which is lower case.
-fn holds(r: &Rollout, needle: &str) -> bool {
+pub(crate) fn holds(r: &Rollout, needle: &str) -> bool {
     let has = |s: &str| {
         // Most text is ASCII; compare that in place.
         let n = needle.as_bytes();
@@ -486,7 +484,7 @@ fn holds(r: &Rollout, needle: &str) -> bool {
 }
 
 /// Rows a filter leaves, in its order.
-fn pick<'a>(t: &'a Rollouts, f: &Filter) -> Vec<&'a Rollout> {
+pub(crate) fn pick<'a>(t: &'a Rollouts, f: &Filter) -> Vec<&'a Rollout> {
     let mut rows: Vec<&Rollout> = t.rows.iter().collect();
     rows.retain(|r| f.status.is_none_or(|s| r.status == Some(s)) && holds(r, &f.needle));
     if let Some(ids) = &f.ids {
@@ -514,9 +512,9 @@ fn pick<'a>(t: &'a Rollouts, f: &Filter) -> Vec<&'a Rollout> {
 // --------------------------------------------------------------------------------------- store
 
 /// A table file and the run that logged it.
-struct Found {
-    run: String,
-    file: TableFile,
+pub(crate) struct Found {
+    pub(crate) run: String,
+    pub(crate) file: TableFile,
 }
 
 /// Where a new file goes. Paths are never used twice, so readers of the old one are not disturbed.
@@ -532,106 +530,93 @@ fn revision(path: &str) -> i64 {
     i64::from_le_bytes(std::array::from_fn(|i| hash.as_bytes()[i])) & ((1 << 53) - 1)
 }
 
-impl Store {
-    /// Files of `kind` that the run or its ancestors logged, by step.
-    async fn table_files(&self, run: RunId, kind: TableKind) -> Result<Vec<Found>> {
-        let mut out: Vec<Found> = vec![];
-        let (mut next, mut end) = (Some(run), i64::MAX);
-        for _ in 0..1000 {
-            let Some(run) = next else { break };
-            let graph = self.runs.graph(run).await?;
-            let files = self.runs.tables(run, kind).await?;
-            if !files.is_empty() {
-                let name = self.runs.get_run_by_id(run).await?.name;
-                let live = files.into_iter().filter(|f| f.retired_at.is_none() && f.step < end);
-                out.extend(live.map(|file| Found { run: name.clone(), file }));
-            }
-            // The run's own files hide those of an ancestor at the same step.
-            next = graph.parent.map(|p| p.parent_run);
-            end = end.min(graph.parent.map_or(end, |p| p.parent_end()));
+/// Files of `kind` that the run or its ancestors logged, by step.
+pub(crate) async fn table_files(runs: &dyn RunStoreV4, run: RunId, kind: TableKind) -> Result<Vec<Found>> {
+    let mut out: Vec<Found> = vec![];
+    let (mut next, mut end) = (Some(run), i64::MAX);
+    for _ in 0..1000 {
+        let Some(run) = next else { break };
+        let graph = runs.graph(run).await?;
+        let files = runs.tables(run, kind).await?;
+        if !files.is_empty() {
+            let name = runs.get_run_by_id(run).await?.name;
+            let live = files.into_iter().filter(|f| f.retired_at.is_none() && f.step < end);
+            out.extend(live.map(|file| Found { run: name.clone(), file }));
         }
-        out.sort_by_key(|f| f.file.step);
-        out.dedup_by_key(|f| f.file.step);
-        Ok(out)
+        // The run's own files hide those of an ancestor at the same step.
+        next = graph.parent.map(|p| p.parent_run);
+        end = end.min(graph.parent.map_or(end, |p| p.parent_end()));
     }
+    out.sort_by_key(|f| f.file.step);
+    out.dedup_by_key(|f| f.file.step);
+    Ok(out)
+}
 
-    async fn table_at(&self, run: RunId, kind: TableKind, step: Option<i64>) -> Result<Found> {
-        let mut all = self.table_files(run, kind).await?;
-        let what = match kind {
-            TableKind::Trace => "profile",
-            TableKind::Rollouts => "rollouts",
-            TableKind::Custom => "table",
-        };
-        let at = match step {
-            None => all.len().checked_sub(1),
-            Some(s) => all.iter().position(|f| f.file.step == s),
-        };
-        match (at, step) {
-            (Some(i), _) => Ok(all.swap_remove(i)),
-            (None, Some(s)) if !all.is_empty() => {
-                let steps: Vec<String> = all.iter().rev().take(8).map(|f| f.file.step.to_string()).collect();
-                Err(Error::NotFound(format!("no {what} at step {s}; the newest are at {}", steps.join(", "))))
-            }
-            _ => Err(Error::NotFound(format!("this run has no {what}"))),
+pub(crate) async fn table_at(runs: &dyn RunStoreV4, run: RunId, kind: TableKind, step: Option<i64>) -> Result<Found> {
+    let mut all = table_files(runs, run, kind).await?;
+    let what = match kind {
+        TableKind::Trace => "profile",
+        TableKind::Rollouts => "rollouts",
+        TableKind::Custom => "table",
+    };
+    let at = match step {
+        None => all.len().checked_sub(1),
+        Some(s) => all.iter().position(|f| f.file.step == s),
+    };
+    match (at, step) {
+        (Some(i), _) => Ok(all.swap_remove(i)),
+        (None, Some(s)) if !all.is_empty() => {
+            let steps: Vec<String> = all.iter().rev().take(8).map(|f| f.file.step.to_string()).collect();
+            Err(Error::NotFound(format!("no {what} at step {s}; the newest are at {}", steps.join(", "))))
         }
+        _ => Err(Error::NotFound(format!("this run has no {what}"))),
+    }
+}
+
+/// Parquet-backed [`TraceStoreV4`] reading and writing through a [`BlobStore`].
+pub struct ParquetTraceStore {
+    runs: Arc<dyn RunStoreV4>,
+    blobs: Arc<dyn BlobStore>,
+    cache: TableCache,
+    read_only: bool,
+}
+
+impl ParquetTraceStore {
+    pub fn new(runs: Arc<dyn RunStoreV4>, blobs: Arc<dyn BlobStore>, cache: TableCache, read_only: bool) -> Self {
+        Self { runs, blobs, cache, read_only }
     }
 
-    /// Returns the file's [`revision`].
-    #[allow(clippy::too_many_arguments)]
-    async fn put_file(
-        &self,
-        run: RunId,
-        kind: TableKind,
-        name: Option<String>,
-        step: i64,
-        data: Vec<u8>,
-        rows: i64,
-        facts: serde_json::Value,
-    ) -> Result<i64> {
-        let path = table_path(run, kind, step);
-        let file = TableFile {
-            path: path.clone(),
-            run,
-            kind,
-            name,
-            step,
-            rows,
-            bytes: data.len() as i64,
-            facts,
-            created_at: now_ms(),
-            retired_at: None,
-        };
-        let io = self.engine().io().clone();
-        blocking(move || {
-            io.put(&path, &data)?;
-            io.sync(&[&path])
-        })
-        .await?;
-        self.runs.put_table(&file).await?;
-        if let Ok(graph) = self.runs.graph(run).await {
-            self.events.emit(crate::events::StoreEvent::RunTable { project: graph.project, run, kind, step });
+    async fn profile(&self, run: RunId, step: Option<i64>) -> Result<(String, Arc<Profile>)> {
+        let f = table_at(&*self.runs, run, TableKind::Trace, step).await?;
+        let key = (f.file.path.clone(), true);
+        if let Some(Table::Profile(p)) = self.cache.get(&key) {
+            return Ok((f.run, p));
         }
-        Ok(revision(&file.path))
+        let io = self.blobs.clone();
+        let p = Arc::new(blocking(move || read_profile(&*io, &f.file)).await?);
+        self.cache.insert(key, Table::Profile(p.clone()));
+        Ok((f.run, p))
     }
+}
 
-    fn writable(&self) -> Result<()> {
-        if self.is_read_only() { Err(Error::Unsupported("the store is open read-only".into())) } else { Ok(()) }
-    }
-
-    /// Stores the profile of a step. A later one for the same step replaces it.
-    pub async fn put_trace(&self, run: RunId, up: TraceUpload) -> Result<TraceInfo> {
-        self.writable()?;
+#[async_trait]
+impl TraceStoreV4 for ParquetTraceStore {
+    async fn put_trace(&self, run: RunId, up: TraceUpload) -> Result<TraceInfo> {
+        if self.read_only {
+            return Err(Error::Unsupported("the store is open read-only".into()));
+        }
         let name = self.runs.get_run_by_id(run).await?.name;
         let step = up.step;
         let (data, rows, info) = blocking(move || encode_trace(&up)).await?;
         let facts = serde_json::to_value(&info).map_err(io_err("describe a profile"))?;
-        let revision = self.put_file(run, TableKind::Trace, None, step, data, rows, facts).await?;
+        put_blob_table(&*self.runs, &self.blobs, run, TableKind::Trace, None, step, data, rows, facts).await?;
+        let revision =
+            table_at(&*self.runs, run, TableKind::Trace, Some(step)).await.map(|f| revision(&f.file.path)).unwrap_or(0);
         Ok(TraceInfo { run: name, revision, ..info })
     }
 
-    /// Every profile the run can show, by step.
-    pub async fn traces(&self, run: RunId) -> Result<Vec<TraceInfo>> {
-        let files = self.table_files(run, TableKind::Trace).await?;
+    async fn traces(&self, run: RunId) -> Result<Vec<TraceInfo>> {
+        let files = table_files(&*self.runs, run, TableKind::Trace).await?;
         let info = |f: Found| {
             let info: TraceInfo = serde_json::from_value(f.file.facts).map_err(|_| corrupt("facts"))?;
             Ok(TraceInfo { run: f.run, revision: revision(&f.file.path), ..info })
@@ -639,14 +624,254 @@ impl Store {
         files.into_iter().map(info).collect()
     }
 
-    /// Every step with rollouts the run can show.
-    pub async fn rollout_steps(&self, run: RunId) -> Result<Vec<RolloutInfo>> {
-        let files = self.table_files(run, TableKind::Rollouts).await?;
+    async fn trace_summary(&self, run: RunId, step: Option<i64>) -> Result<TraceSummary> {
+        let (run, p) = self.profile(run, step).await?;
+        Ok(TraceSummary { run, ..p.summary() })
+    }
+
+    async fn trace_flame(&self, run: RunId, step: Option<i64>, target: Pick, reference: Pick) -> Result<Flame> {
+        self.profile(run, step).await?.1.flame(target, reference)
+    }
+
+    async fn rank_trace(&self, run: RunId, step: Option<i64>, rank: Pick) -> Result<(String, i64, RankTrace)> {
+        let rank = match rank {
+            Pick::Rank(r) => r,
+            Pick::Slowest => self.profile(run, step).await?.1.summary().straggler_rank,
+            Pick::Median => return Err(Error::invalid("the median is not one rank; name a rank to export")),
+        };
+        let f = table_at(&*self.runs, run, TableKind::Trace, step).await?;
+        let io = self.blobs.clone();
+        let step = f.file.step;
+        Ok((f.run, step, blocking(move || read_rank(&*io, &f.file, rank)).await?))
+    }
+}
+
+/// Parquet-backed [`TableStoreV4`] reading and writing RL rollouts through a [`BlobStore`].
+pub struct ParquetTableStore {
+    runs: Arc<dyn RunStoreV4>,
+    blobs: Arc<dyn BlobStore>,
+    cache: TableCache,
+    read_only: bool,
+}
+
+impl ParquetTableStore {
+    pub fn new(runs: Arc<dyn RunStoreV4>, blobs: Arc<dyn BlobStore>, cache: TableCache, read_only: bool) -> Self {
+        Self { runs, blobs, cache, read_only }
+    }
+
+    async fn episodes(&self, file: TableFile, full: bool) -> Result<Arc<Rollouts>> {
+        let key = |full| (file.path.clone(), full);
+        for full in [true, full] {
+            if let Some(Table::Rollouts(t)) = self.cache.get(&key(full)) {
+                return Ok(t);
+            }
+        }
+        let (io, key) = (self.blobs.clone(), key(full));
+        let t = Arc::new(blocking(move || read_rollouts(&*io, &file, full)).await?);
+        self.cache.insert(key, Table::Rollouts(t.clone()));
+        Ok(t)
+    }
+}
+
+#[async_trait]
+impl TableStoreV4 for ParquetTableStore {
+    async fn put_rollouts(&self, run: RunId, up: RolloutUpload) -> Result<usize> {
+        if self.read_only {
+            return Err(Error::Unsupported("the store is open read-only".into()));
+        }
+        self.runs.get_run_by_id(run).await?;
+        let step = up.step;
+        let (data, rows, facts) = blocking(move || encode_rollouts(up)).await?;
+        put_blob_table(&*self.runs, &self.blobs, run, TableKind::Rollouts, None, step, data, rows, facts).await?;
+        Ok(rows as usize)
+    }
+
+    async fn rollout_steps(&self, run: RunId) -> Result<Vec<RolloutInfo>> {
+        let files = table_files(&*self.runs, run, TableKind::Rollouts).await?;
         let info = |f: Found| {
             let info: RolloutInfo = serde_json::from_value(f.file.facts).map_err(|_| corrupt("facts"))?;
             Ok(RolloutInfo { run: f.run, revision: revision(&f.file.path), ..info })
         };
         files.into_iter().map(info).collect()
+    }
+
+    async fn rollouts(&self, run: RunId, q: &RolloutQuery) -> Result<RolloutPage> {
+        let f = q.filter()?;
+        let files = table_files(&*self.runs, run, TableKind::Rollouts).await?;
+        let steps: Vec<i64> = files.iter().map(|f| f.file.step).collect();
+        if files.is_empty() {
+            return Ok(RolloutPage::default());
+        }
+        let Found { run, file } = table_at(&*self.runs, run, TableKind::Rollouts, q.step).await?;
+        let meta = match q.fields.as_deref() {
+            None | Some("" | "all") => false,
+            Some("meta") => true,
+            Some(x) => return Err(Error::Invalid(format!("fields is 'all' or 'meta', not '{x}'"))),
+        };
+        let t = self.episodes(file, !meta || !f.needle.is_empty()).await?;
+        Ok(build_rollout_page(run, steps, &t, &f, meta, q.limit))
+    }
+
+    async fn healthy_rollout(&self, run: RunId, step: i64, episode: i64) -> Result<Healthy> {
+        /// Steps looked through; each costs one small read the first time.
+        const BACK: usize = 256;
+        let f = table_at(&*self.runs, run, TableKind::Rollouts, Some(step)).await?;
+        let t = self.episodes(f.file, false).await?;
+        let Some(broken) = t.rows.iter().find(|r| r.episode_id == episode) else {
+            return Err(Error::NotFound(format!("episode {episode} is not in step {step}")));
+        };
+        let mut earlier = table_files(&*self.runs, run, TableKind::Rollouts).await?;
+        earlier.retain(|f| f.file.step < step);
+        let mut fallback = None;
+        let mut found = None;
+        for f in earlier.into_iter().rev().take(BACK) {
+            let t = self.episodes(f.file.clone(), false).await?;
+            let mut passed = t.rows.iter().filter(|r| r.status == Some(Status::Pass));
+            if let Some(r) = passed.clone().find(|r| r.prompt_hash == broken.prompt_hash) {
+                found = Some(("prompt_hash", f.file, r.episode_id));
+                break;
+            }
+            if fallback.is_none()
+                && let Some(r) = passed.find(|r| r.env_id == broken.env_id)
+            {
+                fallback = Some(("env_id", f.file, r.episode_id));
+            }
+        }
+        let Some((by, file, id)) = found.or(fallback) else {
+            return Err(Error::NotFound(format!("no earlier episode of '{}' passed", broken.env_id)));
+        };
+        let t = self.episodes(file, true).await?;
+        let r = t.rows.iter().find(|r| r.episode_id == id).ok_or_else(|| corrupt("episode_id"))?;
+        let episode = Episode { step: t.step, rollout: r.clone(), repeats: r.repeats() };
+        Ok(Healthy { matched_by: by.into(), episode })
+    }
+
+    async fn export_rollouts(&self, run: RunId, q: &RolloutQuery) -> Result<(i64, Vec<u8>)> {
+        let f = q.filter()?;
+        let file = table_at(&*self.runs, run, TableKind::Rollouts, q.step).await?.file;
+        let t = self.episodes(file, true).await?;
+        let limit = q.limit.unwrap_or(usize::MAX);
+        let bytes = blocking(move || {
+            let rows: Vec<&Rollout> = pick(&t, &f).into_iter().take(limit).collect();
+            encode_rows(t.step, t.max_tokens, &rows).map(|b| (t.step, b))
+        });
+        bytes.await
+    }
+
+    async fn rollout_index(&self, run: RunId) -> Result<Vec<(i64, Rollout)>> {
+        let mut out = vec![];
+        for f in table_files(&*self.runs, run, TableKind::Rollouts).await? {
+            let t = self.episodes(f.file, false).await?;
+            out.extend(t.rows.iter().map(|r| (t.step, outline(r))));
+        }
+        Ok(out)
+    }
+
+    async fn rollout_version(&self, run: RunId) -> Result<i64> {
+        let mut h = blake3::Hasher::new();
+        for f in table_files(&*self.runs, run, TableKind::Rollouts).await? {
+            h.update(f.file.path.as_bytes());
+        }
+        let hash = h.finalize();
+        Ok(i64::from_le_bytes(std::array::from_fn(|i| hash.as_bytes()[i])))
+    }
+}
+
+pub(crate) fn build_rollout_page(
+    run: String,
+    steps: Vec<i64>,
+    t: &Rollouts,
+    f: &Filter,
+    meta: bool,
+    limit: Option<usize>,
+) -> RolloutPage {
+    let mut page = RolloutPage { run, step: Some(t.step), steps, max_tokens: t.max_tokens, ..RolloutPage::default() };
+    let mut kl = (0.0, 0);
+    for r in &t.rows {
+        let status = r.status.unwrap_or_default();
+        page.total.add(status);
+        if holds(r, &f.needle) {
+            page.counts.add(status);
+        }
+        page.reward_mean += r.reward;
+        page.tokens_mean += r.tokens as f64;
+        if let Some(v) = r.kl_mean {
+            kl = (kl.0 + v, kl.1 + 1);
+        }
+    }
+    let n = t.rows.len().max(1) as f64;
+    (page.reward_mean, page.tokens_mean) = (page.reward_mean / n, page.tokens_mean / n);
+    page.kl_mean = (kl.1 > 0).then(|| kl.0 / f64::from(kl.1));
+    let rows = pick(t, f);
+    page.matched = rows.len();
+    let show = |r: &Rollout| match meta {
+        true => Episode { step: t.step, rollout: outline(r), repeats: vec![] },
+        false => Episode { step: t.step, rollout: r.clone(), repeats: r.repeats() },
+    };
+    page.episodes = rows.into_iter().take(limit.unwrap_or(usize::MAX)).map(show).collect();
+    page
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_blob_table(
+    runs: &dyn RunStoreV4,
+    blobs: &Arc<dyn BlobStore>,
+    run: RunId,
+    kind: TableKind,
+    name: Option<String>,
+    step: i64,
+    data: Vec<u8>,
+    rows: i64,
+    facts: serde_json::Value,
+) -> Result<i64> {
+    let path = table_path(run, kind, step);
+    let file = TableFile {
+        path: path.clone(),
+        run,
+        kind,
+        name,
+        step,
+        rows,
+        bytes: data.len() as i64,
+        facts,
+        created_at: now_ms(),
+        retired_at: None,
+    };
+    let io = blobs.clone();
+    let rev = revision(&path);
+    blocking(move || {
+        io.put(&path, &data)?;
+        io.sync(&[&path])
+    })
+    .await?;
+    runs.put_table(&file).await?;
+    Ok(rev)
+}
+
+impl Store {
+    /// Stores the profile of a step. A later one for the same step replaces it.
+    pub async fn put_trace(&self, run: RunId, up: TraceUpload) -> Result<TraceInfo> {
+        let step = up.step;
+        let info = self.traces.put_trace(run, up).await?;
+        if let Ok(graph) = self.runs.graph(run).await {
+            self.events.emit(crate::events::StoreEvent::RunTable {
+                project: graph.project,
+                run,
+                kind: TableKind::Trace,
+                step,
+            });
+        }
+        Ok(info)
+    }
+
+    /// Every profile the run can show, by step.
+    pub async fn traces(&self, run: RunId) -> Result<Vec<TraceInfo>> {
+        self.traces.traces(run).await
+    }
+
+    /// Every step with rollouts the run can show.
+    pub async fn rollout_steps(&self, run: RunId) -> Result<Vec<RolloutInfo>> {
+        self.tables.rollout_steps(run).await
     }
 
     /// The runs of a project that logged profiles or rollouts themselves, latest first.
@@ -678,29 +903,27 @@ impl Store {
     }
 
     async fn profile(&self, run: RunId, step: Option<i64>) -> Result<(String, Arc<Profile>)> {
-        let f = self.table_at(run, TableKind::Trace, step).await?;
+        let f = table_at(&*self.runs, run, TableKind::Trace, step).await?;
         let key = (f.file.path.clone(), true);
         if self.cache
-            && let Some(Table::Profile(p)) = self.tables.get(&key)
+            && let Some(Table::Profile(p)) = self.table_cache.get(&key)
         {
             return Ok((f.run, p));
         }
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let p = Arc::new(blocking(move || read_profile(&*io, &f.file)).await?);
         if self.cache {
-            self.tables.insert(key, Table::Profile(p.clone()));
+            self.table_cache.insert(key, Table::Profile(p.clone()));
         }
         Ok((f.run, p))
     }
-
     /// What every rank spent the step on. Without a step, the newest profile.
     pub async fn trace_summary(&self, run: RunId, step: Option<i64>) -> Result<TraceSummary> {
-        let (run, p) = self.profile(run, step).await?;
-        Ok(TraceSummary { run, ..p.summary() })
+        self.traces.trace_summary(run, step).await
     }
 
     pub async fn trace_flame(&self, run: RunId, step: Option<i64>, target: Pick, reference: Pick) -> Result<Flame> {
-        self.profile(run, step).await?.1.flame(target, reference)
+        self.traces.trace_flame(run, step, target, reference).await
     }
 
     /// Compares `target` in `(run, step)` against `reference` in `(ref_run, ref_step)`.
@@ -727,7 +950,7 @@ impl Store {
         let other_step = match ref_step {
             Some(s) => Some(s),
             None if ref_run.is_some() => {
-                let files = self.table_files(other_run_id, TableKind::Trace).await?;
+                let files = table_files(&*self.runs, other_run_id, TableKind::Trace).await?;
                 files
                     .iter()
                     .rev()
@@ -743,138 +966,64 @@ impl Store {
 
     /// Every call of one rank, and the name of the run that recorded them.
     pub async fn rank_trace(&self, run: RunId, step: Option<i64>, rank: Pick) -> Result<(String, i64, RankTrace)> {
-        let rank = match rank {
-            Pick::Rank(r) => r,
-            Pick::Slowest => self.profile(run, step).await?.1.summary().straggler_rank,
-            Pick::Median => return Err(Error::invalid("the median is not one rank; name a rank to export")),
-        };
-        let f = self.table_at(run, TableKind::Trace, step).await?;
-        let io = self.engine().io().clone();
-        let step = f.file.step;
-        Ok((f.run, step, blocking(move || read_rank(&*io, &f.file, rank)).await?))
+        self.traces.rank_trace(run, step, rank).await
     }
 
     /// Stores the episodes of a step. Later ones for the same step replace them.
     pub async fn put_rollouts(&self, run: RunId, up: RolloutUpload) -> Result<usize> {
-        self.writable()?;
-        self.runs.get_run_by_id(run).await?;
         let step = up.step;
-        let (data, rows, facts) = blocking(move || encode_rollouts(up)).await?;
-        self.put_file(run, TableKind::Rollouts, None, step, data, rows, facts).await?;
-        Ok(rows as usize)
+        let n = self.tables.put_rollouts(run, up).await?;
+        if let Ok(graph) = self.runs.graph(run).await {
+            self.events.emit(crate::events::StoreEvent::RunTable {
+                project: graph.project,
+                run,
+                kind: TableKind::Rollouts,
+                step,
+            });
+        }
+        Ok(n)
     }
 
     async fn episodes(&self, file: TableFile, full: bool) -> Result<Arc<Rollouts>> {
         let key = |full| (file.path.clone(), full);
         if self.cache {
             for full in [true, full] {
-                if let Some(Table::Rollouts(t)) = self.tables.get(&key(full)) {
+                if let Some(Table::Rollouts(t)) = self.table_cache.get(&key(full)) {
                     return Ok(t);
                 }
             }
         }
-        let (io, key) = (self.engine().io().clone(), key(full));
+        let (io, key) = (self.blobs.clone(), key(full));
         let t = Arc::new(blocking(move || read_rollouts(&*io, &file, full)).await?);
         if self.cache {
-            self.tables.insert(key, Table::Rollouts(t.clone()));
+            self.table_cache.insert(key, Table::Rollouts(t.clone()));
         }
         Ok(t)
     }
 
     /// Episodes of one step. A run without any gives an empty page rather than an error.
     pub async fn rollouts(&self, run: RunId, q: &RolloutQuery) -> Result<RolloutPage> {
-        let f = q.filter()?;
-        let files = self.table_files(run, TableKind::Rollouts).await?;
-        let steps: Vec<i64> = files.iter().map(|f| f.file.step).collect();
-        if files.is_empty() {
-            return Ok(RolloutPage::default());
-        }
-        let Found { run, file } = self.table_at(run, TableKind::Rollouts, q.step).await?;
-        let meta = match q.fields.as_deref() {
-            None | Some("" | "all") => false,
-            Some("meta") => true,
-            Some(x) => return Err(Error::Invalid(format!("fields is 'all' or 'meta', not '{x}'"))),
-        };
-        let t = self.episodes(file, !meta || !f.needle.is_empty()).await?;
-        let mut page =
-            RolloutPage { run, step: Some(t.step), steps, max_tokens: t.max_tokens, ..RolloutPage::default() };
-        let mut kl = (0.0, 0);
-        for r in &t.rows {
-            let status = r.status.unwrap_or_default();
-            page.total.add(status);
-            if holds(r, &f.needle) {
-                page.counts.add(status);
-            }
-            page.reward_mean += r.reward;
-            page.tokens_mean += r.tokens as f64;
-            if let Some(v) = r.kl_mean {
-                kl = (kl.0 + v, kl.1 + 1);
-            }
-        }
-        let n = t.rows.len().max(1) as f64;
-        (page.reward_mean, page.tokens_mean) = (page.reward_mean / n, page.tokens_mean / n);
-        page.kl_mean = (kl.1 > 0).then(|| kl.0 / f64::from(kl.1));
-        let rows = pick(&t, &f);
-        page.matched = rows.len();
-        let show = |r: &Rollout| match meta {
-            true => Episode { step: t.step, rollout: outline(r), repeats: vec![] },
-            false => Episode { step: t.step, rollout: r.clone(), repeats: r.repeats() },
-        };
-        page.episodes = rows.into_iter().take(q.limit.unwrap_or(usize::MAX)).map(show).collect();
-        Ok(page)
+        self.tables.rollouts(run, q).await
     }
 
     /// The nearest earlier step where the same prompt passed, or else another of its environment.
     pub async fn healthy_rollout(&self, run: RunId, step: i64, episode: i64) -> Result<Healthy> {
-        /// Steps looked through; each costs one small read the first time.
-        const BACK: usize = 256;
-        let f = self.table_at(run, TableKind::Rollouts, Some(step)).await?;
-        let t = self.episodes(f.file, false).await?;
-        let Some(broken) = t.rows.iter().find(|r| r.episode_id == episode) else {
-            return Err(Error::NotFound(format!("episode {episode} is not in step {step}")));
-        };
-        let mut earlier = self.table_files(run, TableKind::Rollouts).await?;
-        earlier.retain(|f| f.file.step < step);
-        let mut fallback = None;
-        let mut found = None;
-        for f in earlier.into_iter().rev().take(BACK) {
-            let t = self.episodes(f.file.clone(), false).await?;
-            let mut passed = t.rows.iter().filter(|r| r.status == Some(Status::Pass));
-            if let Some(r) = passed.clone().find(|r| r.prompt_hash == broken.prompt_hash) {
-                found = Some(("prompt_hash", f.file, r.episode_id));
-                break;
-            }
-            if fallback.is_none()
-                && let Some(r) = passed.find(|r| r.env_id == broken.env_id)
-            {
-                fallback = Some(("env_id", f.file, r.episode_id));
-            }
-        }
-        let Some((by, file, id)) = found.or(fallback) else {
-            return Err(Error::NotFound(format!("no earlier episode of '{}' passed", broken.env_id)));
-        };
-        let t = self.episodes(file, true).await?;
-        let r = t.rows.iter().find(|r| r.episode_id == id).ok_or_else(|| corrupt("episode_id"))?;
-        let episode = Episode { step: t.step, rollout: r.clone(), repeats: r.repeats() };
-        Ok(Healthy { matched_by: by.into(), episode })
+        self.tables.healthy_rollout(run, step, episode).await
     }
 
     /// The step and the matching episodes as a Parquet file of their own.
     pub async fn export_rollouts(&self, run: RunId, q: &RolloutQuery) -> Result<(i64, Vec<u8>)> {
-        let f = q.filter()?;
-        let file = self.table_at(run, TableKind::Rollouts, q.step).await?.file;
-        let t = self.episodes(file, true).await?;
-        let limit = q.limit.unwrap_or(usize::MAX);
-        let bytes = blocking(move || {
-            let rows: Vec<&Rollout> = pick(&t, &f).into_iter().take(limit).collect();
-            encode_rows(t.step, t.max_tokens, &rows).map(|b| (t.step, b))
-        });
-        bytes.await
+        self.tables.export_rollouts(run, q).await
+    }
+
+    /// Every episode without its transcript, by step, and which files that covers.
+    pub async fn rollout_index(&self, run: RunId) -> Result<Vec<(i64, Rollout)>> {
+        self.tables.rollout_index(run).await
     }
 
     /// The files that hold the episodes a run shows, by step. Opens none of them.
     pub async fn rollout_files(&self, run: RunId) -> Result<Vec<TableFile>> {
-        Ok(self.table_files(run, TableKind::Rollouts).await?.into_iter().map(|f| f.file).collect())
+        Ok(table_files(&*self.runs, run, TableKind::Rollouts).await?.into_iter().map(|f| f.file).collect())
     }
 
     /// The episodes of one file without their transcripts.
@@ -884,17 +1033,12 @@ impl Store {
 
     /// Changes whenever the rollouts a run shows do.
     pub async fn rollout_version(&self, run: RunId) -> Result<i64> {
-        let mut h = blake3::Hasher::new();
-        for f in self.table_files(run, TableKind::Rollouts).await? {
-            h.update(f.file.path.as_bytes());
-        }
-        let hash = h.finalize();
-        Ok(i64::from_le_bytes(std::array::from_fn(|i| hash.as_bytes()[i])))
+        self.tables.rollout_version(run).await
     }
 }
 
 /// Everything but transcripts and token arrays.
-fn outline(r: &Rollout) -> Rollout {
+pub(crate) fn outline(r: &Rollout) -> Rollout {
     Rollout {
         episode_id: r.episode_id,
         prompt_hash: r.prompt_hash.clone(),
@@ -997,7 +1141,7 @@ fn encode_custom_table(batch: &RecordBatch) -> Result<Vec<u8>> {
     out.into_inner().map_err(&failed)
 }
 
-fn read_parquet_all(io: &dyn SegmentIo, file: &TableFile) -> Result<RecordBatch> {
+fn read_parquet_all(io: &dyn BlobStore, file: &TableFile) -> Result<RecordBatch> {
     let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
     let num_rows = meta.metadata().file_metadata().num_rows() as u64;
     if num_rows == 0 {
@@ -1301,7 +1445,9 @@ impl Store {
         step: i64,
         batch: RecordBatch,
     ) -> Result<RunTableInfo> {
-        self.writable()?;
+        if self.is_read_only() {
+            return Err(Error::Unsupported("the store is open read-only".into()));
+        }
         check_slug("table", table_name)?;
         if table_name == "rollouts" {
             return Err(Error::invalid("'rollouts' is reserved for RL rollout tables; use POST .../rollouts"));
@@ -1329,7 +1475,26 @@ impl Store {
         let data = blocking(move || encode_custom_table(&batch)).await?;
         let bytes = data.len() as i64;
         let facts = serde_json::json!({ "name": table_name, "columns": columns });
-        self.put_file(run, TableKind::Custom, Some(table_name.to_owned()), step, data, rows, facts).await?;
+        put_blob_table(
+            &*self.runs,
+            &self.blobs,
+            run,
+            TableKind::Custom,
+            Some(table_name.to_owned()),
+            step,
+            data,
+            rows,
+            facts,
+        )
+        .await?;
+        if let Ok(graph) = self.runs.graph(run).await {
+            self.events.emit(crate::events::StoreEvent::RunTable {
+                project: graph.project,
+                run,
+                kind: TableKind::Custom,
+                step,
+            });
+        }
         let files = self.custom_table_files(run, table_name).await?;
         let latest = files.last();
         Ok(RunTableInfo {
@@ -1343,7 +1508,7 @@ impl Store {
     /// Lists every queryable table (`rollouts` and custom tables) visible on `run`.
     pub async fn list_run_tables(&self, run: RunId) -> Result<Vec<RunTableInfo>> {
         let mut by_name: BTreeMap<String, Vec<TableFile>> = BTreeMap::new();
-        for f in self.table_files(run, TableKind::Rollouts).await? {
+        for f in table_files(&*self.runs, run, TableKind::Rollouts).await? {
             by_name.entry("rollouts".into()).or_default().push(f.file);
         }
         let mut custom: Vec<TableFile> = vec![];
@@ -1383,7 +1548,7 @@ impl Store {
     /// column projection, or random `take_rows`, returning an Arrow [`RecordBatch`].
     pub async fn query_table(&self, run: RunId, table: &str, req: &TableQueryRequest) -> Result<TableQueryAnswer> {
         let file = if table == "rollouts" {
-            self.table_at(run, TableKind::Rollouts, req.step).await?.file
+            table_at(&*self.runs, run, TableKind::Rollouts, req.step).await?.file
         } else {
             let mut files = self.custom_table_files(run, table).await?;
             let at = match req.step {
@@ -1399,7 +1564,7 @@ impl Store {
             }
         };
         let step = file.step;
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let req = req.clone();
         let (batch, total, matched) = blocking(move || {
             let all = read_parquet_all(&*io, &file)?;

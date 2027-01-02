@@ -126,7 +126,7 @@ impl Store {
             blocking(move || zstd::bulk::compress(&plain, 1).map_err(io_err("compress console log"))).await?;
         let bytes = compressed.len();
         let path = chunk_path(run, attempt, writer, up.stream, up.chunk_seq, &digest[..12]);
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let write_path = path.clone();
         blocking(move || {
             io.put(&write_path, &compressed)?;
@@ -155,7 +155,7 @@ impl Store {
             Ok(true) => true,
             Ok(false) => {
                 // Concurrent duplicate won the race: remove our orphaned blob best-effort.
-                let io_rm = self.engine().io().clone();
+                let io_rm = self.blobs.clone();
                 let orphan = path;
                 let _ = blocking(move || io_rm.remove(&[orphan])).await;
                 false
@@ -164,7 +164,7 @@ impl Store {
                 // Only remove the blob on definite rejections; on ambiguous DB/network errors the
                 // commit may have landed, and `Store::garbage` collects any genuine orphans under `logs/`.
                 if matches!(e, Error::Conflict(_) | Error::NotFound(_) | Error::Invalid(_)) {
-                    let io_rm = self.engine().io().clone();
+                    let io_rm = self.blobs.clone();
                     let orphan = path;
                     let _ = blocking(move || io_rm.remove(&[orphan])).await;
                 }
@@ -222,7 +222,7 @@ impl Store {
         let tail = q.tail.unwrap_or(DEFAULT_CONSOLE_TAIL).clamp(1, MAX_CONSOLE_TAIL);
         let needle = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
 
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let mut collected: Vec<ConsoleLine> = Vec::new();
         let mut scanned_bytes = 0usize;
         let mut response_bytes = 0usize;

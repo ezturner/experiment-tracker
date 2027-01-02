@@ -157,12 +157,19 @@ impl Engine {
         let run = hot.run;
         let epoch = self.hot_epoch(hot)?;
         let archive = min_parts < 3;
+        // Background compaction (`min_parts >= 3`) honors `snapshot_retention` (default 1 hour)
+        // so recently pinned historical snapshots are not prematurely expired; explicit archive
+        // compaction (`min_parts < 3`) merges immediately.
+        let cutoff = crate::now_ms() - self.options.snapshot_retention.as_millis() as i64;
         let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
         let (segments, covered) = {
             let s = hot.state.read();
             (s.segments.clone(), s.covered)
         };
         for s in segments.iter() {
+            if !archive && s.part.created_at > cutoff {
+                continue;
+            }
             if let Some(i) = interval(pins, &s.part) {
                 let level = if archive { 0 } else { s.part.level };
                 groups.entry((s.part.attempt.0, s.part.is_scalars(), i, level)).or_default().push(s.clone());
@@ -236,10 +243,14 @@ impl Engine {
     /// Segments per attempt and kind that a background pass would look at.
     pub fn needs_compaction(&self, min_parts: usize) -> Vec<RunId> {
         let hot: Vec<_> = self.hot.read().values().filter(|h| self.mine(h.run)).cloned().collect();
+        let cutoff = crate::now_ms() - self.options.snapshot_retention.as_millis() as i64;
         let mut out = vec![];
         for h in hot {
             let mut n: BTreeMap<(GlobalAttemptId, bool, i16), usize> = BTreeMap::new();
             for s in h.state.read().segments.iter() {
+                if min_parts >= 3 && s.part.created_at > cutoff {
+                    continue;
+                }
                 *n.entry((s.part.attempt, s.part.is_scalars(), s.part.level)).or_default() += 1;
             }
             if n.iter().any(|(k, n)| *n >= min_parts && k.2 < 2) {

@@ -29,6 +29,10 @@ impl HttpMcp {
         Self { tools: Arc::new(tools::Tools::new(source::Source::from_store(store), project)) }
     }
 
+    pub fn from_store_with_sql(store: Arc<Store>, sql: Arc<dyn trk_sql::SqlEngine>, project: Option<String>) -> Self {
+        Self { tools: Arc::new(tools::Tools::new(source::Source::from_store_with_sql(store, sql), project)) }
+    }
+
     /// Evaluates one JSON-RPC 2.0 request object or batch array. Returns `None` for notifications.
     pub async fn handle(&self, message: Value) -> Option<Value> {
         match message {
@@ -56,7 +60,18 @@ pub async fn serve(
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin + Send + 'static,
 ) -> std::io::Result<()> {
-    let tools = Arc::new(tools::Tools::new(source::Source::new(store), project));
+    serve_with_sql(store, trk_sql::SqlConfig::default(), project, input, output).await
+}
+
+/// Like [`serve`], configuring the [`trk_sql::SqlEngine`] backend.
+pub async fn serve_with_sql(
+    store: StoreConfig,
+    sql: trk_sql::SqlConfig,
+    project: Option<String>,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin + Send + 'static,
+) -> std::io::Result<()> {
+    let tools = Arc::new(tools::Tools::new(source::Source::new(store).with_sql(sql), project));
     // The first question need not wait for the store, and a client gets its greeting at once.
     let early = tools.clone();
     let warm = tokio::spawn(async move {

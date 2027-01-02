@@ -1495,7 +1495,7 @@ pub async fn import_wandb_run(store: &Arc<Store>, project_slug: &str, input: Wan
     }
 
     // 6. Stream scalar & count segments to disk (Pass 2)
-    let io = store.engine().io().clone();
+    let io = store.blobs().clone();
     let row_steps = Arc::new(timeline.row_steps);
     let row_time_ms = Arc::new(timeline.row_time_ms);
     let history_rgs = Arc::new(timeline.row_groups);

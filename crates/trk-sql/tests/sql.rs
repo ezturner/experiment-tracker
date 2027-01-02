@@ -248,6 +248,17 @@ async fn a_runaway_query_ends() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_engine_trait_dispatches_to_datafusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let engine = trk_sql::open(store, trk_sql::SqlConfig::default()).unwrap();
+    assert_eq!(engine.name(), "datafusion");
+    assert!(engine.capabilities().exact_pinned_snapshot);
+    let ans = engine.query(&ask("SELECT count(*) AS n FROM runs")).await.unwrap();
+    assert_eq!(number(&ans.batch, "n", 0), (RUNS + 6) as f64);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queries_at_once_answer_for_their_own_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -456,7 +467,7 @@ async fn a_query_opens_only_the_rollouts_it_can_use() {
         let store = Store::open(cfg).await.unwrap();
         let sql = patient(store.clone());
         let q = SqlRequest { sql: format!("SELECT step FROM rollouts {rest}"), ..request.clone() };
-        let io = store.engine().io();
+        let io = store.blobs();
         let mut reads = vec![];
         for _ in 0..2 {
             let before = io.counters().0;
@@ -510,7 +521,7 @@ fn a_slot_is_taken_until_the_last_read_has_ended() {
     let (store, request) = setup.block_on(with_rollouts(dir.path(), 1));
     with_a_busy_disk(|release| async move {
         let sql = Sql::with_limits(store.clone(), Limits { slots: 1, ..Limits::default() });
-        let io = store.engine().io();
+        let io = store.blobs();
         let before = io.counters().0;
         let q = |text: &str| SqlRequest { sql: text.into(), ..request.clone() };
         let reading = q("SELECT reward FROM rollouts");

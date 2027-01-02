@@ -58,6 +58,13 @@ async fn cluster_mode_matches_the_reference() {
     pg.close_cluster(dir.path()).await;
 }
 
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_mode_matches_the_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    suite(config(Mode::Sqlite, dir.path()), 7).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn postgres_mode_matches_the_reference() {
     let Some(pg) = PgSchema::new("conformance").await else { return };

@@ -90,7 +90,8 @@ async fn refused(cfg: &StoreConfig) -> String {
     why
 }
 
-/// Runs a scenario in file mode, with Postgres at hand in local mode, and with S3 in cluster mode.
+/// Runs a scenario in file, sqlite (when built with `--features sqlite`), local (Postgres), and
+/// cluster (Postgres+S3) modes.
 macro_rules! every_mode {
     ($name:ident, $env:ident, $body:block) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -101,6 +102,8 @@ macro_rules! every_mode {
             }
             let dir = || tempfile::tempdir().unwrap();
             scenario(Env { dir: dir(), pg: None, mode: Mode::File }).await;
+            #[cfg(feature = "sqlite")]
+            scenario(Env { dir: dir(), pg: None, mode: Mode::Sqlite }).await;
             if let Some(pg) = PgSchema::new(stringify!($name)).await {
                 let env = scenario(Env { dir: dir(), pg: Some(pg), mode: Mode::Local }).await;
                 env.pg.unwrap().close().await;
@@ -772,7 +775,7 @@ every_mode!(counts_that_failed_are_taken_again, env, {
     for (i, repair) in ["by the next seal", "after a restart"].into_iter().enumerate() {
         // Nothing of the history is in memory yet, and the oldest segment cannot be read for a while.
         lab = lab.reopen(&env).await;
-        let io = lab.store.engine().io().clone();
+        let io = lab.store.blobs().clone();
         let path = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0).path;
         let whole = io.size(&path).and_then(|n| io.get_ranges(&path, std::slice::from_ref(&(0..n)))).unwrap();
         io.remove(std::slice::from_ref(&path)).unwrap();
@@ -813,9 +816,9 @@ every_mode!(reading_a_run_does_not_put_off_its_seal, env, {
         lab.store.run_detail(lab.run).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(lab.store.engine().due(), [lab.run]);
+    assert_eq!(lab.store.metrics.due(), [lab.run]);
     lab.store.seal(lab.run).await.unwrap();
-    assert!(lab.store.engine().due().is_empty());
+    assert!(lab.store.metrics.due().is_empty());
 });
 
 every_mode!(an_undeclared_restart_takes_over_at_its_first_sample, env, {
@@ -1016,7 +1019,7 @@ every_mode!(the_runs_table_shows_the_newest_visible_values, env, {
             if sealed {
                 lab.store.seal(run).await.unwrap();
             } else {
-                lab.store.engine().refresh_live().await.unwrap();
+                lab.store.metrics.refresh_live().await.unwrap();
             }
             let r = lab.store.runs.get_run_by_id(run).await.unwrap();
             let q = RunsTableQuery { cols: Some("loss:lst,lr:lst".into()), ..RunsTableQuery::default() };
@@ -1252,7 +1255,7 @@ every_mode!(opening_a_segment_never_waits_for_itself, env, {
     }
     lab.store.seal(lab.run).await.unwrap();
     let part = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0);
-    let io = lab.store.engine().io().clone();
+    let io = lab.store.blobs().clone();
     // Without its pyramid, opening the segment computes it again.
     io.remove(part.sidecar.as_slice()).unwrap();
     let (done, opened) = std::sync::mpsc::channel();
@@ -1287,7 +1290,7 @@ every_mode!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
     let side = part.sidecar.unwrap();
     let (mut lab, run) = (lab, 0);
     for damage in ["missing", "torn", "flipped"] {
-        let io = lab.store.engine().io().clone();
+        let io = lab.store.blobs().clone();
         let good = io
             .size(&side)
             .and_then(|n| io.get_ranges(&side, std::slice::from_ref(&(0..n))))
@@ -1315,7 +1318,7 @@ every_mode!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
         let got = lab.ask(lab.run, bands(&lab)).await;
         assert_eq!(got.batch, want.batch, "{damage} {run}");
         if !good.is_empty() {
-            lab.store.engine().io().put(&side, &good).unwrap();
+            lab.store.blobs().put(&side, &good).unwrap();
         }
     }
 });
@@ -1388,7 +1391,7 @@ every_mode!(a_read_only_store_neither_locks_nor_writes, env, {
     drop(ro);
     let Lab { store, .. } = lab;
     drop(store);
-    let other = if env.pg.is_some() { Mode::File } else { Mode::Local };
+    let other = if env.mode == Mode::File { Mode::Local } else { Mode::File };
     assert!(Store::open(StoreConfig { mode: other, ..env.config() }).await.is_err());
 });
 
@@ -1922,7 +1925,7 @@ every_mode!(small_scalar_segments_emit_sidecar_and_skip_rebuild, env, {
     assert!(part.sidecar.is_some(), "small scalar segments must still emit a compact .trkp Index");
     assert!(part.sidecar_bytes > 0);
     // Open directly and confirm the sidecar was loaded (not rebuilt in memory).
-    let io = lab.store.engine().io().clone();
+    let io = lab.store.blobs().clone();
     let seg = Segment::new(part.clone(), io.clone());
     let opened = seg.open().unwrap();
     assert_eq!(opened.index.rows(), 100);
@@ -1996,4 +1999,495 @@ async fn append_returns_busy_when_wal_queue_is_saturated_and_recovers() {
     // Once in-flight batches settle, the WAL budget recovers completely.
     lab.log(lab.key(0, 100), line(100..101, 2.0)).await.unwrap();
     lab.store.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_store_preserves_scalars_fixed_counts_events_forks_traces_and_rollouts() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, src_dir.path()) };
+    #[cfg(feature = "sqlite")]
+    let dst_mode = Mode::Sqlite;
+    #[cfg(not(feature = "sqlite"))]
+    let dst_mode = Mode::File;
+    let dst_cfg = StoreConfig { background: false, ..StoreConfig::new(dst_mode, dst_dir.path()) };
+
+    let src = Store::open(src_cfg).await.unwrap();
+    let lab = Lab::new(src.clone(), 2).await;
+    let moe = src.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe/0/counts")]).await.unwrap()[0].id.0;
+    let schema = src.runs.register_schema(lab.run, &SchemaOrPlacementSpec::Routing { experts: 4 }).await.unwrap();
+    let moved = src
+        .runs
+        .register_schema(lab.run, &SchemaOrPlacementSpec::Placement { logical: vec![2, 0, 3, 1] })
+        .await
+        .unwrap();
+
+    lab.log(lab.key(0, 1), line(0..50, 1.25)).await.unwrap();
+    lab.log(lab.key(1, 1), line(0..50, 2.5)).await.unwrap();
+    let fc = FixedCountsBatch {
+        series: vec![FixedCountsSeries {
+            metric: moe,
+            schema_id: schema,
+            placement_id: moved,
+            width: 4,
+            steps: vec![0, 1],
+            times_ms: vec![NULL, NULL],
+            counts: Counts::U32(vec![10, 20, 30, 40, 1, 2, 3, 4]),
+        }],
+    };
+    src.append_columns(lab.project, lab.run, lab.key(0, 2), ScalarColumns::default(), fc).await.unwrap();
+    src.runs
+        .add_event(
+            lab.run,
+            &trk_core::Event {
+                id: 0,
+                attempt: Some(GlobalAttemptId(lab.attempt)),
+                time_ms: 1234,
+                step: Some(25),
+                kind: "checkpoint".into(),
+                detail: serde_json::json!({"path": "ckpt-25"}),
+            },
+        )
+        .await
+        .unwrap();
+    let child = lab.child("forked", Some(("base", 25))).await;
+    let ca = lab.attempt(child, None).await;
+    let cw = lab.writers(child, 1).await[0];
+    lab.log_to(child, Key { attempt: ca, writer: cw, seq: 1 }, line(26..35, 3.0)).await.unwrap();
+    src.seal(lab.run).await.unwrap();
+    src.seal(child).await.unwrap();
+    src.put_trace(lab.run, profile(25, 3, 4)).await.unwrap();
+    src.put_rollouts(
+        lab.run,
+        RolloutUpload {
+            step: 30,
+            max_tokens: Some(64),
+            episodes: vec![Rollout {
+                episode_id: 1,
+                prompt: "P1".into(),
+                env_id: "math".into(),
+                reward: 1.0,
+                tokens: 12,
+                completion: "answer".into(),
+                verifier: "ok".into(),
+                ..Rollout::default()
+            }],
+        },
+    )
+    .await
+    .unwrap();
+
+    let expected_parent = lab.lineage(lab.run).await;
+    let expected_child = lab.lineage(child).await;
+    let expected_routing = lab
+        .ask(lab.run, QueryRequest { metrics: vec![MetricRef::Id(moe)], ..QueryRequest::new(QueryKind::RoutingSum) })
+        .await
+        .batch;
+
+    let dst = Store::open(dst_cfg).await.unwrap();
+    let report = trk_store::copy_store(&src, &dst).await.unwrap();
+    assert_eq!(report.projects, 1);
+    assert_eq!(report.runs, 2);
+    assert_eq!(report.scalar_points, 109);
+    assert_eq!(report.fixed_count_rows, 2);
+    assert!(report.events >= 1);
+    assert_eq!(report.traces, 1);
+    assert_eq!(report.rollout_steps, 1);
+    src.close().await.unwrap();
+
+    let dst_parent = dst.run("lab", "base").await.unwrap().id;
+    let dst_child = dst.run("lab", "forked").await.unwrap().id;
+    let dst_proj = dst.project("lab").await.unwrap().id;
+    let dst_dict = dst.runs.metrics(dst_proj).await.unwrap();
+    let dst_loss = dst_dict.by_name["loss"].0;
+    let dst_moe = dst_dict.by_name["moe/0/counts"].0;
+
+    let read_line = async |r: RunId| {
+        let q = QueryRequest { metrics: vec![MetricRef::Id(dst_loss)], ..QueryRequest::new(QueryKind::Scan) };
+        let b = dst.query(r, &q).await.unwrap().1.batch;
+        let step = b.column_by_name("step").unwrap().as_primitive::<Int64Type>();
+        let value = b.column_by_name("value").unwrap().as_primitive::<Float64Type>();
+        (0..b.num_rows()).map(|i| (step.value(i), value.value(i))).collect::<Vec<_>>()
+    };
+    assert_eq!(read_line(dst_parent).await, expected_parent);
+    assert_eq!(read_line(dst_child).await, expected_child);
+
+    let got_routing = dst
+        .query(
+            dst_parent,
+            &QueryRequest { metrics: vec![MetricRef::Id(dst_moe)], ..QueryRequest::new(QueryKind::RoutingSum) },
+        )
+        .await
+        .unwrap()
+        .1
+        .batch;
+    assert_eq!(got_routing, expected_routing);
+    assert!(dst.runs.events(dst_parent).await.unwrap().iter().any(|e| e.kind == "checkpoint"));
+    assert_eq!(dst.traces(dst_parent).await.unwrap().len(), 1);
+    assert_eq!(dst.rollouts(dst_parent, &RolloutQuery::default()).await.unwrap().episodes.len(), 1);
+    dst.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nvme_cache_serves_sealed_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.backends.nvme_cache = Some(trk_store::NvmeCacheConfig { dir: cache.path().to_path_buf(), max_bytes: 16 << 20 });
+
+    let lab = Lab::new(Store::open(cfg).await.unwrap(), 2).await;
+    lab.log(lab.key(0, 1), line(0..500, 1.5)).await.unwrap();
+    lab.log(lab.key(1, 1), line(0..500, 3.5)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let first = lab.lineage(lab.run).await;
+    let second = lab.lineage(lab.run).await;
+    assert_eq!(first.len(), 1000);
+    assert_eq!(first, second);
+    assert!(std::fs::read_dir(cache.path()).unwrap().count() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_json_rejects_mismatched_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let store = Store::open(cfg).await.unwrap();
+    store.close().await.unwrap();
+    drop(store);
+
+    let mut mismatch = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    mismatch.backends.catalog = trk_store::CatalogBackend::Sqlite { path: None };
+    let err = Store::open(mismatch).await.err().expect("mismatched backend must fail");
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_read_only_opens_in_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dir.path()) };
+    {
+        let lab = Lab::new(Store::open(cfg.clone()).await.unwrap(), 1).await;
+        lab.log(lab.key(0, 1), line(0..20, 2.0)).await.unwrap();
+        lab.store.close().await.unwrap();
+    }
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_res = Store::open(StoreConfig { read_only: true, ..cfg }).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ro = ro_res.expect("read-only SQLite store must open even when directory is read-only");
+    let run = ro.run("lab", "base").await.unwrap().id;
+    let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
+    assert_eq!(ro.query(run, &q).await.unwrap().1.batch.num_rows(), 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_honors_snapshot_retention_and_rejects_straddling_fork_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let lab = Lab::new(Store::open(cfg).await.unwrap(), 1).await;
+    for seq in 1..=4 {
+        lab.log(lab.key(0, seq), line(0..10, seq as f64)).await.unwrap();
+        lab.store.seal(lab.run).await.unwrap();
+    }
+    assert!(lab.store.metrics.needs_compaction(3).is_empty());
+    assert_eq!(lab.store.metrics.compact(lab.run, 3).await.unwrap(), 0);
+
+    let parts = lab.store.runs.list_parts(lab.run).await.unwrap();
+    assert_eq!(parts.len(), 4);
+    let _child = lab.child("pinned-child", Some(("base", 5))).await;
+    let child_id = lab.store.run("lab", "pinned-child").await.unwrap().id;
+    lab.store.runs.pin_fork_lineage(lab.run, child_id, parts[1].rev_hi).await.unwrap();
+    let bad_swap = trk_store::CompactionSwap {
+        add: vec![trk_store::SegmentPart {
+            path: "segments/fake-straddle.parquet".into(),
+            run: lab.run,
+            attempt: GlobalAttemptId(lab.attempt),
+            rev_lo: parts[0].rev_lo,
+            rev_hi: parts[3].rev_hi,
+            ..parts[0].clone()
+        }],
+        retire: parts.iter().map(|p| p.path.clone()).collect(),
+        snapshot_floor: parts[3].rev_hi,
+        ..trk_store::CompactionSwap::default()
+    };
+    let err = lab.store.runs.commit_compaction(lab.run, &bad_swap).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    lab.store.close().await.unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_purge_detaches_surviving_forks_preserves_monotonic_ids_and_guards_wal_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dir.path()) };
+    let store = Store::open(cfg.clone()).await.unwrap();
+    let proj = store.runs.ensure_project("org", "p").await.unwrap();
+    let parent = store.create_run(proj.id, CreateRun { name: "parent".into(), ..CreateRun::default() }).await.unwrap();
+    let child = store
+        .create_run(
+            proj.id,
+            CreateRun {
+                name: "child".into(),
+                history_parent: Some(ForkSpec {
+                    parent_run: "parent".into(),
+                    fork_step_inclusive: 10,
+                    pinned_snapshot: None,
+                }),
+                ..CreateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sample_proj = store.runs.ensure_project("org", "sample").await.unwrap();
+    let extra =
+        store.create_run(sample_proj.id, CreateRun { name: "extra".into(), ..CreateRun::default() }).await.unwrap();
+    assert!(extra.run_id > child.run_id);
+
+    // Purging a parent while a forked child survives must detach FK cleanly (no FK constraint error).
+    store.runs.import(vec![trk_store::catalog::Op::Purge { runs: vec![RunId(parent.run_id)] }]).await.unwrap();
+    // Purging the highest run ID via `replace_sample` (going through `Catalog::write`) and reopening
+    // must persist `Op::Next` and never reuse that `RunId`.
+    store
+        .runs
+        .import(vec![trk_store::catalog::Op::Sample { runs: vec![RunId(extra.run_id)], ours: true }])
+        .await
+        .unwrap();
+    let replaced = store.runs.replace_sample(sample_proj.id, vec![]).await.unwrap();
+    assert_eq!(replaced.runs, vec![RunId(extra.run_id)]);
+    store.close().await.unwrap();
+    drop(store);
+
+    let reopened = Store::open(cfg.clone()).await.unwrap();
+    let child_rec = reopened.run("p", "child").await.unwrap();
+    assert!(child_rec.history_parent.is_none());
+    let next_run =
+        reopened.create_run(proj.id, CreateRun { name: "after-purge".into(), ..CreateRun::default() }).await.unwrap();
+    assert!(next_run.run_id > extra.run_id, "RunId {} reused <= purged {}", next_run.run_id, extra.run_id);
+    reopened.close().await.unwrap();
+    drop(reopened);
+
+    // Crafted -wal with mismatched page size is rejected before opening SQLite (CVE-2026-119375 guard).
+    let mut bad_wal = vec![0u8; 32];
+    bad_wal[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+    bad_wal[8..12].copy_from_slice(&16_384u32.to_be_bytes());
+    std::fs::write(dir.path().join("catalog.db-wal"), &bad_wal).unwrap();
+    let err = Store::open(StoreConfig { read_only: true, ..cfg }).await.err().unwrap();
+    assert!(matches!(&err, Error::Corrupt(m) if m.contains("page size")), "{err:?}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_persists_schema6_blobs_artifacts_custom_tables_and_sweeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dir.path()) };
+    let store = Store::open(cfg.clone()).await.unwrap();
+    let proj = store.runs.ensure_project("org", "p").await.unwrap();
+    let r = store.create_run(proj.id, CreateRun { name: "r1".into(), ..CreateRun::default() }).await.unwrap();
+    let run_id = RunId(r.run_id);
+
+    // Blob + Artifact + Version + Alias + Edge + Custom Table + Sweep
+    let blob = store
+        .put_blob_direct("org", bytes::Bytes::from_static(b"hello-sqlite-blob"), Some("text/plain".into()))
+        .await
+        .unwrap();
+    let art = store
+        .runs
+        .create_artifact_version(
+            proj.id,
+            &trk_core::artifact::CreateArtifact {
+                name: "dataset".into(),
+                kind: trk_core::artifact::ArtifactKind::Dataset,
+                description: Some("v0".into()),
+                metadata: serde_json::json!({"split": "train"}),
+                aliases: vec!["latest".into(), "gold".into()],
+                files: vec![trk_core::artifact::ArtifactFile {
+                    path: "a.txt".into(),
+                    blake3: Some(blob.blake3.clone()),
+                    size: blob.size,
+                    content_type: blob.content_type.clone(),
+                    uri: None,
+                }],
+                producer_run: Some("r1".into()),
+                producer_step: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let batch = trk_store::json_table_to_batch(
+        &["k".into(), "v".into()],
+        &[vec![serde_json::json!("a"), serde_json::json!(1)], vec![serde_json::json!("b"), serde_json::json!(2)]],
+    )
+    .unwrap();
+    store.put_custom_table(run_id, "eval_rows", 5, batch).await.unwrap();
+    let sw = store
+        .runs
+        .upsert_sweep(proj.id, Some("sw1"), Some(serde_json::json!({"method": "grid"})), Some("d".into()), None)
+        .await
+        .unwrap();
+    // Schema7: cooperative stop_requested + compressed console chunk persistence.
+    let att = store.create_attempt(run_id, AttemptSpec::default()).await.unwrap();
+    let wr =
+        store.runs.register_writer(run_id, &WriterSpec { label: "r0".into(), ..WriterSpec::default() }).await.unwrap();
+    store
+        .put_console_chunk(
+            run_id,
+            trk_core::console::ConsoleChunkUpload {
+                attempt: Some(att.attempt_id),
+                writer: Some(wr.id.0),
+                writer_label: Some("r0".into()),
+                chunk_seq: 0,
+                stream: trk_core::console::ConsoleStream::Stdout,
+                time_ms: Some(1_000),
+                lines: vec!["hello sqlite console".into()],
+            },
+        )
+        .await
+        .unwrap();
+    store.request_stop(run_id, Some("test".into())).await.unwrap();
+    store.close().await.unwrap();
+    drop(store);
+
+    // Reopen and verify all schema6 + schema7 entities persisted cleanly.
+    let reopened = Store::open(cfg.clone()).await.unwrap();
+    assert!(reopened.runs.get_run_by_id(run_id).await.unwrap().stop_requested);
+    assert_eq!(reopened.runs.all_console_chunks().await.unwrap().len(), 1);
+    let got_blob = reopened.runs.get_blob("org", &blob.blake3).await.unwrap().unwrap();
+    assert_eq!(got_blob.size, blob.size);
+    let got_art = reopened.runs.get_artifact(proj.id, "dataset", "gold").await.unwrap();
+    assert_eq!(got_art.version.id, art.version.id);
+    assert_eq!(got_art.version.producer_run, Some(run_id));
+    let tbls = reopened.list_run_tables(run_id).await.unwrap();
+    assert_eq!(tbls.len(), 1);
+    assert_eq!(tbls[0].name, "eval_rows");
+    let got_sw = reopened.runs.get_sweep(proj.id, &sw.name).await.unwrap();
+    assert_eq!(got_sw.id, sw.id);
+
+    // Remove alias `gold` (exercising `Op::ArtifactAliasRemove`) and purge the producer run.
+    reopened
+        .runs
+        .patch_artifact(
+            proj.id,
+            "dataset",
+            "v1",
+            &trk_core::artifact::PatchArtifact { aliases_remove: vec!["gold".into()], ..Default::default() },
+        )
+        .await
+        .unwrap();
+    reopened.runs.import(vec![trk_store::catalog::Op::Purge { runs: vec![run_id] }]).await.unwrap();
+    reopened.close().await.unwrap();
+    drop(reopened);
+
+    let after = Store::open(cfg).await.unwrap();
+    assert!(after.runs.get_artifact(proj.id, "dataset", "gold").await.is_err());
+    let detached = after.runs.get_artifact(proj.id, "dataset", "latest").await.unwrap();
+    assert_eq!(detached.version.producer_run, None);
+    after.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_store_preserves_fork_snapshot_when_parent_keeps_logging_and_overwrites() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, src_dir.path()) }).await.unwrap();
+    let proj = src.runs.claim_project("org", "p", "ext-p").await.unwrap();
+    let m = src.runs.intern_metrics(proj.id, &[MetricSpec::scalar("loss")]).await.unwrap()[0].id;
+
+    let parent = src.create_run(proj.id, CreateRun { name: "parent".into(), ..CreateRun::default() }).await.unwrap();
+    let p_id = RunId(parent.run_id);
+    let p_w =
+        src.runs.register_writer(p_id, &WriterSpec { label: "r0".into(), ..WriterSpec::default() }).await.unwrap();
+    let p_a = src.create_attempt(p_id, AttemptSpec::default()).await.unwrap();
+    let mut c1 = ScalarColumns::default();
+    for s in 0..=10 {
+        c1.push(m.0, Some(s), None, None, 100.0 + s as f64);
+    }
+    src.append_columns(
+        proj.id,
+        p_id,
+        Key { attempt: p_a.attempt_id, writer: p_w.id.0, seq: 1 },
+        c1,
+        FixedCountsBatch::default(),
+    )
+    .await
+    .unwrap();
+    let fork_pin = src.metrics.head(p_id).await.unwrap();
+
+    // Child forks at step 5 pinned to `fork_pin`.
+    let child = src
+        .create_run(
+            proj.id,
+            CreateRun {
+                name: "child".into(),
+                history_parent: Some(ForkSpec {
+                    parent_run: "parent".into(),
+                    fork_step_inclusive: 5,
+                    pinned_snapshot: Some(fork_pin),
+                }),
+                ..CreateRun::default()
+            },
+        )
+        .await
+        .unwrap();
+    let c_id = RunId(child.run_id);
+    let c_w =
+        src.runs.register_writer(c_id, &WriterSpec { label: "r0".into(), ..WriterSpec::default() }).await.unwrap();
+    let c_a = src.create_attempt(c_id, AttemptSpec::default()).await.unwrap();
+    let mut cc = ScalarColumns::default();
+    cc.push(m.0, Some(6), None, None, 50.0);
+    src.append_columns(
+        proj.id,
+        c_id,
+        Key { attempt: c_a.attempt_id, writer: c_w.id.0, seq: 1 },
+        cc,
+        FixedCountsBatch::default(),
+    )
+    .await
+    .unwrap();
+
+    // Parent continues logging past `fork_pin` AND overwrites step 2!
+    let mut c2 = ScalarColumns::default();
+    c2.push(m.0, Some(2), None, None, 999.0);
+    for s in 11..=20 {
+        c2.push(m.0, Some(s), None, None, 200.0 + s as f64);
+    }
+    src.append_columns(
+        proj.id,
+        p_id,
+        Key { attempt: p_a.attempt_id, writer: p_w.id.0, seq: 2 },
+        c2,
+        FixedCountsBatch::default(),
+    )
+    .await
+    .unwrap();
+    // Soft-delete parent with detach=true while child lives!
+    src.delete_run(p_id, true).await.unwrap();
+    src.seal(p_id).await.unwrap();
+    src.seal(c_id).await.unwrap();
+
+    let dst =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dst_dir.path()) }).await.unwrap();
+    trk_store::copy_store(&src, &dst).await.unwrap();
+
+    let dst_proj = dst.project("p").await.unwrap();
+    assert_eq!(dst_proj.external_name.as_deref(), Some("ext-p"));
+    let dst_child = dst.run("p", "child").await.unwrap();
+    let dst_m = dst.runs.metrics(dst_proj.id).await.unwrap().by_name["loss"];
+    let q = QueryRequest {
+        metrics: vec![MetricRef::Id(dst_m.0)],
+        view: trk_core::api::ViewName::Lineage,
+        ..QueryRequest::new(QueryKind::Scan)
+    };
+    let batch = dst.query(dst_child.id, &q).await.unwrap().1.batch;
+    let steps = batch.column_by_name("step").unwrap().as_primitive::<arrow_array::types::Int64Type>().values();
+    let vals = batch.column_by_name("value").unwrap().as_primitive::<arrow_array::types::Float64Type>().values();
+    let pairs: Vec<(i64, f64)> = steps.iter().copied().zip(vals.iter().copied()).collect();
+    // Child MUST inherit parent's pre-fork steps 0..=5 with original step-2 value (102.0, NOT 999.0) + own step 6!
+    assert_eq!(pairs, vec![(0, 100.0), (1, 101.0), (2, 102.0), (3, 103.0), (4, 104.0), (5, 105.0), (6, 50.0)]);
+    // Parent remains soft-deleted in destination!
+    assert!(dst.run("p", "parent").await.is_err());
+
+    src.close().await.unwrap();
+    dst.close().await.unwrap();
 }

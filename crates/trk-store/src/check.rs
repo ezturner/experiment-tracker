@@ -47,9 +47,15 @@ pub struct Integrity {
 /// Rereads every live segment and rebuilds its index and pyramid for comparison, then every live
 /// profile and rollout file.
 pub async fn integrity(store: &Store) -> Result<Integrity> {
+    store.metrics.verify_integrity().await
+}
+
+pub(crate) async fn verify_segments(
+    runs: &std::sync::Arc<dyn RunStoreV4>,
+    io: &std::sync::Arc<dyn BlobStore>,
+) -> Result<Integrity> {
     let mut out = Integrity::default();
-    let io = store.engine().io().clone();
-    for part in store.runs.all_parts().await? {
+    for part in runs.all_parts().await? {
         if part.retired_at.is_some() {
             continue;
         }
@@ -61,7 +67,7 @@ pub async fn integrity(store: &Store) -> Result<Integrity> {
             out.problems.push(format!("{path}: {e}"));
         }
     }
-    for file in store.runs.all_tables().await? {
+    for file in runs.all_tables().await? {
         if file.retired_at.is_some() {
             continue;
         }
@@ -72,7 +78,7 @@ pub async fn integrity(store: &Store) -> Result<Integrity> {
             out.problems.push(format!("{path}: {e}"));
         }
     }
-    for chunk in store.runs.all_console_chunks().await? {
+    for chunk in runs.all_console_chunks().await? {
         out.bytes += chunk.bytes.max(0) as u64;
         let (io, path, len, digest) = (io.clone(), chunk.path.clone(), chunk.bytes.max(0) as u64, chunk.blake3.clone());
         let check = blocking(move || {

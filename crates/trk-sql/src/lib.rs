@@ -12,9 +12,12 @@
 //! read, should take longer than that; until the last of them ends the query keeps its slot.
 
 mod deadline;
+pub mod engine;
 pub mod guard;
 mod rollouts;
 pub mod tables;
+
+pub use engine::{SqlBackend, SqlCapabilities, SqlConfig, SqlEngine, open};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema};
@@ -242,6 +245,21 @@ impl Work {
         });
         let (batch, truncated) = work.await?;
         Ok(Answer { batch, snapshot, live, truncated })
+    }
+}
+
+#[async_trait::async_trait]
+impl SqlEngine for Sql {
+    fn name(&self) -> &'static str {
+        "datafusion"
+    }
+
+    fn capabilities(&self) -> SqlCapabilities {
+        SqlCapabilities { raw_scalars: false, cross_run: false, traces: false, exact_pinned_snapshot: true }
+    }
+
+    async fn query(&self, request: &SqlRequest) -> Result<Answer> {
+        Sql::query(self, request).await
     }
 }
 

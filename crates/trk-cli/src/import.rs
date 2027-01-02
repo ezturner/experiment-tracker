@@ -156,7 +156,7 @@ pub async fn run(args: ImportTrace) -> Result<bool> {
             })?;
         (info, server)
     } else {
-        let cfg = StoreConfig { background: false, ..args.store.config() };
+        let cfg = StoreConfig { background: false, ..args.store.config()? };
         let dest = format!("{} ({})", cfg.mode.as_str(), cfg.data.display());
         let store = Store::open(cfg).await?;
         let res = async {

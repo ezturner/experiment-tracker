@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+sqlite = ["sqlx/sqlite"]
+cloud-storage = ["object_store/gcp-base", "object_store/azure-base"]
+
 [dependencies]
 trk-core = { workspace = true, features = ["http-client", "zstd"] }
 arrow-array.workspace = true
