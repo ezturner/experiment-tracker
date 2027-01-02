@@ -17,7 +17,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use trk_core::{Clock, MetricId, PieceV4, Result, ViewMode};
 
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +45,7 @@ pub(super) struct Latest {
 impl Engine {
     /// What the runs table should say about a run now. `all` names every metric and not only those
     /// that may have changed since the last time, for a caller who cannot be sure that this arrives.
-    pub(super) async fn live_summary(&self, hot: &Hot, all: bool) -> LiveSummary {
+    pub(super) async fn live_summary(&self, hot: &Arc<Hot>, all: bool) -> LiveSummary {
         let view = hot.view();
         let mut out = LiveSummary {
             last_step: hot.watermarks().visible_step,
@@ -63,7 +63,14 @@ impl Engine {
         out
     }
 
-    async fn newest(&self, hot: &Hot, view: View, latest: &mut Latest, out: &mut LiveSummary, all: bool) -> Result<()> {
+    async fn newest(
+        &self,
+        hot: &Arc<Hot>,
+        view: View,
+        latest: &mut Latest,
+        out: &mut LiveSummary,
+        all: bool,
+    ) -> Result<()> {
         let lineage = Lineage::at(&*self.runs, self, hot.run, view.head).await?;
         let scope = lineage.scope(ViewMode::Lineage)?;
         let mut shown = scope.pieces.clone();
@@ -95,11 +102,12 @@ impl Engine {
                 None => out.gone.push(name),
             }
         }
-        let holds = self.node.as_ref().is_none_or(|n| n.holds(hot.run));
+        let epoch = self.lease_epoch(hot.run);
+        let holds = self.node.is_none() || epoch.is_some();
         if !same && holds && out.last_visible_ms.is_none() && !(out.latest.is_empty() && out.gone.is_empty()) {
             // The tail is empty, so no seal is coming that would also record this.
-            let seal = SealCommit { run: hot.run, live: out.clone(), ..SealCommit::default() };
-            self.lost(hot.run, self.runs.commit_seal(&seal).await)?;
+            let seal = SealCommit { run: hot.run, live: out.clone(), expected_epoch: epoch, ..SealCommit::default() };
+            self.lost_for(hot, epoch, self.runs.commit_seal(&seal).await)?;
         }
         Ok(())
     }

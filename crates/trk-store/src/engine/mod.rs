@@ -836,22 +836,8 @@ impl Engine {
         done
     }
 
-    /// Passes an error on. If it says that another node took the run over, this one lets go of it.
-    fn lost<T>(&self, run: RunId, result: Result<T>) -> Result<T> {
-        if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
-            && m == cluster::FENCED
-        {
-            node.forget(run);
-            self.evict(run);
-        }
-        if moved(&result) {
-            self.reload(run);
-        }
-        result
-    }
-
-    /// Epoch- and `Hot`-scoped version of [`Self::lost`]: only forgets `epoch` and evicts `hot`,
-    /// leaving any newly acquired replacement lease or `Hot` untouched.
+    /// Epoch- and `Hot`-scoped error handling: only forgets `epoch`, evicts `hot`, or marks `hot`
+    /// stale, leaving any newly acquired replacement lease or `Hot` untouched.
     pub(super) fn lost_for<T>(&self, hot: &Arc<Hot>, epoch: Option<i64>, result: Result<T>) -> Result<T> {
         if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
             && m == cluster::FENCED
@@ -861,10 +847,14 @@ impl Engine {
             }
             self.evict_if(hot);
         }
-        if moved(&result) {
-            self.reload(hot.run);
+        if moved(&result) && self.node.is_some() {
+            hot.stale.store(true, Relaxed);
         }
         result
+    }
+
+    pub(crate) fn lease_epoch(&self, run: RunId) -> Option<i64> {
+        self.node.as_ref().and_then(|n| n.epoch(run))
     }
 
     /// Renews what this node writes and lets go of what it has not written for a while.
@@ -1585,7 +1575,8 @@ impl MetricStoreV4 for Engine {
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
-        self.lost(run, self.runs.delete_attempt(run, attempt).await)?;
+        let epoch = self.lease_epoch(run);
+        self.lost_for(&hot, epoch, self.runs.delete_attempt(run, attempt).await)?;
         self.changed(&hot).await;
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
@@ -1605,11 +1596,16 @@ impl MetricStoreV4 for Engine {
     async fn import_segments(&self, seal: SealCommit) -> Result<()> {
         let hot = self.own(seal.run).await?;
         let _guard = hot.maintenance.lock().await;
+        let epoch = self.lease_epoch(seal.run);
+        if self.node.is_some() && epoch.is_none() {
+            return self.lost_for(&hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
         // Covering revisions that only the WAL holds would lose them after a crash.
         if hot.needs_seal() {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
-        self.lost(seal.run, self.runs.commit_seal(&seal).await)?;
+        let seal = SealCommit { expected_epoch: seal.expected_epoch.or(epoch), ..seal };
+        self.lost_for(&hot, epoch, self.runs.commit_seal(&seal).await)?;
         self.changed(&hot).await;
         // These samples never were in the tail.
         *hot.latest.lock().await = latest::Latest::default();

@@ -1155,6 +1155,10 @@ impl Store {
 
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
+        let epoch = self.engine.lease_epoch(run);
+        if self.mode == Mode::Cluster && epoch.is_none() {
+            return Err(Error::Conflict(crate::cluster::FENCED.into()));
+        }
         let counted_rev = self.metrics.head(run).await?;
         let all = self.tally(run, Some(counted_rev)).await?;
         let counts = [all.spikes, all.nans].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
@@ -1187,7 +1191,8 @@ impl Store {
                 .collect(),
             ..LiveSummary::default()
         };
-        let counted = SealCommit { run, live, counted_rev: Some(counted_rev), ..SealCommit::default() };
+        let counted =
+            SealCommit { run, live, counted_rev: Some(counted_rev), expected_epoch: epoch, ..SealCommit::default() };
         self.runs.commit_seal(&counted).await?;
         if let Ok(r) = self.runs.get_run_by_id(run).await {
             self.events.emit(StoreEvent::RunDetail {
