@@ -28,7 +28,17 @@ pub const ALIASES: [(&str, Columns); 18] = [
     ("grad", GRAD),
     ("grad_norm", GRAD),
     ("grad_max", &["train/grad_norm:max", "grad_norm:max"]),
-    ("lr", &["config.optim.learning_rate", "config.lr", "config.learning_rate", "optim/learning_rate:lst", "lr:lst"]),
+    (
+        "lr",
+        &[
+            "config.optim.learning_rate",
+            "config.optimizer.learning_rate",
+            "config.lr",
+            "config.learning_rate",
+            "optim/learning_rate:lst",
+            "lr:lst",
+        ],
+    ),
     ("mfu", MFU),
     ("mfu_lst", MFU),
     ("mfu_max", &["throughput/mfu:max", "mfu:max"]),

@@ -18,6 +18,7 @@ pub(crate) mod tables;
 #[doc(hidden)]
 pub mod testing;
 pub mod traits;
+pub mod wandb_import;
 pub mod wire;
 
 pub use engine::EngineOptions;

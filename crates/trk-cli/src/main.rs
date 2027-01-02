@@ -15,6 +15,7 @@ macro_rules! say {
 
 mod import;
 mod query;
+mod wandb;
 mod watch;
 
 #[derive(Parser)]
@@ -92,8 +93,19 @@ enum Command {
         #[arg(long)]
         retry_rejected: bool,
     },
+    /// Import external experiment data (W&B Parquet exports, Marin datasets).
+    Import {
+        #[command(subcommand)]
+        what: ImportCommand,
+    },
     /// Import real GPU profiler traces (torch.profiler/kineto, JAX/XLA xprof, TraceML, nsys stats) into a run.
     ImportTrace(import::ImportTrace),
+}
+
+#[derive(Subcommand)]
+enum ImportCommand {
+    /// Import W&B `wandb-history` / `wandb-events` Parquet files, metadata JSON, and catalog JSONL.
+    WandbParquet(wandb::WandbParquet),
 }
 
 #[derive(Subcommand)]
@@ -212,6 +224,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Query(q) => {
             return Ok(if query::run(q).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
+        Command::Import { what: ImportCommand::WandbParquet(args) } => {
+            return Ok(if wandb::run(args).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
         Command::ImportTrace(args) => {
             return Ok(if import::run(args).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });

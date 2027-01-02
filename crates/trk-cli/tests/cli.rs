@@ -575,3 +575,35 @@ async fn watch_subcommand_streams_run_until_done() {
     let del_out = tokio::task::spawn_blocking(move || del_watcher.wait_with_output().unwrap()).await.unwrap();
     assert!(!del_out.status.success(), "deleted run must exit non-zero");
 }
+
+#[test]
+fn import_wandb_parquet_cli_catalog_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    assert!(failure(&run(&store_dir, &["import", "wandb-parquet"])).contains("--history"));
+
+    let cat_path = dir.path().join("runs.jsonl");
+    let rows = [
+        json!({"name": "marin-run-a", "state": "finished", "config": {"optimizer": {"value": {"learning_rate": 1.5e-4}}}, "summaryMetrics": {"_step": 5000, "train/loss": 1.42}}),
+        json!({"name": "marin-run-b", "state": "crashed", "config": {"optimizer": {"value": {"learning_rate": 5.0e-4}}}, "summaryMetrics": {"_step": 1200, "train/loss": 3.10}}),
+    ];
+    std::fs::write(&cat_path, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+
+    let out = stdout(&run(
+        &store_dir,
+        &["import", "wandb-parquet", "--project", "marin", "--catalog", cat_path.to_str().unwrap(), "--json"],
+    ));
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["catalogs"][0]["runs_imported"], 2);
+
+    let q_out = stdout(&run(
+        &store_dir,
+        &["query", "--project", "marin", "--format", "json", "SELECT name, state, step FROM runs ORDER BY name ASC"],
+    ));
+    let q_rows: Vec<Value> = serde_json::from_str(&q_out).unwrap();
+    assert_eq!(q_rows.len(), 2);
+    assert_eq!(q_rows[0]["name"], "marin-run-a");
+    assert_eq!(q_rows[0]["step"], 5000);
+    assert_eq!(q_rows[1]["name"], "marin-run-b");
+    assert_eq!(q_rows[1]["state"], "crashed");
+}
