@@ -11,6 +11,10 @@ publish.workspace = true
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
+[features]
+default = ["hardware"]
+hardware = []
+
 [dependencies]
 trk-core = { workspace = true, default-features = false, features = ["http-client"] }
 blake3.workspace = true

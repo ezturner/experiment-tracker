@@ -306,6 +306,7 @@ impl Node {
                 // A profile or a file of rollouts can come through any node: it replaces nothing that a
                 // lease protects. But one that believes it holds the lease has to be right.
                 Op::Table(t) => drop(lenient.insert(t.run)),
+                Op::ConsoleChunk(c) => drop(lenient.insert(c.run)),
                 Op::Purge { runs } => purged.extend(runs.iter().copied()),
                 _ => {}
             }

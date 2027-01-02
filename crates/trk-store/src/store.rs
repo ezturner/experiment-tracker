@@ -188,7 +188,7 @@ fn identity(data: &Path) -> Result<Option<Identity>> {
 }
 
 fn holds_data(data: &Path) -> bool {
-    ["wal", "segments", "tables", "files"]
+    ["wal", "segments", "tables", "files", "logs"]
         .iter()
         .any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
 }
@@ -542,6 +542,22 @@ impl Store {
             deleted: false,
         });
         Ok(new)
+    }
+
+    /// Cooperatively requests a running job to stop cleanly (`stop_requested = true`) and logs an
+    /// audit event. Clients observe this via `POST .../heartbeat` -> `RunHandle::should_stop()`.
+    pub async fn request_stop(self: &Arc<Self>, run: RunId, reason: Option<String>) -> Result<RunRecordV4> {
+        let clean_reason = reason.as_deref().map(trk_core::redact::text);
+        let updated = self.patch_run(run, PatchRun { stop_requested: Some(true), ..PatchRun::default() }, None).await?;
+        let ev = trk_core::Event {
+            time_ms: now_ms(),
+            step: updated.last_step,
+            kind: "stop_requested".into(),
+            detail: serde_json::json!({ "reason": clean_reason }),
+            ..trk_core::Event::default()
+        };
+        self.runs.add_event(run, &ev).await?;
+        Ok(updated)
     }
 
     /// Seals and merges an ended run without making the caller wait.

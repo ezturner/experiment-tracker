@@ -2584,3 +2584,166 @@ async fn fork_child_follows_parent_token_order_mid_move_crash_and_upgraded_store
     sa.stop().await.unwrap();
     sb.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_v2_counts_trace_rollouts_console_repro_fork_and_hw_telemetry() {
+    use trk_client::hardware::{DeviceThermals, HardwareProbe};
+    use trk_core::{
+        CheckpointInput, CheckpointRole, MetricSpec, SchemaOrPlacementSpec,
+        console::ConsoleStream,
+        rollout::{Rollout, RolloutUpload, Status},
+        trace::{Category, RankTrace, Span, TraceUpload},
+    };
+
+    struct MockGpuProbe;
+    impl HardwareProbe for MockGpuProbe {
+        fn name(&self) -> &'static str {
+            "mock_gpu"
+        }
+        fn sample(&mut self) -> Vec<(String, f64)> {
+            vec![("sys/gpu.0.util_pct".into(), 97.5), ("sys/gpu.0.temp_c".into(), 82.0)]
+        }
+        fn device_thermals(&self) -> Option<DeviceThermals> {
+            Some(DeviceThermals { temp_c: Some(82.0), clock_mhz: Some(1860.0), throttled: true })
+        }
+    }
+
+    let (_d, server, url) = start_server(None).await;
+
+    // 1. Create a parent run first so `with_fork_from` can fork from it at step 5.
+    let parent_sp = tempfile::tempdir().unwrap();
+    let parent = RunHandle::open(ClientConfig::new(&url, "iter2", "parent", parent_sp.path())).unwrap();
+    for s in 0..=5i64 {
+        parent.log_point(s, "train/loss", 2.0 - s as f64 * 0.1).unwrap();
+    }
+    assert!(parent.finish(Duration::from_secs(10)).unwrap().is_drained());
+
+    // 2. Open child run with fork_from, checkpoint_inputs, auto-repro + hardware telemetry + mock probe.
+    let child_sp = tempfile::tempdir().unwrap();
+    let mut cfg = ClientConfig::new(&url, "iter2", "child", child_sp.path())
+        .with_fork_from("parent", 5)
+        .with_checkpoint_input(CheckpointInput {
+            uri: "s3://ckpts/parent/step-5".into(),
+            role: CheckpointRole::Weights,
+            weight: None,
+            source_step: Some(5),
+        })
+        .with_hardware_telemetry(Duration::from_millis(50))
+        .with_probe(MockGpuProbe);
+    cfg.flush_interval = Duration::from_millis(50);
+    cfg.command = Some("python train.py --api-key sk-supersecret-1234567890".into());
+
+    let handle = RunHandle::open(cfg).unwrap();
+    // Wait briefly so the off-thread hardware sampler produces at least one sample & thermal reading.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Log explicit MetricSpec, scalars, histogram, MoE routing with placement, trace (missing thermals -> auto-attached),
+    // rollouts, and console log lines (with secret).
+    handle.define_metric(MetricSpec::scalar("eval/acc")).unwrap();
+    handle.log_point(6, "train/loss", 1.35).unwrap();
+    handle.log_point(6, "eval/acc", 0.81).unwrap();
+    handle
+        .log_counts(6, "grad/hist", SchemaOrPlacementSpec::Histogram { edges: vec![-1.0, 0.0, 1.0] }, &[12, 34])
+        .unwrap();
+    handle
+        .log_counts_with_placement(
+            6,
+            "moe/layer_0",
+            SchemaOrPlacementSpec::Routing { experts: 4 },
+            vec![3, 2, 1, 0],
+            &[10, 20, 30, 40],
+        )
+        .unwrap();
+    handle
+        .log_trace(TraceUpload {
+            step: 6,
+            ranks: vec![RankTrace {
+                rank: 0,
+                node: "node-0".into(),
+                temp_c: None,
+                clock_mhz: None,
+                throttled: false,
+                spans: vec![Span {
+                    name: "step".into(),
+                    category: Category::Compute,
+                    start_ns: 0,
+                    dur_ns: 10_000_000,
+                    parent: None,
+                    track: String::new(),
+                }],
+            }],
+        })
+        .unwrap();
+    handle
+        .log_rollouts(RolloutUpload {
+            step: 6,
+            max_tokens: Some(256),
+            episodes: vec![Rollout {
+                episode_id: 1,
+                prompt: "2+2?".into(),
+                completion: "4".into(),
+                verifier: "math".into(),
+                status: Some(Status::Pass),
+                reward: 1.0,
+                tokens: 8,
+                ..Rollout::default()
+            }],
+        })
+        .unwrap();
+    handle
+        .log_console(ConsoleStream::Stdout, &["training step 6 ok", "Authorization: Bearer sk-log-secret-99999999"])
+        .unwrap();
+
+    // Flush and wait for hardware telemetry to land as well.
+    let fl = handle.flush(Duration::from_secs(10)).unwrap();
+    assert!(fl.is_drained() && fl.last_error.is_none(), "{fl:?}");
+
+    // Trigger cooperative stop on server and verify check_stop / should_stop observe it!
+    let stop_resp = test_http_client()
+        .post(format!("{url}/v1/projects/iter2/runs/child/stop"))
+        .json(&json!({ "reason": "budget reached" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(stop_resp.status().is_success());
+    assert!(handle.check_stop(Duration::from_secs(5)).unwrap(), "check_stop must observe server stop_requested");
+    assert!(handle.should_stop(), "should_stop atomic flag must now be true");
+
+    let fin = handle.finish(Duration::from_secs(10)).unwrap();
+    assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+
+    // Verify all uploaded artifacts on the server.
+    let detail = http_get_json(&format!("{url}/v1/projects/iter2/runs/child"), None).await;
+    assert_eq!(detail["run"]["stop_requested"], true);
+    assert!(detail["run"]["history_parent"].is_object(), "fork_from must be stored: {detail}");
+    assert_eq!(detail["run"]["checkpoint_inputs"].as_array().unwrap().len(), 1);
+    let cmd = detail["run"]["command"].as_str().unwrap();
+    assert!(!cmd.contains("sk-supersecret-1234567890"), "{cmd}");
+    assert!(cmd.contains("[redacted]"), "{cmd}");
+    assert!(
+        detail["writers"].as_array().unwrap().iter().any(|w| w["role"] == "hardware"),
+        "expected dedicated hardware writer: {}",
+        detail["writers"]
+    );
+    assert!(metric_samples(&detail, "sys/gpu.0.util_pct") >= 1, "hardware samples missing: {detail}");
+
+    // Verify trace auto-attached thermal/throttle metadata from MockGpuProbe.
+    let traces = http_get_json(&format!("{url}/v1/projects/iter2/runs/child/traces/summary?step=6"), None).await;
+    let rank0 = &traces["ranks"][0];
+    assert_eq!(rank0["temp_c"], 82.0, "{traces}");
+    assert_eq!(rank0["clock_mhz"], 1860.0, "{traces}");
+    assert_eq!(rank0["throttled"], true, "{traces}");
+
+    // Verify rollouts landed.
+    let rollouts = http_get_json(&format!("{url}/v1/projects/iter2/runs/child/rollouts?step=6"), None).await;
+    assert_eq!(rollouts["episodes"].as_array().unwrap().len(), 1, "{rollouts}");
+
+    // Verify console logs landed and redacted secret.
+    let logs = http_get_json(&format!("{url}/v1/projects/iter2/runs/child/logs"), None).await;
+    let lines = logs["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2, "{logs}");
+    assert!(!lines[1]["text"].as_str().unwrap().contains("sk-log-secret-99999999"), "{logs}");
+    assert!(lines[1]["text"].as_str().unwrap().contains("[redacted]"), "{logs}");
+
+    server.stop().await.unwrap();
+}

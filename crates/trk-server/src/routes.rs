@@ -23,10 +23,11 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use trk_core::{
-    AttemptSpec, Error, Event, FixedCountsBatch, ProjectId, Receipt, RunId, SchemaOrPlacementSpec, Watermarks,
-    WriterId, WriterSpec,
+    AttemptSpec, Error, Event, FixedCountsBatch, ProjectId, Receipt, RunId, SchemaOrPlacementSpec, WriterId,
+    WriterSpec,
     api::*,
     batch::ScalarView,
+    console::{ConsoleChunkInfo, ConsoleChunkUpload, ConsoleLogPage, ConsoleLogQuery},
     frame::Key,
     ingest::JsonBatch,
     ipc,
@@ -53,6 +54,8 @@ pub fn router() -> Router<Shared> {
         .route(&run("/events"), get(events).post(add_event))
         .route(&run("/batches"), post(batches))
         .route(&run("/heartbeat"), post(heartbeat))
+        .route(&run("/stop"), post(request_stop))
+        .route(&run("/logs"), get(console_logs).post(add_console_log))
         .route(&run("/seal"), post(seal))
         .route(&run("/query"), post(run_query))
         .route(&run("/health"), get(health))
@@ -368,10 +371,51 @@ async fn heartbeat(
     State(app): State<Shared>,
     Named(path): RunPath,
     Body(h): Body<Heartbeat>,
-) -> ApiResult<Json<Watermarks>> {
+) -> ApiResult<Json<HeartbeatResponse>> {
     let (_, run) = find(&app, &path).await?;
     app.store.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
-    Ok(Json(app.store.metrics.watermarks(run).await?))
+    let watermarks = app.store.metrics.watermarks(run).await?;
+    let stop_requested = app.store.runs.get_run_by_id(run).await?.stop_requested;
+    Ok(Json(HeartbeatResponse { watermarks, stop_requested }))
+}
+
+async fn request_stop(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    headers: HeaderMap,
+    data: Result<Bytes, BytesRejection>,
+) -> ApiResult<Json<trk_core::RunRecordV4>> {
+    let (_, run) = find(&app, &path).await?;
+    let data = body(data, MAX_BODY)?;
+    let req = if data.is_empty() {
+        StopRequest::default()
+    } else {
+        let kind = content_type(&headers);
+        if kind != "application/json" {
+            let message = format!("expected content type application/json, not '{kind}'");
+            return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+        }
+        parse::<StopRequest>(&data)?
+    };
+    Ok(Json(app.store.request_stop(run, req.reason).await?))
+}
+
+async fn add_console_log(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Body(chunk): Body<ConsoleChunkUpload>,
+) -> ApiResult<Json<ConsoleChunkInfo>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.put_console_chunk(run, chunk).await?))
+}
+
+async fn console_logs(
+    State(app): State<Shared>,
+    Named(path): RunPath,
+    Params(q): Params<ConsoleLogQuery>,
+) -> ApiResult<Json<ConsoleLogPage>> {
+    let (_, run) = find(&app, &path).await?;
+    Ok(Json(app.store.console_logs(run, &q).await?))
 }
 
 #[derive(Deserialize)]

@@ -21,6 +21,7 @@ pub const LOCK_FILE: &str = "spool.lock";
 pub const WAL_MAGIC: [u8; 4] = *b"TRKW";
 pub const WAL_FRAME_HEADER_LEN: usize = 4 + 4 + 32;
 pub const WAL_RECORD_VERSION: u8 = 1;
+pub const WAL_RECORD_VERSION_V2: u8 = 2;
 pub const MAX_WAL_FRAME_LEN: usize = 32 << 20;
 const BATCH_PLAN_ENTRY_LEN: usize = 32;
 
@@ -86,6 +87,23 @@ pub struct SpoolMeta {
     /// creating a separate private attempt (used when reopening with the same explicit token).
     #[serde(default)]
     pub reopen_running: bool,
+    // Reproducibility & lineage metadata captured at `RunHandle::open()` (sent on `POST /runs`).
+    #[serde(default)]
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub git_dirty: bool,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub host_meta: serde_json::Value,
+    #[serde(default)]
+    pub fork_from: Option<trk_core::api::ForkSpec>,
+    #[serde(default)]
+    pub checkpoint_inputs: Vec<trk_core::CheckpointInput>,
+    #[serde(default)]
+    pub hw_writer_id: Option<i32>,
+    #[serde(default)]
+    pub schema_ids: BTreeMap<String, u32>,
 }
 
 fn default_max_batch_points() -> usize {
@@ -97,6 +115,8 @@ impl SpoolMeta {
         self.run_id = None;
         self.attempt_id = None;
         self.writer_id = None;
+        self.hw_writer_id = None;
+        self.schema_ids.clear();
         self.metric_ids.clear();
         self.rejected_metrics.clear();
         self.run_finished = false;
@@ -193,13 +213,38 @@ pub struct SpoolCursor {
     pub per_store: BTreeMap<String, StoreProgress>,
 }
 
-/// One sequenced record in `spool.wal`.
+/// Extended non-scalar payloads stored in `TRKW` WAL v2 frames (backward-compatible with v1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum WalExtra {
+    FixedCounts {
+        metric: String,
+        schema: trk_core::SchemaOrPlacementSpec,
+        #[serde(default)]
+        placement: Option<Vec<u32>>,
+        step: i64,
+        #[serde(default)]
+        time_ms: Option<i64>,
+        counts: Vec<u64>,
+    },
+    Trace(Box<trk_core::trace::TraceUpload>),
+    Rollouts(Box<trk_core::rollout::RolloutUpload>),
+    ConsoleLog(trk_core::console::ConsoleChunkUpload),
+    HardwareScalars {
+        time_ms: i64,
+        points: Vec<(String, f64)>,
+    },
+    MetricDef(trk_core::MetricSpec),
+}
+
+/// One sequenced record in `spool.wal` (v1 scalar points or v2 extended payload).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WalRecord {
     pub seq: u64,
     pub step: Option<i64>,
     pub time_ms: Option<i64>,
     pub points: Vec<(String, f64)>,
+    pub extra: Option<WalExtra>,
 }
 
 /// Details of mid-file corruption when an intact frame follows damaged bytes.
@@ -629,13 +674,57 @@ pub fn encode_wal_frame(
     Ok(())
 }
 
-/// Decodes a verified payload slice into a [`WalRecord`]. Returns `None` on malformed bytes.
-fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
-    if payload.len() < 30 {
-        return None;
+/// Encodes a `TRKW` WAL v2 extended payload into `[TRKW | len | blake3 | payload]`.
+pub fn encode_wal_extra_frame(seq: u64, extra: &WalExtra, out: &mut Vec<u8>) -> Result<()> {
+    let json_bytes = serde_json::to_vec(extra)?;
+    let payload_len_usize = 1 + 8 + 4 + json_bytes.len();
+    if payload_len_usize > MAX_WAL_FRAME_LEN {
+        return Err(ClientError::Invalid(format!(
+            "encoded WAL v2 record ({payload_len_usize} bytes) exceeds max frame size ({MAX_WAL_FRAME_LEN} bytes)"
+        )));
     }
-    let version = payload[0];
-    if version != WAL_RECORD_VERSION {
+    out.clear();
+    out.reserve(WAL_FRAME_HEADER_LEN + payload_len_usize);
+    out.resize(WAL_FRAME_HEADER_LEN, 0);
+    out.push(WAL_RECORD_VERSION_V2);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+
+    let payload = &out[WAL_FRAME_HEADER_LEN..];
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| ClientError::Invalid("encoded WAL record exceeds u32::MAX".into()))?;
+    let digest = blake3::hash(payload);
+    out[0..4].copy_from_slice(&WAL_MAGIC);
+    out[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    out[8..40].copy_from_slice(digest.as_bytes());
+    Ok(())
+}
+
+/// Decodes a verified v1 or v2 payload slice into a [`WalRecord`]. Returns `None` on malformed bytes.
+fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
+    let version = *payload.first()?;
+    if version == WAL_RECORD_VERSION_V2 {
+        if payload.len() < 13 {
+            return None;
+        }
+        let seq = u64::from_le_bytes(payload[1..9].try_into().ok()?);
+        let json_len = u32::from_le_bytes(payload[9..13].try_into().ok()?) as usize;
+        if 13 + json_len != payload.len() {
+            return None;
+        }
+        let extra: WalExtra = serde_json::from_slice(&payload[13..]).ok()?;
+        let (step, time_ms) = match &extra {
+            WalExtra::FixedCounts { step, time_ms, .. } => (Some(*step), *time_ms),
+            WalExtra::Trace(t) => (Some(t.step), None),
+            WalExtra::Rollouts(r) => (Some(r.step), None),
+            WalExtra::ConsoleLog(c) => (None, c.time_ms),
+            WalExtra::HardwareScalars { time_ms, .. } => (None, Some(*time_ms)),
+            WalExtra::MetricDef(_) => (None, None),
+        };
+        return Some(WalRecord { seq, step, time_ms, points: Vec::new(), extra: Some(extra) });
+    }
+    if payload.len() < 30 || version != WAL_RECORD_VERSION {
         return None;
     }
     let flags = payload[1];
@@ -670,7 +759,7 @@ fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
     if pos != payload.len() {
         return None;
     }
-    Some(WalRecord { seq, step, time_ms, points })
+    Some(WalRecord { seq, step, time_ms, points, extra: None })
 }
 
 enum FrameRead {
@@ -905,9 +994,11 @@ pub fn read_wal_batch(
                 }
                 let rec_points = rec.points.len();
                 let rec_bytes = (next - pos) as usize;
-                // Always include at least one record so forward progress is guaranteed.
+                let is_extra = rec.extra.is_some();
+                // Keep v2 extended records isolated (1 per batch) so scalar TRKB batches stay pure.
                 if !records.is_empty()
-                    && (total_points + rec_points > max_points
+                    && (is_extra
+                        || total_points + rec_points > max_points
                         || approx_bytes + rec_bytes > max_approx_bytes
                         || max_records.is_some_and(|cap| records.len() >= cap))
                 {
@@ -917,7 +1008,8 @@ pub fn read_wal_batch(
                 approx_bytes += rec_bytes;
                 records.push(rec);
                 pos = next;
-                if total_points >= max_points
+                if is_extra
+                    || total_points >= max_points
                     || approx_bytes >= max_approx_bytes
                     || max_records.is_some_and(|cap| records.len() >= cap)
                     || max_seq.is_some_and(|cap| records.last().is_some_and(|r| r.seq >= cap))
@@ -1047,6 +1139,25 @@ impl SpoolWriter {
         Ok(seq)
     }
 
+    /// Appends a sequenced `TRKW` WAL v2 extended record (`FixedCounts`, `Trace`, `Rollouts`,
+    /// `ConsoleLog`, `HardwareScalars`, `MetricDef`) with rollback-on-error safety.
+    pub fn append_extra(&mut self, extra: &WalExtra) -> Result<u64> {
+        let seq = self
+            .next_seq_floor
+            .checked_add(1)
+            .ok_or_else(|| ClientError::Invalid("sequence number overflow".into()))?;
+        encode_wal_extra_frame(seq, extra, &mut self.buf)?;
+        if let Err(e) = self.file.write_all(&self.buf).and_then(|()| self.file.flush()) {
+            let _ = self.file.set_len(self.wal_len);
+            let _ = self.file.seek(SeekFrom::Start(self.wal_len));
+            return Err(e.into());
+        }
+        self.wal_last_seq = seq;
+        self.next_seq_floor = seq;
+        self.wal_len += self.buf.len() as u64;
+        Ok(seq)
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.wal_last_seq
     }
@@ -1154,5 +1265,33 @@ mod tests {
         assert_eq!(tail_batch.next_offset, second_end);
         assert!(tail_batch.corruption.is_none());
         assert_eq!(tail_batch.truncated_tail_bytes, (tail.len() as u64) - second_end);
+    }
+
+    #[test]
+    fn wal_v2_coexists_with_v1_and_isolates_extended_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()).unwrap();
+        let s1 = w.append(Some(0), Some(1000), &[("loss", 2.0)]).unwrap();
+        let s2 = w
+            .append_extra(&WalExtra::ConsoleLog(trk_core::console::ConsoleChunkUpload {
+                chunk_seq: 0,
+                lines: vec!["hello".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let s3 = w.append(Some(1), Some(2000), &[("loss", 1.5)]).unwrap();
+        assert_eq!((s1, s2, s3), (1, 2, 3));
+        drop(w);
+
+        let wal = wal_path(dir.path());
+        let b1 = read_wal_batch(&wal, 0, 100, 1 << 20, None, None).unwrap();
+        assert_eq!(b1.records.len(), 1);
+        assert!(b1.records[0].extra.is_none());
+        let b2 = read_wal_batch(&wal, b1.next_offset, 100, 1 << 20, None, None).unwrap();
+        assert_eq!(b2.records.len(), 1);
+        assert!(matches!(b2.records[0].extra, Some(WalExtra::ConsoleLog(_))));
+        let b3 = read_wal_batch(&wal, b2.next_offset, 100, 1 << 20, None, None).unwrap();
+        assert_eq!(b3.records.len(), 1);
+        assert_eq!(b3.records[0].seq, 3);
     }
 }

@@ -256,3 +256,38 @@ async fn example(s: &Scope<'_>, run: trk_core::RunId, step: i64, episode: i64) -
     out["diff"] = gone.iter().take(LINES).chain(added.iter().take(LINES)).map(|l| json!(l)).collect();
     Ok(out)
 }
+
+pub async fn console_logs(s: &Scope<'_>) -> Result<String> {
+    let (store, run) = (&s.open.store, s.run("run").await?);
+    let tail = s.args.int("tail").map_or(40usize, |n| (n as usize).clamp(1, 200));
+    let q = trk_core::console::ConsoleLogQuery {
+        tail: Some(tail),
+        q: s.args.text("q").map(str::to_owned),
+        stream: s.args.text("stream").map(str::to_owned),
+        writer: s.args.text("writer").map(str::to_owned),
+        ..trk_core::console::ConsoleLogQuery::default()
+    };
+    let page = store.console_logs(run, &q).await?;
+    let name = json!(s.args.text("run"));
+    let mut out = Answer::default();
+    out.put("project", s.slug.clone())
+        .put("run", name.clone())
+        .put("total_chunks", page.total_chunks)
+        .put("total_lines", page.total_lines)
+        .put("truncated", page.truncated);
+    let rows: Vec<Vec<Value>> = page
+        .lines
+        .iter()
+        .map(|l| vec![json!(l.line_no), json!(l.stream.as_str()), json!(l.writer.as_str()), json!(clip(&l.text, 160))])
+        .collect();
+    out.table(&["line", "stream", "writer", "text"], rows, page.total_lines);
+    let hint = if page.lines.is_empty() {
+        s.call("run_health", &[("run", name)])
+    } else if page.truncated {
+        s.call("console_logs", &[("run", name), ("q", json!("ERROR"))])
+    } else {
+        s.call("run_health", &[("run", name)])
+    };
+    out.put("next_hint", hint);
+    Ok(out.finish(if s.args.int("tail").is_some() { crate::WIDE } else { crate::BRIEF }))
+}

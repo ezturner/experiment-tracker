@@ -341,6 +341,23 @@ pub struct TableFile {
     pub retired_at: Option<i64>,
 }
 
+/// Catalog metadata for one append-only, compressed, secret-redacted console log chunk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleChunkRecord {
+    pub path: String,
+    pub run: RunId,
+    pub attempt: GlobalAttemptId,
+    pub writer: WriterId,
+    pub writer_label: String,
+    pub chunk_seq: i64,
+    pub stream: trk_core::console::ConsoleStream,
+    pub lines: i32,
+    pub bytes: i64,
+    pub time_ms: i64,
+    pub blake3: String,
+    pub created_at: i64,
+}
+
 /// The message of the [`Error::Conflict`] for a change to segments that are not as the caller thinks.
 pub const MOVED: &str = "the segments of this run have changed; retry";
 
@@ -459,6 +476,12 @@ pub trait RunStoreV4: Send + Sync {
     async fn tables(&self, run: RunId, kind: TableKind) -> Result<Vec<TableFile>>;
     /// Every table file, retired or not.
     async fn all_tables(&self) -> Result<Vec<TableFile>>;
+
+    /// Stores metadata for an append-only console log chunk. Returns `true` if inserted, `false`
+    /// if an identical chunk already existed at the same `(run, attempt, writer, stream, chunk_seq)`.
+    async fn put_console_chunk(&self, chunk: &ConsoleChunkRecord) -> Result<bool>;
+    /// Console log chunks recorded for `run`.
+    async fn console_chunks(&self, run: RunId) -> Result<Vec<ConsoleChunkRecord>>;
 
     /// Catches up with what other nodes committed. Nothing to do when this is the only one.
     async fn sync(&self) -> Result<()> {

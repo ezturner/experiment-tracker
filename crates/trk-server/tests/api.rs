@@ -981,3 +981,107 @@ both_modes!(no_cache_recomputes_every_query, env, {
     assert_eq!(stats["engine"]["tile_cache_bytes"], 0);
     assert!(stats["queries"]["computed"].as_u64().unwrap() >= 2);
 });
+
+both_modes!(console_logs_redaction_idempotency_filter_and_tail, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let logs_url = format!("{RUN}/logs");
+
+    let chunk0 = json!({
+        "attempt": ids.attempt,
+        "writer": ids.writers[0],
+        "writer_label": "rank-0",
+        "chunk_seq": 0,
+        "stream": "stdout",
+        "lines": [
+            "step=0 loss=2.50",
+            "connecting with Authorization: Bearer sk-secret-1234567890abcdef"
+        ]
+    });
+    let r0 = api.post(&logs_url, chunk0.clone()).await.ok().json();
+    assert_eq!(r0["duplicate"], false);
+    assert_eq!(r0["lines"], 2);
+
+    // Exact retry is idempotent.
+    let r0_dup = api.post(&logs_url, chunk0).await.ok().json();
+    assert_eq!(r0_dup["duplicate"], true);
+
+    // Different content at the same (attempt, writer, stream, chunk_seq) is a 409 Conflict.
+    let conflict = api
+        .post(
+            &logs_url,
+            json!({
+                "attempt": ids.attempt,
+                "writer": ids.writers[0],
+                "chunk_seq": 0,
+                "stream": "stdout",
+                "lines": ["mutated content"]
+            }),
+        )
+        .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+
+    // Stderr chunk on seq 0 (separate stream namespace).
+    api.post(
+        &logs_url,
+        json!({
+            "attempt": ids.attempt,
+            "writer": ids.writers[0],
+            "writer_label": "rank-0",
+            "chunk_seq": 0,
+            "stream": "stderr",
+            "lines": ["WARNING: thermal slowdown detected"]
+        }),
+    )
+    .await
+    .ok();
+
+    let all = api.get(&logs_url).await.ok().json();
+    assert_eq!(all["total_lines"], 3);
+    let lines = all["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|l| !l["text"].as_str().unwrap().contains("sk-secret-1234567890abcdef")));
+    assert!(lines.iter().any(|l| l["text"].as_str().unwrap().contains("[redacted]")));
+
+    let only_err = api.get(&format!("{logs_url}?stream=stderr")).await.ok().json();
+    assert_eq!(only_err["lines"].as_array().unwrap().len(), 1);
+    assert!(only_err["lines"][0]["text"].as_str().unwrap().contains("thermal slowdown"));
+
+    let filtered = api.get(&format!("{logs_url}?q=THERMAL")).await.ok().json();
+    assert_eq!(filtered["lines"].as_array().unwrap().len(), 1);
+
+    let tailed = api.get(&format!("{logs_url}?tail=1")).await.ok().json();
+    assert_eq!(tailed["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(tailed["truncated"], true);
+});
+
+both_modes!(cooperative_stop_sets_flag_heartbeat_and_event, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+
+    let hb_before = api.post(&format!("{RUN}/heartbeat"), json!({ "writer": ids.writers[0] })).await.ok().json();
+    assert_eq!(hb_before["stop_requested"], false);
+
+    let stopped = api
+        .post(
+            &format!("{RUN}/stop"),
+            json!({ "reason": "early stop by operator token=ghp_1234567890abcdefghijklmnopqrstuv" }),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(stopped["stop_requested"], true);
+
+    let detail = api.get(RUN).await.ok().json();
+    assert_eq!(detail["run"]["stop_requested"], true);
+
+    let hb_after = api.post(&format!("{RUN}/heartbeat"), json!({ "writer": ids.writers[0] })).await.ok().json();
+    assert_eq!(hb_after["stop_requested"], true);
+
+    let events = api.get(&format!("{RUN}/events")).await.ok().json();
+    let stop_ev =
+        events.as_array().unwrap().iter().find(|e| e["kind"] == "stop_requested").expect("stop_requested event");
+    let reason = stop_ev["detail"]["reason"].as_str().unwrap();
+    assert!(!reason.contains("ghp_1234567890abcdefghijklmnopqrstuv"), "{reason}");
+    assert!(reason.contains("[redacted]"), "{reason}");
+});

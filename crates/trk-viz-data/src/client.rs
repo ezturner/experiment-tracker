@@ -107,6 +107,8 @@ pub enum Of {
         step: i64,
         query: RolloutQuery,
     },
+    /// Append-only redacted console log tail.
+    Logs(trk_core::console::ConsoleLogQuery),
 }
 
 #[cfg(feature = "http")]
@@ -127,6 +129,28 @@ impl Of {
             Self::Healthy { step, episode } => format!("rollouts/healthy?step={step}&ep={episode}"),
             Self::Export { step, query } => {
                 format!("rollouts/export.parquet?{}", pairs(&RolloutQuery { step: Some(*step), ..query.clone() }))
+            }
+            Self::Logs(q) => {
+                let mut qs = vec![];
+                if let Some(t) = q.tail {
+                    qs.push(format!("tail={t}"));
+                }
+                if let Some(a) = q.attempt {
+                    qs.push(format!("attempt={a}"));
+                }
+                if let Some(s) = q.after_seq {
+                    qs.push(format!("after_seq={s}"));
+                }
+                if let Some(w) = q.writer.as_deref().filter(|s| !s.is_empty()) {
+                    qs.push(format!("writer={}", encode(w)));
+                }
+                if let Some(st) = q.stream.as_deref().filter(|s| !s.is_empty()) {
+                    qs.push(format!("stream={}", encode(st)));
+                }
+                if let Some(pat) = q.q.as_deref().filter(|s| !s.is_empty()) {
+                    qs.push(format!("q={}", encode(pat)));
+                }
+                if qs.is_empty() { "logs".into() } else { format!("logs?{}", qs.join("&")) }
             }
         }
     }
@@ -193,6 +217,7 @@ pub enum Answer {
     Flame(Box<Flame>),
     Rollouts(Box<RolloutPage>),
     Healthy(Box<Healthy>),
+    Logs(Box<trk_core::console::ConsoleLogPage>),
     File(File),
 }
 
@@ -649,6 +674,7 @@ fn parse(ask: &Ask, data: &[u8], meta: &Meta) -> Result<Answer> {
             Of::Flame { .. } => Answer::Flame(json(data)?),
             Of::Rollouts(_) => Answer::Rollouts(json(data)?),
             Of::Healthy { .. } => Answer::Healthy(json(data)?),
+            Of::Logs(_) => Answer::Logs(json(data)?),
             Of::Perfetto { step, rank } => Answer::File(File::perfetto(run, *step, *rank, data.to_vec())),
             Of::Export { step, query } => Answer::File(File::parquet(run, *step, query, data.to_vec())),
         },
@@ -844,5 +870,21 @@ mod tests {
         let query = Ask::Query { project: "p".into(), run: "r".into(), query };
         let (meta, answer) = read(&query, Ok(response(200, b"ARROW?", &[("x-trk-server-us", "42")])));
         assert!(answer.is_err() && meta.server_us == Some(42));
+    }
+
+    #[test]
+    fn logs_request_encodes_query_params() {
+        let ask = Ask::Of {
+            project: "p".into(),
+            run: "r".into(),
+            of: Of::Logs(trk_core::console::ConsoleLogQuery {
+                stream: Some("stderr".into()),
+                tail: Some(50),
+                q: Some("OOM error".into()),
+                ..Default::default()
+            }),
+        };
+        let req = request("http://localhost:8080", None, &ask);
+        assert_eq!(req.url, "http://localhost:8080/v1/projects/p/runs/r/logs?tail=50&stream=stderr&q=OOM%20error");
     }
 }

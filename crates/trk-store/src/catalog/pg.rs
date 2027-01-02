@@ -5,7 +5,7 @@
 //! In Mode 3 many nodes write, and [`crate::cluster`] orders and fences them.
 
 use super::{Journal, Lease, LineageRef, Op, RunHead, State, Turn};
-use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile, TableKind};
+use crate::traits::{ConsoleChunkRecord, PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile, TableKind};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
@@ -26,12 +26,13 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 5] = [
+const MIGRATIONS: [(i32, &str); 6] = [
     (1, include_str!("schema.sql")),
     (2, include_str!("schema2.sql")),
     (3, include_str!("schema3.sql")),
     (4, include_str!("schema4.sql")),
     (5, include_str!("schema5.sql")),
+    (6, include_str!("schema6.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
@@ -263,12 +264,13 @@ macro_rules! pick {
 }
 
 /// Everything that refers to a run, before the run itself. `$1` is the list of runs.
-const PURGE: [&str; 14] = [
+const PURGE: [&str; 15] = [
     "DELETE FROM trk_receipts WHERE attempt_id IN (SELECT attempt_id FROM trk_attempts WHERE run_id = ANY($1))",
     "DELETE FROM trk_receipt_marks WHERE run_id = ANY($1)",
     "DELETE FROM trk_run_leases WHERE run_id = ANY($1)",
     "DELETE FROM trk_wal WHERE run_id = ANY($1)",
     "DELETE FROM trk_live WHERE run_id = ANY($1)",
+    "DELETE FROM trk_console_chunks WHERE run_id = ANY($1)",
     "DELETE FROM trk_tables WHERE run_id = ANY($1)",
     "DELETE FROM trk_lineage_refs WHERE parent_run_id = ANY($1) OR child_run_id = ANY($1)",
     "DELETE FROM trk_parts WHERE run_id = ANY($1)",
@@ -327,6 +329,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "last_visible_ms": "bigint" => |r| r.last_visible_ms,
         "finished_at": "bigint" => |r| r.finished_at,
         "deleted_at": "bigint" => |r| r.deleted_at,
+        "stop_requested": "boolean" => |r| r.stop_requested,
     });
     upsert!(tx, latest(pick!(ops, Attempt), |a| a.id), "trk_attempts", "attempt_id", {
         "attempt_id": "integer" => |a| a.id.0,
@@ -457,6 +460,20 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "created_at": "bigint" => |t| t.created_at,
         "retired_at": "bigint" => |t| t.retired_at,
     });
+    upsert!(tx, latest(pick!(ops, ConsoleChunk), |c| (c.run, c.attempt, c.writer, c.stream, c.chunk_seq)), "trk_console_chunks", "run_id, attempt_id, writer_id, stream, chunk_seq", {
+        "run_id": "bigint" => |c| c.run.0,
+        "attempt_id": "integer" => |c| c.attempt.0,
+        "writer_id": "integer" => |c| c.writer.0,
+        "writer_label": "text" => |c| c.writer_label.as_str(),
+        "stream": "text" => |c| c.stream.as_str(),
+        "chunk_seq": "bigint" => |c| c.chunk_seq,
+        "path": "text" => |c| c.path.as_str(),
+        "line_count": "integer" => |c| c.lines,
+        "bytes": "bigint" => |c| c.bytes,
+        "time_ms": "bigint" => |c| c.time_ms,
+        "blake3": "text" => |c| c.blake3.as_str(),
+        "created_at": "bigint" => |c| c.created_at,
+    });
     for op in ops {
         if let Op::Sample { runs, ours } = op {
             let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
@@ -558,6 +575,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             last_visible_ms: col(r, "last_visible_ms")?,
             finished_at: col(r, "finished_at")?,
             deleted_at: col(r, "deleted_at")?,
+            stop_requested: r.try_get("stop_requested").unwrap_or(false),
         })));
         Ok(())
     })
@@ -722,6 +740,32 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
+    // Read-only callers may inspect a pre-v6 schema that predates `trk_console_chunks`.
+    let has_chunks: bool = sqlx::query_scalar("SELECT to_regclass('trk_console_chunks') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap_or(false);
+    if has_chunks {
+        each(conn, "SELECT * FROM trk_console_chunks ORDER BY run_id, attempt_id, chunk_seq", |r| {
+            let stream_s: &str = col(r, "stream")?;
+            s.apply(Op::ConsoleChunk(ConsoleChunkRecord {
+                path: col(r, "path")?,
+                run: RunId(col(r, "run_id")?),
+                attempt: GlobalAttemptId(col(r, "attempt_id")?),
+                writer: WriterId(col(r, "writer_id")?),
+                writer_label: col(r, "writer_label")?,
+                chunk_seq: col(r, "chunk_seq")?,
+                stream: trk_core::console::ConsoleStream::parse(stream_s)?,
+                lines: col(r, "line_count")?,
+                bytes: col(r, "bytes")?,
+                time_ms: col(r, "time_ms")?,
+                blake3: col(r, "blake3")?,
+                created_at: col(r, "created_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+    }
     each(conn, "SELECT next_ids FROM trk_instance WHERE next_ids IS NOT NULL", |r| {
         s.apply(Op::Next(doc(r, "next_ids")?));
         Ok(())

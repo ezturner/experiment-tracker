@@ -8,8 +8,8 @@ use crate::{
     now_ms,
     summary::SummaryCache,
     traits::{
-        CompactionSwap, LiveSummary, MOVED, MetricDict, NewAttempt, PartKind, ReceiptBlock, ReceiptEntry, SealCommit,
-        SegmentPart, TableFile, TableKind,
+        CompactionSwap, ConsoleChunkRecord, LiveSummary, MOVED, MetricDict, NewAttempt, PartKind, ReceiptBlock,
+        ReceiptEntry, SealCommit, SegmentPart, TableFile, TableKind,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -82,6 +82,7 @@ pub enum Op {
     Receipts(ReceiptBlock),
     Lease(Lease),
     Table(TableFile),
+    ConsoleChunk(ConsoleChunkRecord),
     /// Ids below these are taken. Only a shared catalog records it.
     Next(Next),
     /// The one op that is not an upsert: these runs and all that belongs to them are gone. It comes
@@ -196,6 +197,7 @@ struct RunEntry {
     children: Vec<LineageRef>,
     lease: Option<Lease>,
     tables: BTreeMap<String, TableFile>,
+    console_chunks: BTreeMap<(GlobalAttemptId, WriterId, trk_core::console::ConsoleStream, i64), ConsoleChunkRecord>,
     /// Value of [`State::changes`] when the manifest or an attempt last changed.
     version: u64,
 }
@@ -368,6 +370,11 @@ impl State {
                     entry.tables.insert(t.path.clone(), t);
                 }
             }
+            Op::ConsoleChunk(c) => {
+                if let Some(entry) = self.runs.get_mut(&c.run) {
+                    entry.console_chunks.insert((c.attempt, c.writer, c.stream, c.chunk_seq), c);
+                }
+            }
             Op::Next(n) => {
                 let next = &mut self.next;
                 next.project = next.project.max(n.project);
@@ -423,6 +430,7 @@ impl State {
             ops.extend(r.children.iter().copied().map(Op::LineageRef));
             ops.extend(r.lease.clone().map(Op::Lease));
             ops.extend(r.tables.values().cloned().map(Op::Table));
+            ops.extend(r.console_chunks.values().cloned().map(Op::ConsoleChunk));
         }
         let samples: Vec<RunId> = self.runs.iter().filter(|(_, r)| r.graph.sample).map(|(id, _)| *id).collect();
         if !samples.is_empty() {
@@ -509,6 +517,9 @@ impl State {
     pub fn all_tables(&self) -> Vec<TableFile> {
         self.runs.values().flat_map(|r| r.tables.values().cloned()).collect()
     }
+    pub fn console_chunks(&self, run: RunId) -> Result<Vec<ConsoleChunkRecord>> {
+        Ok(self.entry(run)?.console_chunks.values().cloned().collect())
+    }
     pub fn receipts(&self, run: RunId) -> Result<Vec<ReceiptBlock>> {
         Ok(self.entry(run)?.receipts.values().cloned().collect())
     }
@@ -562,6 +573,7 @@ impl State {
         for r in old.iter().filter_map(|run| self.runs.get(run)) {
             files.extend(r.parts.values().flat_map(|p| [Some(p.path.clone()), p.sidecar.clone()]).flatten());
             files.extend(r.tables.keys().cloned());
+            files.extend(r.console_chunks.values().map(|c| c.path.clone()));
         }
         let made = new.iter().filter_map(|op| if let Op::Run(r) = op { Some(r.id) } else { None }).collect();
         let mut ops = vec![];
@@ -758,6 +770,9 @@ impl State {
         }
         for (k, v) in patch.summary.iter().flatten() {
             r.summary.entry(k.clone()).or_default().merge(v);
+        }
+        if let Some(stop) = patch.stop_requested {
+            r.stop_requested = stop;
         }
         let (_, _, ops) = self.plan_put_run(&r, Some(version))?;
         match &ops[..] {
@@ -1028,6 +1043,30 @@ impl State {
         let mut ops: Vec<Op> = old.map(|o| Op::Table(TableFile { retired_at: Some(now), ..o.clone() })).collect();
         ops.push(Op::Table(t.clone()));
         Ok(ops)
+    }
+
+    pub fn plan_console_chunk(&self, c: &ConsoleChunkRecord) -> Result<(bool, Vec<Op>)> {
+        if c.chunk_seq < 0 {
+            return Err(Error::invalid("chunk_seq must be >= 0"));
+        }
+        let entry = self.entry(c.run)?;
+        if entry.record.deleted_at.is_some() {
+            return Err(no_run(c.run));
+        }
+        let key = (c.attempt, c.writer, c.stream, c.chunk_seq);
+        if let Some(prev) = entry.console_chunks.get(&key) {
+            if prev.blake3 == c.blake3 {
+                return Ok((false, vec![]));
+            }
+            return Err(Error::Conflict(format!(
+                "console chunk ({}, {}, {}, seq {}) already exists with different content",
+                c.attempt.0,
+                c.writer.0,
+                c.stream.as_str(),
+                c.chunk_seq
+            )));
+        }
+        Ok((true, vec![Op::ConsoleChunk(c.clone())]))
     }
 
     pub fn plan_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<Vec<Op>> {

@@ -85,6 +85,10 @@ pub struct Scene {
 
     /// Whether the run can be trusted, spelled out.
     pub ledger: bool,
+    /// Compact console log tail drawer on Screen 2.
+    pub logs: bool,
+    pub logs_filter: String,
+    pub logs_refresh: u64,
     pub sql: Drawer,
 
     pub compute: ComputePolicy,
@@ -200,6 +204,9 @@ impl Default for Scene {
             evals: EvalsState::default(),
             kept: None,
             ledger: false,
+            logs: false,
+            logs_filter: String::new(),
+            logs_refresh: 0,
             sql: Drawer::default(),
             compute: ComputePolicy::Auto,
             gpu_available: true,

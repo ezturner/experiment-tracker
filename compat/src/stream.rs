@@ -56,6 +56,8 @@ struct Parsed {
     history: Vec<Line>,
     system: Vec<Line>,
     summary: Vec<(String, f64)>,
+    /// Streamed `output.log` chunk `(line_offset, lines)` routed into `ConsoleLog` storage.
+    console: Option<(i64, Vec<String>)>,
     skipped: BTreeSet<String>,
     /// Exit code, once the run has ended.
     ended: Option<i64>,
@@ -121,8 +123,16 @@ fn parse(body: &[u8], gzip: bool) -> Result<Parsed> {
                     p.summary.extend(row.get("_runtime").and_then(rows::number).map(|v| ("_runtime".into(), v)));
                 }
             }
-            // The whole log arrives as an uploaded file when the run ends.
-            "output.log" => p.skipped.extend(["live console output".into()]),
+            "output.log" => {
+                if !(0..i64::MAX / 2).contains(&chunk.offset) {
+                    return Err(Error::invalid("output.log chunk needs a line offset of 0 or more"));
+                }
+                if !chunk.content.is_empty() {
+                    let lines: Vec<String> =
+                        chunk.content.iter().map(|s| s.trim_end_matches(['\r', '\n']).to_owned()).collect();
+                    p.console = Some((chunk.offset, lines));
+                }
+            }
             other => p.skipped.extend([format!("streamed file '{other}'")]),
         }
     }
@@ -249,6 +259,37 @@ impl Adapter {
         );
         history.and(system)?;
         let writer = self.store.runs.register_writer(run.id, &history_writer()).await?.id;
+        if let Some((offset, lines)) = p.console {
+            // Handle both exact retries and extended-suffix retries cleanly without duplicating lines.
+            let existing = self.store.runs.console_chunks(run.id).await?;
+            let covered = existing
+                .iter()
+                .filter(|c| {
+                    c.attempt == attempt && c.writer == writer && c.stream == trk_core::console::ConsoleStream::Combined
+                })
+                .map(|c| c.chunk_seq + i64::from(c.lines))
+                .max()
+                .unwrap_or(0);
+            let skip = (covered - offset).max(0) as usize;
+            if skip < lines.len() {
+                let fresh: Vec<String> = lines.into_iter().skip(skip).collect();
+                let seq = offset + skip as i64;
+                self.store
+                    .put_console_chunk(
+                        run.id,
+                        trk_core::console::ConsoleChunkUpload {
+                            attempt: Some(attempt.0),
+                            writer: Some(writer.0),
+                            writer_label: Some(wire::HISTORY_WRITER.into()),
+                            chunk_seq: seq,
+                            stream: trk_core::console::ConsoleStream::Combined,
+                            time_ms: None,
+                            lines: fresh,
+                        },
+                    )
+                    .await?;
+            }
+        }
         self.store.heartbeat(run.id, writer, last_step).await?;
         if sampled {
             let writer = self.store.runs.register_writer(run.id, &system_writer()).await?.id;

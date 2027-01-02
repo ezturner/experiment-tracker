@@ -8,6 +8,9 @@
 
 mod error;
 mod fork_slot;
+#[cfg(feature = "hardware")]
+pub mod hardware;
+pub mod repro;
 mod spool;
 mod uploader;
 
@@ -16,11 +19,12 @@ pub use error::{ClientError, Result};
 use fork_slot::ForkSlot;
 use serde_json::json;
 use spool::{
-    SpoolLock, SpoolMeta, SpoolWriter, TokenTransition, load_cursor_checked, load_meta, meta_path, save_cursor,
-    save_meta,
+    SpoolLock, SpoolMeta, SpoolWriter, TokenTransition, WalExtra, load_cursor_checked, load_meta, meta_path,
+    save_cursor, save_meta,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -28,6 +32,14 @@ use std::{
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use trk_core::{
+    CheckpointInput, MetricSpec, SchemaOrPlacementSpec,
+    api::ForkSpec,
+    console::{ConsoleChunkUpload, ConsoleStream},
+    redact,
+    rollout::RolloutUpload,
+    trace::TraceUpload,
 };
 use uploader::{
     SharedProgress, WorkerCommand, WorkerHandle, normalize_server, spawn_worker, sync_spool_async_inner,
@@ -47,7 +59,7 @@ const AUTO_TOKEN_PREFIX: &str = "trk-auto-";
 static ATTEMPT_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for opening a disk-backed [`RunHandle`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub server: String,
     pub token: Option<String>,
@@ -62,11 +74,62 @@ pub struct ClientConfig {
     pub tags: Vec<String>,
     pub writer_label: String,
     pub client_attempt_token: String,
+    /// Optional lineage fork parent (`history_parent` on `POST /runs`).
+    pub fork_from: Option<ForkSpec>,
+    /// Optional checkpoint inputs (weights/optimizer/dataloader provenance) on `POST /runs`.
+    pub checkpoint_inputs: Vec<CheckpointInput>,
+    /// Automatically capture git SHA/dirty/redacted diff, CLI args, hostname, and SLURM/K8s env on open.
+    pub capture_repro: bool,
+    /// Explicit git commit SHA override (takes precedence over auto-captured git SHA).
+    pub git_sha: Option<String>,
+    /// Explicit git dirty override.
+    pub git_dirty: Option<bool>,
+    /// Explicit CLI command line override (secret-redacted before persisting).
+    pub command: Option<String>,
+    /// Additional host/environment metadata merged into auto-captured `host_meta` (secret-redacted).
+    pub host_meta: Option<serde_json::Value>,
+    /// Enables off-thread hardware & GPU telemetry sampling at this cadence (default `None`).
+    #[cfg(feature = "hardware")]
+    pub hardware_interval: Option<Duration>,
+    /// Local GPU index used to attach thermal/clock/throttle metadata onto `log_trace` calls.
+    #[cfg(feature = "hardware")]
+    pub local_gpu_idx: u32,
+    /// Additional pluggable hardware probes (e.g. TPU/ROCm/Trainium or test mocks).
+    #[cfg(feature = "hardware")]
+    pub custom_probes: Vec<Arc<Mutex<dyn hardware::HardwareProbe>>>,
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("ClientConfig");
+        ds.field("server", &self.server)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("project", &self.project)
+            .field("run_name", &self.run_name)
+            .field("spool_dir", &self.spool_dir)
+            .field("flush_interval", &self.flush_interval)
+            .field("finish_timeout", &self.finish_timeout)
+            .field("max_batch_points", &self.max_batch_points)
+            .field("group", &self.group)
+            .field("tags", &self.tags)
+            .field("writer_label", &self.writer_label)
+            .field("client_attempt_token", &self.client_attempt_token)
+            .field("fork_from", &self.fork_from)
+            .field("checkpoint_inputs", &self.checkpoint_inputs)
+            .field("capture_repro", &self.capture_repro);
+        #[cfg(feature = "hardware")]
+        {
+            ds.field("hardware_interval", &self.hardware_interval)
+                .field("local_gpu_idx", &self.local_gpu_idx)
+                .field("custom_probes_len", &self.custom_probes.len());
+        }
+        ds.finish()
+    }
 }
 
 impl ClientConfig {
     /// Creates a config with sensible defaults (`flush_interval = 1s`, `finish_timeout = 10s`,
-    /// `max_batch_points = 8192`, `writer_label = "rank-0"`, and a unique attempt token).
+    /// `max_batch_points = 8192`, `writer_label = "rank-0"`, `capture_repro = true`, and a unique attempt token).
     pub fn new(
         server: impl Into<String>,
         project: impl Into<String>,
@@ -87,7 +150,47 @@ impl ClientConfig {
             tags: Vec::new(),
             writer_label: "rank-0".into(),
             client_attempt_token: fresh_attempt_token(),
+            fork_from: None,
+            checkpoint_inputs: Vec::new(),
+            capture_repro: true,
+            git_sha: None,
+            git_dirty: None,
+            command: None,
+            host_meta: None,
+            #[cfg(feature = "hardware")]
+            hardware_interval: None,
+            #[cfg(feature = "hardware")]
+            local_gpu_idx: 0,
+            #[cfg(feature = "hardware")]
+            custom_probes: Vec::new(),
         }
+    }
+
+    /// Configures this run as a lineage fork of `parent_run` at `fork_step` (inclusive).
+    pub fn with_fork_from(mut self, parent_run: impl Into<String>, fork_step: i64) -> Self {
+        self.fork_from =
+            Some(ForkSpec { parent_run: parent_run.into(), fork_step_inclusive: fork_step, pinned_snapshot: None });
+        self
+    }
+
+    /// Appends a checkpoint provenance input to send on run creation.
+    pub fn with_checkpoint_input(mut self, input: CheckpointInput) -> Self {
+        self.checkpoint_inputs.push(input);
+        self
+    }
+
+    /// Enables off-thread host + GPU hardware telemetry at `interval`.
+    #[cfg(feature = "hardware")]
+    pub fn with_hardware_telemetry(mut self, interval: Duration) -> Self {
+        self.hardware_interval = Some(interval);
+        self
+    }
+
+    /// Registers an additional pluggable [`hardware::HardwareProbe`].
+    #[cfg(feature = "hardware")]
+    pub fn with_probe<P: hardware::HardwareProbe + 'static>(mut self, probe: P) -> Self {
+        self.custom_probes.push(Arc::new(Mutex::new(probe)));
+        self
     }
 }
 
@@ -140,6 +243,8 @@ struct HandleInner {
     active_attempt_token: String,
     writer: Mutex<SpoolWriter>,
     worker: Mutex<Option<WorkerHandle>>,
+    #[cfg(feature = "hardware")]
+    hw_sampler: Mutex<Option<hardware::HardwareSampler>>,
     progress: Arc<SharedProgress>,
     _lock: SpoolLock,
 }
@@ -231,6 +336,24 @@ impl HandleInner {
             let active = existing.active_attempt_token().to_owned();
             (writer, active)
         } else {
+            let captured = if cfg.capture_repro { Some(repro::capture_repro()) } else { None };
+            let git_sha = cfg.git_sha.clone().or_else(|| captured.as_ref().and_then(|c| c.git_sha.clone()));
+            let git_dirty = cfg.git_dirty.unwrap_or_else(|| captured.as_ref().is_some_and(|c| c.git_dirty));
+            let command =
+                cfg.command.as_deref().map(redact::text).or_else(|| captured.as_ref().and_then(|c| c.command.clone()));
+            let mut host_meta = captured.map(|c| c.host_meta).unwrap_or_else(|| json!({}));
+            if let Some(extra_meta) = &cfg.host_meta {
+                match (&mut host_meta, extra_meta) {
+                    (serde_json::Value::Object(dst), serde_json::Value::Object(src)) => {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                    (_, other) => host_meta = other.clone(),
+                }
+            }
+            redact::json(&mut host_meta);
+
             let meta = SpoolMeta {
                 version: 1,
                 server: normalized_server.clone(),
@@ -256,6 +379,14 @@ impl HandleInner {
                 rejected_metrics: BTreeSet::new(),
                 run_finished: false,
                 reopen_running: false,
+                git_sha,
+                git_dirty,
+                command,
+                host_meta,
+                fork_from: cfg.fork_from.clone(),
+                checkpoint_inputs: cfg.checkpoint_inputs.clone(),
+                hw_writer_id: None,
+                schema_ids: BTreeMap::new(),
             };
             save_meta(&cfg.spool_dir, &meta)?;
             save_cursor(&cfg.spool_dir, &cursor)?;
@@ -278,14 +409,51 @@ impl HandleInner {
             let _ = worker.tx.send(WorkerCommand::Wake);
         }
 
+        #[cfg(feature = "hardware")]
+        let hw_sampler = if let Some(interval) = cfg.hardware_interval {
+            let tx = worker.tx.clone();
+            let probes = hardware::default_probes(cfg.local_gpu_idx);
+            let custom = cfg.custom_probes.clone();
+            match hardware::HardwareSampler::spawn(
+                interval,
+                probes,
+                custom,
+                Box::new(move |time_ms, points| {
+                    let _ = tx.send(WorkerCommand::HardwareSamples { time_ms, points });
+                }),
+            ) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "trk-client failed to spawn hardware sampler thread");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             config: cfg,
             active_attempt_token,
             writer: Mutex::new(writer),
             worker: Mutex::new(Some(worker)),
+            #[cfg(feature = "hardware")]
+            hw_sampler: Mutex::new(hw_sampler),
             progress,
             _lock: lock,
         })
+    }
+}
+
+impl Drop for HandleInner {
+    fn drop(&mut self) {
+        #[cfg(feature = "hardware")]
+        if let Some(mut sampler) = self.hw_sampler.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            sampler.stop();
+        }
+        if let Some(mut worker) = self.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            worker.stop_and_wait(Duration::from_millis(200));
+        }
     }
 }
 
@@ -339,6 +507,12 @@ impl RunHandle {
             child_cfg.spool_dir = self.base_config.spool_dir.join(format!("fork-{now_pid}"));
             child_cfg.writer_label = format!("{}-pid-{now_pid}", self.base_config.writer_label);
             child_cfg.client_attempt_token = self.active_attempt_token.clone();
+            child_cfg.capture_repro = false;
+            #[cfg(feature = "hardware")]
+            {
+                child_cfg.hardware_interval = None;
+                child_cfg.custom_probes.clear();
+            }
 
             // Always force adoption of the parent's active attempt token even when a container restart
             // reuses an existing `fork-<pid>` directory from an earlier run.
@@ -405,6 +579,175 @@ impl RunHandle {
         Ok(seq)
     }
 
+    fn append_extra(&self, extra: WalExtra) -> Result<u64> {
+        let inner = self.current_inner()?;
+        let (seq, wal_len, logged_points) = {
+            let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = w.append_extra(&extra)?;
+            (seq, w.wal_len(), w.logged_points())
+        };
+        inner.progress.record_append(seq, wal_len, logged_points);
+        let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+        Ok(seq)
+    }
+
+    /// Logs fixed-width histogram or MoE routing counts at `step` via WAL v2.
+    pub fn log_counts(&self, step: i64, metric: &str, schema: SchemaOrPlacementSpec, counts: &[u64]) -> Result<u64> {
+        self.log_counts_inner(step, metric, schema, None, counts)
+    }
+
+    /// Logs fixed-width MoE routing counts with an explicit physical-to-logical expert `placement`.
+    pub fn log_counts_with_placement(
+        &self,
+        step: i64,
+        metric: &str,
+        schema: SchemaOrPlacementSpec,
+        placement: Vec<u32>,
+        counts: &[u64],
+    ) -> Result<u64> {
+        SchemaOrPlacementSpec::Placement { logical: placement.clone() }.check()?;
+        self.log_counts_inner(step, metric, schema, Some(placement), counts)
+    }
+
+    fn log_counts_inner(
+        &self,
+        step: i64,
+        metric: &str,
+        schema: SchemaOrPlacementSpec,
+        placement: Option<Vec<u32>>,
+        counts: &[u64],
+    ) -> Result<u64> {
+        trk_core::check_step(step)?;
+        if metric.is_empty() {
+            return Err(ClientError::Invalid("metric name cannot be empty".into()));
+        }
+        trk_core::check_text("metric", metric, 512)?;
+        schema.check()?;
+        if counts.is_empty() {
+            return Err(ClientError::Invalid("counts cannot be empty".into()));
+        }
+        let expected_width = match &schema {
+            SchemaOrPlacementSpec::Histogram { edges } => edges.len() - 1,
+            SchemaOrPlacementSpec::Routing { experts } => *experts as usize,
+            SchemaOrPlacementSpec::Placement { .. } => {
+                return Err(ClientError::Invalid("schema must be histogram or routing, not placement".into()));
+            }
+        };
+        if counts.len() != expected_width {
+            return Err(ClientError::Invalid(format!(
+                "counts length {} does not match schema width {expected_width}",
+                counts.len()
+            )));
+        }
+        let ts = now_ms();
+        self.append_extra(WalExtra::FixedCounts {
+            metric: metric.to_owned(),
+            schema,
+            placement,
+            step,
+            time_ms: Some(ts),
+            counts: counts.to_vec(),
+        })
+    }
+
+    /// Spools a profiler [`TraceUpload`] to WAL v2 for background upload, auto-attaching the
+    /// latest local device thermal/clock/throttle state onto ranks missing those fields.
+    pub fn log_trace(&self, mut upload: TraceUpload) -> Result<u64> {
+        trk_core::check_step(upload.step)?;
+        #[cfg(feature = "hardware")]
+        {
+            let inner = self.current_inner()?;
+            let thermals = inner
+                .hw_sampler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(hardware::HardwareSampler::latest_thermals);
+            if let Some(t) = thermals {
+                for r in &mut upload.ranks {
+                    if r.temp_c.is_none() {
+                        r.temp_c = t.temp_c;
+                    }
+                    if r.clock_mhz.is_none() {
+                        r.clock_mhz = t.clock_mhz;
+                    }
+                    if !r.throttled && t.throttled {
+                        r.throttled = true;
+                    }
+                }
+            }
+        }
+        self.append_extra(WalExtra::Trace(Box::new(upload)))
+    }
+
+    /// Spools an RL / agent [`RolloutUpload`] batch to WAL v2 for background upload.
+    pub fn log_rollouts(&self, upload: RolloutUpload) -> Result<u64> {
+        trk_core::check_step(upload.step)?;
+        self.append_extra(WalExtra::Rollouts(Box::new(upload)))
+    }
+
+    /// Spools secret-redacted console log lines (`stdout`, `stderr`, or `combined`) to WAL v2.
+    pub fn log_console(&self, stream: ConsoleStream, lines: &[&str]) -> Result<u64> {
+        let inner = self.current_inner()?;
+        let ts = now_ms();
+        let mut chunk = ConsoleChunkUpload {
+            attempt: None,
+            writer: None,
+            writer_label: Some(inner.config.writer_label.clone()),
+            chunk_seq: 0,
+            stream,
+            time_ms: Some(ts),
+            lines: lines.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        chunk.validate_and_redact()?;
+        let (seq, wal_len, logged_points) = {
+            let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            chunk.chunk_seq = w.next_seq() as i64;
+            let seq = w.append_extra(&WalExtra::ConsoleLog(chunk))?;
+            (seq, w.wal_len(), w.logged_points())
+        };
+        inner.progress.record_append(seq, wal_len, logged_points);
+        let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+        Ok(seq)
+    }
+
+    /// Registers an explicit [`MetricSpec`] (unit, summary rules, clock, kind) via WAL v2.
+    pub fn define_metric(&self, spec: MetricSpec) -> Result<u64> {
+        if spec.name.is_empty() {
+            return Err(ClientError::Invalid("metric name cannot be empty".into()));
+        }
+        trk_core::check_text("metric", &spec.name, 512)?;
+        self.append_extra(WalExtra::MetricDef(spec))
+    }
+
+    /// Lock-free O(1) cooperative stop check, updated automatically on every background heartbeat.
+    pub fn should_stop(&self) -> bool {
+        self.current_inner().is_ok_and(|inner| inner.progress.stop_requested.load(Ordering::Acquire))
+    }
+
+    /// Actively polls the server heartbeat (up to `timeout`) and returns whether stop has been requested.
+    pub fn check_stop(&self, timeout: Duration) -> Result<bool> {
+        let inner = self.current_inner()?;
+        if inner.progress.stop_requested.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(worker) = guard.as_ref() else {
+                return Ok(inner.progress.stop_requested.load(Ordering::Acquire));
+            };
+            let _ = worker.tx.send(WorkerCommand::PollStop { reply: reply_tx });
+        }
+        Ok(reply_rx.recv_timeout(timeout).unwrap_or_else(|_| inner.progress.stop_requested.load(Ordering::Acquire)))
+    }
+
     /// Waits up to `timeout` for all currently logged records to be acknowledged by the server.
     pub fn flush(&self, timeout: Duration) -> Result<SyncStats> {
         let inner = self.current_inner()?;
@@ -448,6 +791,10 @@ impl RunHandle {
 
     fn shutdown_inner(self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
         let inner = self.current_inner()?;
+        #[cfg(feature = "hardware")]
+        if let Some(mut sampler) = inner.hw_sampler.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            sampler.stop();
+        }
         let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
