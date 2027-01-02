@@ -152,10 +152,25 @@ fn coalesce(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     out
 }
 
+/// Shared bounded pool for fallback pyramid rebuilds, avoiding per-segment OS thread-pool storms
+/// when a caller holding `Segment::opened` must not join tasks on the main Rayon pool.
+fn rebuild_pool() -> Result<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8));
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("trk-rebuild-{i}"))
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| Error::Unavailable(format!("no threads to rebuild a pyramid: {e}")))
+}
+
 /// Runs parallel work on threads of its own, for a caller that holds a lock.
 fn apart<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    let pool = rayon::ThreadPoolBuilder::new().thread_name(|_| "trk-rebuild".into()).build();
-    let pool = pool.map_err(|e| Error::Unavailable(format!("no threads to rebuild a pyramid: {e}")))?;
+    let pool = rebuild_pool()?;
     // Entering a pool from a worker of another one would take up work as well. A plain thread sleeps.
     let done = std::thread::scope(|s| s.spawn(|| pool.install(work)).join());
     done.unwrap_or_else(|_| Err(Error::Corrupt("rebuilding a pyramid failed".into())))
@@ -178,6 +193,12 @@ impl Segment {
         let (size, meta) = load_meta(&*self.io, &self.path, self.part.bytes as u64)?;
         let from_sidecar = self.part.sidecar.as_ref().map(|path| {
             let len = self.io.size(path)?;
+            if self.part.sidecar_bytes > 0 && len != self.part.sidecar_bytes as u64 {
+                return Err(Error::Corrupt(format!(
+                    "{path} is {len} bytes, the manifest says {}",
+                    self.part.sidecar_bytes
+                )));
+            }
             let at = len.checked_sub(sidecar::FOOTER).ok_or_else(|| Error::Corrupt("sidecar is too short".into()))?;
             let foot = self.io.get_ranges(path, &[at..len])?;
             let (offset, n, crc) = sidecar::footer(&foot[0], size)?;
@@ -439,6 +460,11 @@ impl Opened {
         self.meta.schema().fields().len() > SOURCE
     }
 
+    /// True when the segment opened from its on-disk `.trkp` sidecar rather than rebuilding.
+    pub fn uses_sidecar_file(&self) -> bool {
+        matches!(self.body, Body::File(_))
+    }
+
     /// Pages of an `i64` column that hold any of `rows`, with their value bounds.
     fn pages(&self, rows: Range<u64>, column: usize) -> Vec<(Range<u64>, Option<(i64, i64)>)> {
         let meta = self.meta.metadata();
@@ -478,8 +504,9 @@ pub(crate) fn load_meta(io: &dyn SegmentIo, path: &str, hint: u64) -> Result<(u6
     if hint > 0 && size != hint {
         return Err(Error::Corrupt(format!("{path} is {size} bytes, the manifest says {hint}")));
     }
-    // The page index and footer sit at the end. Guess generously, then widen if that was short.
-    let mut tail = (size / 32).clamp(64 << 10, 16 << 20).min(size);
+    // The page index and footer sit at the end. Keep the initial probe within the block cache
+    // threshold (`<= 4 MiB`), then widen if a large segment needs more.
+    let mut tail = (size / 64).clamp(64 << 10, 4 << 20).min(size);
     loop {
         let from = size - tail;
         let blob = io.get_ranges(path, &[from..size])?.pop().unwrap_or_default();

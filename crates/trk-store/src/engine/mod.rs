@@ -848,10 +848,14 @@ impl Engine {
     /// Hands every run back, so that other nodes need not wait for the leases to run out.
     pub async fn leave(&self) -> Result<()> {
         let Some(node) = &self.node else { return Ok(()) };
+        let mut first_err = None;
         for run in node.held() {
-            node.release(run, i64::MAX).await?;
+            if let Err(e) = node.release(run, i64::MAX).await {
+                tracing::warn!("releasing lease for run {run} failed: {e}");
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     fn mine(&self, run: RunId) -> bool {

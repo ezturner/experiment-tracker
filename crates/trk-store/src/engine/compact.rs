@@ -188,8 +188,10 @@ impl Engine {
             })
             .await?;
             let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
-            // Dropping replaced samples changes what older snapshots would read.
-            let floor = if part.rows < before { covered } else { 0 };
+            // Dropping replaced samples changes what snapshots at or below the retired inputs'
+            // newest revision would read; snapshots strictly newer than all retired inputs are
+            // unaffected.
+            let floor = if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
             let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
             let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
             let done = self.runs.commit_compaction(run, &swap).await;

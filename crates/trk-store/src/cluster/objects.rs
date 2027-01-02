@@ -38,6 +38,25 @@ const BULK: u64 = 8 << 20;
 const READS: usize = 32;
 /// Larger files go up in parts of this size.
 const PART: u64 = 8 << 20;
+/// Groups missing block indices into contiguous runs (allowing a 1-block gap == `GAP`), capped at
+/// `BULK / BLOCK` blocks per GET so cold multi-block reads coalesce into a single S3 request.
+fn missing_block_runs(numbers: &[u64], cached: &[bool]) -> Vec<Vec<(usize, u64)>> {
+    let max_run = (BULK / BLOCK).max(1);
+    let mut runs: Vec<Vec<(usize, u64)>> = vec![];
+    for (idx, (&n, &hit)) in numbers.iter().zip(cached).enumerate() {
+        if hit {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if n <= run.last().unwrap().1 + 2 && n - run[0].1 < max_run => {
+                run.push((idx, n));
+            }
+            _ => runs.push(vec![(idx, n)]),
+        }
+    }
+    runs
+}
+
 /// The part of consecutive blocks from `first` on that holds `r`, or `None` if they end before it.
 fn cut(blocks: &[Bytes], first: u64, r: &Range<u64>) -> Option<Bytes> {
     let from = (r.start - first * BLOCK) as usize;
@@ -245,33 +264,72 @@ impl ObjectIo {
         rx.recv().map_err(|_| gone())?
     }
 
-    /// Blocks of one object, from memory if they are there. Threads that miss one together share the
-    /// request.
+    /// Blocks of one object, from memory if they are there. Adjacent missing blocks are fetched in
+    /// one coalesced range request rather than one GET per 256 KiB block.
     fn blocks(&self, path: &str, numbers: &[u64]) -> Result<Vec<Bytes>> {
         let path: Arc<str> = path.into();
-        if self.cache_enabled {
-            let known = numbers.iter().map(|n| self.blocks.get(&(path.clone(), *n)).now_or_never().flatten());
-            if let Some(all) = known.collect() {
-                return Ok(all);
-            }
+        let mut out: Vec<Option<Bytes>> = if self.cache_enabled {
+            numbers.iter().map(|n| self.blocks.get(&(path.clone(), *n)).now_or_never().flatten()).collect()
+        } else {
+            vec![None; numbers.len()]
+        };
+        if out.iter().all(Option::is_some) {
+            return Ok(out.into_iter().flatten().collect());
         }
+        let cached: Vec<bool> = out.iter().map(Option::is_some).collect();
+        let runs = missing_block_runs(numbers, &cached);
         let (bucket, cache, cache_enabled, key) =
             (self.bucket.clone(), self.blocks.clone(), self.cache_enabled, self.key(&path));
-        let numbers = numbers.to_vec();
-        self.wait(async move {
-            let one = |n: u64| {
-                let (bucket, cache, key, id) = (&bucket, &cache, &key, (path.clone(), n));
+        let fetched: Vec<Vec<(usize, Bytes)>> = self.wait(async move {
+            let fetch_run = |run: Vec<(usize, u64)>| {
+                let (bucket, cache, key, path) = (&bucket, &cache, &key, path.clone());
                 async move {
-                    let fetch = async { Ok(bucket.read(key, &[n * BLOCK..(n + 1) * BLOCK]).await?.remove(0)) };
-                    if cache_enabled {
-                        cache.try_get_with(id, fetch).await.map_err(|e: Arc<Error>| (*e).clone())
-                    } else {
-                        fetch.await
+                    if let [(idx, n)] = run.as_slice() {
+                        let n = *n;
+                        let fetch = async { Ok(bucket.read(key, &[n * BLOCK..(n + 1) * BLOCK]).await?.remove(0)) };
+                        let data = if cache_enabled {
+                            cache.try_get_with((path, n), fetch).await.map_err(|e: Arc<Error>| (*e).clone())?
+                        } else {
+                            fetch.await?
+                        };
+                        return Ok(vec![(*idx, data)]);
                     }
+                    let first = run[0].1;
+                    let last = run.last().unwrap().1;
+                    let span = first * BLOCK..(last + 1) * BLOCK;
+                    let blob = bucket.read(key, &[span]).await?.remove(0);
+                    let mut filled = Vec::with_capacity(run.len());
+                    for (idx, n) in run {
+                        let start = ((n - first) * BLOCK) as usize;
+                        let end = (start + BLOCK as usize).min(blob.len());
+                        let chunk = if start < blob.len() {
+                            if cache_enabled {
+                                // Own an exact-sized allocation so a cached 256 KiB block never
+                                // pins the full coalesced multi-MiB response buffer in memory.
+                                Bytes::copy_from_slice(&blob[start..end])
+                            } else {
+                                blob.slice(start..end)
+                            }
+                        } else {
+                            Bytes::new()
+                        };
+                        let cacheable = chunk.len() == BLOCK as usize || (n == last && !chunk.is_empty());
+                        if cache_enabled && cacheable {
+                            cache.insert((path.clone(), n), chunk.clone()).await;
+                        }
+                        filled.push((idx, chunk));
+                    }
+                    Ok(filled)
                 }
             };
-            futures::stream::iter(numbers).map(one).buffered(READS).try_collect().await
-        })
+            futures::stream::iter(runs).map(fetch_run).buffered(READS).try_collect().await
+        })?;
+        for batch in fetched {
+            for (idx, data) in batch {
+                out[idx] = Some(data);
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// Drops the blocks of objects that have changed or are gone.
@@ -379,11 +437,12 @@ impl SegmentIo for ObjectIo {
                 file.read_to_end(&mut data).await.map_err(&read)?;
                 return store.put(&key, data.into()).await.map(drop).map_err(s3_err("upload segment"));
             }
+            let part_size = PART.max(size.div_ceil(9_000));
             let upload = store.put_multipart(&key).await.map_err(s3_err("upload segment"))?;
-            let mut upload = WriteMultipart::new_with_chunk_size(upload, PART as usize);
+            let mut upload = WriteMultipart::new_with_chunk_size(upload, part_size as usize);
             let mut left = size;
             while left > 0 {
-                let mut part = vec![0; left.min(PART) as usize];
+                let mut part = vec![0; left.min(part_size) as usize];
                 let sent = match file.read_exact(&mut part).await {
                     Err(e) => Err(read(e)),
                     Ok(_) => upload.wait_for_capacity(PARALLEL).await.map_err(s3_err("upload segment")),
@@ -543,5 +602,26 @@ mod tests {
         let cfg = S3Config { secret_key: "hunter2".into(), ..S3Config::default() };
         let text = format!("{cfg:?}");
         assert!(!text.contains("hunter2") && !text.contains("trkstore") && text.contains("127.0.0.1:9000/trk"));
+    }
+
+    #[test]
+    fn missing_blocks_coalesce_contiguous_and_small_gaps_up_to_bulk() {
+        // 24 consecutive cold blocks (6 MiB) coalesce into 1 run instead of 24 GETs.
+        let nums: Vec<u64> = (0..24).collect();
+        let runs = missing_block_runs(&nums, &[false; 24]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].len(), 24);
+
+        // Cached block in the middle (1-block gap == GAP) stays coalesced; large gap splits.
+        let nums = [0, 1, 2, 10, 11];
+        let cached = [false, true, false, false, false];
+        let runs = missing_block_runs(&nums, &cached);
+        assert_eq!(runs, vec![vec![(0, 0), (2, 2)], vec![(3, 10), (4, 11)]]);
+
+        // Runs split at BULK / BLOCK (32 blocks = 8 MiB).
+        let nums: Vec<u64> = (0..40).collect();
+        let runs = missing_block_runs(&nums, &[false; 40]);
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].len(), runs[1].len()), (32, 8));
     }
 }

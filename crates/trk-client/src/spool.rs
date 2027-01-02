@@ -60,6 +60,10 @@ pub struct SpoolMeta {
     #[serde(default)]
     pub config: serde_json::Value,
     #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,

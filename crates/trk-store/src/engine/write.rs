@@ -591,7 +591,7 @@ pub fn write_scalars(path: &Path, source: &dyn SeriesSource, compact: bool) -> R
     let wall = index.metrics.iter().filter(|m| m.clock == Clock::WallTime).map(|m| m.id.to_string());
     out.note(WALL_TIME_KEY, wall.collect::<Vec<_>>().join(","));
     (written.bytes, written.crc32c) = out.finish()?;
-    if index.metrics.iter().any(|m| !m.levels.is_empty()) || index.series.len() > 1024 {
+    if written.rows > 0 {
         written.sidecar = Some(side.finish(&index, written.bytes)?);
     }
     Ok(written)
