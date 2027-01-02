@@ -747,6 +747,15 @@ pub trait RunStoreV4: Send + Sync {
     ) -> Result<UserRecord>;
     async fn create_user(&self, req: &CreateUserRequest) -> Result<UserRecord>;
     async fn patch_user(&self, id: UserId, patch: &PatchUserRequest) -> Result<UserRecord>;
+    async fn patch_user_guarded(
+        &self,
+        id: UserId,
+        patch: &PatchUserRequest,
+        forbid_last_admin_removal: bool,
+    ) -> Result<UserRecord> {
+        let _ = forbid_last_admin_removal;
+        self.patch_user(id, patch).await
+    }
     async fn get_user(&self, id: UserId) -> Result<UserRecord>;
     async fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>>;
     async fn list_users(&self) -> Result<Vec<UserRecord>>;
@@ -766,8 +775,13 @@ pub trait RunStoreV4: Send + Sync {
     async fn list_sessions(&self, user_id: Option<UserId>) -> Result<Vec<SessionRecord>>;
     async fn revoke_session(&self, id: &str) -> Result<SessionRecord>;
     async fn touch_session(&self, id: &str, at_ms: i64) -> Result<()>;
+    async fn prune_sessions(&self, before_ms: i64) -> Result<usize>;
 
     async fn ping(&self) -> Result<()>;
+    /// Whether this catalog is shared across multiple cluster nodes (`postgres-cluster`).
+    fn is_shared(&self) -> bool {
+        false
+    }
     /// Compact row patch for one active run, matching `/runs/columns` headline aliases.
     async fn run_row_patch(&self, _run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
         Ok(None)

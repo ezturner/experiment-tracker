@@ -11,7 +11,7 @@ use axum::{
     extract::{FromRequestParts, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE},
+        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE, X_FRAME_OPTIONS},
         request::Parts,
     },
     response::{IntoResponse, Response},
@@ -33,11 +33,11 @@ use tokio::sync::RwLock;
 use trk_core::{
     Error, Result,
     auth::{
-        API_KEY_PREFIX, ApiKeyId, ApiKeyInfo, ApiKeyRecord, AuthProvidersResponse, CreateApiKeyRequest,
+        API_KEY_PREFIX, ApiKeyId, ApiKeyInfo, ApiKeyRecord, AuthKind, AuthProvidersResponse, CreateApiKeyRequest,
         CreateApiKeyResponse, CreateUserRequest, GoogleProviderInfo, MeResponse, PatchUserRequest, Principal,
         ProjectAction, ProjectMemberInfo, Role, SESSION_COOKIE, SESSION_TOKEN_PREFIX, SessionInfo, SessionRecord,
-        SetProjectMemberRequest, UserId, UserRecord, check_api_key_name, hash_secret, normalize_email,
-        normalize_project_scopes,
+        SetProjectMemberRequest, UserId, UserRecord, check_api_key_name, compute_api_key_expiry, hash_secret,
+        normalize_email, normalize_project_scopes,
     },
     check_slug,
 };
@@ -113,19 +113,27 @@ impl GoogleOAuthConfig {
 
     fn is_email_allowed(&self, email: &str, hd: Option<&str>) -> bool {
         let domain = email.split_once('@').map(|(_, d)| d).unwrap_or("");
-        // If Google Workspace `hd` claim is present, ensure it matches the email domain.
-        if let Some(hd) = hd
-            && !hd.eq_ignore_ascii_case(domain)
-        {
-            return false;
-        }
         if self.allowed_emails.is_empty() && self.allowed_domains.is_empty() {
             return true;
         }
         if self.allowed_emails.iter().any(|e| e.trim().eq_ignore_ascii_case(email)) {
             return true;
         }
-        self.allowed_domains.iter().any(|d| !d.trim().is_empty() && d.trim().eq_ignore_ascii_case(domain))
+        let is_consumer_domain =
+            |d: &str| d.eq_ignore_ascii_case("gmail.com") || d.eq_ignore_ascii_case("googlemail.com");
+        self.allowed_domains.iter().any(|allowed| {
+            let allowed = allowed.trim();
+            if allowed.is_empty() {
+                return false;
+            }
+            if is_consumer_domain(allowed) {
+                hd.is_none() && domain.eq_ignore_ascii_case(allowed)
+            } else {
+                // Google Workspace domain restrictions MUST verify the `hd` claim so personal
+                // Google accounts registered with a corporate email address cannot bypass policy.
+                hd.is_some_and(|h| h.eq_ignore_ascii_case(allowed))
+            }
+        })
     }
 
     fn is_admin_email(&self, email: &str) -> bool {
@@ -234,6 +242,10 @@ struct Jwk {
     #[serde(default)]
     kid: Option<String>,
     kty: String,
+    #[serde(default, rename = "use")]
+    key_use: Option<String>,
+    #[serde(default)]
+    alg: Option<String>,
     #[serde(default)]
     n: Option<String>,
     #[serde(default)]
@@ -247,13 +259,13 @@ struct Jwk {
 }
 
 impl AuthRuntime {
-    pub fn new(config: AuthConfig, static_token: Option<&str>, store_id: &str) -> Self {
+    pub fn new(config: AuthConfig, static_token: Option<&str>) -> Self {
         let signing_secret = config
             .secret
             .clone()
             .or_else(|| static_token.map(str::to_owned))
             .or_else(|| config.google.as_ref().map(|g| g.client_secret.clone()))
-            .unwrap_or_else(|| store_id.to_owned());
+            .unwrap_or_else(|| random_b64url::<32>().expect("system CSPRNG must be available"));
         let raw_key = blake3::derive_key("trk-oauth-tx-v1", signing_secret.as_bytes());
         let aead_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &raw_key).expect("32-byte AES-256 key"));
         let http = config.google.as_ref().and_then(|g| {
@@ -427,7 +439,7 @@ pub fn sanitize_next(next: Option<&str>) -> String {
     raw.to_owned()
 }
 
-fn cookie_is_secure(app: &Shared, headers: &HeaderMap) -> bool {
+pub(crate) fn cookie_is_secure(app: &Shared, headers: &HeaderMap) -> bool {
     if let Some(secure) = app.auth.config.cookie_secure {
         return secure;
     }
@@ -484,6 +496,8 @@ struct GoogleIdClaims {
     #[serde(default)]
     iat: Option<i64>,
     #[serde(default)]
+    nbf: Option<i64>,
+    #[serde(default)]
     nonce: Option<String>,
     #[serde(default)]
     email: Option<String>,
@@ -507,6 +521,12 @@ struct VerifiedGoogleUser {
 }
 
 fn verify_jwk_signature(alg: &str, jwk: &Jwk, signing_input: &[u8], sig: &[u8]) -> bool {
+    if jwk.key_use.as_deref().is_some_and(|u| u != "sig") {
+        return false;
+    }
+    if jwk.alg.as_deref().is_some_and(|a| a != alg) {
+        return false;
+    }
     match (alg, jwk.kty.as_str()) {
         ("RS256", "RSA") => {
             let (Some(n_b64), Some(e_b64)) = (&jwk.n, &jwk.e) else { return false };
@@ -535,6 +555,9 @@ fn verify_jwk_signature(alg: &str, jwk: &Jwk, signing_input: &[u8], sig: &[u8]) 
 }
 
 fn audience_matches(aud: &Value, azp: Option<&str>, client_id: &str) -> bool {
+    if azp.is_some_and(|a| a != client_id) {
+        return false;
+    }
     match aud {
         Value::String(s) => s == client_id,
         Value::Array(arr) => {
@@ -618,6 +641,11 @@ async fn verify_google_id_token(
     {
         return Err(Error::Invalid("Google ID token issued in the future".into()));
     }
+    if let Some(nbf) = claims.nbf
+        && now_secs.saturating_add(60) < nbf
+    {
+        return Err(Error::Invalid("Google ID token is not valid yet".into()));
+    }
     let Some(nonce) = claims.nonce.as_deref() else {
         return Err(Error::Invalid("Google ID token is missing nonce".into()));
     };
@@ -655,10 +683,11 @@ pub(crate) async fn providers(State(app): State<Shared>) -> Json<AuthProvidersRe
 /// `GET /auth/login`: self-contained HTML sign-in and API key helper page.
 pub(crate) async fn login_page() -> Response {
     let policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
-                  img-src 'self' https: data:; base-uri 'none'; form-action 'self'";
+                  img-src 'self' https: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
     let mut resp = ([(CONTENT_TYPE, "text/html; charset=utf-8")], include_str!("login.html")).into_response();
     let h = resp.headers_mut();
     h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
+    h.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
@@ -713,7 +742,7 @@ pub(crate) async fn google_login(
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("prompt", "select_account");
-        if google.allowed_domains.len() == 1 {
+        if google.allowed_domains.len() == 1 && google.allowed_emails.is_empty() {
             pairs.append_pair("hd", google.allowed_domains[0].trim());
         }
     }
@@ -837,7 +866,7 @@ pub(crate) async fn google_callback(
     }
 
     let promote_admin = google.is_admin_email(&verified.email);
-    let user = app
+    let user = match app
         .store
         .runs
         .upsert_oauth_user(
@@ -849,14 +878,29 @@ pub(crate) async fn google_callback(
             app.auth.config.default_role,
             promote_admin,
         )
-        .await?;
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let mut resp = ApiError::Store(e).into_response();
+            resp.headers_mut().append(SET_COOKIE, clear_tx);
+            return Ok(resp);
+        }
+    };
     if user.disabled {
         let mut resp = ApiError::Forbidden("user account is disabled").into_response();
         resp.headers_mut().append(SET_COOKIE, clear_tx);
         return Ok(resp);
     }
 
-    let (session_id, raw_session, token_hash) = mint_session_token()?;
+    let (session_id, raw_session, token_hash) = match mint_session_token() {
+        Ok(v) => v,
+        Err(e) => {
+            let mut resp = ApiError::Store(e).into_response();
+            resp.headers_mut().append(SET_COOKIE, clear_tx);
+            return Ok(resp);
+        }
+    };
     let ttl_secs = app.auth.config.session_ttl_secs;
     let expires_at = now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000));
     let session = SessionRecord {
@@ -868,7 +912,11 @@ pub(crate) async fn google_callback(
         last_seen_at: Some(now_ms),
         revoked_at: None,
     };
-    app.store.runs.create_session(&session).await?;
+    if let Err(e) = app.store.runs.create_session(&session).await {
+        let mut resp = ApiError::Store(e).into_response();
+        resp.headers_mut().append(SET_COOKIE, clear_tx);
+        return Ok(resp);
+    }
 
     let sess_cookie = build_cookie(SESSION_COOKIE, &raw_session, "/", ttl_secs, secure)?;
     let next = sanitize_next(Some(&tx.next));
@@ -882,16 +930,31 @@ pub(crate) async fn google_callback(
     Ok(resp)
 }
 
-/// `POST /v1/auth/logout`: revokes active session (if any) and clears the session cookie.
+/// `POST /v1/auth/logout`: revokes active session (header and/or cookie) and clears the session cookie.
 pub(crate) async fn logout(State(app): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
-    if let Some(raw) = cookie_value(&headers, SESSION_COOKIE).or_else(|| crate::guard::secret(&headers))
-        && let Some(sess) = app.store.runs.find_session_by_hash(&hash_secret(&raw)).await?
-    {
-        let _ = app.store.runs.revoke_session(&sess.id).await;
-    }
     let secure = cookie_is_secure(&app, &headers);
-    let mut resp = Json(json!({ "logged_out": true })).into_response();
-    resp.headers_mut().append(SET_COOKIE, clear_cookie(SESSION_COOKIE, "/", secure));
+    let clear = clear_cookie(SESSION_COOKIE, "/", secure);
+    let mut revoke_err: Option<Error> = None;
+    for raw in [crate::guard::secret(&headers), cookie_value(&headers, SESSION_COOKIE)].into_iter().flatten() {
+        match app.store.runs.find_session_by_hash(&hash_secret(&raw)).await {
+            Ok(Some(sess)) => {
+                if let Err(e) = app.store.runs.revoke_session(&sess.id).await {
+                    tracing::error!("logout failed to revoke session {}: {e}", sess.id);
+                    revoke_err = Some(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("logout failed to look up session: {e}");
+                revoke_err = Some(e);
+            }
+        }
+    }
+    let mut resp = match revoke_err {
+        Some(e) => ApiError::Store(e).into_response(),
+        None => Json(json!({ "logged_out": true })).into_response(),
+    };
+    resp.headers_mut().append(SET_COOKIE, clear);
     resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 }
@@ -932,6 +995,11 @@ pub(crate) async fn create_api_key(
     Auth(principal): Auth,
     Body(req): Body<CreateApiKeyRequest>,
 ) -> ApiResult<Response> {
+    if principal.kind == AuthKind::ApiKey {
+        return Err(ApiError::Forbidden(
+            "API keys cannot mint new API keys; use an interactive session or admin token",
+        ));
+    }
     let name = check_api_key_name(&req.name)?;
     let projects = normalize_project_scopes(&req.projects)?;
     let target_user_id = match (req.user_id, principal.user_id) {
@@ -991,11 +1059,7 @@ pub(crate) async fn create_api_key(
     }
 
     let now_ms = trk_store::now_ms();
-    let expires_at = match req.expires_in_secs {
-        Some(0) => return Err(Error::Invalid("expires_in_secs must be positive".into()).into()),
-        Some(secs) => Some(now_ms.saturating_add((secs.min(10 * 365 * 86_400) as i64).saturating_mul(1000))),
-        None => None,
-    };
+    let expires_at = req.expires_in_secs.map(|secs| compute_api_key_expiry(now_ms, secs)).transpose()?;
 
     let (raw_token, prefix, key_hash) = mint_api_key()?;
     let rec = ApiKeyRecord {
@@ -1025,8 +1089,13 @@ pub(crate) async fn revoke_api_key(
     Named(id): Named<i64>,
 ) -> ApiResult<Json<ApiKeyInfo>> {
     let existing = app.store.runs.get_api_key(ApiKeyId(id)).await?;
-    if !principal.is_system_admin && principal.user_id != Some(existing.user_id) {
-        return Err(ApiError::Forbidden("you may only revoke your own API keys"));
+    if !principal.is_system_admin {
+        if principal.user_id != Some(existing.user_id) {
+            return Err(ApiError::Forbidden("you may only revoke your own API keys"));
+        }
+        if principal.kind == AuthKind::ApiKey && principal.api_key_id != Some(existing.id) {
+            return Err(ApiError::Forbidden("an API key may only revoke itself; use a session to revoke other keys"));
+        }
     }
     let revoked = app.store.runs.revoke_api_key(ApiKeyId(id)).await?;
     Ok(Json(ApiKeyInfo::from(&revoked)))
@@ -1039,6 +1108,9 @@ pub(crate) async fn list_sessions(
     Auth(principal): Auth,
     Params(q): Params<ListScope>,
 ) -> ApiResult<Json<Vec<SessionInfo>>> {
+    if principal.kind == AuthKind::ApiKey && !principal.is_system_admin {
+        return Err(ApiError::Forbidden("API keys cannot list interactive sessions"));
+    }
     let filter_user = if q.all {
         principal.require_system_admin()?;
         None
@@ -1057,6 +1129,9 @@ pub(crate) async fn revoke_session(
     Auth(principal): Auth,
     Named(id): Named<String>,
 ) -> ApiResult<Json<SessionInfo>> {
+    if principal.kind == AuthKind::ApiKey && !principal.is_system_admin {
+        return Err(ApiError::Forbidden("API keys cannot revoke interactive sessions"));
+    }
     let existing = app.store.runs.get_session(&id).await?;
     if !principal.is_system_admin && principal.user_id != Some(existing.user_id) {
         return Err(ApiError::Forbidden("you may only revoke your own sessions"));
@@ -1089,17 +1164,8 @@ pub(crate) async fn patch_user(
     Body(patch): Body<PatchUserRequest>,
 ) -> ApiResult<Json<UserRecord>> {
     principal.require_system_admin()?;
-    let uid = UserId(id);
-    // Safeguard: prevent locking out the last active system admin when no static token is configured.
-    let removing_admin = patch.disabled == Some(true) || patch.role.is_some_and(|r| r != Role::Admin);
-    if removing_admin && app.options.token.is_none() {
-        let users = app.store.runs.list_users().await?;
-        let other_admins = users.iter().any(|u| u.id != uid && !u.disabled && u.role == Role::Admin);
-        if !other_admins {
-            return Err(Error::Conflict("cannot demote or disable the last active system admin".into()).into());
-        }
-    }
-    let updated = app.store.runs.patch_user(uid, &patch).await?;
+    let forbid_last_admin = app.options.token.is_none() && app.auth.is_enabled(&app.options.token);
+    let updated = app.store.runs.patch_user_guarded(UserId(id), &patch, forbid_last_admin).await?;
     Ok(Json(updated))
 }
 
@@ -1183,9 +1249,12 @@ mod tests {
 
         cfg.allowed_domains = vec!["acme.ai".into()];
         assert!(cfg.is_email_allowed("alice@acme.ai", Some("acme.ai")));
-        assert!(cfg.is_email_allowed("alice@acme.ai", None));
+        // Personal Google account with corporate email (hd = None) MUST be rejected!
+        assert!(!cfg.is_email_allowed("alice@acme.ai", None));
         assert!(!cfg.is_email_allowed("alice@acme.ai", Some("evil.ai")));
         assert!(!cfg.is_email_allowed("bob@gmail.com", None));
+        // Secondary Workspace alias domain with matching Workspace `hd` is accepted.
+        assert!(cfg.is_email_allowed("alice@alias.acme.ai", Some("acme.ai")));
 
         cfg.allowed_emails = vec!["guest@gmail.com".into()];
         assert!(cfg.is_email_allowed("guest@gmail.com", None));
@@ -1194,7 +1263,7 @@ mod tests {
 
     #[test]
     fn oauth_tx_seal_and_open_roundtrip() {
-        let rt = AuthRuntime::new(AuthConfig::default(), Some("super-secret-signing-token"), "store-1");
+        let rt = AuthRuntime::new(AuthConfig::default(), Some("super-secret-signing-token"));
         let tx = OAuthTx {
             state: "st-1".into(),
             nonce: "nn-1".into(),

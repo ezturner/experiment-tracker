@@ -2606,5 +2606,29 @@ every_mode!(auth_catalog_persists_users_members_keys_and_sessions, env, {
     assert!(final_store.runs.find_api_key_by_hash(&key_hash).await.unwrap().unwrap().revoked_at.is_some());
     assert!(final_store.runs.find_session_by_hash(&sess_hash).await.unwrap().unwrap().revoked_at.is_some());
     assert!(final_store.runs.get_user(u2.id).await.unwrap().disabled);
+
+    // Create an expired session, prune expired/revoked sessions, and verify pruning survives reopen.
+    let expired_hash = hash_secret("trk_s_expired_session_1234567890");
+    final_store
+        .runs
+        .create_session(&SessionRecord {
+            id: "sess_expired".into(),
+            user_id: u1.id,
+            token_hash: expired_hash.clone(),
+            created_at: 100,
+            expires_at: 500,
+            last_seen_at: Some(100),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let pruned = final_store.runs.prune_sessions(1_000).await.unwrap();
+    assert_eq!(pruned, 1);
+    assert!(final_store.runs.find_session_by_hash(&expired_hash).await.unwrap().is_none());
     final_store.close().await.unwrap();
+    drop(final_store);
+
+    let after_prune = env.open().await;
+    assert!(after_prune.runs.find_session_by_hash(&expired_hash).await.unwrap().is_none());
+    after_prune.close().await.unwrap();
 });

@@ -247,9 +247,13 @@ impl Adapter {
             text(input, "artifactID").ok_or_else(|| Error::invalid("createArtifactManifest needs artifactID"))?,
         )?;
         let detail = self.store.get_artifact_by_version_id(vid).await?;
-        if let Some(slug) = self.store.runs.project_slug(detail.artifact.project).await? {
-            principal.require_project(&slug, trk_core::auth::ProjectAction::Write)?;
-        }
+        let slug = self
+            .store
+            .runs
+            .project_slug(detail.artifact.project)
+            .await?
+            .ok_or_else(|| Error::NotFound("artifact project not found".into()))?;
+        principal.require_project(&slug, trk_core::auth::ProjectAction::Write)?;
         let name = text(input, "name").unwrap_or("wandb_manifest.json");
         let part = |s: &str| files::encode(s).replace('/', "%2F");
         let url = format!(
@@ -336,9 +340,13 @@ impl Adapter {
             text(input, "artifactID").ok_or_else(|| Error::invalid("commitArtifact needs artifactID"))?,
         )?;
         let before = self.store.get_artifact_by_version_id(vid).await?;
-        if let Some(slug) = self.store.runs.project_slug(before.artifact.project).await? {
-            principal.require_project(&slug, trk_core::auth::ProjectAction::Write)?;
-        }
+        let proj_slug = self
+            .store
+            .runs
+            .project_slug(before.artifact.project)
+            .await?
+            .ok_or_else(|| Error::NotFound("artifact project not found".into()))?;
+        principal.require_project(&proj_slug, trk_core::auth::ProjectAction::Write)?;
         let digest = if before.version.files.is_empty() { None } else { Some(manifest_digest(&before.version.files)) };
         let detail = self
             .store
@@ -365,9 +373,13 @@ impl Adapter {
             text(input, "artifactID").ok_or_else(|| Error::invalid("useArtifact needs artifactID"))?,
         )?;
         let before = self.store.get_artifact_by_version_id(vid).await?;
-        if let Some(slug) = self.store.runs.project_slug(before.artifact.project).await? {
-            principal.require_project(&slug, trk_core::auth::ProjectAction::Write)?;
-        }
+        let proj_slug = self
+            .store
+            .runs
+            .project_slug(before.artifact.project)
+            .await?
+            .ok_or_else(|| Error::NotFound("artifact project not found".into()))?;
+        principal.require_project(&proj_slug, trk_core::auth::ProjectAction::Write)?;
         let run = self.run(entity, project, run_name).await?;
         let detail = self
             .store
@@ -386,9 +398,13 @@ impl Adapter {
             text(input, "artifactID").ok_or_else(|| Error::invalid("alias mutation needs artifactID"))?,
         )?;
         let before = self.store.get_artifact_by_version_id(vid).await?;
-        if let Some(slug) = self.store.runs.project_slug(before.artifact.project).await? {
-            principal.require_project(&slug, trk_core::auth::ProjectAction::Write)?;
-        }
+        let proj_slug = self
+            .store
+            .runs
+            .project_slug(before.artifact.project)
+            .await?
+            .ok_or_else(|| Error::NotFound("artifact project not found".into()))?;
+        principal.require_project(&proj_slug, trk_core::auth::ProjectAction::Write)?;
         let aliases: Vec<String> = input
             .get("aliases")
             .and_then(Value::as_array)
@@ -443,9 +459,13 @@ impl Adapter {
         let vid = parse_artifact_id(raw)?;
         match self.store.get_artifact_by_version_id(vid).await {
             Ok(detail) => {
-                if let Some(slug) = self.store.runs.project_slug(detail.artifact.project).await? {
-                    principal.require_project(&slug, trk_core::auth::ProjectAction::Read)?;
-                }
+                let slug = self
+                    .store
+                    .runs
+                    .project_slug(detail.artifact.project)
+                    .await?
+                    .ok_or_else(|| Error::NotFound("artifact project not found".into()))?;
+                principal.require_project(&slug, trk_core::auth::ProjectAction::Read)?;
                 let (entity, project) = self.artifact_names(&detail).await?;
                 Ok(artifact_json(&detail, &entity, &project, &base_url(headers)))
             }
@@ -480,7 +500,7 @@ pub async fn upload_artifact_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
-    crate::principal_from(&extensions)
+    crate::principal_from(&extensions)?
         .require_project(&project_slug(&entity, &project), trk_core::auth::ProjectAction::Write)?;
     check_rel_path("artifact file", &name)?;
     let proj = app.project_record(&entity, &project).await?;
@@ -522,7 +542,7 @@ pub async fn download_artifact_file(
     extensions: axum::http::Extensions,
     Path((entity, project, version_id, name)): Path<(String, String, i64, String)>,
 ) -> Result<Response, Failure> {
-    crate::principal_from(&extensions)
+    crate::principal_from(&extensions)?
         .require_project(&project_slug(&entity, &project), trk_core::auth::ProjectAction::Read)?;
     check_rel_path("artifact file", &name)?;
     let proj = app.store.project(&project_slug(&entity, &project)).await?;

@@ -124,6 +124,10 @@ pub enum Op {
     },
     ApiKey(ApiKeyRecord),
     Session(SessionRecord),
+    /// Removes sessions that expired or were revoked at or before `before_ms`.
+    SessionPrune {
+        before_ms: i64,
+    },
 }
 
 /// What a new sample took the place of.
@@ -557,6 +561,15 @@ impl State {
             Op::Session(sess) => {
                 self.session_hashes.insert(sess.token_hash.clone(), sess.id.clone());
                 self.sessions.insert(sess.id.clone(), sess);
+            }
+            Op::SessionPrune { before_ms } => {
+                self.sessions.retain(|_, s| {
+                    let drop = s.expires_at <= before_ms || s.revoked_at.is_some_and(|r| r <= before_ms);
+                    if drop && self.session_hashes.get(&s.token_hash).is_some_and(|id| id == &s.id) {
+                        self.session_hashes.remove(&s.token_hash);
+                    }
+                    !drop
+                });
             }
         }
     }
@@ -1976,11 +1989,13 @@ impl State {
             .or_else(|| self.user_emails.get(&email).copied());
         let user = match existing.and_then(|id| self.users.get(&id).cloned()) {
             Some(mut u) => {
+                if u.disabled {
+                    return Err(Error::Forbidden("user account is disabled".into()));
+                }
                 if let Some(existing_sub) = &u.provider_sub
-                    && u.provider == provider
-                    && existing_sub != sub
+                    && (u.provider != provider || existing_sub != sub)
                 {
-                    return Err(Error::Conflict("email is already bound to a different OAuth subject".into()));
+                    return Err(Error::Conflict("email is already bound to a different OAuth identity".into()));
                 }
                 if let Some(&owner_id) = self.user_emails.get(&email)
                     && owner_id != u.id
@@ -2024,8 +2039,14 @@ impl State {
         Ok((user.clone(), vec![Op::User(user)]))
     }
 
-    pub fn plan_patch_user(&self, id: UserId, patch: &PatchUserRequest) -> Result<(UserRecord, Vec<Op>)> {
+    pub fn plan_patch_user(
+        &self,
+        id: UserId,
+        patch: &PatchUserRequest,
+        forbid_last_admin_removal: bool,
+    ) -> Result<(UserRecord, Vec<Op>)> {
         let mut user = self.get_user(id)?;
+        let was_active_admin = !user.disabled && user.role == Role::Admin;
         if let Some(name) = &patch.name {
             check_text("name", name, 256)?;
             let trimmed = name.trim();
@@ -2036,6 +2057,13 @@ impl State {
         }
         if let Some(disabled) = patch.disabled {
             user.disabled = disabled;
+        }
+        let still_active_admin = !user.disabled && user.role == Role::Admin;
+        if forbid_last_admin_removal && was_active_admin && !still_active_admin {
+            let other_admins = self.users.values().any(|u| u.id != id && !u.disabled && u.role == Role::Admin);
+            if !other_admins {
+                return Err(Error::Conflict("cannot demote or disable the last active system admin".into()));
+            }
         }
         user.updated_at = now_ms();
         Ok((user.clone(), vec![Op::User(user)]))
@@ -2108,14 +2136,24 @@ impl State {
         self.api_keys.values().filter(|k| user_id.is_none_or(|uid| k.user_id == uid)).cloned().collect()
     }
 
-    /// Debounced update of `last_used_at` (at most once per 60 seconds).
-    pub fn touch_api_key(&mut self, id: ApiKeyId, at_ms: i64) -> Option<Op> {
-        let key = self.api_keys.get_mut(&id)?;
-        if key.last_used_at.is_some_and(|prev| at_ms.saturating_sub(prev) < 60_000) {
-            return None;
+    /// Fast-path read check for debounced `last_used_at` update (skips revoked or recently touched keys).
+    pub fn needs_touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> bool {
+        self.api_keys.get(&id).is_some_and(|k| {
+            k.revoked_at.is_none() && k.last_used_at.is_none_or(|prev| at_ms.saturating_sub(prev) >= 60_000)
+        })
+    }
+
+    /// Plans a debounced `last_used_at` update from synced catalog state (never un-revokes a revoked key).
+    pub fn plan_touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> Vec<Op> {
+        let Some(key) = self.api_keys.get(&id) else {
+            return vec![];
+        };
+        if key.revoked_at.is_some() || key.last_used_at.is_some_and(|prev| at_ms.saturating_sub(prev) < 60_000) {
+            return vec![];
         }
-        key.last_used_at = Some(at_ms);
-        Some(Op::ApiKey(key.clone()))
+        let mut updated = key.clone();
+        updated.last_used_at = Some(at_ms);
+        vec![Op::ApiKey(updated)]
     }
 
     pub fn plan_create_session(&self, session: &SessionRecord) -> Result<(SessionRecord, Vec<Op>)> {
@@ -2126,7 +2164,26 @@ impl State {
         if self.sessions.contains_key(&session.id) || self.session_hashes.contains_key(&session.token_hash) {
             return Err(Error::Conflict("duplicate session".into()));
         }
-        Ok((session.clone(), vec![Op::Session(session.clone())]))
+        let mut ops = vec![Op::Session(session.clone())];
+        // Piggyback retention pruning of sessions expired or revoked more than 24h ago so
+        // catalog memory, snapshots, and DB tables stay bounded automatically.
+        let prune_before = session.created_at.saturating_sub(86_400_000);
+        if self.count_prunable_sessions(prune_before) > 0 {
+            ops.push(Op::SessionPrune { before_ms: prune_before });
+        }
+        Ok((session.clone(), ops))
+    }
+
+    pub fn count_prunable_sessions(&self, before_ms: i64) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.expires_at <= before_ms || s.revoked_at.is_some_and(|r| r <= before_ms))
+            .count()
+    }
+
+    pub fn plan_prune_sessions(&self, before_ms: i64) -> (usize, Vec<Op>) {
+        let n = self.count_prunable_sessions(before_ms);
+        if n == 0 { (0, vec![]) } else { (n, vec![Op::SessionPrune { before_ms }]) }
     }
 
     pub fn find_session_by_hash(&self, token_hash: &str) -> Option<SessionRecord> {
@@ -2150,14 +2207,24 @@ impl State {
         Ok((sess, vec![]))
     }
 
-    /// Debounced update of `last_seen_at` (at most once per 60 seconds).
-    pub fn touch_session(&mut self, id: &str, at_ms: i64) -> Option<Op> {
-        let sess = self.sessions.get_mut(id)?;
-        if sess.last_seen_at.is_some_and(|prev| at_ms.saturating_sub(prev) < 60_000) {
-            return None;
+    /// Fast-path read check for debounced `last_seen_at` update (skips revoked or recently touched sessions).
+    pub fn needs_touch_session(&self, id: &str, at_ms: i64) -> bool {
+        self.sessions.get(id).is_some_and(|s| {
+            s.revoked_at.is_none() && s.last_seen_at.is_none_or(|prev| at_ms.saturating_sub(prev) >= 60_000)
+        })
+    }
+
+    /// Plans a debounced `last_seen_at` update from synced catalog state (never un-revokes a revoked session).
+    pub fn plan_touch_session(&self, id: &str, at_ms: i64) -> Vec<Op> {
+        let Some(sess) = self.sessions.get(id) else {
+            return vec![];
+        };
+        if sess.revoked_at.is_some() || sess.last_seen_at.is_some_and(|prev| at_ms.saturating_sub(prev) < 60_000) {
+            return vec![];
         }
-        sess.last_seen_at = Some(at_ms);
-        Some(Op::Session(sess.clone()))
+        let mut updated = sess.clone();
+        updated.last_seen_at = Some(at_ms);
+        vec![Op::Session(updated)]
     }
 }
 

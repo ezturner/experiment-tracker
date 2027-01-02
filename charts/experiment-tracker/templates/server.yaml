@@ -198,6 +198,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret | toString | quote }}
                   key: "TRK_TOKEN"
+                  {{- if or $googleAuth (and .Values.auth .Values.auth.required) }}
+                  optional: true
+                  {{- end }}
             {{- if $needsPg }}
             - name: TRK_DATABASE_URL
               valueFrom:

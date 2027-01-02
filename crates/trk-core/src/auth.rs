@@ -13,6 +13,8 @@ pub const API_KEY_PREFIX: &str = "trk_k_";
 pub const SESSION_TOKEN_PREFIX: &str = "trk_s_";
 /// Name of the `HttpOnly` session cookie set after interactive sign-in.
 pub const SESSION_COOKIE: &str = "trk_session";
+/// Maximum allowed explicit API key lifetime (10 years).
+pub const MAX_API_KEY_TTL_SECS: u64 = 10 * 365 * 86_400;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -399,6 +401,21 @@ pub fn normalize_project_scopes(projects: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Computes a validated API key expiration timestamp (`now_ms + ttl_secs * 1000`).
+pub fn compute_api_key_expiry(now_ms: i64, ttl_secs: u64) -> Result<i64> {
+    if ttl_secs == 0 {
+        return Err(Error::Invalid("API key expiration must be positive".into()));
+    }
+    if ttl_secs > MAX_API_KEY_TTL_SECS {
+        return Err(Error::Invalid(format!("API key expiration cannot exceed {} days", MAX_API_KEY_TTL_SECS / 86_400)));
+    }
+    let delta_ms = i64::try_from(ttl_secs)
+        .ok()
+        .and_then(|s| s.checked_mul(1000))
+        .ok_or_else(|| Error::Invalid("API key expiration overflow".into()))?;
+    now_ms.checked_add(delta_ms).ok_or_else(|| Error::Invalid("API key expiration overflow".into()))
+}
+
 /// Computes the hex-encoded BLAKE3 digest of a credential secret (API key or session token).
 pub fn hash_secret(secret: &str) -> String {
     blake3::hash(secret.as_bytes()).to_hex().to_string()
@@ -663,5 +680,14 @@ mod tests {
         for bad in ["", "alice", "alice@", "@example.com", "a@b", "a b@example.com", "a@b@c.com"] {
             assert!(normalize_email(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn api_key_expiry_validation() {
+        assert!(compute_api_key_expiry(1_000, 0).is_err());
+        assert_eq!(compute_api_key_expiry(1_000, 60).unwrap(), 61_000);
+        assert!(compute_api_key_expiry(1_000, MAX_API_KEY_TTL_SECS).is_ok());
+        assert!(compute_api_key_expiry(1_000, MAX_API_KEY_TTL_SECS + 1).is_err());
+        assert!(compute_api_key_expiry(i64::MAX, 1).is_err());
     }
 }

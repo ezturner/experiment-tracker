@@ -84,7 +84,19 @@ async fn run() -> Result<(), JsValue> {
         page: Box::new(move |path| {
             let url = format!("{site}{path}");
             if path.starts_with("/auth/") {
-                return web_sys::window().is_some_and(|w| w.location().assign(&url).is_ok());
+                return web_sys::window().is_some_and(|w| {
+                    let target = if path == "/auth/login" {
+                        let loc = w.location();
+                        let cur_path = loc.pathname().unwrap_or_else(|_| "/".into());
+                        let cur_search = loc.search().unwrap_or_default();
+                        let next = format!("{cur_path}{cur_search}");
+                        let encoded = js_sys::encode_uri_component(&next).as_string().unwrap_or_else(|| "%2F".into());
+                        format!("{url}?next={encoded}")
+                    } else {
+                        url
+                    };
+                    w.location().assign(&target).is_ok()
+                });
             }
             // Nothing comes back when the browser blocks the tab.
             web_sys::window().and_then(|w| w.open_with_url_and_target(&url, "_blank").ok()).flatten().is_some()

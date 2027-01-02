@@ -630,10 +630,33 @@ fn auth_subcommand_manages_users_roles_and_keys() {
 
     let key_out = stdout(&run(
         &store_dir,
-        &["auth", "create-key", "--email", "ops@lab.ai", "--name", "ci-bot", "--role", "writer", "--projects", "east"],
+        &[
+            "auth",
+            "create-key",
+            "--email",
+            "ops@lab.ai",
+            "--name",
+            "ci-bot",
+            "--role",
+            "writer",
+            "--projects",
+            "east",
+            "--expires-days",
+            "7",
+        ],
     ));
     let raw_key = key_out.lines().last().unwrap_or("");
     assert!(raw_key.starts_with("trk_k_") && raw_key.len() > 30, "{key_out}");
+
+    // Zero or out-of-range expiration days must be rejected cleanly.
+    let zero_exp =
+        run(&store_dir, &["auth", "create-key", "--email", "ops@lab.ai", "--name", "bad0", "--expires-days", "0"]);
+    assert!(!zero_exp.status.success(), "zero expiry must fail");
+    let huge_exp = run(
+        &store_dir,
+        &["auth", "create-key", "--email", "ops@lab.ai", "--name", "badmax", "--expires-days", "999999"],
+    );
+    assert!(!huge_exp.status.success(), "out-of-range expiry must fail");
 
     let users = stdout(&run(&store_dir, &["auth", "list-users"]));
     assert!(users.contains("ops@lab.ai\tadmin\tlocal\tactive"), "{users}");

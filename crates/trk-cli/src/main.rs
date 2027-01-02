@@ -529,9 +529,22 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     .get_user_by_email(&email)
                     .await?
                     .ok_or_else(|| trk_core::Error::NotFound(format!("user '{email}' not found")))?;
+                if user.disabled {
+                    return Err(trk_core::Error::Forbidden(format!(
+                        "cannot create API key for disabled user '{}'",
+                        user.email
+                    )));
+                }
                 let (raw, prefix, key_hash) = trk_server::auth::mint_api_key()?;
                 let now = trk_store::now_ms();
-                let expires_at = expires_days.map(|d| now.saturating_add((d as i64).saturating_mul(86_400_000)));
+                let expires_at = expires_days
+                    .map(|days| {
+                        let secs = days
+                            .checked_mul(86_400)
+                            .ok_or_else(|| trk_core::Error::Invalid("API key expiration overflow".into()))?;
+                        trk_core::auth::compute_api_key_expiry(now, secs)
+                    })
+                    .transpose()?;
                 let rec = st
                     .runs
                     .create_api_key(&trk_core::auth::ApiKeyRecord {

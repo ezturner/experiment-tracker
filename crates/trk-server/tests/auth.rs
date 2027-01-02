@@ -483,6 +483,20 @@ async fn google_oauth_rejects_forged_expired_wrong_domain_and_csrf_callbacks() {
     bad_hd.hd = Some("other.ai".into());
     let r = run_google_login(&http, &api.base, &idp, None, bad_hd).await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // Error callbacks must clear `trk_oauth_tx` so stale transactions cannot be replayed.
+    assert!(
+        r.headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|c| c.starts_with("trk_oauth_tx=;") && c.contains("Max-Age=0"))
+    );
+
+    // Missing `hd` claim for a Workspace domain in `allowed_domains` (e.g. consumer Google account) -> 403!
+    let mut missing_hd = MockClaimsSpec::google_user("sub-3b", "personal@acme.ai");
+    missing_hd.hd = None;
+    let r = run_google_login(&http, &api.base, &idp, None, missing_hd).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
     // Wrong nonce -> 400.
     let mut bad_nonce = MockClaimsSpec::google_user("sub-4", "user@acme.ai");
@@ -671,6 +685,22 @@ async fn rbac_project_memberships_scoped_api_keys_sql_mcp_and_compat() {
     })))
     .await
     .ok();
+    // Mixed JSON-RPC 2.0 MCP batch evaluates each entry independently (authorized + unauthorized + notification).
+    let batch = api
+        .send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!([
+            { "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": { "name": "list_runs", "arguments": { "project": "alpha" } } },
+            { "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": { "name": "list_runs", "arguments": { "project": "beta" } } },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" }
+        ])))
+        .await
+        .ok()
+        .json();
+    let arr = batch.as_array().expect("JSON-RPC batch array");
+    assert_eq!(arr.len(), 2, "notification produces no response: {batch}");
+    assert_eq!(arr[0]["id"], 10);
+    assert!(arr[0].get("result").is_some(), "authorized call succeeded: {batch}");
+    assert_eq!(arr[1]["id"], 11);
+    assert_eq!(arr[1]["error"]["code"], -32003, "unauthorized call returned per-item JSON-RPC error: {batch}");
 
     // Project-scoped Admin grant for Alice on `alpha`:
     // 1) Using her `viewer`-capped API key (`alice_key`), she STILL cannot mint a `writer` key (no escalation!).
@@ -686,20 +716,21 @@ async fn rbac_project_memberships_scoped_api_keys_sql_mcp_and_compat() {
     )
     .await
     .error(403, "Forbidden");
-    // 2) Using an `admin`-capped key scoped to `alpha` (or an interactive session), she CAN manage `alpha`
-    //    and mint an `alpha`-scoped Writer key!
+    // 2) Even an `admin`-capped API key cannot mint new API keys (key minting requires an interactive session or
+    //    system-admin static token so a leaked API key cannot self-propagate), nor list/revoke interactive sessions.
     let alice_admin_key = mint(alice_id, "alice-alpha-admin", "admin", vec!["alpha"]).await.ok().json()["token"]
         .as_str()
         .unwrap()
         .to_owned();
-    let alice_alpha_key_resp = api
-        .send(
-            bearer(Method::POST, "/v1/auth/api-keys", &alice_admin_key)
-                .json(&json!({ "name": "alpha-ci", "role": "writer", "projects": ["alpha"] })),
-        )
-        .await
-        .ok()
-        .json();
+    api.send(
+        bearer(Method::POST, "/v1/auth/api-keys", &alice_admin_key)
+            .json(&json!({ "name": "alpha-ci-blocked", "role": "writer", "projects": ["alpha"] })),
+    )
+    .await
+    .error(403, "Forbidden");
+    api.send(bearer(Method::GET, "/v1/auth/sessions", &alice_key)).await.error(403, "Forbidden");
+    // Mint an `alpha`-scoped Writer key for Alice via admin token.
+    let alice_alpha_key_resp = mint(alice_id, "alpha-ci", "writer", vec!["alpha"]).await.ok().json();
     let alice_alpha_key = alice_alpha_key_resp["token"].as_str().unwrap().to_owned();
     let alice_alpha_key_id = alice_alpha_key_resp["api_key"]["id"].as_i64().unwrap();
     // Scoped Writer key can write `alpha`, CANNOT delete `alpha`, CANNOT read `beta`.
@@ -756,8 +787,12 @@ async fn rbac_project_memberships_scoped_api_keys_sql_mcp_and_compat() {
         .ok();
     }
 
-    // Revoking key immediately rejects with 401.
-    api.send(bearer(Method::DELETE, &format!("/v1/auth/api-keys/{alice_alpha_key_id}"), &alice_key)).await.ok();
+    // A non-admin API key CANNOT revoke another key of the same user, but CAN self-revoke!
+    api.send(bearer(Method::DELETE, &format!("/v1/auth/api-keys/{alice_alpha_key_id}"), &alice_key))
+        .await
+        .error(403, "Forbidden");
+    // Self-revoking key immediately rejects with 401.
+    api.send(bearer(Method::DELETE, &format!("/v1/auth/api-keys/{alice_alpha_key_id}"), &alice_alpha_key)).await.ok();
     api.send(bearer(Method::GET, "/v1/auth/me", &alice_alpha_key)).await.error(401, "Unauthorized");
 
     // Disabling user immediately rejects all their remaining keys with 401.

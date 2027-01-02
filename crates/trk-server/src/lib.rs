@@ -118,7 +118,7 @@ fn build_app(store: Arc<Store>, options: Options, draining: tokio::sync::watch::
         tracing::error!("falling back to DataFusion SQL engine: {e}");
         Arc::new(trk_sql::Sql::new(store.clone()))
     });
-    let auth_runtime = auth::AuthRuntime::new(options.auth.clone(), options.token.as_deref(), &store.store_id);
+    let auth_runtime = auth::AuthRuntime::new(options.auth.clone(), options.token.as_deref());
     let state: Shared = Arc::new(App {
         queries: query::Queries::new(result_cache_bytes, cores.max(4)),
         sql: sql_engine.clone(),
@@ -283,6 +283,28 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         return Err(Error::invalid("the token must have at least 16 characters"));
     }
     options.auth.validate()?;
+    let is_cluster = cfg.mode == trk_store::Mode::Cluster
+        || cfg.backends.catalog == trk_store::CatalogBackend::PostgresCluster;
+    if is_cluster
+        && options.auth.is_enabled(&options.token)
+        && options.auth.secret.is_none()
+        && options.token.is_none()
+        && options.auth.google.is_none()
+    {
+        return Err(Error::invalid(
+            "cluster mode with --auth-required needs --auth-secret (TRK_AUTH_SECRET), --token, or Google OAuth so replicas share a signing key",
+        ));
+    }
+    if cfg.mode == trk_store::Mode::Cluster
+        && options.auth.is_enabled(&options.token)
+        && options.auth.secret.is_none()
+        && options.token.is_none()
+        && options.auth.google.is_none()
+    {
+        return Err(Error::invalid(
+            "cluster mode with --auth-required needs --auth-secret (TRK_AUTH_SECRET), --token, or Google OAuth",
+        ));
+    }
     if !routes::is_origin(&options.perfetto) {
         return Err(Error::Invalid(format!("'{}' is not an origin such as https://ui.perfetto.dev", options.perfetto)));
     }

@@ -851,7 +851,15 @@ async fn authorize_optional_project(
     match readable.as_slice() {
         [] => Err(ApiError::Forbidden("insufficient permissions (read) for any project")),
         [only] => Ok(Some(only.clone())),
-        _ => Ok(None),
+        many => {
+            const MAX_SHOWN: usize = 12;
+            let preview = if many.len() > MAX_SHOWN {
+                format!("{} (+{} more)", many[..MAX_SHOWN].join(", "), many.len() - MAX_SHOWN)
+            } else {
+                many.join(", ")
+            };
+            Err(Error::Invalid(format!("several projects are available; pass project: {preview}")).into())
+        }
     }
 }
 
@@ -1163,21 +1171,44 @@ async fn patch_artifact(
     Ok(Json(app.store.patch_artifact(&project, &name, &version_or_alias, &patch).await?))
 }
 
-async fn authorize_mcp_item(app: &Shared, principal: &Principal, item: &mut Value) -> ApiResult<()> {
+async fn authorize_mcp_item(
+    app: &Shared,
+    principal: &Principal,
+    cached_default_project: &mut Option<ApiResult<Option<String>>>,
+    item: &mut Value,
+) -> ApiResult<()> {
     if item.get("method").and_then(Value::as_str) != Some("tools/call") {
         return Ok(());
     }
-    let requested = item
-        .get("params")
-        .and_then(|p| p.get("arguments"))
-        .and_then(|a| a.get("project"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(resolved) = authorize_optional_project(app, principal, requested.as_deref()).await?
+    let raw_project = item.get("params").and_then(|p| p.get("arguments")).and_then(|a| a.get("project"));
+    let requested = match raw_project {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(Error::Invalid("'project' argument must be a string").into()),
+    };
+    let resolved = if let Some(slug) = requested.as_deref().filter(|s| !s.is_empty()) {
+        principal.require_project(slug, ProjectAction::Read)?;
+        Some(slug.to_owned())
+    } else {
+        if cached_default_project.is_none() {
+            *cached_default_project = Some(authorize_optional_project(app, principal, None).await);
+        }
+        match cached_default_project.as_ref().expect("populated above") {
+            Ok(opt) => opt.clone(),
+            Err(ApiError::Forbidden(msg)) => return Err(ApiError::Forbidden(msg)),
+            Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+            Err(ApiError::Store(e)) => return Err(ApiError::Store(e.clone())),
+            Err(ApiError::Request(s, m)) => return Err(ApiError::Request(*s, m.clone())),
+        }
+    };
+    if let Some(resolved) = resolved
         && requested.as_deref().is_none_or(str::is_empty)
         && let Some(params) = item.get_mut("params").and_then(Value::as_object_mut)
     {
         let args = params.entry("arguments").or_insert_with(|| json!({}));
+        if args.is_null() {
+            *args = json!({});
+        }
         if let Some(obj) = args.as_object_mut() {
             obj.insert("project".into(), Value::String(resolved));
         }
@@ -1186,17 +1217,55 @@ async fn authorize_mcp_item(app: &Shared, principal: &Principal, item: &mut Valu
 }
 
 /// JSON-RPC 2.0 MCP endpoint over HTTP.
-async fn mcp(State(app): State<Shared>, Auth(principal): Auth, Body(mut message): Body<Value>) -> ApiResult<Response> {
-    match &mut message {
+async fn mcp(State(app): State<Shared>, Auth(principal): Auth, Body(message): Body<Value>) -> ApiResult<Response> {
+    const MAX_MCP_BATCH: usize = 32;
+    let mut cached_default = None;
+    match message {
+        Value::Array(items) if items.is_empty() || items.len() > MAX_MCP_BATCH => {
+            Ok(match app.mcp.handle(Value::Array(items)).await {
+                Some(reply) => Json(reply).into_response(),
+                None => StatusCode::ACCEPTED.into_response(),
+            })
+        }
         Value::Array(items) => {
-            for item in items {
-                authorize_mcp_item(&app, &principal, item).await?;
+            let mut replies = Vec::with_capacity(items.len());
+            for mut item in items {
+                let id = item.get("id").cloned();
+                match authorize_mcp_item(&app, &principal, &mut cached_default, &mut item).await {
+                    Ok(()) => {
+                        if let Some(reply) = app.mcp.handle(item).await {
+                            replies.push(reply);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(id) = id {
+                            let msg = match err {
+                                ApiError::Forbidden(m) => m.to_owned(),
+                                ApiError::Store(e) => e.to_string(),
+                                ApiError::Unauthorized => "unauthorized".into(),
+                                ApiError::Request(_, m) => m,
+                            };
+                            replies.push(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32003, "message": msg }
+                            }));
+                        }
+                    }
+                }
+            }
+            if replies.is_empty() {
+                Ok(StatusCode::ACCEPTED.into_response())
+            } else {
+                Ok(Json(Value::Array(replies)).into_response())
             }
         }
-        single => authorize_mcp_item(&app, &principal, single).await?,
+        mut single => {
+            authorize_mcp_item(&app, &principal, &mut cached_default, &mut single).await?;
+            Ok(match app.mcp.handle(single).await {
+                Some(reply) => Json(reply).into_response(),
+                None => StatusCode::ACCEPTED.into_response(),
+            })
+        }
     }
-    Ok(match app.mcp.handle(message).await {
-        Some(reply) => Json(reply).into_response(),
-        None => StatusCode::ACCEPTED.into_response(),
-    })
 }

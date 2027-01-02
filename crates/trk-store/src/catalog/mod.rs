@@ -802,8 +802,17 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn patch_user(&self, id: UserId, patch: &PatchUserRequest) -> Result<UserRecord> {
+        self.patch_user_guarded(id, patch, false).await
+    }
+
+    async fn patch_user_guarded(
+        &self,
+        id: UserId,
+        patch: &PatchUserRequest,
+        forbid_last_admin_removal: bool,
+    ) -> Result<UserRecord> {
         let patch = patch.clone();
-        self.write(|s| s.plan_patch_user(id, &patch)).await
+        self.write(|s| s.plan_patch_user(id, &patch, forbid_last_admin_removal)).await
     }
 
     async fn get_user(&self, id: UserId) -> Result<UserRecord> {
@@ -845,6 +854,9 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn user_memberships(&self, user_id: UserId) -> Result<Vec<ProjectMembership>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
         self.read(|s| Ok(s.user_memberships(user_id)))
     }
 
@@ -879,11 +891,10 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> Result<()> {
-        let op = self.inner.state.write().touch_api_key(id, at_ms);
-        match op {
-            Some(op) => self.write(|_| Ok(((), vec![op.clone()]))).await,
-            None => Ok(()),
+        if !self.read(|s| Ok(s.needs_touch_api_key(id, at_ms)))? {
+            return Ok(());
         }
+        self.write(|s| Ok(((), s.plan_touch_api_key(id, at_ms)))).await
     }
 
     async fn create_session(&self, session: &SessionRecord) -> Result<SessionRecord> {
@@ -918,15 +929,26 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn touch_session(&self, id: &str, at_ms: i64) -> Result<()> {
-        let op = self.inner.state.write().touch_session(id, at_ms);
-        match op {
-            Some(op) => self.write(|_| Ok(((), vec![op.clone()]))).await,
-            None => Ok(()),
+        if !self.read(|s| Ok(s.needs_touch_session(id, at_ms)))? {
+            return Ok(());
         }
+        let id = id.to_owned();
+        self.write(|s| Ok(((), s.plan_touch_session(&id, at_ms)))).await
+    }
+
+    async fn prune_sessions(&self, before_ms: i64) -> Result<usize> {
+        if self.read(|s| Ok(s.count_prunable_sessions(before_ms)))? == 0 {
+            return Ok(0);
+        }
+        self.write(|s| Ok(s.plan_prune_sessions(before_ms))).await
     }
 
     async fn ping(&self) -> Result<()> {
         self.inner.journal.ping().await
+    }
+
+    fn is_shared(&self) -> bool {
+        self.inner.journal.shared()
     }
 
     async fn run_row_patch(&self, run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
@@ -957,5 +979,95 @@ impl RunStoreV4 for Catalog {
 
     fn attach_events(&self, events: Arc<crate::events::EventBus>) {
         *self.inner.events.write() = Some(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use trk_core::auth::hash_secret;
+
+    struct ToggleFailJournal {
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Journal for ToggleFailJournal {
+        async fn commit(&self, _: Option<Turn>, _: Arc<Vec<Op>>) -> Result<()> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::Unavailable("injected journal failure".into()));
+            }
+            Ok(())
+        }
+        async fn ping(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_api_key_and_session_never_mutate_memory_on_journal_failure() {
+        let journal = Arc::new(ToggleFailJournal { fail: AtomicBool::new(false) });
+        struct Wrap(Arc<ToggleFailJournal>);
+        #[async_trait]
+        impl Journal for Wrap {
+            async fn commit(&self, t: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
+                self.0.commit(t, ops).await
+            }
+            async fn ping(&self) -> Result<()> {
+                self.0.ping().await
+            }
+        }
+        let cat = Catalog::new(State::default(), Box::new(Wrap(journal.clone())));
+        let u = cat
+            .create_user(&CreateUserRequest {
+                email: "durability@lab.ai".into(),
+                name: None,
+                role: Role::Writer,
+                disabled: false,
+            })
+            .await
+            .unwrap();
+        let key = cat
+            .create_api_key(&ApiKeyRecord {
+                id: ApiKeyId(0),
+                user_id: u.id,
+                name: "k1".into(),
+                prefix: "trk_k_12345678".into(),
+                key_hash: hash_secret("trk_k_durability_test_1234567890"),
+                role: Role::Writer,
+                projects: vec![],
+                created_at: 1_000,
+                expires_at: None,
+                last_used_at: None,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        cat.create_session(&SessionRecord {
+            id: "sess_dur".into(),
+            user_id: u.id,
+            token_hash: hash_secret("trk_s_durability_test_1234567890"),
+            created_at: 1_000,
+            expires_at: 1_000_000,
+            last_seen_at: Some(1_000),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+        // Inject journal failure: touch must fail AND leave in-memory timestamps completely unchanged!
+        journal.fail.store(true, Ordering::Relaxed);
+        assert!(cat.touch_api_key(key.id, 100_000).await.is_err());
+        assert!(cat.touch_session("sess_dur", 100_000).await.is_err());
+        assert_eq!(cat.get_api_key(key.id).await.unwrap().last_used_at, None);
+        assert_eq!(cat.get_session("sess_dur").await.unwrap().last_seen_at, Some(1_000));
+
+        // Once journal recovers, the same timestamp is NOT suppressed by a stale debounce window.
+        journal.fail.store(false, Ordering::Relaxed);
+        cat.touch_api_key(key.id, 100_000).await.unwrap();
+        cat.touch_session("sess_dur", 100_000).await.unwrap();
+        assert_eq!(cat.get_api_key(key.id).await.unwrap().last_used_at, Some(100_000));
+        assert_eq!(cat.get_session("sess_dur").await.unwrap().last_seen_at, Some(100_000));
     }
 }

@@ -94,7 +94,7 @@ pub async fn upload(
     Path((entity, project, run, name)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
-    crate::principal_from(&extensions)
+    crate::principal_from(&extensions)?
         .require_project(&crate::project_slug(&entity, &project), trk_core::auth::ProjectAction::Write)?;
     let run = app.run(&entity, &project, &run).await?;
     app.store.save_file(run.id, &name, body.clone()).await?;
@@ -112,7 +112,7 @@ pub async fn download(
     extensions: axum::http::Extensions,
     Path((entity, project, run, name)): Path<(String, String, String, String)>,
 ) -> Result<Response, Failure> {
-    crate::principal_from(&extensions)
+    crate::principal_from(&extensions)?
         .require_project(&crate::project_slug(&entity, &project), trk_core::auth::ProjectAction::Read)?;
     let run = app.run(&entity, &project, &run).await?;
     let bytes = app.store.read_file(run.id, &name).await?;

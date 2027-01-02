@@ -420,6 +420,15 @@ class ChartTest(unittest.TestCase):
         self.assertIn("secretKeyRef", env["TRK_GOOGLE_CLIENT_ID"]["valueFrom"])
         self.assertIn("secretKeyRef", env["TRK_GOOGLE_CLIENT_SECRET"]["valueFrom"])
         self.assertTrue(env["TRK_AUTH_SECRET"]["valueFrom"]["secretKeyRef"]["optional"])
+        # Google-only deployments must allow omitting TRK_TOKEN from the Secret.
+        self.assertTrue(env["TRK_TOKEN"]["valueFrom"]["secretKeyRef"]["optional"])
+
+        # Default static-token profiles keep TRK_TOKEN required (no optional: true).
+        default_env = {
+            item["name"]: item
+            for item in render("cluster")["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertNotIn("optional", default_env["TRK_TOKEN"]["valueFrom"]["secretKeyRef"])
 
     def test_unsafe_settings_are_rejected(self):
         for settings in (

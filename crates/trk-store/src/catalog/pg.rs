@@ -591,14 +591,27 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "updated_at": "bigint" => |u| u.updated_at,
         "last_login_at": "bigint" => |u| u.last_login_at,
     });
-    upsert!(tx, latest(pick!(ops, ProjectMember), |m| (m.project.clone(), m.user_id)), "trk_project_members", "project, user_id", {
+    let mut final_members: BTreeMap<(&str, UserId), Option<&ProjectMembership>> = BTreeMap::new();
+    for op in ops {
+        match op {
+            Op::ProjectMember(m) => {
+                final_members.insert((m.project.as_str(), m.user_id), Some(m));
+            }
+            Op::ProjectMemberRemove { project, user_id } => {
+                final_members.insert((project.as_str(), *user_id), None);
+            }
+            _ => {}
+        }
+    }
+    let upsert_members: Vec<&ProjectMembership> = final_members.values().filter_map(|v| *v).collect();
+    upsert!(tx, upsert_members, "trk_project_members", "project, user_id", {
         "project": "text" => |m| m.project.as_str(),
         "user_id": "bigint" => |m| m.user_id.0,
         "role": "text" => |m| m.role.as_str(),
         "updated_at": "bigint" => |m| m.updated_at,
     });
-    for op in ops {
-        if let Op::ProjectMemberRemove { project, user_id } = op {
+    for ((project, user_id), state) in final_members {
+        if state.is_none() {
             sqlx::query("DELETE FROM trk_project_members WHERE project = $1 AND user_id = $2")
                 .bind(project)
                 .bind(user_id.0)
@@ -629,6 +642,17 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "last_seen_at": "bigint" => |sess| sess.last_seen_at,
         "revoked_at": "bigint" => |sess| sess.revoked_at,
     });
+    for op in ops {
+        if let Op::SessionPrune { before_ms } = op {
+            sqlx::query(
+                "DELETE FROM trk_sessions WHERE expires_at <= $1 OR (revoked_at IS NOT NULL AND revoked_at <= $1)",
+            )
+            .bind(before_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+    }
     for op in ops {
         if let Op::Sample { runs, ours } = op {
             let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();

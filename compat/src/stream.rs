@@ -685,7 +685,7 @@ pub async fn file_stream(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, Failure> {
-    crate::principal_from(&extensions)
+    crate::principal_from(&extensions)?
         .require_project(&crate::project_slug(&entity, &project), trk_core::auth::ProjectAction::Write)?;
     let run = app.run(&entity, &project, &run).await?;
     let gzip = headers.get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));

@@ -82,7 +82,7 @@ fn is_public_auth_route(method: &Method, path: &str) -> bool {
     )
 }
 
-fn csrf_origin_ok(app: &Shared, headers: &HeaderMap) -> bool {
+fn csrf_origin_ok(app: &Shared, headers: &HeaderMap, authority: Option<&str>) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && site.eq_ignore_ascii_case("cross-site")
     {
@@ -100,19 +100,21 @@ fn csrf_origin_ok(app: &Shared, headers: &HeaderMap) -> bool {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.eq_ignore_ascii_case("same-origin"));
     };
-    if let Some(pub_url) = &app.auth.config.public_url
-        && origin.eq_ignore_ascii_case(pub_url.trim_end_matches('/'))
-    {
+    if app.options.cors_origin.iter().any(|allowed| allowed != "*" && allowed.eq_ignore_ascii_case(&origin)) {
         return true;
     }
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let expected_http = format!("http://{host}");
-        let expected_https = format!("https://{host}");
-        if origin.eq_ignore_ascii_case(&expected_http) || origin.eq_ignore_ascii_case(&expected_https) {
+    if let Some(pub_url) = &app.auth.config.public_url {
+        return origin.eq_ignore_ascii_case(pub_url.trim_end_matches('/'));
+    }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).or(authority);
+    if let Some(host) = host {
+        let expected_scheme = if auth::cookie_is_secure(app, headers) { "https" } else { "http" };
+        let expected = format!("{expected_scheme}://{host}");
+        if origin.eq_ignore_ascii_case(&expected) {
             return true;
         }
     }
-    app.options.cors_origin.iter().any(|allowed| allowed != "*" && allowed.eq_ignore_ascii_case(&origin))
+    false
 }
 
 async fn resolve_principal(app: &Shared, headers: &HeaderMap) -> Option<Principal> {
@@ -126,6 +128,12 @@ async fn resolve_principal(app: &Shared, headers: &HeaderMap) -> Option<Principa
         && same(&raw, static_token)
     {
         return Some(Principal::static_token());
+    }
+
+    // In multi-node cluster mode, ensure revocations, disabled users, and role demotions
+    // committed on other replicas are visible immediately before authorizing this request.
+    if app.store.runs.is_shared() {
+        let _ = app.store.runs.sync().await;
     }
 
     let now_ms = trk_store::now_ms();
@@ -193,12 +201,12 @@ pub async fn check(State(app): State<Shared>, mut request: Request, next: Next) 
         request.extensions_mut().insert(Principal::local_open());
     } else if !open || path == "/v1/auth/logout" {
         let has_cookie = auth::cookie_value(request.headers(), SESSION_COOKIE).is_some();
-        let has_header = secret(request.headers()).is_some();
         let is_state_changing = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
 
+        let authority = request.uri().authority().map(|a| a.as_str().to_owned());
         if path == "/v1/auth/logout" {
-            // Protect cookie-driven logout against login/logout CSRF too.
-            if has_cookie && !has_header && !csrf_origin_ok(&app, request.headers()) {
+            // Protect cookie-driven logout against login/logout CSRF whenever a session cookie is sent.
+            if has_cookie && !csrf_origin_ok(&app, request.headers(), authority.as_deref()) {
                 return ApiError::Forbidden("cross-site cookie request rejected").into_response();
             }
         } else {
@@ -212,7 +220,7 @@ pub async fn check(State(app): State<Shared>, mut request: Request, next: Next) 
             }
             if principal.transport == AuthTransport::Cookie
                 && is_state_changing
-                && !csrf_origin_ok(&app, request.headers())
+                && !csrf_origin_ok(&app, request.headers(), authority.as_deref())
             {
                 return ApiError::Forbidden("cross-site cookie request rejected").into_response();
             }

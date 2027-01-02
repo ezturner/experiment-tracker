@@ -58,8 +58,10 @@ pub fn is_api_path(path: &str) -> bool {
     path == "/graphql" || path.starts_with("/files/")
 }
 
-pub(crate) fn principal_from(ext: &axum::http::Extensions) -> trk_core::auth::Principal {
-    ext.get::<trk_core::auth::Principal>().cloned().unwrap_or_else(trk_core::auth::Principal::local_open)
+pub(crate) fn principal_from(ext: &axum::http::Extensions) -> Result<trk_core::auth::Principal> {
+    ext.get::<trk_core::auth::Principal>()
+        .cloned()
+        .ok_or_else(|| Error::Forbidden("authentication context missing".into()))
 }
 
 pub fn router(store: Arc<Store>) -> Router {

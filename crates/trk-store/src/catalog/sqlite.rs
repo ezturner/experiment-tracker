@@ -818,7 +818,20 @@ async fn write_ops(tx: &mut SqliteConnection, ops: &[Op]) -> Result<()> {
         qb.build().execute(&mut *tx).await.map_err(db)?;
     }
 
-    let members = latest(pick!(ops, ProjectMember), |m| (m.project.clone(), m.user_id));
+    let mut final_members: std::collections::BTreeMap<(&str, UserId), Option<&ProjectMembership>> =
+        std::collections::BTreeMap::new();
+    for op in ops {
+        match op {
+            Op::ProjectMember(m) => {
+                final_members.insert((m.project.as_str(), m.user_id), Some(m));
+            }
+            Op::ProjectMemberRemove { project, user_id } => {
+                final_members.insert((project.as_str(), *user_id), None);
+            }
+            _ => {}
+        }
+    }
+    let members: Vec<&ProjectMembership> = final_members.values().filter_map(|v| *v).collect();
     for chunk in members.chunks((MAX_BIND_VARS / 4).max(1)) {
         let mut qb: QueryBuilder<Sqlite> =
             QueryBuilder::new("INSERT INTO trk_project_members (project, user_id, role, updated_at) ");
@@ -828,8 +841,8 @@ async fn write_ops(tx: &mut SqliteConnection, ops: &[Op]) -> Result<()> {
         qb.push(" ON CONFLICT(project, user_id) DO UPDATE SET role=excluded.role, updated_at=excluded.updated_at");
         qb.build().execute(&mut *tx).await.map_err(db)?;
     }
-    for op in ops {
-        if let Op::ProjectMemberRemove { project, user_id } = op {
+    for ((project, user_id), state) in final_members {
+        if state.is_none() {
             sqlx::query("DELETE FROM trk_project_members WHERE project = ? AND user_id = ?")
                 .bind(project)
                 .bind(user_id.0)
@@ -888,6 +901,18 @@ async fn write_ops(tx: &mut SqliteConnection, ops: &[Op]) -> Result<()> {
              revoked_at=excluded.revoked_at",
         );
         qb.build().execute(&mut *tx).await.map_err(db)?;
+    }
+    for op in ops {
+        if let Op::SessionPrune { before_ms } = op {
+            sqlx::query(
+                "DELETE FROM trk_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)",
+            )
+            .bind(before_ms)
+            .bind(before_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
     }
 
     for op in ops {
@@ -1407,4 +1432,92 @@ async fn read_state(conn: &mut SqliteConnection) -> Result<State> {
     }
 
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Mode, Store, StoreConfig};
+    use trk_core::auth::{CreateUserRequest, hash_secret};
+
+    #[tokio::test]
+    async fn sqlite_v1_to_v2_upgrade_and_readonly_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.sqlite");
+
+        // Create a pure schema v1 SQLite database (no `trk_users` / auth tables yet) with one project.
+        let pool = connect_pool(&db_path, false, false).await.unwrap();
+        let mut tx = begin_immediate(&pool).await.unwrap();
+        for stmt in [
+            "CREATE TABLE trk_schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            "CREATE TABLE trk_instance (id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, store_id TEXT, next_ids TEXT)",
+            "INSERT INTO trk_instance (id, epoch, store_id) VALUES (1, 1, 'legacy-v1-store')",
+        ] {
+            sqlx::query(stmt).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(include_str!("schema_sqlite.sql"))).await.unwrap();
+        sqlx::query("INSERT INTO trk_schema_migrations (version, applied_at) VALUES (1, 1000)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO trk_projects (project_id, org, slug, created_at) VALUES (1, 'local', 'legacy-proj', 1000)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        pool.close().await;
+
+        // 1) Read-only open on a v1 catalog without auth tables must succeed without errors.
+        let ro = load(&db_path, true).await.unwrap();
+        assert_eq!(ro.store_id.as_deref(), Some("legacy-v1-store"));
+        assert!(ro.state.project("legacy-proj").is_ok());
+        assert!(ro.state.list_users().is_empty());
+        ro.pool.close().await;
+
+        // 2) Opening via Store::open runs migration v2 in place while preserving existing projects.
+        let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dir.path()) };
+        let store = Store::open(cfg.clone()).await.unwrap();
+        let projects = store.runs.list_projects().await.unwrap();
+        assert!(projects.iter().any(|(p, _)| p.slug == "legacy-proj"));
+
+        let u = store
+            .runs
+            .create_user(&CreateUserRequest {
+                email: "upgraded@lab.ai".into(),
+                name: Some("Upgraded".into()),
+                role: Role::Admin,
+                disabled: false,
+            })
+            .await
+            .unwrap();
+        let key_hash = hash_secret("trk_k_upgrade_test_secret_123456");
+        store
+            .runs
+            .create_api_key(&ApiKeyRecord {
+                id: ApiKeyId(0),
+                user_id: u.id,
+                name: "k".into(),
+                prefix: "trk_k_upgrade".into(),
+                key_hash: key_hash.clone(),
+                role: Role::Admin,
+                projects: vec![],
+                created_at: 2_000,
+                expires_at: None,
+                last_used_at: None,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        drop(store);
+
+        // 3) Reopen and verify both legacy project and post-upgrade auth state persisted at schema v2.
+        let reopened = Store::open(cfg).await.unwrap();
+        assert!(reopened.runs.list_projects().await.unwrap().iter().any(|(p, _)| p.slug == "legacy-proj"));
+        assert_eq!(reopened.runs.get_user_by_email("upgraded@lab.ai").await.unwrap().unwrap().id, u.id);
+        assert!(reopened.runs.find_api_key_by_hash(&key_hash).await.unwrap().is_some());
+        reopened.close().await.unwrap();
+    }
 }

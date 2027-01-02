@@ -112,7 +112,7 @@
         <div class="meta" id="me-meta"></div>
       </div>
       <div class="row" style="margin-bottom: 14px;">
-        <a class="btn primary" href="/">Open Tracker UI</a>
+        <a id="open-ui-btn" class="btn primary" href="/">Open Tracker UI</a>
         <button class="btn danger" id="logout-btn" type="button">Sign Out</button>
       </div>
 
@@ -142,7 +142,24 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const params = new URLSearchParams(location.search);
-    const nextPath = params.get("next") || "/";
+
+    function safeNext(raw) {
+      if (!raw || typeof raw !== "string") return "/";
+      const s = raw.trim();
+      if (!s.startsWith("/") || s.startsWith("//") || s.includes("\\") || /[\x00-\x1f\x7f]/.test(s)) {
+        return "/";
+      }
+      try {
+        const u = new URL(s, location.origin);
+        if (u.origin !== location.origin) return "/";
+        return u.pathname + u.search + u.hash;
+      } catch {
+        return "/";
+      }
+    }
+
+    const nextPath = safeNext(params.get("next"));
+    $("open-ui-btn").href = nextPath;
 
     function showMsg(text, kind) {
       const el = $("feedback");
@@ -159,7 +176,10 @@
 
     async function loadKeys() {
       const res = await fetch("/v1/auth/api-keys", { headers: authHeaders() });
-      if (!res.ok) return;
+      if (!res.ok) {
+        showMsg("Failed to load API keys (HTTP " + res.status + ").", "err");
+        return;
+      }
       const keys = await res.json();
       const list = $("keys-list");
       list.innerHTML = "";
@@ -174,7 +194,13 @@
         btn.className = "btn danger small";
         btn.textContent = "Revoke";
         btn.onclick = async () => {
-          await fetch("/v1/auth/api-keys/" + k.id, { method: "DELETE", headers: authHeaders() });
+          btn.disabled = true;
+          const del = await fetch("/v1/auth/api-keys/" + k.id, { method: "DELETE", headers: authHeaders() });
+          if (!del.ok) {
+            showMsg("Failed to revoke API key (HTTP " + del.status + ").", "err");
+            btn.disabled = false;
+            return;
+          }
           loadKeys();
         };
         row.appendChild(info);
@@ -183,21 +209,35 @@
       }
     }
 
+    $("google-btn").onclick = () => {
+      // Clear any stale localStorage token so the new Google OAuth session cookie takes effect.
+      localStorage.removeItem("trk_token");
+    };
+
     async function boot() {
       const pRes = await fetch("/v1/auth/providers");
+      if (!pRes.ok) {
+        showMsg("Unable to reach server auth endpoint (HTTP " + pRes.status + ").", "err");
+        return;
+      }
       const providers = await pRes.json();
       if (providers.google && providers.google.enabled) {
         $("google-wrap").classList.remove("hidden");
         $("google-btn").href = providers.google.login_url + "?next=" + encodeURIComponent(nextPath);
       }
-      const meRes = await fetch("/v1/auth/me", { headers: authHeaders() });
+      let meRes = await fetch("/v1/auth/me", { headers: authHeaders() });
+      if (meRes.status === 401 && localStorage.getItem("trk_token")) {
+        // Stale or revoked localStorage token must not mask an active session cookie.
+        localStorage.removeItem("trk_token");
+        meRes = await fetch("/v1/auth/me");
+      }
       if (meRes.ok) {
         const me = await meRes.json();
         $("subtitle").textContent = "Signed in";
         $("signed-in").classList.remove("hidden");
         $("me-email").textContent = me.email || me.name || me.kind;
         $("me-meta").textContent = "auth=" + me.kind + " · role=" + me.role + (me.is_system_admin ? " (system admin)" : "");
-        if (me.user_id) {
+        if (me.user_id && me.kind !== "api_key") {
           $("keys-section").classList.remove("hidden");
           loadKeys();
         }
@@ -211,19 +251,40 @@
       e.preventDefault();
       const tok = $("token-input").value.trim();
       if (!tok) return;
-      const res = await fetch("/v1/auth/me", { headers: { Authorization: "Bearer " + tok } });
-      if (!res.ok) {
-        showMsg("Invalid token or API key.", "err");
-        return;
+      const btn = e.target.querySelector("button[type=submit]");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/v1/auth/me", { headers: { Authorization: "Bearer " + tok } });
+        if (!res.ok) {
+          showMsg("Invalid token or API key (HTTP " + res.status + ").", "err");
+          return;
+        }
+        localStorage.setItem("trk_token", tok);
+        location.href = nextPath;
+      } catch (err) {
+        showMsg("Network error validating token: " + err, "err");
+      } finally {
+        btn.disabled = false;
       }
-      localStorage.setItem("trk_token", tok);
-      location.href = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
     };
 
     $("logout-btn").onclick = async () => {
-      localStorage.removeItem("trk_token");
-      await fetch("/v1/auth/logout", { method: "POST", headers: authHeaders() });
-      location.reload();
+      const btn = $("logout-btn");
+      btn.disabled = true;
+      try {
+        const headers = authHeaders();
+        localStorage.removeItem("trk_token");
+        const res = await fetch("/v1/auth/logout", { method: "POST", headers });
+        if (!res.ok) {
+          showMsg("Sign out encountered an error (HTTP " + res.status + ").", "err");
+          return;
+        }
+        location.reload();
+      } catch (err) {
+        showMsg("Network error during sign out: " + err, "err");
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     $("key-form").onsubmit = async (e) => {
@@ -231,22 +292,30 @@
       const name = $("key-name").value.trim();
       const role = $("key-role").value;
       const projects = $("key-projects").value.split(",").map((s) => s.trim()).filter(Boolean);
-      const res = await fetch("/v1/auth/api-keys", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ name, role, projects }),
-      });
-      const body = await res.json();
-      if (!res.ok) {
-        showMsg(body.message || "Failed to create API key", "err");
-        return;
+      const btn = e.target.querySelector("button[type=submit]");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/v1/auth/api-keys", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ name, role, projects }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showMsg(body.message || "Failed to create API key (HTTP " + res.status + ")", "err");
+          return;
+        }
+        const out = $("new-key-out");
+        out.textContent = "Copy now (shown once): " + body.token;
+        out.classList.remove("hidden");
+        out.style.display = "block";
+        $("key-name").value = "";
+        loadKeys();
+      } catch (err) {
+        showMsg("Network error creating API key: " + err, "err");
+      } finally {
+        btn.disabled = false;
       }
-      const out = $("new-key-out");
-      out.textContent = "Copy now (shown once): " + body.token;
-      out.classList.remove("hidden");
-      out.style.display = "block";
-      $("key-name").value = "";
-      loadKeys();
     };
 
     boot().catch((e) => showMsg("Error: " + e, "err"));

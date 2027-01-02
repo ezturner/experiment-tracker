@@ -567,7 +567,7 @@ pub async fn graphql(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, Failure> {
-    let principal = principal_from(&extensions);
+    let principal = principal_from(&extensions)?;
     let request: Request = serde_json::from_slice(&body).map_err(|e| Error::Invalid(format!("GraphQL body: {e}")))?;
     let variables = request.variables.unwrap_or_default();
     let op = graphql::parse(&request.query, request.operation.as_deref(), &variables)
