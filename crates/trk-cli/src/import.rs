@@ -170,7 +170,17 @@ pub async fn run(args: ImportTrace) -> Result<bool> {
                 }
                 Err(e) => return Err(e),
             };
-            let info = store.put_trace(run_id, upload).await?;
+            let info = match store.put_trace(run_id, upload).await {
+                Ok(info) => info,
+                Err(e) => {
+                    if created {
+                        let _ = store
+                            .patch_run(run_id, PatchRun { state: Some(RunState::Failed), ..PatchRun::default() }, None)
+                            .await;
+                    }
+                    return Err(e);
+                }
+            };
             if created {
                 store
                     .patch_run(run_id, PatchRun { state: Some(RunState::Finished), ..PatchRun::default() }, None)

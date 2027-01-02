@@ -87,7 +87,7 @@ enum Command {
         #[arg(long)]
         retry_rejected: bool,
     },
-    /// Import real GPU profiler traces (torch.profiler/kineto, TraceML, nsys stats) into a run.
+    /// Import real GPU profiler traces (torch.profiler/kineto, JAX/XLA xprof, TraceML, nsys stats) into a run.
     ImportTrace(import::ImportTrace),
 }
 

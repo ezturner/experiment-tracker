@@ -316,11 +316,45 @@ const KNOWN_PHASE_KEYS: [&str; 12] = [
 
 fn is_traceml_phase_key(k: &str) -> bool {
     let lower = k.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "step"
+            | "rank"
+            | "node"
+            | "unit"
+            | "temp_c"
+            | "clock_mhz"
+            | "throttled"
+            | "iteration"
+            | "iter"
+            | "epoch"
+            | "version"
+            | "mfu"
+            | "loss"
+            | "lr"
+            | "grad_norm"
+    ) || lower.ends_with("_per_s")
+        || lower.ends_with("_per_sec")
+        || lower.starts_with("step_time")
+        || lower.starts_with("total_")
+        || lower.starts_with("wall_")
+        || lower.starts_with("elapsed_")
+        || lower.starts_with("throughput")
+        || lower.starts_with("tokens_")
+        || lower.starts_with("samples_")
+        || lower.starts_with("timestamp")
+        || lower.starts_with("duration")
+    {
+        return false;
+    }
     if lower.ends_with("_ms") || lower.ends_with("_us") || lower.ends_with("_ns") || lower.ends_with("_s") {
         let stem = lower.rsplit_once('_').map_or("", |(s, _)| s);
-        return !stem.is_empty() && stem != "step" && stem != "time";
+        return !stem.is_empty()
+            && !matches!(stem, "step" | "time" | "total" | "wall" | "elapsed" | "duration" | "timestamp")
+            && !stem.ends_with("_per");
     }
-    KNOWN_PHASE_KEYS.iter().any(|p| lower == *p || lower.contains(p))
+    let toks: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    KNOWN_PHASE_KEYS.iter().any(|p| lower == *p || toks.contains(p))
 }
 
 fn looks_like_traceml_obj(v: &Value) -> bool {
@@ -331,17 +365,38 @@ fn looks_like_traceml_obj(v: &Value) -> bool {
         || obj.iter().any(|(k, val)| (val.is_number() || val.is_object()) && is_traceml_phase_key(k))
 }
 
-fn is_nsys_report_key(k: &str) -> bool {
+fn is_nsys_kern_key(k: &str) -> bool {
     let lower = k.to_ascii_lowercase();
-    lower.contains("cuda_gpu_kern")
-        || lower.contains("cuda_gpu_mem")
-        || lower.contains("gpu_kern_sum")
-        || lower.contains("gpu_mem_time_sum")
+    lower.contains("cuda_gpu_kern") || lower.contains("gpu_kern_sum") || lower.contains("gpukernsum")
+}
+
+fn is_nsys_mem_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    lower.contains("cuda_gpu_mem") || lower.contains("gpu_mem_time_sum") || lower.contains("gpumemtimesum")
+}
+
+fn is_nsys_report_key(k: &str) -> bool {
+    is_nsys_kern_key(k) || is_nsys_mem_key(k)
+}
+
+fn is_nsys_host_api_row(row: &serde_json::Map<String, Value>) -> bool {
+    // `nsys stats --report osrt_sum` and `cuda_api_sum` emit `"Num Calls"` (whereas GPU kernel
+    // summaries emit `"Instances"` and GPU memcpy time summaries emit `"Count"` / `"Operation"`).
+    if row.contains_key("Num Calls") && !row.contains_key("Instances") && !row.contains_key("Operation") {
+        return true;
+    }
+    if let Some(cat) = row.get("Category").and_then(Value::as_str)
+        && (cat.eq_ignore_ascii_case("OSRT") || cat.eq_ignore_ascii_case("CUDA_API"))
+    {
+        return true;
+    }
+    false
 }
 
 fn looks_like_nsys_rows(arr: &[Value]) -> bool {
     arr.first().and_then(Value::as_object).is_some_and(|row| {
-        (row.contains_key("Name") || row.contains_key("Operation"))
+        !is_nsys_host_api_row(row)
+            && (row.contains_key("Name") || row.contains_key("Operation"))
             && (row.contains_key("Total Time (ns)")
                 || row.contains_key("Total Time (us)")
                 || row.contains_key("Total Time (ms)")
@@ -789,7 +844,10 @@ fn build_kineto_rank(
             match step_windows.iter().rfind(|&&(s, _, _)| s == wanted) {
                 Some(&(s, ws, we)) => (Some(s), Some((ws, we))),
                 None => {
-                    let avail: Vec<String> = step_windows.iter().map(|(s, _, _)| s.to_string()).collect();
+                    let avail: Vec<String> = unique_steps(step_windows.iter().map(|(s, _, _)| *s))
+                        .into_iter()
+                        .map(|s| s.to_string())
+                        .collect();
                     return Err(Error::Invalid(format!(
                         "kineto trace has no step {wanted}; available ProfilerStep windows: {}",
                         avail.join(", ")
@@ -802,18 +860,41 @@ fn build_kineto_rank(
             (Some(s), Some((ws, we)))
         }
     } else {
+        if let (Some(emb), Some(wanted)) = (other_step, step_override)
+            && emb != wanted
+        {
+            return Err(Error::Invalid(format!("kineto file holds step {emb}, not requested step {wanted}")));
+        }
         (other_step, None)
     };
 
-    // Partition into host (CPU + Runtime) and GPU events.
+    // Partition into host (CPU + Runtime) and GPU events. When slicing to a step window, track
+    // correlation/external IDs and flows launched OUTSIDE the window so lagging kernels from an
+    // earlier step are never pulled into the selected step via timestamp overlap.
     let mut host_events: Vec<RawEvent> = Vec::new();
     let mut gpu_events: Vec<RawEvent> = Vec::new();
+    let mut outside_corrs: HashSet<i64> = HashSet::new();
+    let mut outside_exts: HashSet<i64> = HashSet::new();
+    let mut outside_flow_keys: HashSet<FlowKey> = HashSet::new();
+    if let Some((ws, we)) = window {
+        for (fkey, (_, _, fts)) in &flow_starts {
+            if *fts < ws || *fts >= we {
+                outside_flow_keys.insert(fkey.clone());
+            }
+        }
+    }
     for e in raw {
         match e.kind {
             EventKind::Cpu | EventKind::Runtime => {
                 if let Some((ws, we)) = window
                     && (e.start_ns < ws || e.start_ns >= we)
                 {
+                    if let Some(c) = e.correlation {
+                        outside_corrs.insert(c);
+                    }
+                    if let Some(ext) = e.external_id {
+                        outside_exts.insert(ext);
+                    }
                     continue;
                 }
                 host_events.push(e);
@@ -897,28 +978,34 @@ fn build_kineto_rank(
         }
     }
 
-    // If we sliced to a step window, keep only GPU kernels correlated into this window OR
-    // uncorrelated GPU kernels overlapping `[ws, we]`.
+    // If we sliced to a step window, keep GPU kernels correlated into this window, reject kernels
+    // explicitly correlated to launches outside this window (e.g. lagging kernels from step N-1),
+    // and fall back to timestamp overlap only for truly uncorrelated GPU events.
     if let Some((ws, we)) = window {
         gpu_events.retain(|e| {
-            let correlated = e.correlation.is_some_and(|c| corr_to_cpu_idx.contains_key(&c))
+            let fk = flow_ends.get(&(e.pid.clone(), e.tid.clone(), e.start_ns));
+            let in_window = e.correlation.is_some_and(|c| corr_to_cpu_idx.contains_key(&c))
                 || e.external_id.is_some_and(|ext| ext_to_cpu_idx.contains_key(&ext))
-                || flow_ends
-                    .get(&(e.pid.clone(), e.tid.clone(), e.start_ns))
-                    .is_some_and(|fk| flow_start_to_cpu.contains_key(fk));
-            if correlated {
-                true
-            } else {
-                let end = e.start_ns.saturating_add(e.dur_ns);
-                end > ws && e.start_ns < we
+                || fk.is_some_and(|k| flow_start_to_cpu.contains_key(k));
+            if in_window {
+                return true;
             }
+            let out_of_window = e.correlation.is_some_and(|c| outside_corrs.contains(&c))
+                || e.external_id.is_some_and(|ext| outside_exts.contains(&ext))
+                || fk.is_some_and(|k| outside_flow_keys.contains(k));
+            if out_of_window {
+                return false;
+            }
+            let end = e.start_ns.saturating_add(e.dur_ns);
+            end > ws && e.start_ns < we
         });
     }
 
     let has_gpu = !gpu_events.is_empty();
     let mut dropped = 0usize;
 
-    // Determine which CPU ops are needed when truncating oversized traces.
+    // Determine which CPU ops are needed when truncating oversized traces, strictly enforcing
+    // `1 + kept_cpu + gpu_events.len() <= MAX_IMPORT_SPANS`.
     let mut kept_cpu: Vec<bool> = vec![true; cpu_ops.len()];
     if has_gpu {
         if gpu_events.len() > MAX_IMPORT_SPANS.saturating_sub(1) {
@@ -928,7 +1015,8 @@ fn build_kineto_rank(
         }
         let budget_cpu = MAX_IMPORT_SPANS.saturating_sub(1 + gpu_events.len());
         if cpu_ops.len() > budget_cpu {
-            // Keep only CPU ops referenced by surviving GPU kernels (and their ancestors).
+            // Keep only CPU ops referenced by surviving GPU kernels (and their ancestors),
+            // then enforce `budget_cpu` strictly in topological order so parents stay valid.
             kept_cpu.fill(false);
             let mut mark = |mut idx: usize| {
                 while !kept_cpu[idx] {
@@ -952,7 +1040,16 @@ fn build_kineto_rank(
                     mark(p);
                 }
             }
-            let kept_count = kept_cpu.iter().filter(|b| **b).count();
+            let mut kept_count = 0usize;
+            for b in &mut kept_cpu {
+                if *b {
+                    if kept_count < budget_cpu {
+                        kept_count += 1;
+                    } else {
+                        *b = false;
+                    }
+                }
+            }
             dropped += cpu_ops.len().saturating_sub(kept_count);
         }
     } else if cpu_ops.len() + rt_only.len() > MAX_IMPORT_SPANS.saturating_sub(1) {
@@ -1025,6 +1122,15 @@ fn build_kineto_rank(
 
     if has_gpu {
         gpu_events.sort_by_key(|e| e.start_ns);
+        let nearest_cpu_span = |mut idx: Option<usize>| -> u32 {
+            while let Some(i) = idx {
+                if let Some(span_id) = cpu_to_span[i] {
+                    return span_id;
+                }
+                idx = cpu_ops[i].1;
+            }
+            0
+        };
         for e in gpu_events {
             let cpu_p = e
                 .correlation
@@ -1034,7 +1140,7 @@ fn build_kineto_rank(
                     let fk = flow_ends.get(&(e.pid.clone(), e.tid.clone(), e.start_ns))?;
                     flow_start_to_cpu.get(fk).copied()
                 });
-            let parent = cpu_p.and_then(|p| cpu_to_span[p]).unwrap_or(0);
+            let parent = nearest_cpu_span(cpu_p);
             let track = track_of(&e.pid, &e.tid);
             spans.push(Span {
                 name: e.name.clone(),
@@ -1082,101 +1188,131 @@ pub fn parse_traceml(bytes: &[u8], step_override: Option<i64>, hint: &RankHint) 
 }
 
 fn parse_traceml_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> Result<ParsedFile> {
-    let target = match v {
-        Value::Array(arr) => pick_traceml_entry(arr, step_override)?,
+    // Capture top-level wrapper metadata so `{"unit":"us","rank":3,"steps":[...]}` inherits it.
+    let outer = v.as_object();
+    let outer_unit =
+        outer.and_then(|o| o.get("unit").and_then(Value::as_str)).map(unit_to_ns).transpose()?.unwrap_or(1e6);
+    let outer_rank =
+        outer.and_then(|o| json_i64(o.get("rank"))).and_then(|r| i32::try_from(r).ok()).filter(|r| *r >= 0);
+    let outer_node = outer.and_then(|o| o.get("node").and_then(Value::as_str)).filter(|s| !s.is_empty());
+    let outer_temp = outer.and_then(|o| json_f64(o.get("temp_c"))).map(|v| v as f32);
+    let outer_clock = outer.and_then(|o| json_f64(o.get("clock_mhz"))).map(|v| v as f32);
+    let outer_throttled = outer.and_then(|o| o.get("throttled").and_then(Value::as_bool)).unwrap_or(false);
+
+    let entries: Vec<&Value> = match v {
+        Value::Array(arr) => select_traceml_entries(arr, step_override)?,
         Value::Object(obj) if obj.get("steps").and_then(Value::as_array).is_some() => {
-            pick_traceml_entry(obj["steps"].as_array().unwrap(), step_override)?
+            select_traceml_entries(obj["steps"].as_array().unwrap(), step_override)?
         }
-        other => other,
+        other => vec![other],
     };
 
-    let obj = target.as_object().ok_or_else(|| Error::invalid("TraceML entry must be a JSON object"))?;
-    let unit_scale = unit_to_ns(obj.get("unit").and_then(Value::as_str).unwrap_or("ms"))?;
-    let embedded_step = json_i64(obj.get("step")).filter(|s| *s >= 0);
-    if let (Some(emb), Some(wanted)) = (embedded_step, step_override)
-        && emb != wanted
-    {
-        return Err(Error::Invalid(format!("TraceML file holds step {emb}, not requested step {wanted}")));
-    }
-    let step = embedded_step;
+    let mut step: Option<i64> = None;
+    let mut raw_ranks: Vec<ParsedRank> = Vec::new();
+    for entry in entries {
+        let obj = entry.as_object().ok_or_else(|| Error::invalid("TraceML entry must be a JSON object"))?;
+        let unit_scale = obj.get("unit").and_then(Value::as_str).map(unit_to_ns).transpose()?.unwrap_or(outer_unit);
+        let embedded_step = json_i64(obj.get("step")).filter(|s| *s >= 0);
+        if let (Some(emb), Some(wanted)) = (embedded_step, step_override)
+            && emb != wanted
+        {
+            return Err(Error::Invalid(format!("TraceML file holds step {emb}, not requested step {wanted}")));
+        }
+        if let Some(emb) = embedded_step {
+            step = Some(emb);
+        }
 
-    if let Some(ranks_arr) = obj.get("ranks").and_then(Value::as_array) {
-        if ranks_arr.is_empty() {
-            return Err(Error::invalid("TraceML 'ranks' array is empty"));
-        }
-        if hint.rank_override.is_some() && ranks_arr.len() > 1 {
-            return Err(Error::invalid("--rank cannot override a multi-rank TraceML file"));
-        }
-        let mut ranks = Vec::with_capacity(ranks_arr.len());
-        for rv in ranks_arr {
-            let ro = rv.as_object().ok_or_else(|| Error::invalid("TraceML rank entry must be an object"))?;
-            let r_unit = ro.get("unit").and_then(Value::as_str).map(unit_to_ns).transpose()?.unwrap_or(unit_scale);
-            let emb_rank = json_i64(ro.get("rank")).and_then(|r| i32::try_from(r).ok()).filter(|r| *r >= 0);
-            let node = ro
+        if let Some(ranks_arr) = obj.get("ranks").and_then(Value::as_array) {
+            if ranks_arr.is_empty() {
+                return Err(Error::invalid("TraceML 'ranks' array is empty"));
+            }
+            for rv in ranks_arr {
+                let ro = rv.as_object().ok_or_else(|| Error::invalid("TraceML rank entry must be an object"))?;
+                let r_unit = ro.get("unit").and_then(Value::as_str).map(unit_to_ns).transpose()?.unwrap_or(unit_scale);
+                let emb_rank = json_i64(ro.get("rank")).and_then(|r| i32::try_from(r).ok()).filter(|r| *r >= 0);
+                let node = ro
+                    .get("node")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or(outer_node)
+                    .map(str::to_owned)
+                    .or_else(|| hint.node.clone())
+                    .unwrap_or_default();
+                let temp_c = json_f64(ro.get("temp_c")).map(|v| v as f32).or(outer_temp).or(hint.temp_c);
+                let clock_mhz = json_f64(ro.get("clock_mhz")).map(|v| v as f32).or(outer_clock).or(hint.clock_mhz);
+                let throttled =
+                    ro.get("throttled").and_then(Value::as_bool).unwrap_or(false) || outer_throttled || hint.throttled;
+                let spans = traceml_spans(ro, r_unit)?;
+                raw_ranks.push(ParsedRank {
+                    embedded_rank: emb_rank,
+                    filename_rank: None,
+                    rank_override: None,
+                    source: hint.source.clone(),
+                    trace: RankTrace { rank: 0, node, temp_c, clock_mhz, throttled, spans },
+                });
+            }
+        } else {
+            let emb_rank =
+                json_i64(obj.get("rank")).and_then(|r| i32::try_from(r).ok()).filter(|r| *r >= 0).or(outer_rank);
+            let node = obj
                 .get("node")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
+                .or(outer_node)
                 .map(str::to_owned)
                 .or_else(|| hint.node.clone())
                 .unwrap_or_default();
-            let temp_c = json_f64(ro.get("temp_c")).map(|v| v as f32).or(hint.temp_c);
-            let clock_mhz = json_f64(ro.get("clock_mhz")).map(|v| v as f32).or(hint.clock_mhz);
-            let throttled = ro.get("throttled").and_then(Value::as_bool).unwrap_or(false) || hint.throttled;
-            let spans = traceml_spans(ro, r_unit)?;
-            ranks.push(ParsedRank {
+            let temp_c = json_f64(obj.get("temp_c")).map(|v| v as f32).or(outer_temp).or(hint.temp_c);
+            let clock_mhz = json_f64(obj.get("clock_mhz")).map(|v| v as f32).or(outer_clock).or(hint.clock_mhz);
+            let throttled =
+                obj.get("throttled").and_then(Value::as_bool).unwrap_or(false) || outer_throttled || hint.throttled;
+            let spans = traceml_spans(obj, unit_scale)?;
+            raw_ranks.push(ParsedRank {
                 embedded_rank: emb_rank,
-                filename_rank: (ranks_arr.len() == 1).then_some(hint.filename_rank).flatten(),
-                rank_override: (ranks_arr.len() == 1).then_some(hint.rank_override).flatten(),
+                filename_rank: None,
+                rank_override: None,
                 source: hint.source.clone(),
                 trace: RankTrace { rank: 0, node, temp_c, clock_mhz, throttled, spans },
             });
         }
-        return Ok(ParsedFile { format: ImportFormat::TraceMl, step, ranks, dropped_events: 0 });
     }
 
-    let emb_rank = json_i64(obj.get("rank")).and_then(|r| i32::try_from(r).ok()).filter(|r| *r >= 0);
-    let node = obj
-        .get("node")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| hint.node.clone())
-        .unwrap_or_default();
-    let temp_c = json_f64(obj.get("temp_c")).map(|v| v as f32).or(hint.temp_c);
-    let clock_mhz = json_f64(obj.get("clock_mhz")).map(|v| v as f32).or(hint.clock_mhz);
-    let throttled = obj.get("throttled").and_then(Value::as_bool).unwrap_or(false) || hint.throttled;
-    let spans = traceml_spans(obj, unit_scale)?;
-    Ok(ParsedFile {
-        format: ImportFormat::TraceMl,
-        step,
-        ranks: vec![ParsedRank {
-            embedded_rank: emb_rank,
-            filename_rank: hint.filename_rank,
-            rank_override: hint.rank_override,
-            source: hint.source.clone(),
-            trace: RankTrace { rank: 0, node, temp_c, clock_mhz, throttled, spans },
-        }],
-        dropped_events: 0,
-    })
+    if raw_ranks.len() > 1 && hint.rank_override.is_some() {
+        return Err(Error::invalid("--rank cannot override a multi-rank TraceML file"));
+    }
+    if raw_ranks.len() == 1 {
+        raw_ranks[0].filename_rank = hint.filename_rank;
+        raw_ranks[0].rank_override = hint.rank_override;
+    }
+    Ok(ParsedFile { format: ImportFormat::TraceMl, step, ranks: raw_ranks, dropped_events: 0 })
 }
 
-fn pick_traceml_entry(arr: &[Value], step_override: Option<i64>) -> Result<&Value> {
+fn select_traceml_entries(arr: &[Value], step_override: Option<i64>) -> Result<Vec<&Value>> {
     if arr.is_empty() {
         return Err(Error::invalid("TraceML steps array is empty"));
     }
+    let steps_present: Vec<i64> = arr.iter().filter_map(|v| json_i64(v.get("step")).filter(|s| *s >= 0)).collect();
     if let Some(wanted) = step_override {
-        if let Some(found) = arr.iter().find(|v| json_i64(v.get("step")) == Some(wanted)) {
-            return Ok(found);
+        let matching: Vec<&Value> = arr.iter().filter(|v| json_i64(v.get("step")) == Some(wanted)).collect();
+        if !matching.is_empty() {
+            return Ok(matching);
         }
-        let avail: Vec<String> = arr.iter().filter_map(|v| json_i64(v.get("step")).map(|s| s.to_string())).collect();
-        if !avail.is_empty() {
+        if !steps_present.is_empty() {
+            let avail: Vec<String> = unique_steps(steps_present).into_iter().map(|s| s.to_string()).collect();
             return Err(Error::Invalid(format!(
                 "TraceML file has no step {wanted}; available steps: {}",
                 avail.join(", ")
             )));
         }
     }
-    Ok(arr.last().unwrap())
+    if let Some(&last_step) = steps_present.last() {
+        let matching: Vec<&Value> = arr.iter().filter(|v| json_i64(v.get("step")) == Some(last_step)).collect();
+        if !matching.is_empty() {
+            return Ok(matching);
+        }
+    }
+    // No `step` fields present: treat array elements as ranks of one step if multiple, else single entry.
+    Ok(arr.iter().collect())
 }
 
 fn unit_to_ns(unit: &str) -> Result<f64> {
@@ -1215,70 +1351,8 @@ fn traceml_spans(obj: &serde_json::Map<String, Value>, default_scale: f64) -> Re
         track: "traceml".into(),
     }];
     let mut cursor: i64 = 0;
-
     for (raw_name, val) in phases {
-        let (name, scale) = strip_unit_suffix(&raw_name, default_scale);
-        let cat = classify_category(name, "", "traceml");
-        match val {
-            Value::Number(_) => {
-                let dur_ns = json_f64(Some(val)).map_or(0, |v| (v.max(0.0) * scale).round() as i64);
-                if dur_ns > 0 {
-                    spans.push(Span {
-                        name: name.to_owned(),
-                        category: cat,
-                        start_ns: cursor,
-                        dur_ns,
-                        parent: Some(0),
-                        track: "traceml".into(),
-                    });
-                    cursor = cursor.saturating_add(dur_ns);
-                }
-            }
-            Value::Object(sub) => {
-                let sub_start = cursor;
-                let parent_idx = spans.len() as u32;
-                let explicit = json_f64(sub.get("total_ns"))
-                    .map(|v| v.round() as i64)
-                    .or_else(|| json_f64(sub.get("total_us")).map(|v| (v * 1e3).round() as i64))
-                    .or_else(|| json_f64(sub.get("total_ms")).map(|v| (v * 1e6).round() as i64))
-                    .or_else(|| json_f64(sub.get("dur_ms")).map(|v| (v * 1e6).round() as i64));
-                spans.push(Span {
-                    name: name.to_owned(),
-                    category: cat,
-                    start_ns: sub_start,
-                    dur_ns: explicit.unwrap_or(0).max(0),
-                    parent: Some(0),
-                    track: "traceml".into(),
-                });
-                let children = sub.get("subphases").and_then(Value::as_object).unwrap_or(sub);
-                let mut child_sum: i64 = 0;
-                for (ck, cv) in children {
-                    if matches!(ck.as_str(), "total_ns" | "total_us" | "total_ms" | "dur_ms" | "subphases") {
-                        continue;
-                    }
-                    let (cname, cscale) = strip_unit_suffix(ck, scale);
-                    if let Some(v) = json_f64(Some(cv)) {
-                        let d = (v.max(0.0) * cscale).round() as i64;
-                        if d > 0 {
-                            spans.push(Span {
-                                name: cname.to_owned(),
-                                category: classify_category(cname, "", "traceml"),
-                                start_ns: cursor,
-                                dur_ns: d,
-                                parent: Some(parent_idx),
-                                track: "traceml".into(),
-                            });
-                            cursor = cursor.saturating_add(d);
-                            child_sum = child_sum.saturating_add(d);
-                        }
-                    }
-                }
-                let phase_dur = explicit.unwrap_or(child_sum).max(child_sum);
-                spans[parent_idx as usize].dur_ns = phase_dur;
-                cursor = sub_start.saturating_add(phase_dur);
-            }
-            _ => {}
-        }
+        emit_traceml_node(&mut spans, &mut cursor, 0, &raw_name, val, default_scale, 0);
     }
 
     if spans.len() <= 1 {
@@ -1287,6 +1361,74 @@ fn traceml_spans(obj: &serde_json::Map<String, Value>, default_scale: f64) -> Re
     let step_dur = json_f64(obj.get("step_ms")).map(|v| (v * 1e6).round() as i64).unwrap_or(cursor).max(cursor);
     spans[0].dur_ns = step_dur;
     Ok(spans)
+}
+
+fn emit_traceml_node(
+    spans: &mut Vec<Span>,
+    cursor: &mut i64,
+    parent_idx: u32,
+    raw_name: &str,
+    val: &Value,
+    default_scale: f64,
+    depth: u8,
+) -> i64 {
+    if depth > 8 || spans.len() >= MAX_IMPORT_SPANS {
+        return 0;
+    }
+    let (name, scale) = strip_unit_suffix(raw_name, default_scale);
+    let cat = classify_category(name, "", "traceml");
+    match val {
+        Value::Number(_) => {
+            let dur_ns = json_f64(Some(val)).map_or(0, |v| (v.max(0.0) * scale).round() as i64);
+            if dur_ns > 0 {
+                spans.push(Span {
+                    name: name.to_owned(),
+                    category: cat,
+                    start_ns: *cursor,
+                    dur_ns,
+                    parent: Some(parent_idx),
+                    track: "traceml".into(),
+                });
+                *cursor = cursor.saturating_add(dur_ns);
+            }
+            dur_ns
+        }
+        Value::Object(sub) => {
+            let sub_start = *cursor;
+            let my_idx = spans.len() as u32;
+            let explicit = json_f64(sub.get("total_ns"))
+                .map(|v| v.round() as i64)
+                .or_else(|| json_f64(sub.get("total_us")).map(|v| (v * 1e3).round() as i64))
+                .or_else(|| json_f64(sub.get("total_ms")).map(|v| (v * 1e6).round() as i64))
+                .or_else(|| json_f64(sub.get("dur_ms")).map(|v| (v * 1e6).round() as i64));
+            spans.push(Span {
+                name: name.to_owned(),
+                category: cat,
+                start_ns: sub_start,
+                dur_ns: explicit.unwrap_or(0).max(0),
+                parent: Some(parent_idx),
+                track: "traceml".into(),
+            });
+            let children = sub.get("subphases").and_then(Value::as_object).unwrap_or(sub);
+            let mut child_sum: i64 = 0;
+            for (ck, cv) in children {
+                if matches!(ck.as_str(), "total_ns" | "total_us" | "total_ms" | "dur_ms" | "subphases") {
+                    continue;
+                }
+                child_sum =
+                    child_sum.saturating_add(emit_traceml_node(spans, cursor, my_idx, ck, cv, scale, depth + 1));
+            }
+            let phase_dur = explicit.unwrap_or(child_sum).max(child_sum);
+            if phase_dur > 0 {
+                spans[my_idx as usize].dur_ns = phase_dur;
+                *cursor = sub_start.saturating_add(phase_dur);
+            } else {
+                spans.truncate(my_idx as usize);
+            }
+            phase_dur
+        }
+        _ => 0,
+    }
 }
 
 fn strip_unit_suffix(name: &str, default_scale: f64) -> (&str, f64) {
@@ -1314,17 +1456,39 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
     let mut rows: Vec<&serde_json::Map<String, Value>> = Vec::new();
     match v {
         Value::Array(arr) => {
-            rows.extend(arr.iter().filter_map(Value::as_object));
+            if arr.first().and_then(Value::as_object).is_some_and(is_nsys_host_api_row) {
+                return Err(Error::invalid(
+                    "nsys array looks like host API / OS runtime report (osrt_sum/cuda_api_sum), not GPU kernel or memory time",
+                ));
+            }
+            rows.extend(arr.iter().filter_map(Value::as_object).filter(|r| !is_nsys_host_api_row(r)));
         }
         Value::Object(obj) => {
-            // Only read GPU kernel & GPU memory-time reports so overlapping CUDA API / OS runtime
-            // reports in the same JSON bundle are never summed on top of GPU kernel time.
-            for (key, val) in obj {
-                if (is_nsys_report_key(key) || key == "data")
-                    && let Some(arr) = val.as_array()
-                {
-                    rows.extend(arr.iter().filter_map(Value::as_object));
+            // Pick at most ONE GPU kernel summary report (never summing `cuda_gpu_kern_sum` and
+            // `cuda_gpu_kern_gb_sum` together) plus at most ONE GPU memory-time summary report.
+            let kern_arr = obj
+                .get("cuda_gpu_kern_sum")
+                .or_else(|| obj.iter().find(|(k, _)| is_nsys_kern_key(k)).map(|(_, v)| v))
+                .and_then(Value::as_array);
+            let mem_arr = obj
+                .get("cuda_gpu_mem_time_sum")
+                .or_else(|| obj.iter().find(|(k, _)| is_nsys_mem_key(k)).map(|(_, v)| v))
+                .and_then(Value::as_array);
+            if let Some(arr) = kern_arr {
+                rows.extend(arr.iter().filter_map(Value::as_object).filter(|r| !is_nsys_host_api_row(r)));
+            }
+            if let Some(arr) = mem_arr {
+                rows.extend(arr.iter().filter_map(Value::as_object).filter(|r| !is_nsys_host_api_row(r)));
+            }
+            if rows.is_empty()
+                && let Some(arr) = obj.get("data").and_then(Value::as_array)
+            {
+                if arr.first().and_then(Value::as_object).is_some_and(is_nsys_host_api_row) {
+                    return Err(Error::invalid(
+                        "nsys data looks like host API / OS runtime report, not GPU kernel or memory time",
+                    ));
                 }
+                rows.extend(arr.iter().filter_map(Value::as_object).filter(|r| !is_nsys_host_api_row(r)));
             }
         }
         _ => return Err(Error::invalid("nsys JSON must be an array or object of report arrays")),
@@ -1350,7 +1514,8 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
             .or_else(|| json_f64(r.get("Total Time (ms)")).map(|v| (v * 1e6).round() as i64))
             .or_else(|| json_f64(r.get("Total Time (s)")).map(|v| (v * 1e9).round() as i64));
         let Some(total_ns) = total_ns.filter(|d| *d > 0) else { continue };
-        let instances = json_i64(r.get("Instances")).unwrap_or(1).clamp(1, u32::MAX as i64) as u32;
+        let instances =
+            json_i64(r.get("Instances").or_else(|| r.get("Count"))).unwrap_or(1).clamp(1, u32::MAX as i64) as u32;
         let cat_str = r.get("Category").and_then(Value::as_str).unwrap_or("");
         let track = r.get("Stream").and_then(Value::as_str).unwrap_or("nsys").to_owned();
         parsed.push(NsysRow {
@@ -1487,6 +1652,7 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
 
     let mut out = Vec::with_capacity(selected.len());
     let mut dropped = 0usize;
+    let mut inferred_step = embedded_step;
     for plane in selected {
         let pname = plane.get("name").and_then(Value::as_str).unwrap_or("");
         let embedded_rank = parse_device_ordinal(pname)
@@ -1503,8 +1669,6 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
             }
         }
 
-        // Real XPlane device planes carry parallel overlapping lines (`Steps`, `XLA Modules`,
-        // `XLA Ops`, `Framework Name Scope`). Pick ONE authoritative line to avoid double-counting.
         let lines: Vec<&serde_json::Map<String, Value>> = plane
             .get("lines")
             .and_then(Value::as_array)
@@ -1513,8 +1677,21 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
             .filter_map(Value::as_object)
             .filter(|lo| lo.get("events").and_then(Value::as_array).is_some_and(|e| !e.is_empty()))
             .collect();
-        let chosen_line = pick_xplane_line(&lines);
-        let Some(lo) = chosen_line else { continue };
+
+        // Check `Steps` line for multi-step windows so multi-step XProf captures slice to a single
+        // step rather than merging all steps together.
+        let step_window = extract_xplane_step_window(&lines, &meta_names, step_override)?;
+        if let Some((Some(s), _, _)) = step_window {
+            inferred_step = inferred_step.or(Some(s));
+        }
+
+        // Real XPlane device planes carry parallel overlapping summary lines (`Steps`, `XLA Modules`,
+        // `Framework Name Scope`) alongside `XLA Ops`. Pick `XLA Ops` alone when present; otherwise
+        // keep all non-summary stream lines (e.g. separate compute + memcpy CUDA streams).
+        let chosen_lines = pick_xplane_lines(&lines);
+        if chosen_lines.is_empty() {
+            continue;
+        }
 
         struct XEv {
             name: String,
@@ -1522,34 +1699,19 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
             start_ns: i64,
             dur_ns: i64,
         }
-        let track = lo.get("name").and_then(Value::as_str).unwrap_or("xla").to_owned();
-        let base_ns = json_i64(lo.get("timestampNs").or_else(|| lo.get("timestamp_ns"))).unwrap_or(0);
         let mut evs: Vec<XEv> = vec![];
-        for ev in lo.get("events").and_then(Value::as_array).into_iter().flatten() {
-            let Some(eo) = ev.as_object() else { continue };
-            let name = eo
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    let id = json_i64(eo.get("metadataId").or_else(|| eo.get("metadata_id")))?;
-                    meta_names.get(&id).cloned()
-                })
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            let start_ns = json_i64(eo.get("offsetPs").or_else(|| eo.get("offset_ps")))
-                .and_then(|ps| base_ns.checked_add(ps / 1_000))
-                .or_else(|| json_i64(eo.get("startNs").or_else(|| eo.get("start_ns"))))
-                .or_else(|| json_us_to_ns(eo.get("ts")))
-                .unwrap_or(base_ns);
-            let dur_ns = json_i64(eo.get("durationPs").or_else(|| eo.get("duration_ps")))
-                .map(|ps| ps / 1_000)
-                .or_else(|| json_i64(eo.get("durationNs").or_else(|| eo.get("duration_ns"))))
-                .or_else(|| json_us_to_ns(eo.get("dur")))
-                .unwrap_or(0);
-            if dur_ns > 0 {
+        for lo in chosen_lines {
+            let track = lo.get("name").and_then(Value::as_str).unwrap_or("xla").to_owned();
+            let base_ns = json_i64(lo.get("timestampNs").or_else(|| lo.get("timestamp_ns"))).unwrap_or(0);
+            for ev in lo.get("events").and_then(Value::as_array).into_iter().flatten() {
+                let Some(eo) = ev.as_object() else { continue };
+                let Some((name, start_ns, dur_ns)) = parse_xplane_event(eo, base_ns, &meta_names) else { continue };
+                if let Some((_, ws, we)) = step_window {
+                    let end = start_ns.saturating_add(dur_ns);
+                    if end <= ws || start_ns >= we {
+                        continue;
+                    }
+                }
                 evs.push(XEv { name, track: track.clone(), start_ns, dur_ns });
             }
         }
@@ -1570,7 +1732,7 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
         }
         let total_ns =
             max_ns.checked_sub(min_ns).ok_or_else(|| Error::invalid("XProf timestamp span overflows i64"))?;
-        evs.sort_by(|a, b| a.start_ns.cmp(&b.start_ns).then(b.dur_ns.cmp(&a.dur_ns)));
+        evs.sort_by(|a, b| a.track.cmp(&b.track).then(a.start_ns.cmp(&b.start_ns)).then(b.dur_ns.cmp(&a.dur_ns)));
 
         let mut spans = Vec::with_capacity(1 + evs.len());
         spans.push(Span {
@@ -1582,7 +1744,12 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
             track: "step".into(),
         });
         let mut stack: Vec<(i64, u32)> = vec![];
+        let mut prev_track: Option<String> = None;
         for e in evs {
+            if prev_track.as_deref() != Some(e.track.as_str()) {
+                stack.clear();
+                prev_track = Some(e.track.clone());
+            }
             let end = e.start_ns.checked_add(e.dur_ns).ok_or_else(|| Error::invalid("XProf timestamp overflow"))?;
             while let Some(&(top_end, _)) = stack.last() {
                 if top_end <= e.start_ns {
@@ -1623,18 +1790,122 @@ fn parse_xprof_value(v: &Value, step_override: Option<i64>, hint: &RankHint) -> 
     if out.is_empty() {
         return Err(Error::invalid("XProf JSON contained no timed events"));
     }
-    Ok(ParsedFile { format: ImportFormat::Xprof, step: embedded_step, ranks: out, dropped_events: dropped })
+    Ok(ParsedFile { format: ImportFormat::Xprof, step: inferred_step, ranks: out, dropped_events: dropped })
 }
 
-fn pick_xplane_line<'a>(lines: &[&'a serde_json::Map<String, Value>]) -> Option<&'a serde_json::Map<String, Value>> {
+fn parse_xplane_event(
+    eo: &serde_json::Map<String, Value>,
+    base_ns: i64,
+    meta_names: &HashMap<i64, String>,
+) -> Option<(String, i64, i64)> {
+    let name = eo
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            let id = json_i64(eo.get("metadataId").or_else(|| eo.get("metadata_id")))?;
+            meta_names.get(&id).cloned()
+        })
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let start_ns = json_i64(eo.get("offsetPs").or_else(|| eo.get("offset_ps")))
+        .and_then(|ps| base_ns.checked_add(ps / 1_000))
+        .or_else(|| json_i64(eo.get("startNs").or_else(|| eo.get("start_ns"))))
+        .or_else(|| json_us_to_ns(eo.get("ts")))
+        .unwrap_or(base_ns);
+    let dur_ns = json_i64(eo.get("durationPs").or_else(|| eo.get("duration_ps")))
+        .map(|ps| ps / 1_000)
+        .or_else(|| json_i64(eo.get("durationNs").or_else(|| eo.get("duration_ns"))))
+        .or_else(|| json_us_to_ns(eo.get("dur")))
+        .unwrap_or(0);
+    (dur_ns > 0).then_some((name, start_ns, dur_ns))
+}
+
+fn parse_xplane_step_id(name: &str) -> Option<i64> {
+    if let Some(s) = parse_profiler_step(name) {
+        return Some(s);
+    }
+    let trimmed = name.trim();
+    if let Ok(s) = trimmed.parse::<i64>()
+        && s >= 0
+    {
+        return Some(s);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["step ", "step#", "step #", "step:", "trainstep "] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Ok(s) = rest.trim().parse::<i64>()
+            && s >= 0
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn extract_xplane_step_window(
+    lines: &[&serde_json::Map<String, Value>],
+    meta_names: &HashMap<i64, String>,
+    step_override: Option<i64>,
+) -> Result<Option<(Option<i64>, i64, i64)>> {
+    let Some(steps_line) =
+        lines.iter().find(|l| l.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case("steps")))
+    else {
+        return Ok(None);
+    };
+    let base_ns = json_i64(steps_line.get("timestampNs").or_else(|| steps_line.get("timestamp_ns"))).unwrap_or(0);
+    let mut windows: Vec<(Option<i64>, i64, i64)> = vec![];
+    for ev in steps_line.get("events").and_then(Value::as_array).into_iter().flatten() {
+        let Some(eo) = ev.as_object() else { continue };
+        let Some((name, start_ns, dur_ns)) = parse_xplane_event(eo, base_ns, meta_names) else { continue };
+        let Some(end_ns) = start_ns.checked_add(dur_ns) else { continue };
+        windows.push((parse_xplane_step_id(&name), start_ns, end_ns));
+    }
+    if windows.is_empty() {
+        return Ok(None);
+    }
+    windows.sort_by_key(|&(_, ws, _)| ws);
+    let numbered: Vec<(i64, i64, i64)> = windows.iter().filter_map(|&(s, ws, we)| Some((s?, ws, we))).collect();
+    if let Some(wanted) = step_override {
+        if !numbered.is_empty() {
+            if let Some(&(s, ws, we)) = numbered.iter().rfind(|&&(s, _, _)| s == wanted) {
+                return Ok(Some((Some(s), ws, we)));
+            }
+            let avail: Vec<String> =
+                unique_steps(numbered.iter().map(|(s, _, _)| *s)).into_iter().map(|s| s.to_string()).collect();
+            return Err(Error::Invalid(format!(
+                "XProf Steps line has no step {wanted}; available steps: {}",
+                avail.join(", ")
+            )));
+        }
+        if windows.len() > 1 {
+            return Err(Error::invalid("XProf capture contains multiple unnamed steps; cannot select one with --step"));
+        }
+        return Ok(Some(windows[0]));
+    }
+    // Default to the last profiled step window.
+    Ok(windows.last().copied())
+}
+
+fn pick_xplane_lines<'a>(lines: &[&'a serde_json::Map<String, Value>]) -> Vec<&'a serde_json::Map<String, Value>> {
     for wanted in ["xla ops", "device ops", "gpu ops", "tpu ops"] {
         if let Some(l) =
             lines.iter().find(|l| l.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
         {
-            return Some(*l);
+            return vec![*l];
         }
     }
-    lines.first().copied()
+    let non_summary: Vec<_> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let n = l.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            !matches!(n.as_str(), "steps" | "xla modules" | "framework name scope" | "source info" | "host threads")
+        })
+        .collect();
+    if !non_summary.is_empty() { non_summary } else { lines.first().copied().into_iter().collect() }
 }
 
 fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankHint) -> Result<ParsedFile> {
@@ -1660,7 +1931,7 @@ fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankH
         }
     }
 
-    if device_pids.len() <= 1 {
+    if device_pids.is_empty() {
         let (step, rank, dropped) = build_kineto_rank(
             evs,
             step_override,
@@ -1670,12 +1941,11 @@ fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankH
             hint.clock_mhz,
             hint.throttled,
         )?;
-        let emb = device_pids.values().next().copied();
         return Ok(ParsedFile {
             format: ImportFormat::Xprof,
             step,
             ranks: vec![ParsedRank {
-                embedded_rank: emb,
+                embedded_rank: None,
                 filename_rank: hint.filename_rank,
                 rank_override: hint.rank_override,
                 source: hint.source.clone(),
@@ -1685,12 +1955,13 @@ fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankH
         });
     }
 
-    if hint.rank_override.is_some() {
+    let is_single_device = device_pids.len() == 1;
+    if !is_single_device && hint.rank_override.is_some() {
         return Err(Error::invalid("--rank cannot override a multi-device JAX TraceViewer file"));
     }
 
-    // Group events per device PID; within each device PID, pick the `XLA Ops` thread if present
-    // to avoid double-counting `Steps` / `XLA Modules` / `XLA Ops`.
+    // Group events per device PID (even for a single device!); within each device PID, pick the
+    // `XLA Ops` thread if present so `Steps` / `XLA Modules` / host threads never double-count.
     let mut out = Vec::with_capacity(device_pids.len());
     let mut dropped = 0usize;
     let mut step = None;
@@ -1730,8 +2001,8 @@ fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankH
         dropped += d;
         out.push(ParsedRank {
             embedded_rank: Some(ord),
-            filename_rank: None,
-            rank_override: None,
+            filename_rank: is_single_device.then_some(hint.filename_rank).flatten(),
+            rank_override: is_single_device.then_some(hint.rank_override).flatten(),
             source: hint.source.clone(),
             trace: rank,
         });
@@ -2028,5 +2299,143 @@ mod tests {
         assert_eq!(infer_rank_from_name("worker-12.json"), Some(12));
         assert_eq!(infer_rank_from_name("mygpu12-trace.json"), None);
         assert_eq!(infer_rank_from_name("profile.json"), None);
+    }
+
+    #[test]
+    fn regression_single_device_jax_lagging_kineto_traceml_xplane_and_nsys() {
+        // 1) Single-device JAX TraceViewer must filter to `XLA Ops` and drop host/`XLA Modules`/`Steps`.
+        let jax_single = json!({
+            "traceEvents": [
+                { "ph": "M", "name": "process_name", "pid": 1, "args": { "name": "/device:GPU:0" } },
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 1, "args": { "name": "XLA Ops" } },
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 2, "args": { "name": "XLA Modules" } },
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 3, "args": { "name": "Steps" } },
+                { "ph": "M", "name": "process_name", "pid": 99, "args": { "name": "/host:CPU" } },
+                { "ph": "X", "name": "fusion.0", "pid": 1, "tid": 1, "ts": 0, "dur": 10000 },
+                { "ph": "X", "name": "module_wrapper", "pid": 1, "tid": 2, "ts": 0, "dur": 10000 },
+                { "ph": "X", "name": "step_0", "pid": 1, "tid": 3, "ts": 0, "dur": 10000 },
+                { "ph": "X", "name": "python_host_loop", "pid": 99, "tid": 1, "ts": 0, "dur": 10000 }
+            ]
+        });
+        let b = serde_json::to_vec(&jax_single).unwrap();
+        let up = import_traces(&[(&b, RankHint::default())], ImportFormat::Auto, Some(1)).unwrap();
+        let p = Profile::fold(up.step, &up.ranks).unwrap();
+        assert!((p.summary().ranks[0].compute_ms - 10.0).abs() < 1e-6, "got {}", p.summary().ranks[0].compute_ms);
+
+        // 2) Kineto kernel launched in step 10 still running into step 11 must NOT be counted in step 11.
+        let lagging = json!({
+            "traceEvents": [
+                { "ph": "X", "name": "ProfilerStep#10", "cat": "user_annotation", "pid": 1, "tid": 1, "ts": 0, "dur": 20000 },
+                { "ph": "X", "name": "cudaLaunchKernel", "cat": "cuda_runtime", "pid": 1, "tid": 1, "ts": 1000, "dur": 50, "args": { "correlation": 101 } },
+                { "ph": "X", "name": "gemm_prev", "cat": "kernel", "pid": 0, "tid": 7, "ts": 15000, "dur": 10500, "args": { "correlation": 101 } },
+                { "ph": "X", "name": "ProfilerStep#11", "cat": "user_annotation", "pid": 1, "tid": 1, "ts": 25000, "dur": 40000 },
+                { "ph": "X", "name": "cudaLaunchKernel", "cat": "cuda_runtime", "pid": 1, "tid": 1, "ts": 25200, "dur": 50, "args": { "correlation": 102 } },
+                { "ph": "X", "name": "gemm_curr", "cat": "kernel", "pid": 0, "tid": 7, "ts": 26000, "dur": 25000, "args": { "correlation": 102 } }
+            ]
+        });
+        let lb = serde_json::to_vec(&lagging).unwrap();
+        let u10 = import_traces(&[(&lb, RankHint::default())], ImportFormat::Kineto, Some(10)).unwrap();
+        let u11 = import_traces(&[(&lb, RankHint::default())], ImportFormat::Kineto, Some(11)).unwrap();
+        assert!((Profile::fold(10, &u10.ranks).unwrap().summary().ranks[0].compute_ms - 10.5).abs() < 1e-6);
+        assert!((Profile::fold(11, &u11.ranks).unwrap().summary().ranks[0].compute_ms - 25.0).abs() < 1e-6);
+
+        // 3) Kineto without ProfilerStep windows rejects mismatched `--step` vs `otherData.step`.
+        let k_other = serde_json::to_vec(&json!({
+            "otherData": { "step": 100 },
+            "traceEvents": [{ "ph": "X", "name": "gemm", "cat": "kernel", "pid": 0, "tid": 7, "ts": 0, "dur": 5000 }]
+        }))
+        .unwrap();
+        assert!(import_traces(&[(&k_other, RankHint::default())], ImportFormat::Kineto, Some(500)).is_err());
+
+        // 4 & 5 & 13) TraceML outer unit/rank inheritance, multi-rank flat array, non-phase filtering, deep subphases.
+        let tml_outer = serde_json::to_vec(&json!({
+            "unit": "us",
+            "rank": 3,
+            "steps": [{
+                "step": 7,
+                "iteration": 7,
+                "version": 2,
+                "tokens_per_s": 1200.0,
+                "step_time_ms": 999.0,
+                "total_ms": 999.0,
+                "forward": {
+                    "subphases": {
+                        "attn": { "subphases": { "flash": 6000.0 } }
+                    }
+                },
+                "backward": 4000.0
+            }]
+        }))
+        .unwrap();
+        let u_outer = import_traces(&[(&tml_outer, RankHint::default())], ImportFormat::Auto, None).unwrap();
+        assert_eq!((u_outer.step, u_outer.ranks[0].rank), (7, 3));
+        let p_outer = Profile::fold(7, &u_outer.ranks).unwrap();
+        assert!((p_outer.summary().ranks[0].compute_ms - 10.0).abs() < 1e-6);
+        assert!(u_outer.ranks[0].spans.iter().any(|s| s.name == "flash"));
+        assert!(!u_outer.ranks[0].spans.iter().any(|s| s.name == "tokens_per_s" || s.name == "iteration"));
+
+        let tml_arr = serde_json::to_vec(&json!([
+            { "step": 5, "rank": 0, "phases": { "forward": 10.0 } },
+            { "step": 5, "rank": 1, "phases": { "forward": 25.0 } }
+        ]))
+        .unwrap();
+        let u_arr = import_traces(&[(&tml_arr, RankHint::default())], ImportFormat::Auto, Some(5)).unwrap();
+        assert_eq!(u_arr.ranks.len(), 2);
+
+        // 6 & 7) XPlane multi-stream GPU fallback keeps all non-summary streams AND multi-step `Steps` slices cleanly.
+        let xplane_multi = serde_json::to_vec(&json!({
+            "planes": [{
+                "id": 0,
+                "name": "/device:GPU:0",
+                "lines": [
+                    {
+                        "name": "Steps",
+                        "events": [
+                            { "name": "step 10", "startNs": 0, "durationNs": 10_000_000 },
+                            { "name": "step 11", "startNs": 20_000_000, "durationNs": 10_000_000 }
+                        ]
+                    },
+                    {
+                        "name": "Stream #7 (Compute)",
+                        "events": [
+                            { "name": "gemm_s10", "startNs": 1_000_000, "durationNs": 4_000_000 },
+                            { "name": "gemm_s11", "startNs": 21_000_000, "durationNs": 6_000_000 }
+                        ]
+                    },
+                    {
+                        "name": "Stream #13 (Memcpy)",
+                        "events": [
+                            { "name": "Memcpy HtoD", "startNs": 22_000_000, "durationNs": 2_000_000 }
+                        ]
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        let xp10 = import_traces(&[(&xplane_multi, RankHint::default())], ImportFormat::Xprof, Some(10)).unwrap();
+        let xp11 = import_traces(&[(&xplane_multi, RankHint::default())], ImportFormat::Xprof, Some(11)).unwrap();
+        let s10 = Profile::fold(10, &xp10.ranks).unwrap().summary();
+        let s11 = Profile::fold(11, &xp11.ranks).unwrap().summary();
+        assert!((s10.ranks[0].compute_ms - 4.0).abs() < 1e-6);
+        assert!((s11.ranks[0].compute_ms - 6.0).abs() < 1e-6);
+        assert!((s11.ranks[0].h2d_ms - 2.0).abs() < 1e-6);
+
+        // 9) nsys rejects bare `osrt_sum` array and deduplicates `cuda_gpu_kern_sum` + `cuda_gpu_kern_gb_sum`.
+        let osrt_bare = serde_json::to_vec(&json!([
+            { "Name": "poll", "Total Time (ns)": 50_000_000, "Num Calls": 10 }
+        ]))
+        .unwrap();
+        assert!(import_traces(&[(&osrt_bare, RankHint::default())], ImportFormat::Nsys, Some(1)).is_err());
+
+        let dup_kern = serde_json::to_vec(&json!({
+            "cuda_gpu_kern_sum": [{ "Name": "gemm", "Total Time (ns)": 10_000_000, "Instances": 2 }],
+            "cuda_gpu_kern_gb_sum": [{ "Name": "gemm", "Total Time (ns)": 10_000_000, "Instances": 2 }],
+            "cuda_gpu_mem_time_sum": [{ "Operation": "[CUDA memcpy HtoD]", "Total Time (ns)": 3_000_000, "Count": 2 }]
+        }))
+        .unwrap();
+        let u_nsys = import_traces(&[(&dup_kern, RankHint::default())], ImportFormat::Nsys, Some(1)).unwrap();
+        let s_nsys = Profile::fold(1, &u_nsys.ranks).unwrap().summary();
+        assert!((s_nsys.ranks[0].compute_ms - 10.0).abs() < 1e-6);
+        assert!((s_nsys.ranks[0].h2d_ms - 3.0).abs() < 1e-6);
     }
 }
