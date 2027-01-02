@@ -4,7 +4,7 @@ use crate::{
     columns::Columns,
     runs::{COLUMNS, RunsTable},
     series::{Bands, Hit, LayerGrid, Ranks, Routing},
-    watch::{HttpWatcher, LiveStatus},
+    watch::{HttpFetcher, HttpWatcher, LiveStatus},
 };
 use arrow_array::RecordBatch;
 use std::sync::{Arc, mpsc};
@@ -356,13 +356,13 @@ impl<T: Send + 'static> Client<T> {
             wake();
         };
         match &self.source {
-            Source::Http { base, token, .. } if matches!(ask, Ask::Runs { .. }) => {
-                fetch_runs(base.clone(), token.clone(), ask, Pages::default(), deliver);
+            Source::Http { base, token, watcher } if matches!(ask, Ask::Runs { .. }) => {
+                fetch_runs(watcher.fetcher(), base.clone(), token.clone(), ask, Pages::default(), deliver);
             }
-            Source::Http { base, token, .. } => {
+            Source::Http { base, token, watcher } => {
                 let request = request(base, token.as_deref(), &ask);
-                // On native this closure runs on ehttp's thread, which keeps decoding off the UI's.
-                ehttp::fetch(request, move |response| {
+                // Native runs on the shared Tokio + HTTP/2 reqwest pool; WASM uses browser fetch().
+                watcher.fetch(request, move |response| {
                     let (meta, answer) = read(&ask, response);
                     deliver(meta, answer);
                 });
@@ -378,6 +378,42 @@ impl<T: Send + 'static> Client<T> {
 
 type Outcome = std::result::Result<Answer, Failure>;
 
+/// Minimal platform-independent unary HTTP request (backed by `reqwest` on native and `fetch()` on WASM).
+pub(crate) struct HttpRequest {
+    pub method: &'static str,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn get(url: String) -> Self {
+        Self { method: "GET", url, headers: vec![], body: vec![] }
+    }
+    fn post(url: String, body: Vec<u8>) -> Self {
+        Self { method: "POST", url, headers: vec![], body }
+    }
+    #[cfg(test)]
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+/// Minimal platform-independent unary HTTP response.
+pub(crate) struct HttpResponse {
+    pub ok: bool,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub bytes: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
 /// The runs of a project, a page at a time. Each page starts after the last run of the one before,
 /// so runs that come and go meanwhile do not shift the others.
 #[derive(Default)]
@@ -390,7 +426,7 @@ struct Pages {
 }
 
 impl Pages {
-    fn request(&self, base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
+    fn request(&self, base: &str, token: Option<&str>, ask: &Ask) -> HttpRequest {
         let mut r = request(base, token, ask);
         if let Some(last) = self.last {
             r.url += &format!("&filter={}", encode(&format!("run_id>{last}")));
@@ -399,7 +435,7 @@ impl Pages {
     }
 
     /// The answer once every page is there, `None` while there is more to ask for.
-    fn take(&mut self, response: ehttp::Result<ehttp::Response>) -> Option<(Meta, Outcome)> {
+    fn take(&mut self, response: std::result::Result<HttpResponse, String>) -> Option<(Meta, Outcome)> {
         let (mut meta, r) = open(response);
         self.bytes += meta.bytes;
         self.server_us = meta.server_us.map(|us| us + self.server_us.unwrap_or(0)).or(self.server_us);
@@ -411,13 +447,13 @@ impl Pages {
         Some((meta, answer))
     }
 
-    fn add(&mut self, r: &ehttp::Response) -> Result<Option<Answer>> {
+    fn add(&mut self, r: &HttpResponse) -> Result<Option<Answer>> {
         let (batch, _) = ipc::read_file(&r.bytes)?;
-        let total = r.headers.get(headers::TOTAL).and_then(|v| v.trim().parse().ok());
+        let total = r.header(headers::TOTAL).and_then(|v| v.trim().parse().ok());
         let same = self.found.first().is_none_or(|f| f.schema() == batch.schema());
         self.last = Columns(&batch).i64("run_id")?.last().copied();
         self.found.push(batch);
-        if same && self.last.is_some() && r.headers.get(headers::NEXT_CURSOR).is_some() {
+        if same && self.last.is_some() && r.header(headers::NEXT_CURSOR).is_some() {
             return Ok(None);
         }
         let rows = self.found.iter().map(RecordBatch::num_rows).sum();
@@ -433,53 +469,54 @@ impl Pages {
 }
 
 fn fetch_runs(
+    fetcher: HttpFetcher,
     base: String,
     token: Option<String>,
     ask: Ask,
     mut pages: Pages,
     deliver: impl FnOnce(Meta, Outcome) + Send + 'static,
 ) {
-    ehttp::fetch(pages.request(&base, token.as_deref(), &ask), move |response| match pages.take(response) {
+    let next = fetcher.clone();
+    fetcher.fetch(pages.request(&base, token.as_deref(), &ask), move |response| match pages.take(response) {
         Some((meta, answer)) => deliver(meta, answer),
-        None => fetch_runs(base, token, ask, pages, deliver),
+        None => fetch_runs(next, base, token, ask, pages, deliver),
     });
 }
 
-fn request(base: &str, token: Option<&str>, ask: &Ask) -> ehttp::Request {
+fn request(base: &str, token: Option<&str>, ask: &Ask) -> HttpRequest {
     let project = |p: &str| format!("{base}/v1/projects/{}", encode(p));
     let at = |snapshot: &Option<i64>| snapshot.map_or(String::new(), |s| format!("?snapshot={s}"));
-    let headers = || ehttp::Headers::new(&[("Content-Type", "application/json"), ("Accept", ipc::FILE_TYPE)]);
+    let headers = || vec![("Content-Type".into(), "application/json".into()), ("Accept".into(), ipc::FILE_TYPE.into())];
     let mut r = match ask {
-        Ask::Projects => ehttp::Request::get(format!("{base}/v1/projects")),
+        Ask::Projects => HttpRequest::get(format!("{base}/v1/projects")),
         Ask::Runs { project: p, more } => {
             let cols = columns(more).iter().map(|c| encode(c)).collect::<Vec<_>>().join(",");
-            ehttp::Request::get(format!("{}/runs/columns?sort=run_id:asc&limit={MAX_RUNS}&cols={cols}", project(p)))
+            HttpRequest::get(format!("{}/runs/columns?sort=run_id:asc&limit={MAX_RUNS}&cols={cols}", project(p)))
         }
         Ask::Run { project: p, run, snapshot } => {
-            ehttp::Request::get(format!("{}/runs/{}{}", project(p), encode(run), at(snapshot)))
+            HttpRequest::get(format!("{}/runs/{}{}", project(p), encode(run), at(snapshot)))
         }
         Ask::Query { project: p, run, query } => {
             let body = serde_json::to_vec(query).unwrap_or_default();
-            let mut r = ehttp::Request::post(format!("{}/runs/{}/query", project(p), encode(run)), body);
+            let mut r = HttpRequest::post(format!("{}/runs/{}/query", project(p), encode(run)), body);
             r.headers = headers();
             r
         }
         Ask::Health { project: p, run, snapshot } => {
-            ehttp::Request::get(format!("{}/runs/{}/health{}", project(p), encode(run), at(snapshot)))
+            HttpRequest::get(format!("{}/runs/{}/health{}", project(p), encode(run), at(snapshot)))
         }
         Ask::Sql(sql) => {
-            let mut r =
-                ehttp::Request::post(format!("{base}/v1/query/sql"), serde_json::to_vec(sql).unwrap_or_default());
+            let mut r = HttpRequest::post(format!("{base}/v1/query/sql"), serde_json::to_vec(sql).unwrap_or_default());
             r.headers = headers();
             r
         }
-        Ask::Tables { project: p } => ehttp::Request::get(format!("{}/tables", project(p))),
+        Ask::Tables { project: p } => HttpRequest::get(format!("{}/tables", project(p))),
         Ask::Of { project: p, run, of } => {
-            ehttp::Request::get(format!("{}/runs/{}/{}", project(p), encode(run), of.path()))
+            HttpRequest::get(format!("{}/runs/{}/{}", project(p), encode(run), of.path()))
         }
     };
     if let Some(token) = token {
-        r.headers.insert("Authorization", format!("Bearer {token}"));
+        r.headers.push(("Authorization".into(), format!("Bearer {token}")));
     }
     r
 }
@@ -503,18 +540,18 @@ pub fn encode(s: &str) -> String {
 }
 
 /// What the headers say, and the response unless it is an error.
-fn open(response: ehttp::Result<ehttp::Response>) -> (Meta, std::result::Result<ehttp::Response, Failure>) {
+fn open(response: std::result::Result<HttpResponse, String>) -> (Meta, std::result::Result<HttpResponse, Failure>) {
     let r = match response {
         Ok(r) => r,
-        Err(message) => return (Meta::default(), Err(Failure { status: 0, message: message.to_string() })),
+        Err(message) => return (Meta::default(), Err(Failure { status: 0, message })),
     };
-    let number = |h: &str| r.headers.get(h).and_then(|v| v.trim().parse::<i64>().ok());
+    let number = |h: &str| r.header(h).and_then(|v| v.trim().parse::<i64>().ok());
     let meta = Meta {
         snapshot: number(headers::SNAPSHOT),
         lineage_epoch: number(headers::LINEAGE_EPOCH),
         truncate_from: number(headers::TRUNCATE_FROM),
         width: number(headers::WIDTH).unwrap_or(1),
-        path: r.headers.get(headers::PATH).unwrap_or_default().to_owned(),
+        path: r.header(headers::PATH).unwrap_or_default().to_owned(),
         server_us: number(headers::SERVER_US).map(|v| v.max(0) as u64),
         bytes: r.bytes.len(),
         total_ms: 0.0,
@@ -529,15 +566,15 @@ fn open(response: ehttp::Result<ehttp::Response>) -> (Meta, std::result::Result<
     (meta, Ok(r))
 }
 
-fn read(ask: &Ask, response: ehttp::Result<ehttp::Response>) -> (Meta, Outcome) {
+fn read(ask: &Ask, response: std::result::Result<HttpResponse, String>) -> (Meta, Outcome) {
     let (meta, r) = open(response);
     let r = match r {
         Ok(r) => r,
         Err(e) => return (meta, Err(e)),
     };
     if let Ask::Sql(_) = ask {
-        let truncated = r.headers.get(headers::TRUNCATED).is_some();
-        let live = r.headers.get(headers::LIVE_TABLES).unwrap_or_default().to_owned();
+        let truncated = r.header(headers::TRUNCATED).is_some();
+        let live = r.header(headers::LIVE_TABLES).unwrap_or_default().to_owned();
         let rows = ipc::read_file(&r.bytes).map(|(batch, _)| Answer::Sql(Rows { batch, truncated, live }));
         return (meta, rows.map_err(|e| Failure { status: r.status, message: e.to_string() }));
     }
@@ -599,9 +636,9 @@ mod tests {
         let r = request("http://h:1", Some("s3cret"), &runs);
         assert!(r.url.starts_with("http://h:1/v1/projects/a%20b/runs/columns?sort=run_id:asc&limit=200000&cols="));
         assert!(r.url.ends_with(",lr,train%2Floss%3Amax"), "{}", r.url);
-        assert_eq!(r.headers.get("authorization"), Some("Bearer s3cret"));
+        assert_eq!(r.header("authorization"), Some("Bearer s3cret"));
         assert_eq!(encode("é/%"), "%C3%A9%2F%25");
-        assert!(request("", None, &Ask::Projects).headers.get("authorization").is_none());
+        assert!(request("", None, &Ask::Projects).header("authorization").is_none());
 
         let query = Box::new(QueryRequest { view: ViewName::AllAttempts, ..QueryRequest::new(QueryKind::Bands) });
         let r = request("", None, &Ask::Query { project: "p".into(), run: "r/1".into(), query });
@@ -616,7 +653,7 @@ mod tests {
         assert_eq!(request("", None, &detail(Some(4))).url, "/v1/projects/p/runs/r%2F1?snapshot=4");
         let sql = SqlRequest { sql: "SELECT 1".into(), ..SqlRequest::default() };
         let r = request("http://h:1", None, &Ask::Sql(sql));
-        assert_eq!((r.url.as_str(), r.method.as_str()), ("http://h:1/v1/query/sql", "POST"));
+        assert_eq!((r.url.as_str(), r.method), ("http://h:1/v1/query/sql", "POST"));
         assert_eq!(serde_json::from_slice::<SqlRequest>(&r.body).unwrap().sql, "SELECT 1");
     }
 
@@ -653,19 +690,19 @@ mod tests {
         assert_eq!(t.rollouts[0].steps, [1]);
     }
 
-    fn response(status: u16, body: &[u8], headers: &[(&str, &str)]) -> ehttp::Response {
-        ehttp::Response {
-            url: String::new(),
+    fn response(status: u16, body: &[u8], headers: &[(&str, &str)]) -> HttpResponse {
+        HttpResponse {
             ok: status < 300,
             status,
             status_text: "Status".into(),
-            headers: ehttp::Headers::new(headers),
+            headers: headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
             bytes: body.to_vec(),
         }
     }
 
     /// What a server that gives `most` runs per page answers.
-    fn page(runs: &trk_store::summary::SummaryCache, url: &str, most: usize) -> ehttp::Response {
+    #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
+    fn page(runs: &trk_store::summary::SummaryCache, url: &str, most: usize) -> HttpResponse {
         let filter = url.split_once("&filter=run_id%3E").map_or(String::new(), |(_, id)| format!("run_id>{id}"));
         let q = trk_core::api::RunsTableQuery {
             filter,
@@ -680,6 +717,7 @@ mod tests {
         response(200, &ipc::write_file(&p.batch, ipc::Compression::None, &[]).unwrap(), &headers)
     }
 
+    #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
     #[test]
     fn runs_are_read_to_the_last_page_whatever_happens_meanwhile() {
         use trk_core::{RunId, RunRecordV4};
@@ -709,6 +747,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
     #[test]
     fn a_list_that_never_settles_is_marked() {
         let mut runs = trk_store::summary::SummaryCache::default();

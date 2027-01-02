@@ -25,13 +25,13 @@ parking_lot.workspace = true
 parquet.workspace = true
 rayon.workspace = true
 # The version `object_store` uses, with the TLS it leaves to us.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+reqwest.workspace = true
 rustc-hash.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 zstd.workspace = true
 

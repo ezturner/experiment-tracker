@@ -89,13 +89,21 @@ impl SharedStatus {
 /// Idle timeout before reconnecting a silent SSE stream (server emits `: keepalive` every 15 s).
 const IDLE_TIMEOUT_MS: u64 = 45_000;
 
-/// Adds per-client 0–25% jitter to reconnect backoffs (seeded from object address + attempt)
-/// without needing an external RNG crate, so concurrent viewers don't reconnect in lockstep.
-fn jittered_backoff_ms(base_ms: u64, attempt: u32, salt: usize) -> u64 {
+/// Adds 0–25% randomized jitter to reconnect backoffs without needing an external RNG crate:
+/// OS CSPRNG via `RandomState` on native, and `Math.random()` per browser tab on `wasm32`.
+fn jittered_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
     let spread = (base_ms / 4).max(1);
-    let mix = (salt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add((attempt as u64).wrapping_mul(37))
-        ^ ((salt as u64) >> 17);
-    base_ms.saturating_add(mix % spread)
+    #[cfg(not(target_arch = "wasm32"))]
+    let extra = {
+        use std::{collections::hash_map::RandomState, hash::BuildHasher};
+        RandomState::new().hash_one(attempt) % spread
+    };
+    #[cfg(target_arch = "wasm32")]
+    let extra = {
+        let _ = attempt;
+        (js_sys::Math::random() * spread as f64) as u64 % spread
+    };
+    base_ms.saturating_add(extra)
 }
 
 fn is_missing_endpoint(status: u16, body: &str) -> bool {
@@ -103,10 +111,10 @@ fn is_missing_endpoint(status: u16, body: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::HttpWatcher;
+pub(crate) use native::{HttpFetcher, HttpWatcher};
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use wasm::HttpWatcher;
+pub(crate) use wasm::{HttpFetcher, HttpWatcher};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -115,9 +123,35 @@ mod native {
     use tokio::sync::watch;
     use trk_core::watch::SseParser;
 
+    /// Cloneable handle to execute unary HTTP requests on the watcher's shared Tokio + HTTP/2 pool.
+    #[derive(Clone)]
+    pub(crate) struct HttpFetcher {
+        handle: Option<tokio::runtime::Handle>,
+        http: Option<reqwest::Client>,
+    }
+
+    impl HttpFetcher {
+        pub fn fetch(
+            &self,
+            req: crate::client::HttpRequest,
+            done: impl FnOnce(std::result::Result<crate::client::HttpResponse, String>) + Send + 'static,
+        ) {
+            let (Some(handle), Some(http)) = (self.handle.clone(), self.http.clone()) else {
+                done(Err("HTTP client unavailable".into()));
+                return;
+            };
+            handle.spawn(async move {
+                let res = send_unary(&http, req).await;
+                done(res);
+            });
+        }
+    }
+
     pub(crate) struct HttpWatcher {
         desired: watch::Sender<Option<WatchRequest>>,
         status: Arc<SharedStatus>,
+        handle: Option<tokio::runtime::Handle>,
+        http: Option<reqwest::Client>,
     }
 
     impl HttpWatcher {
@@ -129,13 +163,37 @@ mod native {
         ) -> Self {
             let status = Arc::new(SharedStatus::default());
             let (desired, desired_rx) = watch::channel::<Option<WatchRequest>>(None);
+            let http = build_http(&base);
+            let http_loop = http.clone();
             let st = status.clone();
-            let _ = std::thread::Builder::new().name("trk-watch".into()).spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(run_loop(base, token, desired_rx, tx, wake, st));
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<tokio::runtime::Handle>>(1);
+            let _ = std::thread::Builder::new().name("trk-http".into()).spawn(move || {
+                match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+                    Ok(rt) => {
+                        let _ = ready_tx.send(Some(rt.handle().clone()));
+                        rt.block_on(run_loop(base, token, http_loop, desired_rx, tx, wake, st));
+                    }
+                    Err(_) => {
+                        let _ = ready_tx.send(None);
+                    }
                 }
             });
-            Self { desired, status }
+            let handle = ready_rx.recv().ok().flatten();
+            Self { desired, status, handle, http }
+        }
+
+        pub fn fetcher(&self) -> HttpFetcher {
+            HttpFetcher { handle: self.handle.clone(), http: self.http.clone() }
+        }
+
+        /// Executes one unary HTTP request on the shared Tokio + HTTP/2 `reqwest` pool,
+        /// keeping network I/O and Arrow IPC decoding off the UI thread.
+        pub fn fetch(
+            &self,
+            req: crate::client::HttpRequest,
+            done: impl FnOnce(std::result::Result<crate::client::HttpResponse, String>) + Send + 'static,
+        ) {
+            self.fetcher().fetch(req, done);
         }
 
         pub fn set_desired(&self, req: Option<WatchRequest>) {
@@ -186,15 +244,41 @@ mod native {
         None
     }
 
+    async fn send_unary(
+        http: &reqwest::Client,
+        req: crate::client::HttpRequest,
+    ) -> std::result::Result<crate::client::HttpResponse, String> {
+        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|e| e.to_string())?;
+        let mut builder = http.request(method, &req.url);
+        for (k, v) in &req.headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if !req.body.is_empty() {
+            builder = builder.body(req.body);
+        }
+        let resp = builder.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let status_code = status.as_u16();
+        let status_text = status.canonical_reason().unwrap_or_default().to_owned();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        Ok(crate::client::HttpResponse { ok: status.is_success(), status: status_code, status_text, headers, bytes })
+    }
+
     async fn run_loop(
         base: String,
         token: Option<String>,
+        http: Option<reqwest::Client>,
         mut desired: watch::Receiver<Option<WatchRequest>>,
         tx: mpsc::Sender<WatchEvent>,
         wake: Arc<dyn Fn() + Send + Sync>,
         status: Arc<SharedStatus>,
     ) {
-        let Some(http) = build_http(&base) else {
+        let Some(http) = http else {
             status.set(LiveStatus::PollingFallback);
             wake();
             return;
@@ -266,7 +350,7 @@ mod native {
                             LiveStatus::Reconnecting
                         });
                         wake();
-                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
+                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
                         backoff_ms = (backoff_ms * 2).min(5_000);
                         let sleep = tokio::time::sleep(Duration::from_millis(wait));
                         tokio::select! {
@@ -288,7 +372,7 @@ mod native {
                         LiveStatus::Reconnecting
                     });
                     wake();
-                    let wait = jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
+                    let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     let sleep = tokio::time::sleep(Duration::from_millis(wait));
                     tokio::select! {
@@ -320,8 +404,7 @@ mod native {
                         msgs.clear();
                         if parser.push(&bytes, &mut msgs).is_err() {
                             consecutive_failures += 1;
-                            let wait =
-                                jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
+                            let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
                             backoff_ms = (backoff_ms * 2).min(5_000);
                             reconnect_wait = Some(wait);
                             break;
@@ -339,7 +422,7 @@ mod native {
                                 wake();
                                 if let Some(ms) = drain_ms {
                                     backoff_ms = 250;
-                                    reconnect_wait = Some(jittered_backoff_ms(ms, 1, Arc::as_ptr(&status) as usize));
+                                    reconnect_wait = Some(jittered_backoff_ms(ms, 1));
                                     drained = true;
                                     break;
                                 }
@@ -351,7 +434,7 @@ mod native {
                     }
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                         consecutive_failures += 1;
-                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures, Arc::as_ptr(&status) as usize);
+                        let wait = jittered_backoff_ms(backoff_ms, consecutive_failures);
                         backoff_ms = (backoff_ms * 2).min(5_000);
                         reconnect_wait = Some(wait);
                         break;
@@ -394,6 +477,23 @@ mod wasm {
         desired: Option<WatchRequest>,
         generation: u64,
         abort: Option<AbortController>,
+    }
+
+    /// Cloneable handle to execute unary HTTP requests via browser `fetch()`.
+    #[derive(Clone)]
+    pub(crate) struct HttpFetcher;
+
+    impl HttpFetcher {
+        pub fn fetch(
+            &self,
+            req: crate::client::HttpRequest,
+            done: impl FnOnce(std::result::Result<crate::client::HttpResponse, String>) + 'static,
+        ) {
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = send_unary_wasm(req).await;
+                done(res);
+            });
+        }
     }
 
     pub(crate) struct HttpWatcher {
@@ -489,6 +589,57 @@ mod wasm {
         pub fn status(&self) -> LiveStatus {
             self.status.get()
         }
+
+        pub fn fetcher(&self) -> HttpFetcher {
+            HttpFetcher
+        }
+
+        /// Executes one unary HTTP request via browser `fetch()` without pulling in `ehttp`.
+        pub fn fetch(
+            &self,
+            req: crate::client::HttpRequest,
+            done: impl FnOnce(std::result::Result<crate::client::HttpResponse, String>) + 'static,
+        ) {
+            self.fetcher().fetch(req, done);
+        }
+    }
+
+    async fn send_unary_wasm(
+        req: crate::client::HttpRequest,
+    ) -> std::result::Result<crate::client::HttpResponse, String> {
+        let window = web_sys::window().ok_or_else(|| "no window".to_owned())?;
+        let init = RequestInit::new();
+        init.set_method(req.method);
+        if !req.body.is_empty() {
+            let arr = Uint8Array::from(req.body.as_slice());
+            init.set_body(&arr.into());
+        }
+        if !req.headers.is_empty() {
+            let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
+            for (k, v) in &req.headers {
+                let _ = headers.set(k, v);
+            }
+            init.set_headers(&headers);
+        }
+        let request = Request::new_with_str_and_init(&req.url, &init).map_err(|e| format!("{e:?}"))?;
+        let resp_val = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
+        let resp: Response = resp_val.dyn_into().map_err(|_| "invalid fetch response".to_owned())?;
+        let ok = resp.ok();
+        let status = resp.status();
+        let status_text = resp.status_text();
+        let mut headers = Vec::new();
+        let rh = resp.headers();
+        for name in trk_core::api::headers::ALL {
+            if let Ok(Some(val)) = rh.get(name) {
+                headers.push((name.to_owned(), val));
+            }
+        }
+        let buf_promise = resp.array_buffer().map_err(|e| format!("{e:?}"))?;
+        let buf = JsFuture::from(buf_promise).await.map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
+        let bytes = Uint8Array::new(&buf).to_vec();
+        Ok(crate::client::HttpResponse { ok, status, status_text, headers, bytes })
     }
 
     async fn sleep_ms(ms: i32) {
@@ -562,7 +713,7 @@ mod wasm {
                         failures += 1;
                         status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
                         wake();
-                        sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures, Arc::as_ptr(&status) as usize) as i32).await;
+                        sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
                         backoff_ms = (backoff_ms * 2).min(5_000);
                     }
                     continue;
@@ -571,8 +722,7 @@ mod wasm {
                     failures += 1;
                     status.set(if failures >= 3 { LiveStatus::PollingFallback } else { LiveStatus::Reconnecting });
                     wake();
-                    sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures, Arc::as_ptr(&status) as usize) as i32)
-                        .await;
+                    sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
                     backoff_ms = (backoff_ms * 2).min(5_000);
                     continue;
                 }
@@ -660,7 +810,7 @@ mod wasm {
             failures += 1;
             status.set(LiveStatus::Reconnecting);
             wake();
-            sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures, Arc::as_ptr(&status) as usize) as i32).await;
+            sleep_ms(jittered_backoff_ms(backoff_ms as u64, failures) as i32).await;
             backoff_ms = (backoff_ms * 2).min(5_000);
         }
     }

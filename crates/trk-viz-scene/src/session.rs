@@ -713,7 +713,6 @@ impl Session {
         }
         let cur_snap = self.bands.have.as_ref().and_then(|h| h.key.snapshot).or(self.head);
         if cur_snap.is_none_or(|s| tick.snapshot > s) {
-            self.head = self.head.max(Some(tick.snapshot));
             self.pending_delta_snapshot = Some(tick.snapshot);
             if scene.is_zoomed() {
                 self.has_unseen_tail = true;
