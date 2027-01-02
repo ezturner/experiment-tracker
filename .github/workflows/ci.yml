@@ -15,10 +15,89 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Disable incremental compilation in CI: faster clean builds and smaller runner disk / cache footprint.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Determine which jobs are affected on pull requests using pure git (no third-party filter action).
+  # Pushes to main and manual runs always execute every job and refresh caches.
+  # Job-level `if:` skips report `skipped`, which satisfies GitHub branch protection required checks.
+  changes:
+    name: Detect affected jobs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.filter.outputs.lint }}
+      test: ${{ steps.filter.outputs.test }}
+      chart: ${{ steps.filter.outputs.chart }}
+      docker: ${{ steps.filter.outputs.docker }}
+      rune: ${{ steps.filter.outputs.rune }}
+    steps:
+      - name: Checkout merge commit
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          emit_all() {
+            {
+              echo "lint=true"
+              echo "test=true"
+              echo "chart=true"
+              echo "docker=true"
+              echo "rune=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            emit_all
+            exit 0
+          fi
+
+          # Fail open to running every job if the synthetic PR merge commit parents are unavailable.
+          if ! git rev-parse --verify --quiet HEAD^1 >/dev/null || ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            emit_all
+            exit 0
+          fi
+
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          echo "Changed files:"
+          printf '%s\n' "$changed"
+
+          if grep -Eq '^\.github/workflows/ci\.yml$' <<<"$changed"; then
+            emit_all
+            exit 0
+          fi
+
+          has_match() {
+            if grep -Eq "$1" <<<"$changed"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          {
+            echo "lint=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.cargo/|crates/|compat/|benchmarks/continuous/)')"
+            echo "test=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|crates/|compat/|docker-compose\.yml$|examples/|tools/store-interface/|spec/data-access\.md$)')"
+            echo "chart=$(has_match '^(charts/|deploy/)')"
+            echo "docker=$(has_match '^(Dockerfile$|\.dockerignore$|Cargo\.toml$|Cargo\.lock$|\.cargo/|LICENSE$|crates/|compat/|examples/)')"
+            echo "rune=$(has_match '^(apps/trk-rune/|Cargo\.toml$|rustfmt\.toml$|\.cargo/|crates/trk-(core|shaders|viz-data|viz-scene|store|sql)/)')"
+          } >> "$GITHUB_OUTPUT"
+
   lint:
     name: Format and clippy
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -29,15 +108,26 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustc --version && cargo --version
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: lint
-
+      # Run fast checks before restoring the multi-GB Cargo cache so trivial issues fail immediately.
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Test the benchmark runner's checks
         run: python3 benchmarks/continuous/test_bench_loop.py
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint
+          # Prevent untrusted fork PRs from filling and evicting main's warm caches (10 GB repo cap).
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Verify HTTP-only desktop UI excludes storage engine
+        run: |
+          tree="$(cargo tree --locked -p trk-ui --no-default-features -e no-dev --prefix none)"
+          grep -q '^trk-viz-data ' <<<"$tree"
+          if grep -E '^(trk-(store|sql|server)|datafusion|sqlx|object_store|parquet)' <<<"$tree"; then
+            echo "::error::the HTTP-only desktop client depends on the storage engine again" && exit 1
+          fi
 
       - name: Clippy workspace
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -46,18 +136,14 @@ jobs:
         run: cargo clippy --locked -p trk-ui --target wasm32-unknown-unknown -- -D warnings
 
       - name: Clippy desktop UI without the storage engine
-        run: |
-          cargo clippy --locked -p trk-ui --no-default-features -- -D warnings
-          tree="$(cargo tree --locked -p trk-ui --no-default-features -e no-dev --prefix none)"
-          grep -q '^trk-viz-data ' <<<"$tree"
-          if grep -E '^(trk-(store|sql|server)|datafusion|sqlx|object_store|parquet)' <<<"$tree"; then
-            echo "::error::the HTTP-only desktop client depends on the storage engine again" && exit 1
-          fi
+        run: cargo clippy --locked -p trk-ui --no-default-features -- -D warnings
 
   test:
     name: Test workspace and services
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,10 +154,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: test-release
+          key: test-ci
+          workspaces: |
+            . -> target
+            tools/store-interface -> target
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      # Compile tests before starting services so compile errors fail fast without pulling images.
+      - name: Build workspace tests
+        run: cargo test --profile ci --locked --workspace --all-features --no-run
 
       - name: Start PostgreSQL and RustFS
+        id: services
         run: |
           docker compose --profile cluster up -d --wait
           timeout 30 bash -c 'until curl -fsS http://127.0.0.1:9000/health >/dev/null; do sleep 1; done'
@@ -80,21 +175,23 @@ jobs:
         env:
           TRK_REQUIRE_PG: "1"
           TRK_REQUIRE_CLUSTER: "1"
-        run: cargo test --release --locked --workspace --all-features
+        run: cargo test --profile ci --locked --workspace --all-features
 
       - name: Run store-interface conformance tests
         run: cargo test --release --manifest-path tools/store-interface/Cargo.toml
 
       - name: Dump service logs on failure
-        if: failure()
+        if: failure() && steps.services.outcome != 'skipped'
         run: docker compose --profile cluster logs --tail=100
 
       - name: Stop services
-        if: always()
+        if: always() && steps.services.outcome != 'skipped'
         run: docker compose --profile cluster down -v
 
   chart:
     name: Helm chart contracts
+    needs: changes
+    if: needs.changes.outputs.chart == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -106,14 +203,19 @@ jobs:
         with:
           version: v4.3.3
 
-      - name: Install PyYAML
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+      - name: Ensure PyYAML is installed
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
 
       - name: Run chart contract tests
         run: python3 deploy/test_chart.py
 
   docker:
     name: Docker image smoke test
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -131,7 +233,10 @@ jobs:
           push: false
           tags: experiment-tracker:ci
           cache-from: type=gha,scope=docker
-          cache-to: type=gha,mode=max,scope=docker
+          # Only main pushes / manual dispatches on main update the shared Docker layer cache.
+          # PRs read main's pre-cooked cargo-chef layers without thrashing the 10 GB cache quota
+          # or failing on read-only fork PR cache scopes.
+          cache-to: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=docker' || '' }}
 
       - name: Smoke test container
         run: |
@@ -155,6 +260,8 @@ jobs:
 
   rune:
     name: Rune native desktop app
+    needs: changes
+    if: needs.changes.outputs.rune == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -165,9 +272,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rune toolchain and system libraries
+      - name: Install Rune toolchain
+        run: rustc --version && cargo --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Install system libraries
         run: |
-          rustc --version && cargo --version
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libfontconfig1-dev pkg-config
@@ -176,9 +288,7 @@ jobs:
         with:
           key: rune-desktop
           workspaces: "apps/trk-rune -> target"
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
       - name: Clippy Rune desktop app
         run: cargo clippy --locked --all-targets -- -D warnings
