@@ -1,0 +1,17 @@
+rustfs_endpoint = "https://rustfs.storage.svc.cluster.local:9000"
+rustfs_bucket   = "trk"
+rustfs_region   = "us-east-1"
+allow_http      = false
+create_bucket   = false
+
+# Supply secrets via environment variables:
+# export TF_VAR_rustfs_access_key="..."
+# export TF_VAR_rustfs_secret_key="..."
+# export TF_VAR_database_url="postgresql://trk:PASSWORD@postgres.storage.svc.cluster.local:5432/trk?sslmode=verify-full"
+
+kubeconfig_path  = "~/.kube/config"
+namespace        = "experiments"
+image_repository = "ghcr.io/example-org/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2

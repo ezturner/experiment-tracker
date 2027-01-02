@@ -1,0 +1,23 @@
+# OpenTofu / Terraform working directories
+**/.terraform/
+
+# Local state files (contain plaintext secrets — never commit!)
+*.tfstate
+*.tfstate.*
+
+# Saved execution plans (contain plaintext variables & resource diffs)
+tfplan
+*.tfplan
+
+# Variable value files (never commit real secrets; keep *.tfvars.example tracked)
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+# Crash logs & local overrides
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json

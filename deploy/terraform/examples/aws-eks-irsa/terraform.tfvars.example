@@ -1,0 +1,24 @@
+aws_region                  = "us-west-2"
+name_prefix                 = "trk-prod"
+vpc_id                      = "vpc-0123456789abcdef0"
+private_subnet_ids          = ["subnet-01111111111111111", "subnet-02222222222222222"]
+eks_node_security_group_ids = ["sg-0123456789abcdef0"]
+eks_oidc_provider_arn       = "arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE0123456789ABCDEF"
+eks_oidc_issuer_url         = "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE0123456789ABCDEF"
+
+db_instance_class = "db.t4g.medium"
+multi_az          = true
+postgres_ssl_mode = "require"
+
+# Until Wave 2 chart + P3a-2 runtime ambient IAM support land, keep enable_keyless_irsa = false
+# and export scoped S3 credentials via environment variables:
+# export TF_VAR_s3_access_key="..."
+# export TF_VAR_s3_secret_key="..."
+enable_keyless_irsa = false
+
+kubeconfig_path  = "~/.kube/config"
+namespace        = "experiments"
+image_repository = "ghcr.io/example-org/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2
