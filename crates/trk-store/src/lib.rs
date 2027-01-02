@@ -7,6 +7,7 @@ pub mod blobs;
 pub mod catalog;
 pub mod check;
 pub mod cluster;
+mod console;
 pub mod engine;
 pub mod events;
 mod health;

@@ -104,6 +104,20 @@ jobs:
             echo "rune=$(has_match '^(apps/trk-rune/|Cargo\.toml$|rustfmt\.toml$|\.cargo/|crates/trk-(core|shaders|viz-data|viz-scene|store|sql)/)')"
           } >> "$GITHUB_OUTPUT"
 
+  no-unsafe:
+    name: Hard gate (forbid unsafe code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify zero unsafe code and manifest forbid policy
+        run: |
+          python3 scripts/check_no_unsafe.py --self-test
+          python3 scripts/check_no_unsafe.py
+
   lint:
     name: Format and clippy
     needs: changes
@@ -255,7 +269,7 @@ jobs:
           test "$gz_bytes" -lt 4194304
 
   miri:
-    name: Miri unsafe audit (trk-client ForkSlot)
+    name: Miri fork-slot audit (trk-client ForkSlot)
     needs: changes
     if: (success() || failure()) && (needs.changes.result != 'success' || needs.changes.outputs.miri == 'true')
     runs-on: ubuntu-24.04

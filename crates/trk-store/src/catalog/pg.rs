@@ -5,7 +5,7 @@
 //! In Mode 3 many nodes write, and [`crate::cluster`] orders and fences them.
 
 use super::{Journal, Lease, LineageRef, Op, RunHead, State, Turn};
-use crate::traits::{PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile, TableKind};
+use crate::traits::{ConsoleChunkRecord, PartKind, ReceiptBlock, ReceiptEntry, SegmentPart, TableFile, TableKind};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
@@ -30,13 +30,14 @@ use trk_core::{
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 6] = [
+const MIGRATIONS: [(i32, &str); 7] = [
     (1, include_str!("schema.sql")),
     (2, include_str!("schema2.sql")),
     (3, include_str!("schema3.sql")),
     (4, include_str!("schema4.sql")),
     (5, include_str!("schema5.sql")),
     (6, include_str!("schema6.sql")),
+    (7, include_str!("schema7.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
@@ -268,7 +269,7 @@ macro_rules! pick {
 }
 
 /// Everything that refers to a run, before the run itself. `$1` is the list of runs.
-const PURGE: [&str; 17] = [
+const PURGE: &[&str] = &[
     "DELETE FROM trk_artifact_edges WHERE run_id = ANY($1)",
     "UPDATE trk_artifact_versions SET producer_run_id = NULL WHERE producer_run_id = ANY($1)",
     "DELETE FROM trk_receipts WHERE attempt_id IN (SELECT attempt_id FROM trk_attempts WHERE run_id = ANY($1))",
@@ -276,6 +277,7 @@ const PURGE: [&str; 17] = [
     "DELETE FROM trk_run_leases WHERE run_id = ANY($1)",
     "DELETE FROM trk_wal WHERE run_id = ANY($1)",
     "DELETE FROM trk_live WHERE run_id = ANY($1)",
+    "DELETE FROM trk_console_chunks WHERE run_id = ANY($1)",
     "DELETE FROM trk_tables WHERE run_id = ANY($1)",
     "DELETE FROM trk_lineage_refs WHERE parent_run_id = ANY($1) OR child_run_id = ANY($1)",
     "DELETE FROM trk_parts WHERE run_id = ANY($1)",
@@ -335,6 +337,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "last_visible_ms": "bigint" => |r| r.last_visible_ms,
         "finished_at": "bigint" => |r| r.finished_at,
         "deleted_at": "bigint" => |r| r.deleted_at,
+        "stop_requested": "boolean" => |r| r.stop_requested,
     });
     upsert!(tx, latest(pick!(ops, Attempt), |a| a.id), "trk_attempts", "attempt_id", {
         "attempt_id": "integer" => |a| a.id.0,
@@ -466,6 +469,33 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "created_at": "bigint" => |t| t.created_at,
         "retired_at": "bigint" => |t| t.retired_at,
     });
+    for c in latest(pick!(ops, ConsoleChunk), |c| (c.run, c.attempt, c.writer, c.stream, c.chunk_seq)) {
+        // Console chunks are immutable once written; DO NOTHING prevents concurrent cluster overwrites.
+        sqlx::query(
+            "INSERT INTO trk_console_chunks \
+             (run_id, attempt_id, writer_id, writer_label, stream, chunk_seq, ingest_seq, base_line, \
+              path, line_count, bytes, time_ms, blake3, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+             ON CONFLICT (run_id, attempt_id, writer_id, stream, chunk_seq) DO NOTHING",
+        )
+        .bind(c.run.0)
+        .bind(c.attempt.0)
+        .bind(c.writer.0)
+        .bind(c.writer_label.as_str())
+        .bind(c.stream.as_str())
+        .bind(c.chunk_seq)
+        .bind(c.ingest_seq)
+        .bind(c.base_line)
+        .bind(c.path.as_str())
+        .bind(c.lines)
+        .bind(c.bytes)
+        .bind(c.time_ms)
+        .bind(c.blake3.as_str())
+        .bind(c.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
     upsert!(tx, latest(pick!(ops, Blob), |b| (b.org.clone(), b.blake3.clone())), "trk_blobs", "org_id, blake3", {
         "org_id": "text" => |b| b.org.as_str(),
         "blake3": "text" => |b| b.blake3.as_str(),
@@ -632,6 +662,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             last_visible_ms: col(r, "last_visible_ms")?,
             finished_at: col(r, "finished_at")?,
             deleted_at: col(r, "deleted_at")?,
+            stop_requested: r.try_get("stop_requested").unwrap_or(false),
         })));
         Ok(())
     })
@@ -797,6 +828,37 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
+    // Migration 7 table: absent only when opening a pre-v7 catalog read-only.
+    let has_chunks: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'trk_console_chunks')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)?;
+    if has_chunks {
+        each(conn, "SELECT * FROM trk_console_chunks ORDER BY run_id, attempt_id, ingest_seq, chunk_seq", |r| {
+            let stream_s: &str = col(r, "stream")?;
+            s.apply(Op::ConsoleChunk(ConsoleChunkRecord {
+                path: col(r, "path")?,
+                run: RunId(col(r, "run_id")?),
+                attempt: GlobalAttemptId(col(r, "attempt_id")?),
+                writer: WriterId(col(r, "writer_id")?),
+                writer_label: col(r, "writer_label")?,
+                chunk_seq: col(r, "chunk_seq")?,
+                ingest_seq: r.try_get("ingest_seq").unwrap_or(0),
+                base_line: r.try_get("base_line").unwrap_or(0),
+                stream: trk_core::console::ConsoleStream::parse(stream_s)?,
+                lines: col(r, "line_count")?,
+                bytes: col(r, "bytes")?,
+                time_ms: col(r, "time_ms")?,
+                blake3: col(r, "blake3")?,
+                created_at: col(r, "created_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+    }
     // Migration 6 tables: absent only when opening an older catalog read-only.
     let has_v6: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM information_schema.tables \

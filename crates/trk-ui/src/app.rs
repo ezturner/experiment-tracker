@@ -525,6 +525,9 @@ impl App {
         if on_run {
             if pressed(Modifiers::NONE, Key::I) {
                 self.scene.ledger = !self.scene.ledger;
+                if self.scene.ledger {
+                    self.scene.logs = false;
+                }
             }
             if pressed(Modifiers::NONE, Key::B) {
                 self.scene.toggle_band();
@@ -564,6 +567,8 @@ impl App {
             s.profiler = false;
         } else if s.ledger {
             s.ledger = false;
+        } else if s.logs {
+            s.logs = false;
         } else if s.sql.open {
             s.sql.open = false;
         } else if s.help {

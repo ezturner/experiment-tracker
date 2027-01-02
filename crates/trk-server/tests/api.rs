@@ -979,6 +979,172 @@ both_modes!(no_cache_recomputes_every_query, env, {
     assert!(stats["queries"]["computed"].as_u64().unwrap() >= 2);
 });
 
+both_modes!(console_logs_redaction_idempotency_filter_and_tail, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+    let logs_url = format!("{RUN}/logs");
+
+    let chunk0 = json!({
+        "attempt": ids.attempt,
+        "writer": ids.writers[0],
+        "writer_label": "rank-0",
+        "chunk_seq": 0,
+        "stream": "stdout",
+        "lines": [
+            "step=0 loss=2.50",
+            "connecting with Authorization: Bearer sk-secret-1234567890abcdef"
+        ]
+    });
+    let r0 = api.post(&logs_url, chunk0.clone()).await.ok().json();
+    assert_eq!(r0["duplicate"], false);
+    assert_eq!(r0["lines"], 2);
+
+    // Exact retry is idempotent.
+    let r0_dup = api.post(&logs_url, chunk0).await.ok().json();
+    assert_eq!(r0_dup["duplicate"], true);
+
+    // Different content at the same (attempt, writer, stream, chunk_seq) is a 409 Conflict.
+    let conflict = api
+        .post(
+            &logs_url,
+            json!({
+                "attempt": ids.attempt,
+                "writer": ids.writers[0],
+                "chunk_seq": 0,
+                "stream": "stdout",
+                "lines": ["mutated content"]
+            }),
+        )
+        .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+
+    // Stderr chunk on seq 0 (separate stream namespace).
+    api.post(
+        &logs_url,
+        json!({
+            "attempt": ids.attempt,
+            "writer": ids.writers[0],
+            "writer_label": "rank-0",
+            "chunk_seq": 0,
+            "stream": "stderr",
+            "lines": ["WARNING: thermal slowdown detected"]
+        }),
+    )
+    .await
+    .ok();
+
+    let all = api.get(&logs_url).await.ok().json();
+    assert_eq!(all["total_lines"], 3);
+    let lines = all["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|l| !l["text"].as_str().unwrap().contains("sk-secret-1234567890abcdef")));
+    assert!(lines.iter().any(|l| l["text"].as_str().unwrap().contains("[redacted]")));
+
+    let only_err = api.get(&format!("{logs_url}?stream=stderr")).await.ok().json();
+    assert_eq!(only_err["lines"].as_array().unwrap().len(), 1);
+    assert!(only_err["lines"][0]["text"].as_str().unwrap().contains("thermal slowdown"));
+
+    let filtered = api.get(&format!("{logs_url}?q=THERMAL")).await.ok().json();
+    assert_eq!(filtered["lines"].as_array().unwrap().len(), 1);
+
+    let tailed = api.get(&format!("{logs_url}?tail=1")).await.ok().json();
+    assert_eq!(tailed["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(tailed["truncated"], true);
+
+    // Uneven stdout/stderr sequences + cursor polling + writer_label resolution.
+    let detail = api.get(RUN).await.ok().json();
+    let writer_lbl = detail["writers"][0]["label"].as_str().unwrap().to_owned();
+    for s in 1..=5i64 {
+        api.post(
+            &logs_url,
+            json!({
+                "attempt": ids.attempt,
+                "writer": ids.writers[0],
+                "chunk_seq": s,
+                "stream": "stdout",
+                "lines": [format!("stdout chunk {s}")]
+            }),
+        )
+        .await
+        .ok();
+    }
+    let page1 = api.get(&logs_url).await.ok().json();
+    let cursor1 = page1["next_seq"].as_i64().unwrap();
+    // Polling with no new chunks echoes the cursor so pollers never restart from 0.
+    let empty_poll = api.get(&format!("{logs_url}?after_seq={cursor1}")).await.ok().json();
+    assert!(empty_poll["lines"].as_array().unwrap().is_empty());
+    assert_eq!(empty_poll["next_seq"], cursor1);
+
+    // Unknown writer_label is rejected when writers are registered.
+    let unknown_w =
+        api.post(&logs_url, json!({ "writer_label": "no-such-rank", "chunk_seq": 0, "lines": ["hi"] })).await;
+    assert_eq!(unknown_w.status, StatusCode::NOT_FOUND);
+
+    // Late stderr traceback at chunk_seq=1 (lower than stdout's 5) still surfaces at tail=2 and after_seq!
+    api.post(
+        &logs_url,
+        json!({
+            "attempt": ids.attempt,
+            "writer_label": writer_lbl,
+            "chunk_seq": 1,
+            "stream": "stderr",
+            "lines": ["Traceback: CUDA OOM\nsecond embedded line"]
+        }),
+    )
+    .await
+    .ok();
+    let polled = api.get(&format!("{logs_url}?after_seq={cursor1}")).await.ok().json();
+    let polled_lines = polled["lines"].as_array().unwrap();
+    assert_eq!(polled_lines.len(), 2, "embedded newline must normalize into 2 lines: {polled}");
+    assert_eq!(polled_lines[0]["text"], "Traceback: CUDA OOM");
+    assert_eq!(polled_lines[1]["text"], "second embedded line");
+    let last_tail = api.get(&format!("{logs_url}?tail=2")).await.ok().json();
+    assert_eq!(last_tail["lines"][0]["text"], "Traceback: CUDA OOM");
+    assert_eq!(last_tail["lines"][1]["text"], "second embedded line");
+});
+
+both_modes!(cooperative_stop_sets_flag_heartbeat_and_event, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["loss"]).await;
+
+    let hb_before = api.post(&format!("{RUN}/heartbeat"), json!({ "writer": ids.writers[0] })).await.ok().json();
+    assert_eq!(hb_before["stop_requested"], false);
+
+    let stopped = api
+        .post(
+            &format!("{RUN}/stop"),
+            json!({ "reason": "early stop by operator token=ghp_1234567890abcdefghijklmnopqrstuv" }),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(stopped["stop_requested"], true);
+
+    let detail = api.get(RUN).await.ok().json();
+    assert_eq!(detail["run"]["stop_requested"], true);
+
+    let hb_after = api.post(&format!("{RUN}/heartbeat"), json!({ "writer": ids.writers[0] })).await.ok().json();
+    assert_eq!(hb_after["stop_requested"], true);
+
+    let events = api.get(&format!("{RUN}/events")).await.ok().json();
+    let stop_ev =
+        events.as_array().unwrap().iter().find(|e| e["kind"] == "stop_requested").expect("stop_requested event");
+    let reason = stop_ev["detail"]["reason"].as_str().unwrap();
+    assert!(!reason.contains("ghp_1234567890abcdefghijklmnopqrstuv"), "{reason}");
+    assert!(reason.contains("[redacted]"), "{reason}");
+
+    // Starting a new attempt clears `stop_requested` so resumed runs are not immediately killed.
+    api.post(&format!("{RUN}/attempts"), json!({ "client_attempt_token": "resumed-attempt" })).await.ok();
+    let hb_resumed = api.post(&format!("{RUN}/heartbeat"), json!({ "writer": ids.writers[0] })).await.ok().json();
+    assert_eq!(hb_resumed["stop_requested"], false);
+
+    // Stopping a finished run is rejected with 409 Conflict.
+    api.send(api.request(Method::PATCH, RUN).json(&json!({ "state": "finished" }))).await.ok();
+    let stop_done = api.post(&format!("{RUN}/stop"), json!({})).await;
+    assert_eq!(stop_done.status, StatusCode::CONFLICT);
+    api.server.stop().await.unwrap();
+});
+
 both_modes!(content_addressed_blobs_and_artifacts_dag, env, {
     let api = env.serve(Options::default()).await;
     api.register(1, &["loss"]).await;

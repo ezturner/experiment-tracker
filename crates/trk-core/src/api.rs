@@ -328,6 +328,9 @@ pub struct PatchRun {
     pub config: Option<Json>,
     #[serde(default)]
     pub summary: Option<Summary>,
+    /// Cooperative remote cancellation flag (`POST .../stop` sets this to `true`).
+    #[serde(default)]
+    pub stop_requested: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -356,6 +359,23 @@ pub struct Heartbeat {
     pub writer: i32,
     #[serde(default)]
     pub step_finalized: Option<i64>,
+}
+
+/// Response to `POST /v1/projects/{project}/runs/{run}/heartbeat`: watermarks plus cooperative stop flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    #[serde(flatten)]
+    pub watermarks: Watermarks,
+    #[serde(default)]
+    pub stop_requested: bool,
+}
+
+/// Optional body for `POST /v1/projects/{project}/runs/{run}/stop`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

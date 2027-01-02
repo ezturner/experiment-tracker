@@ -373,6 +373,7 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
                     let q = RolloutQuery { step: Some(step), ..query.clone() };
                     Answer::File(File::parquet(&run, step, &query, store.export_rollouts(id, &q).await?.1))
                 }
+                Of::Logs(q) => Answer::Logs(Box::new(store.console_logs(id, &q).await?)),
             };
             Ok((took(Meta::default()), answer))
         }

@@ -45,10 +45,13 @@ fn is_secret_value(word: &str) -> bool {
     versioned || PREFIXES.iter().any(|(p, n)| word.len() >= *n && word.starts_with(p))
 }
 
-/// `--api-key`, but also `"--api-key",` in a JSON list and `api_key:` in YAML.
+/// `--api-key`, but also `"--api-key",` in a JSON list and `api_key:` / `+api_key:` in YAML/diffs.
 fn names_secret(word: &str) -> bool {
     let bare = word.trim_matches(['"', '\'', ',']);
-    match bare.strip_prefix("--").or_else(|| bare.strip_suffix(':').map(|k| k.trim_matches(['"', '\'']))) {
+    match bare
+        .strip_prefix("--")
+        .or_else(|| bare.strip_suffix(':').map(|k| k.trim_start_matches(['+', '-']).trim_matches(['"', '\''])))
+    {
         Some(key) => is_secret_key(key),
         None => bare.eq_ignore_ascii_case("bearer"),
     }
@@ -69,7 +72,8 @@ pub fn text(s: &str) -> String {
                 return format!("{MASK}{space}");
             }
             if let Some((key, value)) = word.split_once('=')
-                && (is_secret_key(key.trim_start_matches('-')) || is_secret_value(value))
+                && (is_secret_key(key.trim_start_matches(['-', '+']))
+                    || is_secret_value(value.trim_matches(['"', '\'', ','])))
             {
                 return format!("{key}={MASK}{space}");
             }
@@ -83,7 +87,7 @@ pub fn text(s: &str) -> String {
         .collect()
 }
 
-/// Masks secrets in a whole file: JSON by structure, anything else as text.
+/// Masks secrets in a whole file: JSON by structure, anything else as text (including PEM key blocks).
 pub fn document(s: &str) -> String {
     match serde_json::from_str::<Value>(s) {
         Ok(mut v) if v.is_object() || v.is_array() => {
@@ -91,7 +95,40 @@ pub fn document(s: &str) -> String {
             json(&mut v);
             if v == old { s.to_owned() } else { format!("{v:#}") }
         }
-        _ => text(s),
+        _ => {
+            let mut lines: Vec<String> = s.split('\n').map(str::to_owned).collect();
+            pem_lines(&mut lines);
+            text(&lines.join("\n"))
+        }
+    }
+}
+
+/// Masks multi-line PEM private key blocks across a slice of lines (including embedded markers,
+/// unified-diff prefixes, and trailing key halves whose `BEGIN` fell in an earlier chunk).
+pub fn pem_lines(lines: &mut [String]) {
+    let mut in_pem = false;
+    for i in 0..lines.len() {
+        let is_begin = lines[i].contains("-----BEGIN ") && lines[i].contains("PRIVATE KEY");
+        let is_end = lines[i].contains("-----END ") && lines[i].contains("PRIVATE KEY");
+        if is_begin {
+            lines[i] = MASK.to_owned();
+            in_pem = !is_end;
+            continue;
+        }
+        if in_pem {
+            lines[i] = MASK.to_owned();
+            if is_end {
+                in_pem = false;
+            }
+            continue;
+        }
+        if is_end {
+            // An `END` without a preceding `BEGIN` in this slice means a key split across chunks:
+            // mask backwards to the start of the slice so the second half cannot leak.
+            for prev in &mut lines[..=i] {
+                *prev = MASK.to_owned();
+            }
+        }
     }
 }
 

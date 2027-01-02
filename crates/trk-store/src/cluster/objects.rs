@@ -15,7 +15,6 @@ use std::{
     fs::File,
     future::Future,
     ops::Range,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -526,8 +525,7 @@ struct Scratch {
 }
 
 fn lock(file: &File) -> bool {
-    // SAFETY: the descriptor belongs to `file`, which is open.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    file.try_lock().is_ok()
 }
 
 impl Scratch {

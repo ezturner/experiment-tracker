@@ -207,6 +207,12 @@ fn an_agent_finds_what_is_wrong_with_a_run() {
     assert_eq!((&v["columns"], &v["rows"]), (&json!(["kind", "n"]), &json!([["nan", 14], ["spike", 3]])));
     assert_eq!(v["snapshot"], snapshot);
 
+    // Console log inspection tool returns a valid empty page when no chunks were logged.
+    let v = a.tool("console_logs", json!({ "run": HERO, "tail": 50 }));
+    assert_eq!(v["run"], HERO);
+    assert_eq!(v["total_lines"], 0);
+    assert!(v["rows"].as_array().unwrap().is_empty(), "{v}");
+
     // Anti-cherry-picking checkpoint eval scorecard across all domains.
     let v = a.tool("eval_matrix", json!({ "runs": [PARENT, HERO, FORK], "baseline": PARENT }));
     assert_eq!(v["baseline"]["run"], PARENT);
@@ -316,7 +322,9 @@ fn the_protocol_of_both_generations() {
     assert_eq!(a.ask("ping", json!({}))["result"], json!({}));
     let tools = a.ask("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 9, "{names:?}");
+    assert_eq!(names.len(), 10, "{names:?}");
+    assert!(names.contains(&"watch_run"), "{names:?}");
+    assert!(names.contains(&"console_logs"), "{names:?}");
     assert!(tools.as_array().unwrap().iter().all(|t| t["annotations"]["readOnlyHint"] == true));
     let code = |r: Value| r["error"]["code"].as_i64().unwrap_or_else(|| panic!("{r}"));
     assert_eq!(code(a.ask("resources/list", json!({}))), -32601);

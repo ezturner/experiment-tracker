@@ -5,6 +5,7 @@ pub mod api;
 pub mod artifact;
 pub mod batch;
 pub mod bucket;
+pub mod console;
 mod error;
 pub mod filter;
 pub mod float;

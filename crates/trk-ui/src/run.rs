@@ -49,6 +49,9 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         if cx.scene.ledger {
             crate::ledger::show(cx, ui, &d, pos2(anchor, strip.bottom() + 4.0));
         }
+        if cx.scene.logs {
+            crate::logs::show(cx, ui, pos2(anchor, strip.bottom() + 4.0));
+        }
         paint::hline(ui.painter(), all.left()..=all.right(), strip.bottom() - 1.0, t.hairline);
 
         let work = Rect::from_min_max(pos2(all.left(), strip.bottom()), all.max);
@@ -174,6 +177,19 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
         anchor = (btn.rect.right() - 360.0).max(r.left() + size::PAD);
         if btn.on_hover_text(tip).clicked() {
             cx.scene.ledger = !cx.scene.ledger;
+            if cx.scene.ledger {
+                cx.scene.logs = false;
+            }
+        }
+    }
+    bar.separator(Side::Right);
+    let logs_ink = if cx.scene.logs { t.accent_active } else { t.ink_secondary };
+    if let Some(btn) = bar.button(Side::Right, "toggle_logs", Spans::new("Logs", font::tick(), logs_ink))
+        && btn.on_hover_text("Toggle console log tail drawer").clicked()
+    {
+        cx.scene.logs = !cx.scene.logs;
+        if cx.scene.logs {
+            cx.scene.ledger = false;
         }
     }
     if cx.scene.is_zoomed() {

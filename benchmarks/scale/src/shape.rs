@@ -7,8 +7,55 @@ fn med(n: usize, mut f: impl FnMut()) -> String { let mut v: Vec<f64> = (0..n).m
 fn h32(a: u32, b: u32) -> u32 { let mut x = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77); x = (x ^ x >> 15).wrapping_mul(0xC2B2_AE3D); x = (x ^ x >> 13).wrapping_mul(0x27D4_EB2F); x ^ x >> 16 }
 fn u(a: u32, b: u32) -> f32 { (h32(a, b) >> 8) as f32 / 16_777_216.0 }
 fn file(p: String) -> fs::File { fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p).unwrap() }
-fn asb<X: Copy>(b: &[X]) -> &[u8] { unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, std::mem::size_of_val(b)) } }
-fn rd<X: Copy + Default>(f: &fs::File, at: usize, n: usize) -> Vec<X> { let mut o = vec![X::default(); n]; let z = std::mem::size_of::<X>(); f.read_exact_at(unsafe { std::slice::from_raw_parts_mut(o.as_mut_ptr() as *mut u8, n * z) }, (at * z) as u64).unwrap(); o }
+fn asb_p2(b: &[P2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 8);
+    for &[a, c] in b {
+        out.extend_from_slice(&a.to_ne_bytes());
+        out.extend_from_slice(&c.to_ne_bytes());
+    }
+    out
+}
+fn asb_u32(b: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 4);
+    for &x in b {
+        out.extend_from_slice(&x.to_ne_bytes());
+    }
+    out
+}
+fn asb_f32(b: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 4);
+    for &x in b {
+        out.extend_from_slice(&x.to_ne_bytes());
+    }
+    out
+}
+fn asb_pair(b: &[(u32, f32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 8);
+    for &(k, v) in b {
+        out.extend_from_slice(&k.to_ne_bytes());
+        out.extend_from_slice(&v.to_ne_bytes());
+    }
+    out
+}
+fn rd_p2(f: &fs::File, at: usize, n: usize) -> Vec<P2> {
+    let mut raw = vec![0u8; n * 8];
+    f.read_exact_at(&mut raw, (at * 8) as u64).unwrap();
+    raw.chunks_exact(8)
+        .map(|c| [f32::from_ne_bytes(c[0..4].try_into().unwrap()), f32::from_ne_bytes(c[4..8].try_into().unwrap())])
+        .collect()
+}
+fn rd_u32(f: &fs::File, at: usize, n: usize) -> Vec<u32> {
+    let mut raw = vec![0u8; n * 4];
+    f.read_exact_at(&mut raw, (at * 4) as u64).unwrap();
+    raw.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect()
+}
+fn rd_pair(f: &fs::File, at: usize, n: usize) -> Vec<(u32, f32)> {
+    let mut raw = vec![0u8; n * 8];
+    f.read_exact_at(&mut raw, (at * 8) as u64).unwrap();
+    raw.chunks_exact(8)
+        .map(|c| (u32::from_ne_bytes(c[0..4].try_into().unwrap()), f32::from_ne_bytes(c[4..8].try_into().unwrap())))
+        .collect()
+}
 fn mm(c: &[P2]) -> P2 { c.iter().fold([f32::MAX, f32::MIN], |a, x| [a[0].min(x[0]), a[1].max(x[1])]) }
 // Minimum, median and maximum across n series, per bucket
 fn band(r: &[P2], n: usize, nb: usize) -> Vec<[f32; 3]> { let mut c = vec![0f32; n]; (0..nb).map(|b| { let (mut lo, mut hi) = (f32::MAX, f32::MIN); for i in 0..n { let x = r[i * nb + b]; lo = lo.min(x[0]); hi = hi.max(x[1]); c[i] = x[1]; } [lo, *c.select_nth_unstable_by(n / 2, |a, b| a.total_cmp(b)).1, hi] }).collect() }
@@ -22,15 +69,15 @@ pub fn marin(dir: &str) -> R<()> {
     par(total, 16, |s| {
         let e = every(s); let mut a: Vec<P2> = Vec::with_capacity(NB); let mut n = 0;
         for b in 0..NB { let (mut lo, mut hi) = (f32::MAX, f32::MIN); let mut k = (b * 256).next_multiple_of(e); while k < (b + 1) * 256 { let mut x = 1.0 + 0.3 * u(s as u32, k as u32); if (s, k) == odd { x = 99.0; } lo = lo.min(x); hi = hi.max(x); n += 1; k += e; } a.push([lo, hi]); }
-        vals.fetch_add(n, Relaxed); f.write_all_at(asb(&a), (s * NB * 8) as u64).unwrap(); let c: Vec<P2> = a.chunks_exact(4).map(mm).collect(); f1.write_all_at(asb(&c), (s * NB / 4 * 8) as u64).unwrap(); });
-    par(48, 16, |l| { let mut o = vec![0u32; NB * BINS]; for b in 0..NB { for k in 0..256 { for i in 0..BINS { o[b * BINS + i] += h32((l * BINS + i) as u32, (b * 256 + k) as u32) & 1023; } } } hf.write_all_at(asb(&o), (l * NB * BINS * 4) as u64).unwrap(); });
+        vals.fetch_add(n, Relaxed); f.write_all_at(&asb_p2(&a), (s * NB * 8) as u64).unwrap(); let c: Vec<P2> = a.chunks_exact(4).map(mm).collect(); f1.write_all_at(&asb_p2(&c), (s * NB / 4 * 8) as u64).unwrap(); });
+    par(48, 16, |l| { let mut o = vec![0u32; NB * BINS]; for b in 0..NB { for k in 0..256 { for i in 0..BINS { o[b * BINS + i] += h32((l * BINS + i) as u32, (b * 256 + k) as u32) & 1023; } } } hf.write_all_at(&asb_u32(&o), (l * NB * BINS * 4) as u64).unwrap(); });
     println!("built {:.1} s\t{train} series in {} groups + {hw} hardware\t{:.1} G values + {:.1} G histogram counts\tchart files {:.2} GB", t.elapsed().as_secs_f64(), g.len(), vals.into_inner() as f64 / 1e9, (48 * BINS * ST) as f64 / 1e9, [&f, &f1, &hf].iter().map(|x| x.metadata().unwrap().len()).sum::<u64>() as f64 / 1e9);
-    let mut at = 0; let off: Vec<(usize, usize)> = g.iter().map(|x| { let o = at; at += x.0; (o, x.0) }).collect(); let show = |o: usize, n: usize| { std::hint::black_box(band(&rd::<P2>(&f, o * NB, n * NB), n, NB)); };
+    let mut at = 0; let off: Vec<(usize, usize)> = g.iter().map(|x| { let o = at; at += x.0; (o, x.0) }).collect(); let show = |o: usize, n: usize| { std::hint::black_box(band(&rd_p2(&f, o * NB, n * NB), n, NB)); };
     println!("all {} groups as bands, whole run\t{}", g.len(), med(7, || par(g.len(), TH, |i| show(off[i].0, off[i].1))));
     println!("50 largest groups\t{}", med(7, || par(50, TH, |i| show(off[i].0, off[i].1))));
     println!("50 hardware charts, 176 hosts each\t{}", med(7, || par(50, TH, |i| show(train + i * 176, 176))));
-    println!("48 histogram heatmaps, whole run\t{}", med(7, || par(48, TH, |l| { std::hint::black_box(rd::<u32>(&hf, l * NB * BINS, NB * BINS)); })));
-    let hit = Mutex::new(vec![]); println!("scan all {total} series for a one-step spike\t{}", med(5, || par(total.div_ceil(512), TH, |c| { let n = 512.min(total - c * 512); for (i, x) in rd::<P2>(&f1, c * 512 * NB / 4, n * NB / 4).iter().enumerate() { if x[1] > 50.0 { hit.lock().unwrap().push((c * 512 + i / (NB / 4), i % (NB / 4))); } } })));
+    println!("48 histogram heatmaps, whole run\t{}", med(7, || par(48, TH, |l| { std::hint::black_box(rd_u32(&hf, l * NB * BINS, NB * BINS)); })));
+    let hit = Mutex::new(vec![]); println!("scan all {total} series for a one-step spike\t{}", med(5, || par(total.div_ceil(512), TH, |c| { let n = 512.min(total - c * 512); for (i, x) in rd_p2(&f1, c * 512 * NB / 4, n * NB / 4).iter().enumerate() { if x[1] > 50.0 { hit.lock().unwrap().push((c * 512 + i / (NB / 4), i % (NB / 4))); } } })));
     let h = hit.into_inner().unwrap(); assert!(!h.is_empty() && h.iter().all(|x| *x == (odd.0, odd.1 / 1024))); Ok(())
 }
 
@@ -44,9 +91,9 @@ pub fn runs(dir: &str, url: &str) -> R<()> {
     let want = top((0..RUNS).filter(|&r| nkeys(r) > 5 && sv(r, 5) > 0.5).map(|r| (sv(r, 0), r as u32)).collect());
     // column files: one sorted (run, value) list per metric
     let t = Instant::now(); let f = file(format!("{dir}/cols")); let mut ix = vec![(0usize, 0usize); KEYS]; let mut at = 0; for (k, x) in ix.iter_mut().enumerate() { let n = (0..RUNS).filter(|&r| nkeys(r) > k).count(); *x = (at, n); at += n; }
-    par(KEYS, 8, |k| { let c: Vec<(u32, f32)> = (0..RUNS).filter(|&r| nkeys(r) > k).map(|r| (r as u32, sv(r, k))).collect(); f.write_all_at(asb(&c), (ix[k].0 * 8) as u64).unwrap(); });
+    par(KEYS, 8, |k| { let c: Vec<(u32, f32)> = (0..RUNS).filter(|&r| nkeys(r) > k).map(|r| (r as u32, sv(r, k))).collect(); f.write_all_at(&asb_pair(&c), (ix[k].0 * 8) as u64).unwrap(); });
     println!("column files\tbuilt {:.1} s, {:.2} GB", t.elapsed().as_secs_f64(), f.metadata()?.len() as f64 / 1e9);
-    let q = || { let b: Vec<(u32, f32)> = rd(&f, ix[5].0, ix[5].1); let mut ok = vec![false; RUNS]; for (r, v) in b { ok[r as usize] = v > 0.5; } top(rd::<(u32, f32)>(&f, ix[0].0, ix[0].1).into_iter().filter(|x| ok[x.0 as usize]).map(|x| (x.1, x.0)).collect()) };
+    let q = || { let b = rd_pair(&f, ix[5].0, ix[5].1); let mut ok = vec![false; RUNS]; for (r, v) in b { ok[r as usize] = v > 0.5; } top(rd_pair(&f, ix[0].0, ix[0].1).into_iter().filter(|x| ok[x.0 as usize]).map(|x| (x.1, x.0)).collect()) };
     assert_eq!(q(), want); println!("column files\tfilter + sort, first 50 of {RUNS}\t{}", med(11, || { q(); }));
     let ids = |c: &mut Client, s: &str| -> Vec<u32> { c.query(s, &[]).unwrap().iter().map(|r| r.get::<_, i32>(0) as u32).collect() };
     let mut c = conn(url)?; c.batch_execute("drop table if exists rs; drop table if exists sv; create table rs(id int4 primary key, summary jsonb); create table sv(key int4, run int4, v float4)")?;
@@ -92,10 +139,10 @@ pub fn hw(which: &str, dir: &str) -> R<()> {
         println!("clickhouse\tbytes per sample: {}", String::from_utf8(ch("select table, round(sum(bytes_on_disk)/197120000,2) from system.parts where active and table in ('hw','hwr') group by table format TSV", &[])?)?.replace(['\n', '\t'], " "));
     } else {
         let f = file(format!("{dir}/hw")); let at = AtomicU64::new(0); let rf = file(format!("{dir}/hwraw")); let t = Instant::now();
-        par(HM * HH, TH, |s| { let (m, h) = (s / HH, s % HH); let v: Vec<f32> = (0..HS).map(|t| hv(m, h, t)).collect(); let a: Vec<P2> = v.chunks_exact(BK).map(|c| c.iter().fold([f32::MAX, f32::MIN], |a, x| [a[0].min(*x), a[1].max(*x)])).collect(); f.write_all_at(asb(&a), (s * HB * 8) as u64).unwrap(); for c in v.chunks(1000) { let z = zstd::bulk::compress(asb(c), 1).unwrap(); rf.write_all_at(&z, at.fetch_add(z.len() as u64, SeqCst)).unwrap(); } });
+        par(HM * HH, TH, |s| { let (m, h) = (s / HH, s % HH); let v: Vec<f32> = (0..HS).map(|t| hv(m, h, t)).collect(); let a: Vec<P2> = v.chunks_exact(BK).map(|c| c.iter().fold([f32::MAX, f32::MIN], |a, x| [a[0].min(*x), a[1].max(*x)])).collect(); f.write_all_at(&asb_p2(&a), (s * HB * 8) as u64).unwrap(); for c in v.chunks(1000) { let z = zstd::bulk::compress(&asb_f32(c), 1).unwrap(); rf.write_all_at(&z, at.fetch_add(z.len() as u64, SeqCst)).unwrap(); } });
         f.sync_all()?; rf.sync_all()?; let e = t.elapsed().as_secs_f64(); println!("files\tpacked in {e:.1} s, {:.1} M/s\t{:.2} bytes per sample + {:.2} chart files", n / e / 1e6, at.into_inner() as f64 / n, (HM * HH * HB * 8) as f64 / n);
-        let b = |m: usize| band(&rd::<P2>(&f, m * HH * HB, HH * HB), HH, HB); assert_eq!(b(7)[SP.2 / BK][2], 999.0); dash("files", |m| { std::hint::black_box(b(m)); });
-        println!("files\tfind the host with the spike: {}", med(5, || { let r: Vec<P2> = rd(&f, 0, HM * HH * HB); let i = r.iter().position(|x| x[1] > 500.0).unwrap() / HB; assert_eq!((i / HH, i % HH), (7, 99)); }));
+        let b = |m: usize| band(&rd_p2(&f, m * HH * HB, HH * HB), HH, HB); assert_eq!(b(7)[SP.2 / BK][2], 999.0); dash("files", |m| { std::hint::black_box(b(m)); });
+        println!("files\tfind the host with the spike: {}", med(5, || { let r = rd_p2(&f, 0, HM * HH * HB); let i = r.iter().position(|x| x[1] > 500.0).unwrap() / HB; assert_eq!((i / HH, i % HH), (7, 99)); }));
     }
     Ok(())
 }

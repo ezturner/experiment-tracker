@@ -15,6 +15,7 @@ mod gpu;
 mod headless;
 mod icons;
 mod ledger;
+mod logs;
 mod paint;
 mod plot;
 mod rollouts;

@@ -261,6 +261,8 @@ pub type Summary = BTreeMap<String, SummaryValues>;
 
 /// Key in [`RunRecordV4::host_meta`]: paths that differed from `git_sha` when the run started.
 pub const GIT_DIRTY_FILES: &str = "git_dirty_files";
+/// Key in [`RunRecordV4::host_meta`]: redacted, size-capped `git diff HEAD` captured at run start.
+pub const GIT_DIFF: &str = "git_diff";
 /// Key in [`RunRecordV4::host_meta`]: map of eval benchmark metric name to harness digest.
 pub const EVAL_HASHES: &str = "eval_hashes";
 
@@ -313,6 +315,9 @@ pub struct RunRecordV4 {
     pub finished_at: Option<i64>,
     #[serde(default)]
     pub deleted_at: Option<i64>,
+    /// Cooperative remote stop flag polled via `POST .../heartbeat` and `RunHandle::should_stop()`.
+    #[serde(default)]
+    pub stop_requested: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

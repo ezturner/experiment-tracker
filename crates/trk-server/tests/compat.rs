@@ -448,6 +448,42 @@ both_modes!(a_shorter_rerun_resumes_from_its_own_lines, env, {
     api.server.stop().await.unwrap();
 });
 
+both_modes!(file_stream_persists_output_log_chunks_with_redaction_and_retry_dedup, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+
+    let log_post =
+        |offset: i64, lines: &[&str]| json!({ "files": { "output.log": { "offset": offset, "content": lines } } });
+
+    // Initial two lines including a secret token.
+    api.post(STREAM, log_post(0, &["epoch 1 started\n", "api_key=sk-compat-secret-1234567890\n"])).await.ok();
+    // Exact retry at offset 0 -> must not duplicate.
+    api.post(STREAM, log_post(0, &["epoch 1 started\n", "api_key=sk-compat-secret-1234567890\n"])).await.ok();
+    // Extended retry from offset 0 with one new appended line -> only the new suffix should be stored.
+    api.post(STREAM, log_post(0, &["epoch 1 started\n", "api_key=sk-compat-secret-1234567890\n", "epoch 1 done\n"]))
+        .await
+        .ok();
+    // Next normal chunk at offset 3.
+    api.post(STREAM, log_post(3, &["epoch 2 started\n"])).await.ok();
+
+    // Out-of-order chunks: offset 10 arrives before offset 6 -> both must be preserved!
+    api.post(STREAM, log_post(10, &["later offset 10\n"])).await.ok();
+    api.post(STREAM, log_post(6, &["earlier offset 6\n"])).await.ok();
+
+    let page = api.get(&format!("{RUN_PATH}/logs")).await.ok().json();
+    let lines = page["lines"].as_array().unwrap();
+    let texts: Vec<&str> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(texts.len(), 6, "expected 6 deduplicated lines, got {texts:?}");
+    assert_eq!(texts[0], "epoch 1 started");
+    assert!(!texts[1].contains("sk-compat-secret-1234567890"), "{texts:?}");
+    assert!(texts[1].contains("[redacted]"), "{texts:?}");
+    assert_eq!(texts[2], "epoch 1 done");
+    assert_eq!(texts[3], "epoch 2 started");
+    assert!(texts.contains(&"later offset 10"), "{texts:?}");
+    assert!(texts.contains(&"earlier offset 6"), "{texts:?}");
+    api.server.stop().await.unwrap();
+});
+
 both_modes!(compat_media_structured_types_and_live_console_logs, env, {
     let api = env.serve(Options::default()).await;
     init(&api).await;
@@ -808,6 +844,5 @@ both_modes!(compat_shared_mode_multi_writer, env, {
     let loss = api.query(shared_path, json!({ "kind": "scan", "metric": "loss" })).await.table();
     let acc = api.query(shared_path, json!({ "kind": "scan", "metric": "eval/acc" })).await.table();
     assert_eq!((loss.num_rows(), acc.num_rows()), (2, 1));
-
     api.server.stop().await.unwrap();
 });

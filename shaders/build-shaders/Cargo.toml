@@ -9,6 +9,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 # Requires sibling checkout at `../rust-gpu` @ 251620a2e9ac5c5c9d5470247ca4afedb3192c38.
 spirv-builder = { path = "../../../rust-gpu/crates/spirv-builder", default-features = false }

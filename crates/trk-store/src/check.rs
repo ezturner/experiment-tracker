@@ -72,6 +72,25 @@ pub async fn integrity(store: &Store) -> Result<Integrity> {
             out.problems.push(format!("{path}: {e}"));
         }
     }
+    for chunk in store.runs.all_console_chunks().await? {
+        out.bytes += chunk.bytes.max(0) as u64;
+        let (io, path, len, digest) = (io.clone(), chunk.path.clone(), chunk.bytes.max(0) as u64, chunk.blake3.clone());
+        let check = blocking(move || {
+            let raw = io.get_ranges(&path, &[0..len])?;
+            let bytes = raw.into_iter().next().unwrap_or_default();
+            let plain = zstd::bulk::decompress(&bytes, trk_core::console::MAX_CONSOLE_CHUNK_BYTES + 1)
+                .map_err(|e| Error::Corrupt(format!("corrupt console chunk: {e}")))?;
+            let actual = blake3::hash(&plain).to_hex().to_string();
+            if actual != digest {
+                return Err(Error::Corrupt("console chunk checksum mismatch".into()));
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(e) = check {
+            out.problems.push(format!("{}: {e}", chunk.path));
+        }
+    }
     Ok(out)
 }
 

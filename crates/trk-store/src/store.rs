@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
@@ -170,14 +169,14 @@ pub struct Resolved {
 fn lock(data: &Path) -> Result<File> {
     let path = data.join("writer.lock");
     let file = File::options().create(true).append(true).open(path).map_err(io_err("open writer.lock"))?;
-    // SAFETY: the descriptor belongs to `file`, which is open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Conflict(format!(
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Conflict(format!(
             "another trk process is using {}, or this one still holds on to a store it opened there",
             data.display()
-        )));
+        ))),
+        Err(std::fs::TryLockError::Error(err)) => Err(io_err("lock writer.lock")(err)),
     }
-    Ok(file)
 }
 
 fn identity(data: &Path) -> Result<Option<Identity>> {
@@ -190,7 +189,7 @@ fn identity(data: &Path) -> Result<Option<Identity>> {
 }
 
 fn holds_data(data: &Path) -> bool {
-    ["wal", "segments", "tables", "files", "blobs"]
+    ["wal", "segments", "tables", "files", "blobs", "logs"]
         .iter()
         .any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut d| d.next().is_some()))
 }
@@ -562,6 +561,32 @@ impl Store {
             deleted: false,
         });
         Ok(new)
+    }
+
+    /// Cooperatively requests a running job to stop cleanly (`stop_requested = true`) and logs an
+    /// audit event. Clients observe this via `POST .../heartbeat` -> `RunHandle::should_stop()`.
+    pub async fn request_stop(self: &Arc<Self>, run: RunId, reason: Option<String>) -> Result<RunRecordV4> {
+        if let Some(r) = reason.as_deref() {
+            trk_core::check_text("stop reason", r, 1024)?;
+        }
+        let cur = self.runs.get_run_by_id(run).await?;
+        if cur.state.is_terminal() {
+            return Err(Error::Conflict(format!("run '{}' is already {}", cur.name, cur.state.as_str())));
+        }
+        if cur.stop_requested {
+            return Ok(cur);
+        }
+        let clean_reason = reason.as_deref().map(trk_core::redact::text);
+        let updated = self.patch_run(run, PatchRun { stop_requested: Some(true), ..PatchRun::default() }, None).await?;
+        let ev = trk_core::Event {
+            time_ms: now_ms(),
+            step: updated.last_step,
+            kind: "stop_requested".into(),
+            detail: serde_json::json!({ "reason": clean_reason }),
+            ..trk_core::Event::default()
+        };
+        self.runs.add_event(run, &ev).await?;
+        Ok(updated)
     }
 
     /// Seals and merges an ended run without making the caller wait.
@@ -1273,10 +1298,13 @@ impl Store {
         let parts = self.runs.all_parts().await?;
         let tables = self.runs.all_tables().await?;
         let blobs = self.runs.blob_gc_status(now).await?;
+        let logs = self.runs.all_console_chunks().await?;
         let io = self.engine.io().clone();
         let cutoff = now - grace.as_millis() as i64;
-        let files =
-            blocking(move || Ok([io.list("segments")?, io.list("tables")?, io.list("blobs")?].concat())).await?;
+        let files = blocking(move || {
+            Ok([io.list("segments")?, io.list("tables")?, io.list("blobs")?, io.list("logs")?].concat())
+        })
+        .await?;
         let mut known: HashMap<&str, Option<i64>> = blobs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         for p in &parts {
             known.insert(&p.path, p.retired_at);
@@ -1285,6 +1313,7 @@ impl Store {
             }
         }
         known.extend(tables.iter().map(|t| (t.path.as_str(), t.retired_at)));
+        known.extend(logs.iter().map(|c| (c.path.as_str(), None)));
         let mut out = Garbage::default();
         for (path, bytes, modified) in files {
             let item = GarbageFile { path: path.clone(), bytes };

@@ -6,6 +6,9 @@ license = "MIT"
 name = "dbbench"
 version = "0.0.0"
 edition = "2021"
+
+[lints.rust]
+unsafe_code = "forbid"
 [dependencies]
 postgres = "0.19"
 zstd = "0.13"

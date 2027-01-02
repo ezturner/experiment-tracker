@@ -8,6 +8,9 @@
 
 mod error;
 mod fork_slot;
+#[cfg(feature = "hardware")]
+pub mod hardware;
+pub mod repro;
 mod spool;
 mod uploader;
 
@@ -16,18 +19,27 @@ pub use error::{ClientError, Result};
 use fork_slot::ForkSlot;
 use serde_json::json;
 use spool::{
-    SpoolLock, SpoolMeta, SpoolWriter, TokenTransition, load_cursor_checked, load_meta, meta_path, save_cursor,
-    save_meta,
+    SpoolLock, SpoolMeta, SpoolWriter, TokenTransition, WalExtra, load_cursor_checked, load_meta, meta_path,
+    save_cursor, save_meta,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use trk_core::{
+    CheckpointInput, MetricSpec, SchemaOrPlacementSpec,
+    api::ForkSpec,
+    console::{ConsoleChunkUpload, ConsoleStream},
+    redact,
+    rollout::RolloutUpload,
+    trace::TraceUpload,
 };
 use uploader::{
     SharedProgress, WorkerCommand, WorkerHandle, normalize_server, spawn_worker, sync_spool_async_inner,
@@ -47,7 +59,7 @@ const AUTO_TOKEN_PREFIX: &str = "trk-auto-";
 static ATTEMPT_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for opening a disk-backed [`RunHandle`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub server: String,
     pub token: Option<String>,
@@ -67,11 +79,65 @@ pub struct ClientConfig {
     /// When `true`, records are appended to the local WAL spool only without spawning a
     /// background network uploader. The spool can still be uploaded later via `trk sync`.
     pub offline: bool,
+    /// Optional lineage fork parent (`history_parent` on `POST /runs`).
+    pub fork_from: Option<ForkSpec>,
+    /// Optional checkpoint inputs (weights/optimizer/dataloader provenance) on `POST /runs`.
+    pub checkpoint_inputs: Vec<CheckpointInput>,
+    /// Automatically capture git SHA/dirty/redacted diff, CLI args, hostname, and SLURM/K8s env on open.
+    pub capture_repro: bool,
+    /// Explicit git commit SHA override (takes precedence over auto-captured git SHA).
+    pub git_sha: Option<String>,
+    /// Explicit git dirty override.
+    pub git_dirty: Option<bool>,
+    /// Explicit CLI command line override (secret-redacted before persisting).
+    pub command: Option<String>,
+    /// Additional host/environment metadata merged into auto-captured `host_meta` (secret-redacted).
+    pub host_meta: Option<serde_json::Value>,
+    /// Enables off-thread hardware & GPU telemetry sampling at this cadence (default `None`).
+    #[cfg(feature = "hardware")]
+    pub hardware_interval: Option<Duration>,
+    /// Local GPU index used to attach thermal/clock/throttle metadata onto `log_trace` calls.
+    #[cfg(feature = "hardware")]
+    pub local_gpu_idx: u32,
+    /// Additional pluggable hardware probes (e.g. TPU/ROCm/Trainium or test mocks).
+    #[cfg(feature = "hardware")]
+    pub custom_probes: Vec<Arc<Mutex<dyn hardware::HardwareProbe>>>,
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("ClientConfig");
+        ds.field("server", &self.server)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("project", &self.project)
+            .field("run_name", &self.run_name)
+            .field("spool_dir", &self.spool_dir)
+            .field("flush_interval", &self.flush_interval)
+            .field("finish_timeout", &self.finish_timeout)
+            .field("max_batch_points", &self.max_batch_points)
+            .field("display_name", &self.display_name)
+            .field("notes", &self.notes)
+            .field("group", &self.group)
+            .field("tags", &self.tags)
+            .field("writer_label", &self.writer_label)
+            .field("client_attempt_token", &self.client_attempt_token)
+            .field("offline", &self.offline)
+            .field("fork_from", &self.fork_from)
+            .field("checkpoint_inputs", &self.checkpoint_inputs)
+            .field("capture_repro", &self.capture_repro);
+        #[cfg(feature = "hardware")]
+        {
+            ds.field("hardware_interval", &self.hardware_interval)
+                .field("local_gpu_idx", &self.local_gpu_idx)
+                .field("custom_probes_len", &self.custom_probes.len());
+        }
+        ds.finish()
+    }
 }
 
 impl ClientConfig {
     /// Creates a config with sensible defaults (`flush_interval = 1s`, `finish_timeout = 10s`,
-    /// `max_batch_points = 8192`, `writer_label = "rank-0"`, and a unique attempt token).
+    /// `max_batch_points = 8192`, `writer_label = "rank-0"`, `capture_repro = true`, and a unique attempt token).
     pub fn new(
         server: impl Into<String>,
         project: impl Into<String>,
@@ -95,7 +161,47 @@ impl ClientConfig {
             writer_label: "rank-0".into(),
             client_attempt_token: fresh_attempt_token(),
             offline: false,
+            fork_from: None,
+            checkpoint_inputs: Vec::new(),
+            capture_repro: true,
+            git_sha: None,
+            git_dirty: None,
+            command: None,
+            host_meta: None,
+            #[cfg(feature = "hardware")]
+            hardware_interval: None,
+            #[cfg(feature = "hardware")]
+            local_gpu_idx: 0,
+            #[cfg(feature = "hardware")]
+            custom_probes: Vec::new(),
         }
+    }
+
+    /// Configures this run as a lineage fork of `parent_run` at `fork_step` (inclusive).
+    pub fn with_fork_from(mut self, parent_run: impl Into<String>, fork_step: i64) -> Self {
+        self.fork_from =
+            Some(ForkSpec { parent_run: parent_run.into(), fork_step_inclusive: fork_step, pinned_snapshot: None });
+        self
+    }
+
+    /// Appends a checkpoint provenance input to send on run creation.
+    pub fn with_checkpoint_input(mut self, input: CheckpointInput) -> Self {
+        self.checkpoint_inputs.push(input);
+        self
+    }
+
+    /// Enables off-thread host + GPU hardware telemetry at `interval`.
+    #[cfg(feature = "hardware")]
+    pub fn with_hardware_telemetry(mut self, interval: Duration) -> Self {
+        self.hardware_interval = Some(interval);
+        self
+    }
+
+    /// Registers an additional pluggable [`hardware::HardwareProbe`].
+    #[cfg(feature = "hardware")]
+    pub fn with_probe<P: hardware::HardwareProbe + 'static>(mut self, probe: P) -> Self {
+        self.custom_probes.push(Arc::new(Mutex::new(probe)));
+        self
     }
 }
 
@@ -148,16 +254,42 @@ struct HandleInner {
     active_attempt_token: String,
     writer: Mutex<SpoolWriter>,
     worker: Mutex<Option<WorkerHandle>>,
+    #[cfg(feature = "hardware")]
+    hw_sampler: Mutex<Option<hardware::HardwareSampler>>,
     progress: Arc<SharedProgress>,
     closed: AtomicBool,
     /// Serializes concurrent `finish_in_place` / `close_in_place` calls and caches
     /// `(marked_finished, final_stats)` once shutdown completes.
     shutdown_state: Mutex<Option<(bool, SyncStats)>>,
+    /// Advisory `spool.lock` guard. Released explicitly on shutdown (`finish_in_place` /
+    /// `close_in_place`) and safely taken/closed via non-blocking `try_lock()` (child reinit) or
+    /// `get_mut()` (child `Drop`) without unlocking the parent's `flock`.
     lock: Mutex<Option<SpoolLock>>,
+}
+
+impl HandleInner {
+    /// Closes this process's inherited duplicate `spool.lock` FD without touching parent state.
+    fn release_inherited_lock(&self) {
+        if let Ok(mut guard) = self.lock.try_lock() {
+            drop(guard.take());
+        }
+    }
+
+    /// Drops only the inherited `SpoolLock` (closing this child's duplicate FD without unlocking
+    /// the parent) and forgets the remaining pre-fork mutex/thread fields.
+    fn release_lock_and_forget(mut self) {
+        let lock = self.lock.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        std::mem::forget(self);
+        drop(lock);
+    }
 }
 
 impl Drop for HandleInner {
     fn drop(&mut self) {
+        #[cfg(feature = "hardware")]
+        if let Some(mut sampler) = self.hw_sampler.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            sampler.stop();
+        }
         if let Some(mut worker) = self.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             worker.stop_and_wait(Duration::from_millis(200));
         }
@@ -247,6 +379,24 @@ impl HandleInner {
             let active = existing.active_attempt_token().to_owned();
             (writer, active)
         } else {
+            let captured = if cfg.capture_repro { Some(repro::capture_repro()) } else { None };
+            let git_sha = cfg.git_sha.clone().or_else(|| captured.as_ref().and_then(|c| c.git_sha.clone()));
+            let git_dirty = cfg.git_dirty.unwrap_or_else(|| captured.as_ref().is_some_and(|c| c.git_dirty));
+            let command =
+                cfg.command.as_deref().map(redact::text).or_else(|| captured.as_ref().and_then(|c| c.command.clone()));
+            let mut host_meta = captured.map(|c| c.host_meta).unwrap_or_else(|| json!({}));
+            if let Some(extra_meta) = &cfg.host_meta {
+                match (&mut host_meta, extra_meta) {
+                    (serde_json::Value::Object(dst), serde_json::Value::Object(src)) => {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                    (_, other) => host_meta = other.clone(),
+                }
+            }
+            redact::json(&mut host_meta);
+
             let meta = SpoolMeta {
                 version: 1,
                 server: normalized_server.clone(),
@@ -274,6 +424,14 @@ impl HandleInner {
                 rejected_metrics: BTreeSet::new(),
                 run_finished: false,
                 reopen_running: false,
+                git_sha,
+                git_dirty,
+                command,
+                host_meta,
+                fork_from: cfg.fork_from.clone(),
+                checkpoint_inputs: cfg.checkpoint_inputs.clone(),
+                hw_writer_id: None,
+                schema_ids: BTreeMap::new(),
             };
             save_meta(&cfg.spool_dir, &meta)?;
             save_cursor(&cfg.spool_dir, &cursor)?;
@@ -301,11 +459,35 @@ impl HandleInner {
             Some(worker)
         };
 
+        #[cfg(feature = "hardware")]
+        let hw_sampler = if let (Some(interval), Some(w)) = (cfg.hardware_interval, worker.as_ref()) {
+            let tx = w.tx.clone();
+            let custom = cfg.custom_probes.clone();
+            match hardware::HardwareSampler::spawn(
+                interval,
+                cfg.local_gpu_idx,
+                custom,
+                Box::new(move |time_ms, points| {
+                    let _ = tx.send(WorkerCommand::HardwareSamples { time_ms, points });
+                }),
+            ) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "trk-client failed to spawn hardware sampler thread");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             config: cfg,
             active_attempt_token,
             writer: Mutex::new(writer),
             worker: Mutex::new(worker),
+            #[cfg(feature = "hardware")]
+            hw_sampler: Mutex::new(hw_sampler),
             progress,
             closed: AtomicBool::new(false),
             shutdown_state: Mutex::new(None),
@@ -326,7 +508,6 @@ pub struct RunHandle {
     /// forked child without locks so forked children stay on the parent's attempt).
     active_attempt_token: String,
     inner: ForkSlot<HandleInner>,
-    lock_fd: AtomicI32,
     /// Mirrors closed state across `fork()` so a handle closed before `fork()` stays closed in
     /// forked children without spawning a fresh child spool.
     closed: AtomicBool,
@@ -339,59 +520,30 @@ impl RunHandle {
         let base_config = cfg.clone();
         let inner = HandleInner::open(cfg, false)?;
         let active_attempt_token = inner.active_attempt_token.clone();
-        let lock_fd = {
-            #[cfg(unix)]
-            {
-                inner.lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(-1, SpoolLock::raw_fd)
-            }
-            #[cfg(not(unix))]
-            {
-                -1
-            }
-        };
         let pid = current_pid();
-        Ok(Self {
-            base_config,
-            active_attempt_token,
-            inner: ForkSlot::new(inner, pid),
-            lock_fd: AtomicI32::new(lock_fd),
-            closed: AtomicBool::new(false),
-        })
+        Ok(Self { base_config, active_attempt_token, inner: ForkSlot::new(inner, pid), closed: AtomicBool::new(false) })
     }
 
     fn current_inner(&self) -> Result<&HandleInner> {
         let now_pid = current_pid();
-        self.inner.get_or_reinit(now_pid, || {
+        self.inner.get_or_reinit(now_pid, |prev| {
             // Deliberately do NOT emit `tracing::*` events here: a subscriber using a mutex-protected
             // log writer could have been held by another parent thread at `fork()` time.
             let mut child_cfg = self.base_config.clone();
             child_cfg.spool_dir = self.base_config.spool_dir.join(format!("fork-{now_pid}"));
             child_cfg.writer_label = format!("{}-pid-{now_pid}", self.base_config.writer_label);
             child_cfg.client_attempt_token = self.active_attempt_token.clone();
+            child_cfg.capture_repro = false;
+            #[cfg(feature = "hardware")]
+            {
+                child_cfg.hardware_interval = None;
+                child_cfg.custom_probes.clear();
+            }
 
             // Always force adoption of the parent's active attempt token even when a container restart
             // reuses an existing `fork-<pid>` directory from an earlier run.
             let child_inner = HandleInner::open(child_cfg, true)?;
-            let new_lock_fd = {
-                #[cfg(unix)]
-                {
-                    child_inner.lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(-1, SpoolLock::raw_fd)
-                }
-                #[cfg(not(unix))]
-                {
-                    -1
-                }
-            };
-            let old_fd = self.lock_fd.swap(new_lock_fd, Ordering::AcqRel);
-            #[cfg(unix)]
-            if old_fd >= 0 {
-                // SAFETY: closing only this child's duplicate descriptor leaves the parent's lock intact.
-                unsafe {
-                    libc::close(old_fd);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = old_fd;
+            prev.release_inherited_lock();
             Ok(child_inner)
         })
     }
@@ -448,6 +600,199 @@ impl RunHandle {
             let _ = worker.tx.send(WorkerCommand::Wake);
         }
         Ok(seq)
+    }
+
+    fn append_extra(&self, extra: WalExtra) -> Result<u64> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+        }
+        let inner = self.current_inner()?;
+        let (seq, wal_len, logged_points) = {
+            let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+            }
+            let seq = w.append_extra(&extra)?;
+            (seq, w.wal_len(), w.logged_points())
+        };
+        inner.progress.record_append(seq, wal_len, logged_points);
+        let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+        Ok(seq)
+    }
+
+    /// Logs fixed-width histogram or MoE routing counts at `step` via WAL v2.
+    pub fn log_counts(&self, step: i64, metric: &str, schema: SchemaOrPlacementSpec, counts: &[u64]) -> Result<u64> {
+        self.log_counts_inner(step, metric, schema, None, counts)
+    }
+
+    /// Logs fixed-width MoE routing counts with an explicit physical-to-logical expert `placement`.
+    pub fn log_counts_with_placement(
+        &self,
+        step: i64,
+        metric: &str,
+        schema: SchemaOrPlacementSpec,
+        placement: Vec<u32>,
+        counts: &[u64],
+    ) -> Result<u64> {
+        SchemaOrPlacementSpec::Placement { logical: placement.clone() }.check()?;
+        self.log_counts_inner(step, metric, schema, Some(placement), counts)
+    }
+
+    fn log_counts_inner(
+        &self,
+        step: i64,
+        metric: &str,
+        schema: SchemaOrPlacementSpec,
+        placement: Option<Vec<u32>>,
+        counts: &[u64],
+    ) -> Result<u64> {
+        trk_core::check_step(step)?;
+        if metric.is_empty() {
+            return Err(ClientError::Invalid("metric name cannot be empty".into()));
+        }
+        trk_core::check_text("metric", metric, 512)?;
+        schema.check()?;
+        if counts.is_empty() {
+            return Err(ClientError::Invalid("counts cannot be empty".into()));
+        }
+        let expected_width = match &schema {
+            SchemaOrPlacementSpec::Histogram { edges } => edges.len() - 1,
+            SchemaOrPlacementSpec::Routing { experts } => *experts as usize,
+            SchemaOrPlacementSpec::Placement { .. } => {
+                return Err(ClientError::Invalid("schema must be histogram or routing, not placement".into()));
+            }
+        };
+        if counts.len() != expected_width {
+            return Err(ClientError::Invalid(format!(
+                "counts length {} does not match schema width {expected_width}",
+                counts.len()
+            )));
+        }
+        let ts = now_ms();
+        self.append_extra(WalExtra::FixedCounts {
+            metric: metric.to_owned(),
+            schema,
+            placement,
+            step,
+            time_ms: Some(ts),
+            counts: counts.to_vec(),
+        })
+    }
+
+    /// Spools a profiler [`TraceUpload`] to WAL v2 for background upload, auto-attaching the
+    /// latest local device thermal/clock/throttle state onto ranks missing those fields.
+    pub fn log_trace(
+        &self,
+        #[cfg_attr(not(feature = "hardware"), allow(unused_mut))] mut upload: TraceUpload,
+    ) -> Result<u64> {
+        trk_core::check_step(upload.step)?;
+        #[cfg(feature = "hardware")]
+        {
+            let inner = self.current_inner()?;
+            let thermals = inner
+                .hw_sampler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(hardware::HardwareSampler::latest_thermals);
+            if let Some(t) = thermals {
+                for r in &mut upload.ranks {
+                    if r.temp_c.is_none() {
+                        r.temp_c = t.temp_c;
+                    }
+                    if r.clock_mhz.is_none() {
+                        r.clock_mhz = t.clock_mhz;
+                    }
+                    if !r.throttled && t.throttled {
+                        r.throttled = true;
+                    }
+                }
+            }
+        }
+        self.append_extra(WalExtra::Trace(Box::new(upload)))
+    }
+
+    /// Spools an RL / agent [`RolloutUpload`] batch to WAL v2 for background upload.
+    pub fn log_rollouts(&self, upload: RolloutUpload) -> Result<u64> {
+        trk_core::check_step(upload.step)?;
+        self.append_extra(WalExtra::Rollouts(Box::new(upload)))
+    }
+
+    /// Spools secret-redacted console log lines (`stdout`, `stderr`, or `combined`) to WAL v2.
+    pub fn log_console(&self, stream: ConsoleStream, lines: &[&str]) -> Result<u64> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+        }
+        let inner = self.current_inner()?;
+        let ts = now_ms();
+        let mut chunk = ConsoleChunkUpload {
+            attempt: None,
+            writer: None,
+            writer_label: Some(inner.config.writer_label.clone()),
+            chunk_seq: 0,
+            stream,
+            time_ms: Some(ts),
+            lines: lines.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        chunk.validate_and_redact()?;
+        let (seq, wal_len, logged_points) = {
+            let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+            }
+            chunk.chunk_seq = w.next_seq() as i64;
+            let seq = w.append_extra(&WalExtra::ConsoleLog(chunk))?;
+            (seq, w.wal_len(), w.logged_points())
+        };
+        inner.progress.record_append(seq, wal_len, logged_points);
+        let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+        Ok(seq)
+    }
+
+    /// Registers an explicit [`MetricSpec`] (unit, summary rules, clock, kind) via WAL v2.
+    pub fn define_metric(&self, spec: MetricSpec) -> Result<u64> {
+        if spec.name.is_empty() {
+            return Err(ClientError::Invalid("metric name cannot be empty".into()));
+        }
+        trk_core::check_text("metric", &spec.name, 512)?;
+        self.append_extra(WalExtra::MetricDef(spec))
+    }
+
+    /// Lock-free O(1) cooperative stop check, updated automatically on every background heartbeat.
+    /// Safe to call in a forked child without triggering post-fork spool initialization.
+    pub fn should_stop(&self) -> bool {
+        self.inner
+            .get_if_owned(current_pid())
+            .is_some_and(|inner| inner.progress.stop_requested.load(Ordering::Acquire))
+    }
+
+    /// Actively polls the server heartbeat (up to `timeout`) and returns whether stop has been requested.
+    /// Side-effect-free in uninitialized forked children or closed handles (never creates a child spool).
+    pub fn check_stop(&self, timeout: Duration) -> Result<bool> {
+        let Some(inner) = self.inner.get_if_owned(current_pid()) else {
+            return Ok(false);
+        };
+        if inner.progress.stop_requested.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        if self.closed.load(Ordering::Acquire) || inner.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(worker) = guard.as_ref() else {
+                return Ok(inner.progress.stop_requested.load(Ordering::Acquire));
+            };
+            let _ = worker.tx.send(WorkerCommand::PollStop { reply: reply_tx });
+        }
+        Ok(reply_rx.recv_timeout(timeout).unwrap_or_else(|_| inner.progress.stop_requested.load(Ordering::Acquire)))
     }
 
     /// Waits up to `timeout` for all currently logged records to be acknowledged by the server.
@@ -542,6 +887,11 @@ impl RunHandle {
             return Ok(cached.clone());
         }
 
+        #[cfg(feature = "hardware")]
+        if let Some(mut sampler) = inner.hw_sampler.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            sampler.stop();
+        }
+
         // Atomically mark closed and capture exact `target_seq` while holding `inner.writer`,
         // eliminating any race with concurrent `append_record()` calls.
         let target_seq = {
@@ -550,7 +900,6 @@ impl RunHandle {
             self.closed.store(true, Ordering::Release);
             w.last_seq().max(inner.progress.latest_seq.load(Ordering::Acquire))
         };
-
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 
@@ -581,7 +930,6 @@ impl RunHandle {
         // Release the exclusive spool directory lock ONLY once the worker thread is confirmed
         // stopped and joined, so no concurrent sync or reopen can race with a still-running worker.
         if worker_joined {
-            self.lock_fd.store(-1, Ordering::Release);
             let _ = inner.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
 
@@ -637,19 +985,7 @@ impl RunHandle {
 
 impl Drop for RunHandle {
     fn drop(&mut self) {
-        let now_pid = current_pid();
-        if !self.inner.drop_if_owned(now_pid) {
-            #[cfg(unix)]
-            {
-                let old_fd = self.lock_fd.swap(-1, Ordering::AcqRel);
-                if old_fd >= 0 {
-                    // SAFETY: closes only this child's duplicate descriptor.
-                    unsafe {
-                        libc::close(old_fd);
-                    }
-                }
-            }
-        }
+        let _ = self.inner.drop_if_owned_with(current_pid(), HandleInner::release_lock_and_forget);
     }
 }
 
@@ -787,13 +1123,6 @@ fn fresh_attempt_token() -> String {
     format!("{AUTO_TOKEN_PREFIX}{}-{}-{nonce}", current_pid(), now_ms())
 }
 
-#[cfg(unix)]
-fn current_pid() -> u32 {
-    // SAFETY: `libc::getpid()` is always safe and async-signal-safe on Unix.
-    unsafe { libc::getpid() as u32 }
-}
-
-#[cfg(not(unix))]
 fn current_pid() -> u32 {
     std::process::id()
 }
@@ -848,8 +1177,7 @@ mod tests {
         assert_eq!(handle.log_point(0, "loss", 1.0).unwrap(), 1);
 
         let fake_parent_pid = current_pid().wrapping_add(1).max(1);
-        let _old_parent_ptr = handle.inner.set_owner_pid_for_test(fake_parent_pid);
-        handle.lock_fd.store(-1, Ordering::Release);
+        handle.inner.set_owner_pid_for_test(fake_parent_pid);
 
         assert_eq!(handle.log_point(1, "loss", 0.5).unwrap(), 1);
         assert_eq!(handle.inner.owner_pid(), current_pid());
@@ -857,6 +1185,42 @@ mod tests {
 
         let stats = handle.finish(Duration::from_millis(50)).unwrap();
         assert_eq!(stats.latest_seq, 1);
+    }
+
+    #[test]
+    fn reused_fork_dir_adopts_new_attempt_token_after_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = current_pid();
+        let fake_parent_pid = pid.wrapping_add(1).max(1);
+
+        // First run: simulate child writing into `fork-<pid>/` under attempt 1.
+        let h1 = RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "proj", "reused-fork", dir.path())).unwrap();
+        let token1 = h1.active_attempt_token.clone();
+        h1.inner.set_owner_pid_for_test(fake_parent_pid);
+        assert_eq!(h1.log_point(0, "child", 1.0).unwrap(), 1);
+        let child_dir = dir.path().join(format!("fork-{pid}"));
+        let meta1 = load_meta(&child_dir).unwrap();
+        assert_eq!(meta1.active_attempt_token(), token1);
+        drop(h1);
+
+        // Second run on a fresh parent spool (new auto attempt token) with the same pre-existing
+        // `fork-<pid>/` child directory: child reinit must force-adopt attempt 2's token.
+        let dir2 = tempfile::tempdir().unwrap();
+        let reused_child_dir = dir2.path().join(format!("fork-{pid}"));
+        std::fs::create_dir_all(&reused_child_dir).unwrap();
+        for f in ["meta.json", "cursor.json", "spool.wal"] {
+            if child_dir.join(f).exists() {
+                std::fs::copy(child_dir.join(f), reused_child_dir.join(f)).unwrap();
+            }
+        }
+        let h2 = RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "proj", "reused-fork", dir2.path())).unwrap();
+        let token2 = h2.active_attempt_token.clone();
+        assert_ne!(token1, token2);
+        h2.inner.set_owner_pid_for_test(fake_parent_pid);
+        assert_eq!(h2.log_point(1, "child", 2.0).unwrap(), 2);
+        let meta2 = load_meta(&reused_child_dir).unwrap();
+        assert_eq!(meta2.active_attempt_token(), token2);
+        drop(h2);
     }
 
     #[test]
@@ -897,20 +1261,19 @@ mod tests {
 
         // Simulate a forked child that inspects spool_dir / stats / flush without logging.
         let fake_parent_pid = current_pid().wrapping_add(1).max(1);
-        let old_parent_ptr = handle.inner.set_owner_pid_for_test(fake_parent_pid);
-        handle.lock_fd.store(-1, Ordering::Release);
+        handle.inner.set_owner_pid_for_test(fake_parent_pid);
 
         assert_eq!(handle.spool_dir(), dir.path());
         assert_eq!(handle.stats().unwrap(), SyncStats::default());
         assert_eq!(handle.flush(Duration::from_millis(50)).unwrap(), SyncStats::default());
-        assert!(!child_dir.exists(), "spool_dir/stats/flush in child must not create fork-<pid>");
+        assert!(!handle.should_stop());
+        assert!(!handle.check_stop(Duration::from_millis(50)).unwrap());
+        assert!(!child_dir.exists(), "spool_dir/stats/flush/check_stop in child must not create fork-<pid>");
 
         // Closing an uninitialized child handle must also create no fork-<pid> directory.
         assert_eq!(handle.close_in_place(Duration::from_millis(50)).unwrap(), SyncStats::default());
         assert!(handle.is_closed());
         assert!(!child_dir.exists(), "close_in_place in uninitialized child must not create fork-<pid>");
-
-        // SAFETY: reclaim parent allocation in this single-process test.
-        drop(unsafe { Box::from_raw(old_parent_ptr) });
+        drop(handle);
     }
 }

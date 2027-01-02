@@ -70,6 +70,7 @@ pub enum Part {
     Epochs,
     Delta,
     Health,
+    Logs,
     Sql,
     /// One of the runs being compared.
     Side(sides::Part),
@@ -286,6 +287,7 @@ pub struct Session {
     routing: Slot<Routing>,
     epochs: Slot<Routing>,
     health: Slot<Health>,
+    logs: Slot<trk_core::console::ConsoleLogPage>,
     sql: Slot<Rows>,
     sides: sides::Sides,
     evals: evals::Evals,
@@ -339,6 +341,7 @@ impl Session {
             routing: Slot::default(),
             epochs: Slot::default(),
             health: Slot::default(),
+            logs: Slot::default(),
             sql: Slot::default(),
             sides: sides::Sides::default(),
             evals: evals::Evals::default(),
@@ -438,6 +441,7 @@ impl Session {
                     self.ask_plots(scene, &d, now, &mut wake);
                 }
                 self.ask_health(scene, now, &mut wake);
+                self.ask_logs(scene, now, &mut wake);
             }
         }
         self.ask_files(scene, now, &mut wake);
@@ -454,6 +458,44 @@ impl Session {
             let seq = self.next();
             self.health.send(seq, key, now);
             self.client.ask((Part::Health, seq), Ask::Health { project, run, snapshot });
+        }
+    }
+
+    fn ask_logs(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
+        if !scene.logs || scene.screen != Screen::Run {
+            return;
+        }
+        let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
+        let q = scene.logs_filter.trim().to_owned();
+        let is_live = self.detail().is_some_and(|d| d.run.state == RunState::Running) && scene.snap.is_none();
+        let live_tick = if is_live {
+            let period = 2.0;
+            let tick = (now / period).floor();
+            let next_wake = (tick + 1.0) * period;
+            *wake = wake.min((next_wake - now).max(0.0));
+            tick as u64
+        } else {
+            0
+        };
+        let key = Key {
+            project: project.clone(),
+            run: run.clone(),
+            more: if q.is_empty() { vec![] } else { vec![q.clone()] },
+            refresh: scene.logs_refresh.wrapping_add(live_tick),
+            ..Key::default()
+        };
+        let filter_changed = self.logs.have.as_ref().is_some_and(|h| h.key.more != key.more)
+            || self.logs.want.as_ref().is_some_and(|w| w.0.more != key.more);
+        let pace = if filter_changed || (!q.is_empty() && self.logs.have.is_none()) { Pace::Settle } else { Pace::Now };
+        if self.logs.due(&key, pace, now, wake) {
+            let seq = self.next();
+            self.logs.send(seq, key, now);
+            let query = trk_core::console::ConsoleLogQuery {
+                tail: Some(200),
+                q: (!q.is_empty()).then_some(q),
+                ..trk_core::console::ConsoleLogQuery::default()
+            };
+            self.client.ask((Part::Logs, seq), Ask::Of { project, run, of: trk_viz_data::Of::Logs(query) });
         }
     }
 
@@ -511,6 +553,7 @@ impl Session {
         self.routing = Slot::default();
         self.epochs = Slot::default();
         self.health = Slot::default();
+        self.logs = Slot::default();
         self.files.forget_run();
         self.delta = None;
         self.head = None;
@@ -574,6 +617,7 @@ impl Session {
                 Part::Routing => file!(routing, Routing),
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
+                Part::Logs => file!(logs, Logs, *),
                 Part::Sql => {
                     file!(sql, Sql);
                     // A query runs because someone said so, and nothing else on screen changes what it asked.
@@ -1056,6 +1100,7 @@ impl Session {
         self.routing.failed = None;
         self.epochs.failed = None;
         self.health.failed = None;
+        self.logs.failed = None;
         self.sides.retry();
         self.evals.retry();
         self.files.retry();
@@ -1142,6 +1187,7 @@ impl Session {
             || sent(&self.hits)
             || sent(&self.routing)
             || sent(&self.health)
+            || sent(&self.logs)
             || sent(&self.sql)
             || self.sides.is_loading()
             || self.evals.is_loading()
@@ -1207,6 +1253,13 @@ impl Session {
         match &self.health.failed {
             Some((_, f, _)) => Err(f),
             None => Ok(self.health.value()),
+        }
+    }
+    /// Tail of console log lines for the open run, or why loading failed.
+    pub fn logs(&self) -> Result<Option<&Arc<trk_core::console::ConsoleLogPage>>, &Failure> {
+        match &self.logs.failed {
+            Some((_, f, _)) => Err(f),
+            None => Ok(self.logs.value()),
         }
     }
     /// The answer to the drawer's last query, or why there is none. `None` before the first one.

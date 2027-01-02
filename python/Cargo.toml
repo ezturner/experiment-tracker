@@ -10,6 +10,9 @@ rust-version = "1.99"
 license = "MIT"
 publish = false
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [lib]
 name = "trk_native"
 crate-type = ["cdylib", "rlib"]

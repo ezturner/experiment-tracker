@@ -85,6 +85,10 @@ pub struct Scene {
 
     /// Whether the run can be trusted, spelled out.
     pub ledger: bool,
+    /// Compact console log tail drawer on Screen 2.
+    pub logs: bool,
+    pub logs_filter: String,
+    pub logs_refresh: u64,
     pub sql: Drawer,
 
     pub compute: ComputePolicy,
@@ -200,6 +204,9 @@ impl Default for Scene {
             evals: EvalsState::default(),
             kept: None,
             ledger: false,
+            logs: false,
+            logs_filter: String::new(),
+            logs_refresh: 0,
             sql: Drawer::default(),
             compute: ComputePolicy::Auto,
             gpu_available: true,
@@ -546,6 +553,8 @@ impl Scene {
         self.window = None;
         self.snap = None;
         self.ledger = false;
+        self.logs = false;
+        self.logs_filter.clear();
         self.tree_search.clear();
         self.anomaly_filter.clear();
         self.kept = None;
@@ -573,6 +582,8 @@ impl Scene {
         self.window = None;
         self.snap = None;
         self.ledger = false;
+        self.logs = false;
+        self.logs_filter.clear();
         self.anomaly_filter.clear();
         self.kept = None;
         self.traces = Traces { absolute: self.traces.absolute, table: self.traces.table, ..Traces::default() };
@@ -624,6 +635,7 @@ impl Scene {
         }
         self.screen = screen;
         self.ledger &= screen == Screen::Run;
+        self.logs &= screen == Screen::Run;
         self.display_menu = false;
         self.close_settings();
     }
@@ -678,6 +690,7 @@ impl Scene {
     pub fn open_trace(&mut self, step: i64) {
         self.screen = Screen::Traces;
         self.ledger = false;
+        self.logs = false;
         self.close_settings();
         self.traces.open(step);
     }
@@ -685,6 +698,7 @@ impl Scene {
     pub fn open_rollouts(&mut self, step: i64, status: Option<Status>) {
         self.screen = Screen::Rollouts;
         self.ledger = false;
+        self.logs = false;
         self.close_settings();
         self.rollouts.open(step);
         self.rollouts.filter_by(status);
@@ -700,6 +714,7 @@ impl Scene {
         self.kinds = kinds;
         self.anomaly_filter.clear();
         self.ledger = false;
+        self.logs = false;
         self.close_settings();
         self.screen = Screen::Routing;
     }

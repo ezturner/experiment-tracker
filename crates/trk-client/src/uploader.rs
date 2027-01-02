@@ -5,15 +5,15 @@ use crate::{
     SyncOptions, SyncStats,
     error::{ClientError, Result},
     spool::{
-        MetricClock, PlannedBatch, SpoolCursor, SpoolMeta, StoreProgress, WalBatch, WalRecord, append_batch_plan,
-        encode_wal_frame, is_child_spool_already_drained, list_fork_spools, load_batch_plan, load_cursor_checked,
-        load_meta, meta_path, quarantine_path, quarantine_wal_slice, read_wal_batch, read_wal_exact_range, save_cursor,
-        save_meta, scan_wal, sync_wal_file, wal_path,
+        MetricClock, PlannedBatch, SpoolCursor, SpoolMeta, StoreProgress, WalBatch, WalExtra, WalRecord,
+        append_batch_plan, encode_wal_frame, is_child_spool_already_drained, list_fork_spools, load_batch_plan,
+        load_cursor_checked, load_meta, meta_path, quarantine_path, quarantine_wal_slice, read_wal_batch,
+        read_wal_exact_range, save_cursor, save_meta, scan_wal, sync_wal_file, wal_path,
     },
 };
 use reqwest::{Method, StatusCode, header};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error as StdError,
     path::{Path, PathBuf},
     sync::{
@@ -25,9 +25,15 @@ use std::{
 };
 use tokio::sync::mpsc as async_mpsc;
 use trk_core::{
-    AttemptSpec, FixedCountsBatch, MetricSpec, Receipt, RunState, ScalarColumns, WriterSpec,
-    api::{AttemptCreated, CreateRun, CreatedRun, InternRequest, InternResponse, PatchRun, WriterCreated, headers},
+    AttemptSpec, Counts, FixedCountsBatch, FixedCountsSeries, MetricSpec, Receipt, RunState, ScalarColumns,
+    SchemaOrPlacementSpec, WriterRole, WriterSpec,
+    api::{
+        AttemptCreated, CreateRun, CreatedRun, Heartbeat, HeartbeatResponse, InternRequest, InternResponse, PatchRun,
+        SchemaCreated, WriterCreated, headers,
+    },
+    console::ConsoleChunkInfo,
     frame::{self, Key},
+    trace::TraceInfo,
 };
 
 /// Maximum approximate WAL bytes packed into one TRKB HTTP request (well under 16 MiB server cap).
@@ -37,6 +43,7 @@ const MAX_INTERN_CHUNK: usize = 2_000;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+const MAX_HW_QUEUE: usize = 64;
 const NO_SNAPSHOT: i64 = i64::MIN;
 
 fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
@@ -130,6 +137,7 @@ pub struct SharedProgress {
     pub quarantined_records: AtomicU64,
     pub dropped_points: AtomicU64,
     pub run_finished: AtomicBool,
+    pub stop_requested: AtomicBool,
     pub last_snapshot: AtomicI64,
     last_error: Mutex<Option<String>>,
     fatal_error: Mutex<Option<String>>,
@@ -151,6 +159,7 @@ impl SharedProgress {
             quarantined_records: AtomicU64::new(cursor.quarantined_records),
             dropped_points: AtomicU64::new(cursor.dropped_points),
             run_finished: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
             last_snapshot: AtomicI64::new(NO_SNAPSHOT),
             last_error: Mutex::new(None),
             fatal_error: Mutex::new(None),
@@ -211,11 +220,28 @@ impl SharedProgress {
     }
 }
 
-/// Messages sent from [`crate::RunHandle`] to its background uploader thread.
+/// Messages sent from [`crate::RunHandle`] (or its off-thread hardware sampler) to its background uploader thread.
 pub enum WorkerCommand {
     Wake,
-    Flush { target_seq: u64, deadline: Instant, reply: mpsc::SyncSender<SyncStats> },
-    Finish { target_seq: u64, deadline: Instant, mark_finished: bool, reply: mpsc::SyncSender<SyncStats> },
+    Flush {
+        target_seq: u64,
+        deadline: Instant,
+        reply: mpsc::SyncSender<SyncStats>,
+    },
+    Finish {
+        target_seq: u64,
+        deadline: Instant,
+        mark_finished: bool,
+        reply: mpsc::SyncSender<SyncStats>,
+    },
+    #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+    HardwareSamples {
+        time_ms: i64,
+        points: Vec<(String, f64)>,
+    },
+    PollStop {
+        reply: mpsc::SyncSender<bool>,
+    },
     Stop,
 }
 
@@ -434,6 +460,12 @@ impl TrkHttp {
                 group: meta.group.clone(),
                 tags: meta.tags.clone(),
                 config: meta.config.clone(),
+                git_sha: meta.git_sha.clone(),
+                git_dirty: meta.git_dirty,
+                command: meta.command.clone(),
+                host_meta: meta.host_meta.clone(),
+                history_parent: meta.fork_from.clone(),
+                checkpoint_inputs: meta.checkpoint_inputs.clone(),
                 ..CreateRun::default()
             };
             let run_path = format!("/v1/projects/{}/runs", meta.project);
@@ -629,6 +661,99 @@ impl TrkHttp {
         }
         Ok(sid)
     }
+
+    /// Registers a dedicated `WriterRole::Hardware` writer for off-thread system/GPU telemetry.
+    async fn ensure_hw_writer(
+        &self,
+        spool_dir: &Path,
+        meta: &mut SpoolMeta,
+    ) -> std::result::Result<i32, ParsedServerError> {
+        if let Some(id) = meta.hw_writer_id {
+            return Ok(id);
+        }
+        let attempt_id = meta.attempt_id.expect("attempt_id set by handshake");
+        let writer_spec = WriterSpec {
+            label: format!("{}/hw", meta.writer_label),
+            role: WriterRole::Hardware,
+            ..WriterSpec::default()
+        };
+        let path = format!("/v1/projects/{}/runs/{}/attempts/{attempt_id}/writers", meta.project, meta.run_name);
+        let (created, sid): (WriterCreated, Option<String>) =
+            self.send_json(Method::POST, &path, meta.store_id.as_deref(), &writer_spec).await?;
+        meta.hw_writer_id = Some(created.writer_id);
+        if let Some(sid) = sid {
+            meta.store_id = Some(sid);
+        }
+        save_meta(spool_dir, meta).map_err(|e| ParsedServerError { err: e, store_id: None, is_trk_json: false })?;
+        Ok(created.writer_id)
+    }
+
+    /// Registers a histogram/routing/placement schema on the run and caches its server ID in `meta`.
+    async fn ensure_schema(
+        &self,
+        spool_dir: &Path,
+        meta: &mut SpoolMeta,
+        spec: &SchemaOrPlacementSpec,
+    ) -> std::result::Result<u32, ParsedServerError> {
+        let key = serde_json::to_string(spec).unwrap_or_default();
+        if let Some(&id) = meta.schema_ids.get(&key) {
+            return Ok(id);
+        }
+        let path = format!("/v1/projects/{}/runs/{}/schemas", meta.project, meta.run_name);
+        let (created, sid): (SchemaCreated, Option<String>) =
+            self.send_json(Method::POST, &path, meta.store_id.as_deref(), spec).await?;
+        let id = created.schema_id.or(created.placement_id).ok_or_else(|| ParsedServerError {
+            err: ClientError::Invalid("server returned neither schema_id nor placement_id".into()),
+            store_id: sid.clone(),
+            is_trk_json: false,
+        })?;
+        meta.schema_ids.insert(key, id);
+        if let Some(sid) = sid {
+            meta.store_id = Some(sid);
+        }
+        save_meta(spool_dir, meta).map_err(|e| ParsedServerError { err: e, store_id: None, is_trk_json: false })?;
+        Ok(id)
+    }
+
+    /// Interns an explicit [`MetricSpec`] (used by `define_metric` and `FixedCounts` metrics).
+    async fn intern_metric_spec(
+        &self,
+        spool_dir: &Path,
+        meta: &mut SpoolMeta,
+        spec: MetricSpec,
+    ) -> std::result::Result<i32, ParsedServerError> {
+        let name = spec.name.clone();
+        let path = format!("/v1/projects/{}/metrics:intern", meta.project);
+        let (resp, sid): (InternResponse, Option<String>) = self
+            .send_json(Method::POST, &path, meta.store_id.as_deref(), &InternRequest { metrics: vec![spec] })
+            .await?;
+        let id = *resp.ids.first().ok_or_else(|| ParsedServerError {
+            err: ClientError::Invalid("metrics:intern returned empty id list".into()),
+            store_id: sid.clone(),
+            is_trk_json: false,
+        })?;
+        meta.metric_ids.insert(name, id);
+        if let Some(sid) = sid {
+            meta.store_id = Some(sid);
+        }
+        save_meta(spool_dir, meta).map_err(|e| ParsedServerError { err: e, store_id: None, is_trk_json: false })?;
+        Ok(id)
+    }
+
+    /// Sends `POST .../heartbeat` and returns `(HeartbeatResponse, store_id)`.
+    async fn send_heartbeat(
+        &self,
+        meta: &SpoolMeta,
+        step_finalized: Option<i64>,
+    ) -> std::result::Result<(HeartbeatResponse, Option<String>), ParsedServerError> {
+        let writer = meta.writer_id.ok_or_else(|| ParsedServerError {
+            err: ClientError::Invalid("cannot send heartbeat before writer handshake".into()),
+            store_id: None,
+            is_trk_json: false,
+        })?;
+        let path = format!("/v1/projects/{}/runs/{}/heartbeat", meta.project, meta.run_name);
+        self.send_json(Method::POST, &path, meta.store_id.as_deref(), &Heartbeat { writer, step_finalized }).await
+    }
 }
 
 pub fn normalize_server(server: &str) -> String {
@@ -716,6 +841,7 @@ struct UploadEngine {
     /// Persistent error from draining `fork-*` child spools (never cleared by `finish_run`).
     child_error: Option<String>,
     run_finished: bool,
+    hw_seq: i64,
 }
 
 impl UploadEngine {
@@ -782,6 +908,9 @@ impl UploadEngine {
             rejected_error,
             child_error: None,
             run_finished: false,
+            hw_seq: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1_000_000, |d| d.as_micros().min(i64::MAX as u128) as i64),
         })
     }
 
@@ -908,6 +1037,8 @@ impl UploadEngine {
                 }
             }
             self.meta.writer_id = prev.writer_id;
+            self.meta.hw_writer_id = None;
+            self.meta.schema_ids.clear();
             self.meta.metric_ids = prev.metric_ids;
             self.meta.rejected_metrics = prev.rejected_metrics;
             save_meta(&self.spool_dir, &self.meta)?;
@@ -1097,6 +1228,7 @@ impl UploadEngine {
         if self.meta.client_attempt_token != effective_token {
             self.meta.client_attempt_token = effective_token;
             self.meta.attempt_id = None;
+            self.meta.hw_writer_id = None;
             save_meta(&self.spool_dir, &self.meta)?;
         }
         Ok((max_seq, started_at_ms))
@@ -1242,6 +1374,126 @@ impl UploadEngine {
                                 store_reset_once = true;
                                 self.switch_to_store(Some(new_sid))?;
                                 continue;
+                            }
+                            return Err(pe.into_client_error());
+                        }
+                    }
+                }
+
+                // Dispatch `TRKW` WAL v2 extended records directly to their target endpoints.
+                if batch.records.len() == 1
+                    && let Some(extra) = batch.records[0].extra.clone()
+                {
+                    let rec_seq = batch.records[0].seq;
+                    // Sync WAL and persist batch boundary BEFORE transmitting so power loss after
+                    // server ACK cannot discard `spool.wal` and cause `rec_seq` reuse -> 409.
+                    sync_wal_file(&self.spool_dir)?;
+                    let planned = PlannedBatch { start_offset, end_offset, last_seq };
+                    let plan_key = self.plan_key();
+                    if self.store_batch_plan.get(&start_offset).copied() != Some(planned) {
+                        append_batch_plan(&self.spool_dir, Some(&plan_key), planned)?;
+                        self.store_batch_plan.insert(start_offset, planned);
+                    }
+                    if self.batch_plan.get(&start_offset).copied() != Some(planned) {
+                        append_batch_plan(&self.spool_dir, None, planned)?;
+                        self.batch_plan.insert(start_offset, planned);
+                    }
+                    match self.upload_extra_record(rec_seq, extra).await {
+                        Ok(snap) => {
+                            if let Some(s) = snap {
+                                self.last_snapshot = Some(s);
+                            }
+                            self.cursor.acked_seq = self.cursor.acked_seq.max(last_seq);
+                            self.cursor.acked_offset = end_offset;
+                            if self.cursor.store_id.is_none() {
+                                self.cursor.store_id = self.meta.store_id.clone();
+                            }
+                            self.uploaded_records += 1;
+                            self.last_error = self.effective_last_error_without_transient();
+                            self.snapshot_current_store_progress();
+                            save_cursor(&self.spool_dir, &self.cursor)?;
+                            self.sync_shared();
+                            return Ok(true);
+                        }
+                        Err(pe) => {
+                            if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref())
+                                && !store_reset_once
+                            {
+                                store_reset_once = true;
+                                self.switch_to_store(Some(new_sid))?;
+                                continue;
+                            }
+                            if matches!(&pe.err, ClientError::Server { status: 404, .. }) && !store_reset_once {
+                                match self.http.fetch_store_id().await {
+                                    Ok(Some(remote_sid))
+                                        if self.meta.store_id.as_deref() != Some(remote_sid.as_str()) =>
+                                    {
+                                        store_reset_once = true;
+                                        self.switch_to_store(Some(remote_sid))?;
+                                        continue;
+                                    }
+                                    Ok(Some(_)) => {
+                                        match self
+                                            .http
+                                            .fetch_remote_run_detail(&self.meta, self.meta.store_id.as_deref())
+                                            .await
+                                        {
+                                            Ok(Some(remote))
+                                                if self.meta.run_id.is_some_and(|old| old != remote.run_id) =>
+                                            {
+                                                store_reset_once = true;
+                                                self.confirmed_store_tokens.clear();
+                                                self.merged_tokens.clear();
+                                                self.meta.run_id = Some(remote.run_id);
+                                                self.meta.attempt_id = None;
+                                                self.meta.writer_id = None;
+                                                self.meta.hw_writer_id = None;
+                                                self.meta.schema_ids.clear();
+                                                save_meta(&self.spool_dir, &self.meta)?;
+                                                continue;
+                                            }
+                                            Ok(None) => {
+                                                return Err(ClientError::Server {
+                                                    status: StatusCode::NOT_FOUND.as_u16(),
+                                                    code: "RunDeleted".into(),
+                                                    message: format!(
+                                                        "run '{}/{}' no longer exists on server",
+                                                        self.meta.project, self.meta.run_name
+                                                    ),
+                                                    retry_after: None,
+                                                });
+                                            }
+                                            Ok(Some(_)) => {
+                                                return Err(ClientError::Server {
+                                                    status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                                                    code: "TransientNotFound".into(),
+                                                    message: "transient 404 while run exists on server".into(),
+                                                    retry_after: None,
+                                                });
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
+                                    }
+                                    _ => return Err(pe.into_client_error()),
+                                }
+                            }
+                            if is_uninterned_metric_error(&pe) && !reintern_once {
+                                reintern_once = true;
+                                self.meta.metric_ids.clear();
+                                self.meta.schema_ids.clear();
+                                save_meta(&self.spool_dir, &self.meta)?;
+                                continue;
+                            }
+                            if is_trk_server_invalid(&pe) {
+                                self.quarantine_wal_range(
+                                    start_offset,
+                                    end_offset,
+                                    last_seq,
+                                    1,
+                                    0,
+                                    &pe.err.to_string(),
+                                )?;
+                                return Ok(true);
                             }
                             return Err(pe.into_client_error());
                         }
@@ -1444,6 +1696,8 @@ impl UploadEngine {
                                     self.meta.run_id = Some(remote.run_id);
                                     self.meta.attempt_id = None;
                                     self.meta.writer_id = None;
+                                    self.meta.hw_writer_id = None;
+                                    self.meta.schema_ids.clear();
                                     save_meta(&self.spool_dir, &self.meta)?;
                                 }
                                 Ok(Some(_)) => {
@@ -1494,6 +1748,224 @@ impl UploadEngine {
 
     fn effective_last_error_without_transient(&self) -> Option<String> {
         self.child_error.clone().or_else(|| self.rejected_error.clone())
+    }
+
+    async fn update_store_id(&mut self, sid: Option<String>) -> std::result::Result<(), ParsedServerError> {
+        if let Some(sid) = sid
+            && self.meta.store_id.as_deref() != Some(sid.as_str())
+        {
+            self.meta.store_id = Some(sid);
+            save_meta(&self.spool_dir, &self.meta).map_err(|e| ParsedServerError {
+                err: e,
+                store_id: None,
+                is_trk_json: false,
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn upload_extra_record(
+        &mut self,
+        rec_seq: u64,
+        extra: WalExtra,
+    ) -> std::result::Result<Option<i64>, ParsedServerError> {
+        match extra {
+            WalExtra::FixedCounts { metric, schema, placement, step, time_ms, counts } => {
+                let schema_id = self.http.ensure_schema(&self.spool_dir, &mut self.meta, &schema).await?;
+                let placement_id = if let Some(logical) = placement {
+                    self.http
+                        .ensure_schema(&self.spool_dir, &mut self.meta, &SchemaOrPlacementSpec::Placement { logical })
+                        .await?
+                } else {
+                    0
+                };
+                let metric_id = if let Some(&id) = self.meta.metric_ids.get(&metric) {
+                    id
+                } else {
+                    self.http
+                        .intern_metric_spec(&self.spool_dir, &mut self.meta, MetricSpec::fixed_counts(&metric))
+                        .await?
+                };
+                let attempt = self.meta.attempt_id.expect("attempt_id set by handshake");
+                let writer = self.meta.writer_id.expect("writer_id set by handshake");
+                let fc = FixedCountsBatch {
+                    series: vec![FixedCountsSeries {
+                        metric: metric_id,
+                        schema_id,
+                        placement_id,
+                        width: counts.len() as u32,
+                        steps: vec![step],
+                        times_ms: vec![time_ms.unwrap_or(trk_core::NULL)],
+                        counts: Counts::U64(counts),
+                    }],
+                };
+                let key = Key { attempt, writer, seq: rec_seq as i64 };
+                let (frame_bytes, _digest) = frame::encode(key, &ScalarColumns::default(), &fc);
+                let (receipt, sid) = self.http.upload_frame(&self.meta, frame_bytes).await?;
+                self.update_store_id(sid).await?;
+                if receipt.duplicate {
+                    self.duplicates += 1;
+                }
+                Ok(Some(receipt.snapshot))
+            }
+            WalExtra::Trace(upload) => {
+                let path = format!("/v1/projects/{}/runs/{}/traces", self.meta.project, self.meta.run_name);
+                let (_info, sid): (TraceInfo, Option<String>) =
+                    self.http.send_json(Method::POST, &path, self.meta.store_id.as_deref(), upload.as_ref()).await?;
+                self.update_store_id(sid).await?;
+                Ok(None)
+            }
+            WalExtra::Rollouts(upload) => {
+                let path = format!("/v1/projects/{}/runs/{}/rollouts", self.meta.project, self.meta.run_name);
+                let (_resp, sid): (serde_json::Value, Option<String>) =
+                    self.http.send_json(Method::POST, &path, self.meta.store_id.as_deref(), upload.as_ref()).await?;
+                self.update_store_id(sid).await?;
+                Ok(None)
+            }
+            WalExtra::ConsoleLog(mut chunk) => {
+                if chunk.attempt.is_none() {
+                    chunk.attempt = self.meta.attempt_id;
+                }
+                if chunk.writer.is_none() {
+                    chunk.writer = self.meta.writer_id;
+                }
+                if chunk.writer_label.is_none() {
+                    chunk.writer_label = Some(self.meta.writer_label.clone());
+                }
+                let path = format!("/v1/projects/{}/runs/{}/logs", self.meta.project, self.meta.run_name);
+                let (info, sid): (ConsoleChunkInfo, Option<String>) =
+                    self.http.send_json(Method::POST, &path, self.meta.store_id.as_deref(), &chunk).await?;
+                self.update_store_id(sid).await?;
+                if info.duplicate {
+                    self.duplicates += 1;
+                }
+                Ok(None)
+            }
+            WalExtra::HardwareScalars { time_ms, points } => {
+                self.upload_hw_samples_inner(Some(rec_seq as i64), time_ms, points).await
+            }
+            WalExtra::MetricDef(spec) => {
+                let _ = self.http.intern_metric_spec(&self.spool_dir, &mut self.meta, spec).await?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn upload_hw_samples_inner(
+        &mut self,
+        explicit_seq: Option<i64>,
+        time_ms: i64,
+        points: Vec<(String, f64)>,
+    ) -> std::result::Result<Option<i64>, ParsedServerError> {
+        if points.is_empty() {
+            return Ok(None);
+        }
+        let hw_writer = self.http.ensure_hw_writer(&self.spool_dir, &mut self.meta).await?;
+        let missing: Vec<(String, bool)> = points
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| {
+                !self.meta.metric_ids.contains_key(n.as_str()) && !self.meta.rejected_metrics.contains(n.as_str())
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|n| (n.clone(), true))
+            .collect();
+        if !missing.is_empty() {
+            let mut rejected = Vec::new();
+            self.http.intern_slice(&mut self.meta, &missing, &mut rejected).await?;
+            save_meta(&self.spool_dir, &self.meta).map_err(|e| ParsedServerError {
+                err: e,
+                store_id: None,
+                is_trk_json: false,
+            })?;
+        }
+        let mut columns = ScalarColumns::with_capacity(points.len());
+        for (name, value) in &points {
+            if let Some(&id) = self.meta.metric_ids.get(name.as_str()) {
+                columns.push(id, None, Some(time_ms), None, *value);
+            }
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let seq = match explicit_seq {
+            Some(s) => s,
+            None => {
+                self.hw_seq = self.hw_seq.saturating_add(1);
+                self.hw_seq
+            }
+        };
+        let attempt = self.meta.attempt_id.expect("attempt_id set by handshake");
+        let (frame_bytes, _digest) =
+            frame::encode(Key { attempt, writer: hw_writer, seq }, &columns, &FixedCountsBatch::default());
+        let (receipt, sid) = self.http.upload_frame(&self.meta, frame_bytes).await?;
+        self.update_store_id(sid).await?;
+        self.last_snapshot = Some(receipt.snapshot);
+        self.sync_shared();
+        Ok(Some(receipt.snapshot))
+    }
+
+    async fn upload_live_hw_samples(&mut self, time_ms: i64, points: Vec<(String, f64)>) -> Result<()> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        self.ensure_store_identity().await?;
+        let started_at = self.meta.attempt_history().last().and_then(|t| t.started_at_ms).or(Some(time_ms));
+        if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta, started_at).await {
+            if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
+                self.switch_to_store(Some(new_sid))?;
+                return Ok(());
+            }
+            return Err(pe.into_client_error());
+        }
+        if let Err(pe) = self.upload_hw_samples_inner(None, time_ms, points).await {
+            if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
+                self.switch_to_store(Some(new_sid))?;
+                return Ok(());
+            }
+            if is_uninterned_metric_error(&pe) || matches!(&pe.err, ClientError::Server { status: 404, .. }) {
+                self.meta.metric_ids.clear();
+                self.meta.hw_writer_id = None;
+                let _ = save_meta(&self.spool_dir, &self.meta);
+                return Ok(());
+            }
+            return Err(pe.into_client_error());
+        }
+        Ok(())
+    }
+
+    async fn poll_heartbeat(&mut self, force_handshake: bool) -> Result<bool> {
+        if !force_handshake && self.meta.writer_id.is_none() {
+            return Ok(self.shared.as_ref().is_some_and(|s| s.stop_requested.load(Ordering::Acquire)));
+        }
+        self.ensure_store_identity().await?;
+        if self.meta.writer_id.is_none() {
+            let started_at = self.meta.attempt_history().last().and_then(|t| t.started_at_ms);
+            if let Err(pe) = self.http.ensure_handshake(&self.spool_dir, &mut self.meta, started_at).await {
+                if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
+                    self.switch_to_store(Some(new_sid))?;
+                    return Ok(false);
+                }
+                return Err(pe.into_client_error());
+            }
+        }
+        match self.http.send_heartbeat(&self.meta, None).await {
+            Ok((resp, sid)) => {
+                let _ = self.update_store_id(sid).await;
+                if let Some(sh) = &self.shared {
+                    sh.stop_requested.store(resp.stop_requested, Ordering::Release);
+                }
+                Ok(resp.stop_requested)
+            }
+            Err(pe) => {
+                if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref()) {
+                    self.switch_to_store(Some(new_sid))?;
+                    return Ok(false);
+                }
+                Err(pe.into_client_error())
+            }
+        }
     }
 
     /// Marks the run `finished` on the server. Returns `Ok(true)` if marked finished, or
@@ -1647,7 +2119,9 @@ fn is_uninterned_metric_error(pe: &ParsedServerError) -> bool {
         && matches!(
             &pe.err,
             ClientError::Server { status: 400, message, .. }
-                if message.contains("not interned") || message.contains("is not registered")
+                if message.contains("not interned")
+                    || message.contains("is not registered")
+                    || message.contains("does not fit this schema")
         )
 }
 
@@ -1734,6 +2208,15 @@ impl BackoffState {
     }
 }
 
+struct WorkerState {
+    pending: Vec<PendingFlush>,
+    bo: BackoffState,
+    first_pending_since: Option<Instant>,
+    hw_queue: VecDeque<(i64, Vec<(String, f64)>)>,
+    poll_stop_waiters: Vec<mpsc::SyncSender<bool>>,
+    stop_requested: bool,
+}
+
 async fn worker_loop(
     spool_dir: PathBuf,
     server_override: Option<String>,
@@ -1760,162 +2243,195 @@ async fn worker_loop(
         }
     };
 
-    let mut bo = BackoffState::new();
-    let mut pending: Vec<PendingFlush> = Vec::new();
-    let mut stop_requested = false;
-    let mut first_pending_since: Option<Instant> = if shared.has_unacked() { Some(Instant::now()) } else { None };
+    let heartbeat_interval = (flush_interval * 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+    let mut next_heartbeat_at = Instant::now() + heartbeat_interval;
+    let mut state = WorkerState {
+        pending: Vec::new(),
+        bo: BackoffState::new(),
+        first_pending_since: if shared.has_unacked() { Some(Instant::now()) } else { None },
+        hw_queue: VecDeque::new(),
+        poll_stop_waiters: Vec::new(),
+        stop_requested: false,
+    };
     let mut cadence_target_seq: Option<u64> = None;
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            handle_command(cmd, &mut pending, &mut bo, &mut first_pending_since, &mut stop_requested);
+            handle_command(cmd, &mut state);
         }
-        if stop_requested {
+        if state.stop_requested {
             break;
         }
 
-        if complete_expired(&shared, &mut pending) {
+        if complete_expired(&shared, &mut state.pending) {
             break;
         }
         let has_any_records = shared.latest_seq.load(Ordering::Acquire) > 0;
         if engine.store_checked || !has_any_records || !engine.needs_move_check {
-            complete_satisfied_flushes(&shared, &mut pending);
+            complete_satisfied_flushes(&shared, &mut state.pending);
         }
 
         let now = Instant::now();
         let has_unacked = shared.has_unacked() || engine.in_flight.is_some();
-        if has_unacked && first_pending_since.is_none() {
-            first_pending_since = Some(now);
+        if has_unacked && state.first_pending_since.is_none() {
+            state.first_pending_since = Some(now);
         }
         if !has_unacked {
-            first_pending_since = None;
+            state.first_pending_since = None;
             cadence_target_seq = None;
         }
         if cadence_target_seq.is_some_and(|t| engine.cursor.acked_seq >= t) {
             cadence_target_seq = None;
-            first_pending_since = if has_unacked { Some(now) } else { None };
+            state.first_pending_since = if has_unacked { Some(now) } else { None };
         }
 
         let max_batch_points = engine.meta.max_batch_points.clamp(1, frame::MAX_POINTS) as u64;
-        let cadence_due = first_pending_since.is_some_and(|t| now.saturating_duration_since(t) >= flush_interval);
+        let cadence_due = state.first_pending_since.is_some_and(|t| now.saturating_duration_since(t) >= flush_interval);
         let full_batch_ready = shared.unacked_points() >= max_batch_points;
         if cadence_target_seq.is_none() && (cadence_due || full_batch_ready) {
             cadence_target_seq = Some(shared.latest_seq.load(Ordering::Acquire));
         }
 
-        let should_upload = !pending.is_empty() || cadence_target_seq.is_some();
+        // 1) Serve explicit `PollStop` waiters or periodic heartbeat for cooperative stop checks.
+        let explicit_poll = !state.poll_stop_waiters.is_empty();
+        let periodic_hb = engine.meta.writer_id.is_some() && now >= next_heartbeat_at && state.bo.can_try(now);
+        if explicit_poll || periodic_hb {
+            let hb_res = run_cancellable(engine.poll_heartbeat(explicit_poll), &shared, &mut rx, &mut state).await;
+            if state.stop_requested {
+                break;
+            }
+            next_heartbeat_at = Instant::now() + heartbeat_interval;
+            let current_stop = match hb_res {
+                Cancellable::Done(Ok(stop)) => stop,
+                Cancellable::Done(Err(e)) => {
+                    tracing::debug!(error = %e, "trk-client heartbeat poll failed");
+                    shared.stop_requested.load(Ordering::Acquire)
+                }
+                Cancellable::Interrupted => continue,
+            };
+            for waiter in state.poll_stop_waiters.drain(..) {
+                let _ = waiter.send(current_stop);
+            }
+            if explicit_poll {
+                continue;
+            }
+        }
 
-        if should_upload && bo.can_try(now) {
+        // 2) Drain queued off-thread hardware telemetry samples (best-effort, WriterRole::Hardware)
+        // without starving pending WAL flushes or cadence-due batches.
+        if (!has_unacked || (state.pending.is_empty() && cadence_target_seq.is_none()))
+            && state.bo.can_try(now)
+            && let Some((time_ms, points)) = state.hw_queue.pop_front()
+        {
+            let hw_res =
+                run_cancellable(engine.upload_live_hw_samples(time_ms, points), &shared, &mut rx, &mut state).await;
+            if state.stop_requested {
+                break;
+            }
+            match hw_res {
+                Cancellable::Done(Ok(())) => {
+                    state.bo.reset();
+                    continue;
+                }
+                Cancellable::Done(Err(e)) => {
+                    tracing::debug!(error = %e, "trk-client hardware telemetry upload failed");
+                    if state.pending.is_empty() {
+                        state.bo.on_error(&e);
+                    }
+                }
+                Cancellable::Interrupted => continue,
+            }
+        }
+
+        let should_upload = !state.pending.is_empty() || cadence_target_seq.is_some();
+
+        if should_upload && state.bo.can_try(now) {
             let upload_fut = engine.upload_next_batch();
-            let outcome = run_cancellable(
-                upload_fut,
-                &shared,
-                &mut rx,
-                &mut pending,
-                &mut bo,
-                &mut first_pending_since,
-                &mut stop_requested,
-            )
-            .await;
+            let outcome = run_cancellable(upload_fut, &shared, &mut rx, &mut state).await;
 
-            if stop_requested {
+            if state.stop_requested {
                 break;
             }
             match outcome {
                 Cancellable::Done(Ok(true)) => {
-                    bo.reset();
-                    complete_satisfied_flushes(&shared, &mut pending);
+                    state.bo.reset();
+                    complete_satisfied_flushes(&shared, &mut state.pending);
                     if cadence_target_seq.is_some_and(|t| engine.cursor.acked_seq >= t) {
                         cadence_target_seq = None;
-                        first_pending_since = if shared.has_unacked() { Some(Instant::now()) } else { None };
+                        state.first_pending_since = if shared.has_unacked() { Some(Instant::now()) } else { None };
                     }
                     continue;
                 }
                 Cancellable::Done(Ok(false)) => {
-                    first_pending_since = None;
+                    state.first_pending_since = None;
                     cadence_target_seq = None;
                     let wal_caught_up = !shared.has_unacked();
-                    complete_satisfied_flushes(&shared, &mut pending);
+                    complete_satisfied_flushes(&shared, &mut state.pending);
 
-                    let has_exit_waiter = pending
+                    let has_exit_waiter = state
+                        .pending
                         .iter()
                         .any(|p| p.exit_after && (wal_caught_up || engine.cursor.acked_seq >= p.target_seq));
                     let mut children_ok = true;
                     if has_exit_waiter {
-                        let drain_res = run_cancellable(
-                            engine.drain_fork_children(),
-                            &shared,
-                            &mut rx,
-                            &mut pending,
-                            &mut bo,
-                            &mut first_pending_since,
-                            &mut stop_requested,
-                        )
-                        .await;
-                        if stop_requested {
+                        let drain_res =
+                            run_cancellable(engine.drain_fork_children(), &shared, &mut rx, &mut state).await;
+                        if state.stop_requested {
                             break;
                         }
                         match drain_res {
                             Cancellable::Done(ChildDrainOutcome::AllOk) => {}
                             Cancellable::Done(ChildDrainOutcome::Retryable(err)) => {
-                                let any_time_left = pending.iter().any(|p| p.exit_after && Instant::now() < p.deadline);
+                                let any_time_left =
+                                    state.pending.iter().any(|p| p.exit_after && Instant::now() < p.deadline);
                                 if any_time_left {
-                                    bo.on_error(&err);
+                                    state.bo.on_error(&err);
                                     continue;
                                 }
                                 children_ok = false;
                             }
                             Cancellable::Done(ChildDrainOutcome::Permanent) => {
-                                bo.reset();
+                                state.bo.reset();
                                 children_ok = false;
                             }
                             Cancellable::Interrupted => continue,
                         }
                     } else {
-                        bo.reset();
+                        state.bo.reset();
                     }
 
                     // Only mark the run `finished` if ALL forked child spools also drained cleanly.
                     let needs_finish = children_ok
-                        && pending.iter().any(|p| {
+                        && state.pending.iter().any(|p| {
                             p.mark_finished
                                 && (wal_caught_up || engine.cursor.acked_seq >= p.target_seq)
                                 && !engine.run_finished
                         });
                     if needs_finish {
-                        let finish_res = run_cancellable(
-                            engine.finish_run(),
-                            &shared,
-                            &mut rx,
-                            &mut pending,
-                            &mut bo,
-                            &mut first_pending_since,
-                            &mut stop_requested,
-                        )
-                        .await;
-                        if stop_requested {
+                        let finish_res = run_cancellable(engine.finish_run(), &shared, &mut rx, &mut state).await;
+                        if state.stop_requested {
                             break;
                         }
                         match finish_res {
-                            Cancellable::Done(Ok(true)) => bo.reset(),
+                            Cancellable::Done(Ok(true)) => state.bo.reset(),
                             Cancellable::Done(Ok(false)) => {
-                                bo.reset();
+                                state.bo.reset();
                                 continue;
                             }
                             Cancellable::Done(Err(e)) => {
                                 engine.last_error = Some(e.to_string());
                                 engine.sync_shared();
                                 let any_time_left =
-                                    pending.iter().any(|p| p.mark_finished && Instant::now() < p.deadline);
+                                    state.pending.iter().any(|p| p.mark_finished && Instant::now() < p.deadline);
                                 if e.is_retryable() && any_time_left {
-                                    bo.on_error(&e);
+                                    state.bo.on_error(&e);
                                     continue;
                                 }
                             }
                             Cancellable::Interrupted => continue,
                         }
                     }
-                    if complete_satisfied_finishes(&shared, wal_caught_up, &mut pending) {
+                    if complete_satisfied_finishes(&shared, wal_caught_up, &mut state.pending) {
                         break;
                     }
                 }
@@ -1925,8 +2441,8 @@ async fn worker_loop(
                     engine.sync_shared();
                     cadence_target_seq = None;
                     let retryable = e.is_retryable();
-                    bo.on_error(&e);
-                    if !retryable && complete_all_pending(&shared, &mut pending) {
+                    state.bo.on_error(&e);
+                    if !retryable && complete_all_pending(&shared, &mut state.pending) {
                         break;
                     }
                 }
@@ -1937,12 +2453,15 @@ async fn worker_loop(
         // Compute next wakeup without busy-spinning on an already-elapsed `retry_at` or cadence.
         let wake_now = Instant::now();
         let mut sleep_until: Option<Instant> = None;
-        if let Some(at) = bo.retry_at.filter(|&at| at > wake_now) {
+        if let Some(at) = state.bo.retry_at.filter(|&at| at > wake_now) {
             sleep_until = Some(at);
-        } else if let Some(since) = first_pending_since {
+        } else if let Some(since) = state.first_pending_since {
             sleep_until = Some(since + flush_interval);
         }
-        if let Some(dl) = earliest_deadline(&pending) {
+        if engine.meta.writer_id.is_some() && next_heartbeat_at > wake_now {
+            sleep_until = Some(sleep_until.map_or(next_heartbeat_at, |s| s.min(next_heartbeat_at)));
+        }
+        if let Some(dl) = earliest_deadline(&state.pending) {
             sleep_until = Some(sleep_until.map_or(dl, |s| s.min(dl)));
         }
 
@@ -1956,12 +2475,16 @@ async fn worker_loop(
         tokio::select! {
             cmd = rx.recv() => {
                 match cmd {
-                    Some(cmd) => handle_command(cmd, &mut pending, &mut bo, &mut first_pending_since, &mut stop_requested),
+                    Some(cmd) => handle_command(cmd, &mut state),
                     None => break,
                 }
             }
             _ = sleep => {}
         }
+    }
+    let current_stop = shared.stop_requested.load(Ordering::Acquire);
+    for waiter in state.poll_stop_waiters.drain(..) {
+        let _ = waiter.send(current_stop);
     }
 }
 
@@ -2046,34 +2569,39 @@ fn complete_all_pending(shared: &SharedProgress, pending: &mut Vec<PendingFlush>
     exit
 }
 
-fn handle_command(
-    cmd: WorkerCommand,
-    pending: &mut Vec<PendingFlush>,
-    bo: &mut BackoffState,
-    first_pending_since: &mut Option<Instant>,
-    stop_requested: &mut bool,
-) {
+fn handle_command(cmd: WorkerCommand, state: &mut WorkerState) {
     match cmd {
         WorkerCommand::Wake => {
-            if first_pending_since.is_none() {
-                *first_pending_since = Some(Instant::now());
+            if state.first_pending_since.is_none() {
+                state.first_pending_since = Some(Instant::now());
             }
         }
         WorkerCommand::Flush { target_seq, deadline, reply } => {
-            if !bo.server_mandated && !bo.probed_on_flush {
-                bo.retry_at = None;
-                bo.probed_on_flush = true;
+            if !state.bo.server_mandated && !state.bo.probed_on_flush {
+                state.bo.retry_at = None;
+                state.bo.probed_on_flush = true;
             }
-            pending.push(PendingFlush { target_seq, deadline, mark_finished: false, exit_after: false, reply });
+            state.pending.push(PendingFlush { target_seq, deadline, mark_finished: false, exit_after: false, reply });
         }
         WorkerCommand::Finish { target_seq, deadline, mark_finished, reply } => {
-            if !bo.server_mandated {
-                bo.reset();
+            if !state.bo.server_mandated {
+                state.bo.reset();
             }
-            pending.push(PendingFlush { target_seq, deadline, mark_finished, exit_after: true, reply });
+            state.pending.push(PendingFlush { target_seq, deadline, mark_finished, exit_after: true, reply });
+        }
+        WorkerCommand::HardwareSamples { time_ms, points } => {
+            if !points.is_empty() {
+                if state.hw_queue.len() >= MAX_HW_QUEUE {
+                    state.hw_queue.pop_front();
+                }
+                state.hw_queue.push_back((time_ms, points));
+            }
+        }
+        WorkerCommand::PollStop { reply } => {
+            state.poll_stop_waiters.push(reply);
         }
         WorkerCommand::Stop => {
-            *stop_requested = true;
+            state.stop_requested = true;
         }
     }
 }
@@ -2087,17 +2615,14 @@ async fn run_cancellable<F, T>(
     fut: F,
     shared: &SharedProgress,
     rx: &mut async_mpsc::UnboundedReceiver<WorkerCommand>,
-    pending: &mut Vec<PendingFlush>,
-    bo: &mut BackoffState,
-    first_pending_since: &mut Option<Instant>,
-    stop_requested: &mut bool,
+    state: &mut WorkerState,
 ) -> Cancellable<T>
 where
     F: std::future::Future<Output = T>,
 {
     tokio::pin!(fut);
     loop {
-        let deadline = earliest_deadline(pending);
+        let deadline = earliest_deadline(&state.pending);
         let sleep = async {
             match deadline {
                 Some(dl) => tokio::time::sleep(dl.saturating_duration_since(Instant::now())).await,
@@ -2107,26 +2632,26 @@ where
         tokio::select! {
             res = &mut fut => return Cancellable::Done(res),
             _ = sleep => {
-                if complete_expired_during_inflight(shared, pending) {
-                    *stop_requested = true;
+                if complete_expired_during_inflight(shared, &mut state.pending) {
+                    state.stop_requested = true;
                     return Cancellable::Interrupted;
                 }
             }
             cmd = rx.recv() => {
                 match cmd {
                     Some(WorkerCommand::Wake) => {
-                        if first_pending_since.is_none() {
-                            *first_pending_since = Some(Instant::now());
+                        if state.first_pending_since.is_none() {
+                            state.first_pending_since = Some(Instant::now());
                         }
                     }
                     Some(WorkerCommand::Stop) | None => {
-                        *stop_requested = true;
+                        state.stop_requested = true;
                         return Cancellable::Interrupted;
                     }
                     Some(other) => {
-                        handle_command(other, pending, bo, first_pending_since, stop_requested);
-                        if complete_expired_during_inflight(shared, pending) {
-                            *stop_requested = true;
+                        handle_command(other, state);
+                        if complete_expired_during_inflight(shared, &mut state.pending) {
+                            state.stop_requested = true;
                             return Cancellable::Interrupted;
                         }
                     }
