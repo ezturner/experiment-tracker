@@ -591,7 +591,7 @@ fn import_wandb_parquet_cli_catalog_and_validation() {
 
     let out = stdout(&run(
         &store_dir,
-        &["import", "wandb-parquet", "--project", "marin", "--catalog", cat_path.to_str().unwrap(), "--json"],
+        &["import", "wandb-parquet", "--project", "marin", "--catalog-jsonl", cat_path.to_str().unwrap(), "--json"],
     ));
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["catalogs"][0]["runs_imported"], 2);
