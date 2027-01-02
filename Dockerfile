@@ -76,16 +76,16 @@ CMD ["serve"]
 
 # Opt-in operational and disaster-recovery image (build with `--target runtime-ops`).
 # Intended for Kubernetes `backup-cronjob.yaml` and disaster recovery jobs needing PostgreSQL 17
-# `pg_dump` / `pg_restore` alongside `/usr/local/bin/trk` and CA certificates.
+# `pg_dump` / `pg_restore` and `sqlite3` alongside `/usr/local/bin/trk` and CA certificates.
 # Placed before `runtime` so `docker build .` without `--target` still builds the minimal `runtime` image.
 FROM runtime-api AS runtime-ops
 USER root
 RUN groupadd --gid 10001 trk && \
     useradd --uid 10001 --gid 10001 --home-dir /var/lib/trk --no-create-home --shell /usr/sbin/nologin trk && \
     apt-get update && \
-    apt-get install -y --no-install-recommends postgresql-client-17 && \
+    apt-get install -y --no-install-recommends postgresql-client-17 sqlite3 && \
     rm -rf /var/lib/apt/lists/*
-USER trk
+USER 10001:10001
 
 # Default runtime image serving both the API and the built browser UI.
 FROM runtime-api AS runtime

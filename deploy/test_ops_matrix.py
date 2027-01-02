@@ -8,9 +8,11 @@ Run with:
 import copy
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import unittest
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -46,6 +48,7 @@ EXPECTED_PRESETS = (
 
 ENV_DEFAULT_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:-([^{}]*)\}")
 PROM_METRIC_RE = re.compile(r"\b(trk_[a-z0-9_]+)\b")
+SHA256_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 
 def expand_compose_defaults(raw: str) -> str:
@@ -73,14 +76,22 @@ def deep_merge(base, override):
     return merged
 
 
-def parse_dockerfile_stages(text: str):
-    """Return ordered list of `(stage_name_or_none, base_image, stage_lines)` from a Dockerfile."""
-    stages = []
-    current_name = None
-    current_base = None
-    current_lines = []
-    from_re = re.compile(r"^FROM\s+(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
+@dataclass
+class DockerInstruction:
+    keyword: str
+    arguments: str
 
+
+@dataclass
+class DockerStage:
+    index: int
+    base: str
+    alias: str | None
+    instructions: list[DockerInstruction] = field(default_factory=list)
+
+
+def parse_dockerfile_stages(text: str) -> list[DockerStage]:
+    """Structurally parse a Dockerfile into ordered stages and `(KEYWORD, arguments)` instructions."""
     logical_lines = []
     buf = ""
     for raw_line in text.splitlines():
@@ -98,20 +109,48 @@ def parse_dockerfile_stages(text: str):
     if buf:
         logical_lines.append(buf.strip())
 
-    for line in logical_lines:
-        match = from_re.match(line)
-        if match:
-            if current_base is not None:
-                stages.append((current_name, current_base, current_lines))
-            current_base = match.group(1)
-            current_name = match.group(2)
-            current_lines = []
-        elif current_base is not None:
-            current_lines.append(line)
+    stages: list[DockerStage] = []
+    from_re = re.compile(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
+    instr_re = re.compile(r"^([A-Z]+)\s+(.*)$", re.DOTALL)
 
-    if current_base is not None:
-        stages.append((current_name, current_base, current_lines))
+    for line in logical_lines:
+        from_match = from_re.match(line)
+        if from_match:
+            stages.append(
+                DockerStage(
+                    index=len(stages),
+                    base=from_match.group(1),
+                    alias=from_match.group(2),
+                )
+            )
+            continue
+        instr_match = instr_re.match(line)
+        if instr_match and stages:
+            stages[-1].instructions.append(
+                DockerInstruction(
+                    keyword=instr_match.group(1).upper(),
+                    arguments=instr_match.group(2).strip(),
+                )
+            )
     return stages
+
+
+def extract_pg_cli_invocations(markdown_text: str) -> list[str]:
+    """Extract every shell command segment invoking `pg_dump`, `pg_restore`, or `psql` in fenced blocks."""
+    fenced_blocks = re.findall(r"```(?:bash|sh|yaml)\n(.*?)```", markdown_text, flags=re.DOTALL)
+    invocations = []
+    pg_cmd_re = re.compile(r"(?:^|[;&|]\s*|\$\()\s*(pg_dump|pg_restore|psql)\b")
+
+    for block in fenced_blocks:
+        # Join backslash-continued lines inside shell scripts and YAML block scalars.
+        logical = re.sub(r"\\\n\s*", " ", block)
+        for line in logical.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if pg_cmd_re.search(stripped):
+                invocations.append(stripped)
+    return invocations
 
 
 class ComposeMatrixTest(unittest.TestCase):
@@ -121,7 +160,7 @@ class ComposeMatrixTest(unittest.TestCase):
     def setUpClass(cls):
         cls.compose = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
 
-    def test_default_and_existing_services_are_unchanged(self):
+    def test_default_and_existing_services_preserve_contracts(self):
         services = self.compose["services"]
         for expected in ("tracker", "postgres", "rustfs"):
             self.assertIn(expected, services)
@@ -133,38 +172,43 @@ class ComposeMatrixTest(unittest.TestCase):
         self.assertEqual(services["postgres"]["ports"], ["127.0.0.1:${TRK_PG_PORT:-5432}:5432"])
         self.assertEqual(services["postgres"]["volumes"], ["postgres:/var/lib/postgresql/data"])
 
-        # Existing `app` and `cluster` profile services remain intact.
+        # `tracker` stays in `app` profile, exposes only loopback :8080 externally, and enables
+        # internal metrics on :9090 for Compose `prometheus` scraping.
         self.assertEqual(services["tracker"]["profiles"], ["app"])
         self.assertEqual(services["tracker"]["ports"], ["127.0.0.1:${TRK_PORT:-8080}:8080"])
         self.assertEqual(services["tracker"]["volumes"], ["tracker-data:/var/lib/trk"])
         self.assertEqual(
-            set(services["tracker"]["environment"].keys()),
-            {"TRK_MODE", "TRK_LISTEN", "TRK_DATA", "TRK_WEB_DIR", "TRK_TOKEN"},
+            expand_compose_defaults(services["tracker"]["environment"]["TRK_METRICS_LISTEN"]),
+            "0.0.0.0:9090",
         )
 
         self.assertEqual(services["rustfs"]["profiles"], ["cluster"])
-        self.assertTrue(services["rustfs"]["image"].startswith("rustfs/rustfs@sha256:"))
+        self.assertRegex(services["rustfs"]["image"], SHA256_DIGEST_RE)
         self.assertEqual(services["rustfs"]["ports"], ["127.0.0.1:${TRK_S3_PORT:-9000}:9000"])
         self.assertEqual(services["rustfs"]["volumes"], ["objects:/data"])
 
-    def test_opt_in_minio_and_observability_profiles(self):
+    def test_opt_in_minio_is_digest_pinned_and_observability_is_version_pinned(self):
         services = self.compose["services"]
-        for name in ("minio", "minio-init"):
-            self.assertIn(name, services)
-            self.assertEqual(services[name]["profiles"], ["minio"])
+        self.assertIn("minio", services)
+        self.assertEqual(services["minio"]["profiles"], ["minio"])
+        resolved_img = expand_compose_defaults(services["minio"]["image"])
+        self.assertRegex(
+            resolved_img,
+            SHA256_DIGEST_RE,
+            f"minio default image {resolved_img!r} must be pinned by @sha256 digest",
+        )
+        self.assertNotIn("docker.io/minio/minio", resolved_img)
 
-        minio_img = expand_compose_defaults(services["minio"]["image"])
-        self.assertIn("minio/minio:RELEASE.", minio_img)
-        self.assertNotIn(":latest", minio_img)
         self.assertEqual(expand_compose_defaults(services["minio"]["environment"]["MINIO_ROOT_USER"]), "trkstore")
         self.assertEqual(
             expand_compose_defaults(services["minio"]["environment"]["MINIO_ROOT_PASSWORD"]),
             "trk-local-only",
         )
+        self.assertEqual(expand_compose_defaults(services["minio"]["environment"]["TRK_S3_BUCKET"]), "trk")
         self.assertIn("healthcheck", services["minio"])
+        hc_cmd = " ".join(services["minio"]["healthcheck"]["test"])
+        self.assertIn("mc mb --ignore-existing", hc_cmd)
         self.assertIn("minio-data:/data", services["minio"]["volumes"])
-        self.assertEqual(services["minio-init"]["depends_on"]["minio"]["condition"], "service_healthy")
-        self.assertNotIn("ports", services["minio-init"])
 
         for name in ("prometheus", "grafana"):
             self.assertIn(name, services)
@@ -178,7 +222,7 @@ class ComposeMatrixTest(unittest.TestCase):
         self.assertTrue(services["grafana"]["image"].startswith("grafana/grafana:"))
         self.assertEqual(services["grafana"]["depends_on"]["prometheus"]["condition"], "service_healthy")
 
-    def test_all_exposed_ports_bind_strictly_to_loopback_without_profile_collisions(self):
+    def test_all_exposed_ports_bind_strictly_to_loopback_without_any_collisions(self):
         services = self.compose["services"]
         resolved_ports_by_service = {}
 
@@ -201,33 +245,21 @@ class ComposeMatrixTest(unittest.TestCase):
                 self.assertTrue(1 <= container_port <= 65535)
                 resolved_ports_by_service[name].append(host_port)
 
-        self.assertEqual(resolved_ports_by_service["minio"], [9000, 9001])
+        self.assertEqual(resolved_ports_by_service["rustfs"], [9000])
+        self.assertEqual(resolved_ports_by_service["minio"], [9002, 9003])
         self.assertEqual(resolved_ports_by_service["prometheus"], [9091])
         self.assertEqual(resolved_ports_by_service["grafana"], [3000])
 
-        # Verify zero host-port conflicts across valid profile combinations.
-        profile_combinations = [
-            set(),
-            {"minio"},
-            {"observability"},
-            {"minio", "observability"},
-            {"cluster", "observability"},
-            {"app", "minio", "observability"},
-            {"app", "cluster", "observability"},
-        ]
-        for active_profiles in profile_combinations:
-            with self.subTest(profiles=sorted(active_profiles)):
-                seen_ports = {}
-                for name, svc in services.items():
-                    svc_profiles = set(svc.get("profiles", []))
-                    if not svc_profiles or (svc_profiles & active_profiles):
-                        for host_port in resolved_ports_by_service[name]:
-                            self.assertNotIn(
-                                host_port,
-                                seen_ports,
-                                f"host port {host_port} collides between {seen_ports.get(host_port)} and {name}",
-                            )
-                            seen_ports[host_port] = name
+        # Verify zero host-port collisions even when ALL profiles (including `cluster` + `minio`) run together.
+        seen_ports = {}
+        for name, host_ports in resolved_ports_by_service.items():
+            for host_port in host_ports:
+                self.assertNotIn(
+                    host_port,
+                    seen_ports,
+                    f"host port {host_port} collides between {seen_ports.get(host_port)} and {name}",
+                )
+                seen_ports[host_port] = name
 
     def test_every_volume_mount_exists_and_observability_mounts_are_read_only(self):
         declared_volumes = set(self.compose.get("volumes", {}).keys())
@@ -274,6 +306,7 @@ class ComposeMatrixTest(unittest.TestCase):
             ["--profile", "minio"],
             ["--profile", "observability"],
             ["--profile", "minio", "--profile", "observability"],
+            ["--profile", "app", "--profile", "cluster", "--profile", "minio", "--profile", "observability"],
         ]
         for flags in flag_matrix:
             with self.subTest(flags=flags):
@@ -291,14 +324,19 @@ class MonitoringProvisioningTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Extract all `trk_*` metric names documented in docs/observability.md and metrics.rs.
         exported = set(PROM_METRIC_RE.findall(METRICS_RS.read_text(encoding="utf-8")))
         exported |= set(PROM_METRIC_RE.findall(STORE_METRICS_DOCS.read_text(encoding="utf-8")))
         cls.exported_trk_metrics = exported
+        cls.compose = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
 
-    def test_prometheus_yml_scrapes_server_and_router_without_crd_rule_crash(self):
-        prom_cfg = yaml.safe_load((MONITORING / "prometheus.yml").read_text(encoding="utf-8"))
+    def test_prometheus_yml_active_targets_match_docker_compose_without_crd_crash(self):
+        prom_text = (MONITORING / "prometheus.yml").read_text(encoding="utf-8")
+        prom_cfg = yaml.safe_load(prom_text)
         self.assertIsInstance(prom_cfg, dict)
+
+        # Documented optional HAProxy router job stays commented out until a router is running.
+        self.assertIn("experiment-tracker-router", prom_text)
+        self.assertIn(":8404", prom_text)
 
         # Ensure standalone Prometheus never loads a Kubernetes PrometheusRule CRD directly.
         for rule_file in prom_cfg.get("rule_files", []) or []:
@@ -311,15 +349,24 @@ class MonitoringProvisioningTest(unittest.TestCase):
             self.assertIn("groups", parsed_rule)
 
         jobs = {job["job_name"]: job for job in prom_cfg.get("scrape_configs", [])}
-        self.assertIn("experiment-tracker", jobs)
-        self.assertIn("experiment-tracker-router", jobs)
-
-        trk_targets = [t for sc in jobs["experiment-tracker"]["static_configs"] for t in sc["targets"]]
-        self.assertTrue(any(t.endswith(":9090") for t in trk_targets))
+        self.assertEqual(set(jobs.keys()), {"experiment-tracker"})
         self.assertEqual(jobs["experiment-tracker"].get("metrics_path", "/metrics"), "/metrics")
 
-        router_targets = [t for sc in jobs["experiment-tracker-router"]["static_configs"] for t in sc["targets"]]
-        self.assertTrue(any(t.endswith(":8404") for t in router_targets))
+        trk_targets = [t for sc in jobs["experiment-tracker"]["static_configs"] for t in sc["targets"]]
+        self.assertEqual(trk_targets, ["tracker:9090"])
+
+        # Cross-check against docker-compose.yml `tracker` service name and TRK_METRICS_LISTEN port.
+        compose_services = self.compose["services"]
+        for target in trk_targets:
+            svc_name, port_str = target.split(":", 1)
+            self.assertIn(svc_name, compose_services, f"active scrape target {target!r} has no Compose service")
+            metrics_listen = expand_compose_defaults(
+                compose_services[svc_name]["environment"]["TRK_METRICS_LISTEN"]
+            )
+            self.assertTrue(
+                metrics_listen.endswith(f":{port_str}"),
+                f"Compose {svc_name} TRK_METRICS_LISTEN ({metrics_listen!r}) does not match target {target!r}",
+            )
 
     def test_grafana_provisioning_wires_prometheus_and_dashboard(self):
         ds_file = MONITORING / "grafana" / "provisioning" / "datasources" / "prometheus.yml"
@@ -341,8 +388,7 @@ class MonitoringProvisioningTest(unittest.TestCase):
         self.assertEqual(provider["type"], "file")
         self.assertEqual(provider["options"]["path"], "/var/lib/grafana/dashboards")
 
-        compose = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
-        grafana_mounts = compose["services"]["grafana"]["volumes"]
+        grafana_mounts = self.compose["services"]["grafana"]["volumes"]
         self.assertIn(
             "./deploy/monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/grafana-dashboard.json:ro",
             grafana_mounts,
@@ -463,51 +509,59 @@ class HelmPresetsAndK3sSchemaMatrixTest(unittest.TestCase):
 
 
 class DockerfileRuntimeOpsTest(unittest.TestCase):
-    """Verify Dockerfile defines opt-in `runtime-ops` before the final `runtime` target."""
+    """Structurally verify Dockerfile defines opt-in `runtime-ops` before the final `runtime` stage."""
 
-    def test_runtime_ops_stage_order_packages_and_non_root_user(self):
+    def test_runtime_ops_stage_structure_ordering_and_non_root_user(self):
         stages = parse_dockerfile_stages(DOCKERFILE.read_text(encoding="utf-8"))
-        stage_names = [name for name, _, _ in stages]
-        self.assertIn("runtime-api", stage_names)
-        self.assertIn("runtime-ops", stage_names)
-        self.assertIn("runtime", stage_names)
+        by_alias = {s.alias: s for s in stages if s.alias is not None}
+        for required in ("runtime-api", "runtime-ops", "runtime"):
+            self.assertIn(required, by_alias)
 
-        idx_api = stage_names.index("runtime-api")
-        idx_ops = stage_names.index("runtime-ops")
-        idx_runtime = stage_names.index("runtime")
+        api_stage = by_alias["runtime-api"]
+        ops_stage = by_alias["runtime-ops"]
+        runtime_stage = by_alias["runtime"]
 
         # `runtime` MUST remain the final stage so `docker build .` without `--target` is unchanged.
-        self.assertEqual(idx_runtime, len(stages) - 1, "final Dockerfile stage must remain `runtime`")
-        self.assertLess(idx_api, idx_ops)
-        self.assertLess(idx_ops, idx_runtime)
+        self.assertEqual(stages[-1].alias, "runtime", "final Dockerfile stage must remain `runtime`")
+        self.assertLess(api_stage.index, ops_stage.index)
+        self.assertLess(ops_stage.index, runtime_stage.index)
+        self.assertEqual(ops_stage.base, "runtime-api")
+        self.assertEqual(runtime_stage.base, "runtime-api")
 
-        _, ops_base, ops_lines = stages[idx_ops]
-        self.assertEqual(ops_base, "runtime-api")
-        self.assertEqual(ops_lines[0], "USER root")
-        self.assertEqual(ops_lines[-1], "USER trk")
+        user_instructions = [i.arguments for i in ops_stage.instructions if i.keyword == "USER"]
+        self.assertEqual(user_instructions, ["root", "10001:10001"])
+        self.assertEqual(ops_stage.instructions[-1].keyword, "USER")
+        self.assertEqual(ops_stage.instructions[-1].arguments, "10001:10001")
 
-        joined_ops = "\n".join(ops_lines)
-        self.assertIn("postgresql-client-17", joined_ops)
-        self.assertIn("--no-install-recommends", joined_ops)
-        self.assertIn("rm -rf /var/lib/apt/lists/*", joined_ops)
-        self.assertIn("10001", joined_ops)
+        run_commands = [i.arguments for i in ops_stage.instructions if i.keyword == "RUN"]
+        self.assertGreaterEqual(len(run_commands), 1)
+        joined_runs = "\n".join(run_commands)
+        self.assertIn("postgresql-client-17", joined_runs)
+        self.assertIn("sqlite3", joined_runs)
+        self.assertIn("--no-install-recommends", joined_runs)
+        self.assertIn("rm -rf /var/lib/apt/lists/*", joined_runs)
+        self.assertIn("--uid 10001", joined_runs)
+        self.assertIn("--gid 10001", joined_runs)
 
-        # Ensure `runtime-api` and `runtime` stay minimal without postgresql-client.
-        _, _, api_lines = stages[idx_api]
-        _, runtime_base, runtime_lines = stages[idx_runtime]
-        self.assertEqual(runtime_base, "runtime-api")
-        self.assertNotIn("postgresql-client", "\n".join(api_lines))
-        self.assertNotIn("postgresql-client", "\n".join(runtime_lines))
-        self.assertIn("USER 10001:10001", api_lines)
+        # Ensure `runtime-api` and `runtime` never install postgresql-client/sqlite3 or end as root.
+        for untouched in (api_stage, runtime_stage):
+            body = "\n".join(f"{i.keyword} {i.arguments}" for i in untouched.instructions)
+            self.assertNotIn("postgresql-client", body)
+            self.assertNotIn("sqlite3", body)
+        api_users = [i.arguments for i in api_stage.instructions if i.keyword == "USER"]
+        self.assertEqual(api_users, ["10001:10001"])
+        self.assertEqual([i for i in runtime_stage.instructions if i.keyword == "USER"], [])
 
 
 class BackupAndRestoreRunbookTest(unittest.TestCase):
-    """Verify docs/backup-and-restore.md covers all 4 modes, RPO/RTO matrix, and DR drill checklist."""
+    """Verify docs/backup-and-restore.md covers all 4 modes, RPO/RTO matrix, and zero-argv credential safety."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.runbook_text = DR_RUNBOOK.read_text(encoding="utf-8")
 
     def test_runbook_completeness(self):
         self.assertTrue(DR_RUNBOOK.is_file())
-        text = DR_RUNBOOK.read_text(encoding="utf-8")
-
         required_markers = [
             "RPO / RTO Target Matrix",
             "`file`",
@@ -520,6 +574,9 @@ class BackupAndRestoreRunbookTest(unittest.TestCase):
             "trk_instance",
             "store_id",
             "VACUUM INTO",
+            "VolumeSnapshot",
+            "current_schema()",
+            "PGPASSFILE",
             "pg_dump",
             "pg_current_wal_lsn()",
             "pg_restore",
@@ -542,7 +599,41 @@ class BackupAndRestoreRunbookTest(unittest.TestCase):
         ]
         for marker in required_markers:
             with self.subTest(marker=marker):
-                self.assertIn(marker, text)
+                self.assertIn(marker, self.runbook_text)
+
+        # runtime-ops omits python3, and staging must never copy SQLite's transient -shm file.
+        self.assertNotIn("python3", self.runbook_text)
+        self.assertNotRegex(self.runbook_text, r"cp\s+[^\n]*catalog\.db-shm")
+
+    def test_pg_cli_commands_never_pass_database_urls_or_passwords_on_argv(self):
+        invocations = extract_pg_cli_invocations(self.runbook_text)
+        self.assertGreaterEqual(len(invocations), 6, "expected multiple pg_dump/pg_restore/psql examples in runbook")
+
+        forbidden_argv_patterns = (
+            "TRK_DATABASE_URL",
+            "DATABASE_URL",
+            "postgres://",
+            "postgresql://",
+            "PGPASSWORD=",
+        )
+        for cmd_line in invocations:
+            with self.subTest(cmd=cmd_line):
+                for forbidden in forbidden_argv_patterns:
+                    self.assertNotIn(
+                        forbidden,
+                        cmd_line,
+                        f"PostgreSQL CLI command passes credential-bearing URI/secret on argv: {cmd_line!r}",
+                    )
+                # Also verify `--dbname` / `-d` is never given a URI or `$...DATABASE_URL` token.
+                try:
+                    tokens = shlex.split(cmd_line)
+                except ValueError:
+                    tokens = cmd_line.split()
+                for tok in tokens:
+                    self.assertFalse(
+                        tok.startswith(("--dbname=postgres", "-dpostgres")),
+                        f"PostgreSQL CLI token leaks connection URI on argv: {tok!r}",
+                    )
 
 
 if __name__ == "__main__":

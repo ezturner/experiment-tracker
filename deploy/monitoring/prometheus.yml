@@ -1,4 +1,4 @@
-# Standalone Prometheus configuration for local Docker Compose (`--profile observability`)
+# Standalone Prometheus configuration for local Docker Compose (`--profile app --profile observability`)
 # and single-host deployments.
 #
 # Alerting note:
@@ -20,21 +20,23 @@ global:
     service: experiment-tracker
 
 scrape_configs:
-  # Scrape `trk serve --metrics-listen 0.0.0.0:9090` running either as the Compose `tracker`
-  # service (`--profile app`) or natively on the developer host (`host.docker.internal:9090`).
+  # Scrape the Docker Compose `tracker` service (`TRK_METRICS_LISTEN=0.0.0.0:9090`).
+  # If you run `trk serve --metrics-listen 0.0.0.0:9090` natively on the host instead of
+  # `--profile app`, replace `tracker:9090` (or add alongside it) `- host.docker.internal:9090`.
   - job_name: experiment-tracker
     scrape_interval: 15s
     metrics_path: /metrics
     static_configs:
       - targets:
           - tracker:9090
-          - host.docker.internal:9090
 
   # Optional HAProxy 3.2 built-in `prometheus-exporter` (`:8404/metrics`) in cluster mode.
-  - job_name: experiment-tracker-router
-    scrape_interval: 15s
-    metrics_path: /metrics
-    static_configs:
-      - targets:
-          - router:8404
-          - host.docker.internal:8404
+  # Uncomment this job when running an HAProxy cluster router exposing `:8404/metrics`
+  # (for example `router:8404` or `host.docker.internal:8404`):
+  #
+  # - job_name: experiment-tracker-router
+  #   scrape_interval: 15s
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets:
+  #         - router:8404
