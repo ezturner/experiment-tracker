@@ -46,6 +46,9 @@ impl Engine {
     /// What the runs table should say about a run now. `all` names every metric and not only those
     /// that may have changed since the last time, for a caller who cannot be sure that this arrives.
     pub(super) async fn live_summary(&self, hot: &Arc<Hot>, all: bool) -> LiveSummary {
+        // Capture lease epoch alongside `view` before awaiting `hot.latest` so a stale view can
+        // never be paired with a newer replacement lease epoch.
+        let epoch = self.lease_epoch(hot.run);
         let view = hot.view();
         let mut out = LiveSummary {
             last_step: hot.watermarks().visible_step,
@@ -53,7 +56,7 @@ impl Engine {
             ..LiveSummary::default()
         };
         let mut latest = hot.latest.lock().await;
-        if let Err(e) = self.newest(hot, view, &mut latest, &mut out, all).await {
+        if let Err(e) = self.newest(hot, epoch, view, &mut latest, &mut out, all).await {
             // Sealing goes on without it. The next attempt reads history again, and with it whatever
             // has left the tail in the meantime.
             tracing::warn!("could not tell the newest values of run {}: {e}", hot.run);
@@ -66,14 +69,12 @@ impl Engine {
     async fn newest(
         &self,
         hot: &Arc<Hot>,
+        epoch: Option<i64>,
         view: View,
         latest: &mut Latest,
         out: &mut LiveSummary,
         all: bool,
     ) -> Result<()> {
-        // Capture lease ownership before async reads so any resulting seal is fenced to the epoch
-        // active when `view` was observed (followers without a lease stay read-only).
-        let epoch = self.lease_epoch(hot.run);
         let lineage = Lineage::at(&*self.runs, self, hot.run, view.head).await?;
         let scope = lineage.scope(ViewMode::Lineage)?;
         let mut shown = scope.pieces.clone();
