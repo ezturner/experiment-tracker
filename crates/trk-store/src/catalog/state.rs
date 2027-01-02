@@ -217,7 +217,7 @@ pub struct State {
 }
 
 /// Next free ids. Either one process owns the store, or nodes plan one at a time and record this.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Next {
     pub project: i64,
     pub run: i64,
@@ -387,7 +387,13 @@ impl State {
                     }
                     p.summary.remove(*run);
                 }
-                self.runs.values_mut().for_each(|r| r.children.retain(|c| !gone.contains(&c.child)));
+                self.runs.values_mut().for_each(|r| {
+                    r.children.retain(|c| !gone.contains(&c.child));
+                    if r.record.history_parent.is_some_and(|p| gone.contains(&p.parent_run)) {
+                        r.record.history_parent = None;
+                        Arc::make_mut(&mut r.graph).parent = None;
+                    }
+                });
             }
             Op::Sample { runs, ours } => {
                 for run in runs {
@@ -427,6 +433,9 @@ impl State {
         let samples: Vec<RunId> = self.runs.iter().filter(|(_, r)| r.graph.sample).map(|(id, _)| *id).collect();
         if !samples.is_empty() {
             ops.push(Op::Sample { runs: samples, ours: true });
+        }
+        if self.next != Next::default() {
+            ops.push(Op::Next(self.next));
         }
         ops
     }
@@ -1127,5 +1136,53 @@ fn merge_live(record: &mut RunRecordV4, live: &LiveSummary) {
 impl SegmentPart {
     pub fn is_scalars(&self) -> bool {
         self.kind == PartKind::Scalars
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trk_core::HistoryParent;
+
+    #[test]
+    fn dump_preserves_next_ids_and_purge_clears_history_parent() {
+        let mut s = State::default();
+        let p = match s.plan_project("org", "proj").unwrap() {
+            Err(op) => {
+                s.apply(op);
+                s.project("proj").unwrap().id
+            }
+            Ok(p) => p.id,
+        };
+        let make_run = |s: &mut State, name: &str, parent: Option<RunId>| -> RunId {
+            let rec = RunRecordV4 {
+                project: p,
+                name: name.into(),
+                history_parent: parent.map(|parent_run| HistoryParent { parent_run, fork_step: 1, pinned_snapshot: 0 }),
+                ..RunRecordV4::default()
+            };
+            let (id, _, ops) = s.plan_put_run(&rec, None).unwrap();
+            for op in ops {
+                s.apply(op);
+            }
+            id
+        };
+        let r1 = make_run(&mut s, "r1", None);
+        let r2 = make_run(&mut s, "r2", Some(r1));
+        let r3 = make_run(&mut s, "r3", None);
+        assert_eq!((r1.0, r2.0, r3.0), (1, 2, 3));
+
+        // Purge r1 and r3; r2 survives and must have its dangling history_parent cleared.
+        s.apply(Op::Purge { runs: vec![r1, r3] });
+        assert!(s.run(r2).unwrap().history_parent.is_none());
+        assert!(s.graph(r2).unwrap().parent.is_none());
+
+        // Dumping and replaying into a fresh State must preserve next.run == 4 (no ID reuse).
+        let mut replayed = State::default();
+        for op in s.dump() {
+            replayed.apply(op);
+        }
+        let r4 = make_run(&mut replayed, "r4", None);
+        assert_eq!(r4.0, 4, "RunId must stay strictly monotonic after purge + dump");
     }
 }

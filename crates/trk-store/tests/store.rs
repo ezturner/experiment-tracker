@@ -1880,3 +1880,53 @@ async fn read_only_sync_tail_preserves_all_points_across_unsealed_resumed_attemp
 
     writer.close().await.unwrap();
 }
+
+every_mode!(compacting_old_group_preserves_newer_snapshots, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    // Group 0 (revs 1..=2): overwrite step 0 across two L0 segments so compaction drops a row.
+    let r1 = lab.log(lab.key(0, 1), [(0, 1.0)]).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let r2 = lab.log(lab.key(0, 2), [(0, 2.0)]).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    // Pin a fork at r2 so interval(pins, seg) keeps [r1, r2] separate from later segments.
+    let _child = lab.fork("pin-at-r2", "base", 0, r2).await;
+    // Group 1 (revs > r2): two newer segments with no overwrites so covered == r4 > r3 > r2.
+    let r3 = lab.log(lab.key(0, 3), [(1, 3.0)]).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let r4 = lab.log(lab.key(0, 4), [(2, 4.0)]).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    assert!(r1 < r2 && r2 < r3 && r3 < r4);
+
+    // Compacting group 0 drops 1 row (part.rows < before) with max(retired.rev_hi) == r2 < r3 < covered (r4).
+    let merged = lab.store.metrics.compact(lab.run, 2).await.unwrap();
+    assert!(merged >= 1);
+    let head = lab.store.runs.run_head(lab.run).await.unwrap();
+    assert_eq!(head.snapshot_floor, r2, "floor must advance only to max retired rev_hi, not covered");
+
+    // Snapshot r3 (strictly newer than the retired group's rev_hi, older than covered) stays valid!
+    assert_eq!(lab.samples(lab.run, ViewName::Lineage, None, Some(r3)).await, [(0, 2.0), (1, 3.0)]);
+    // Snapshot r1 (< floor = r2, unpinned) is properly expired.
+    let err = lab.store.query(lab.run, &QueryRequest { snapshot: Some(r1), ..lab.request(QueryKind::Scan) }).await;
+    assert!(matches!(err, Err(Error::SnapshotExpired { requested, floor }) if requested == r1 && floor == r2));
+});
+
+every_mode!(small_scalar_segments_emit_sidecar_and_skip_rebuild, env, {
+    let lab = Lab::new(env.open().await, 1).await;
+    // 100 rows (< MIN_TILED = 4096) with multiple columns so the Parquet file is larger than its
+    // compact .trkp index; opening must read the sidecar rather than scanning every row to rebuild.
+    lab.log(lab.key(0, 1), line(0..100, 2.5)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let parts = lab.store.runs.list_parts(lab.run).await.unwrap();
+    assert_eq!(parts.len(), 1);
+    let part = &parts[0];
+    assert!(part.sidecar.is_some(), "small scalar segments must still emit a compact .trkp Index");
+    assert!(part.sidecar_bytes > 0);
+    // Open directly and confirm the sidecar was loaded (not rebuilt in memory).
+    let io = lab.store.engine().io().clone();
+    let seg = Segment::new(part.clone(), io.clone());
+    let opened = seg.open().unwrap();
+    assert_eq!(opened.index.rows(), 100);
+    assert!(opened.uses_sidecar_file(), "small segment must load its on-disk .trkp instead of rebuilding");
+    let lab = lab.reopen(&env).await;
+    assert_eq!(lab.lineage(lab.run).await, line(0..100, 2.5));
+});
