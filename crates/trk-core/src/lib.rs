@@ -18,6 +18,7 @@ pub mod schema;
 pub mod table;
 pub mod trace;
 pub mod trace_import;
+pub mod watch;
 
 pub use batch::{BatchV4, Counts, FixedCountsBatch, FixedCountsSeries, Receipt, ScalarColumns, ScalarView, Watermarks};
 pub use error::{Error, Result};

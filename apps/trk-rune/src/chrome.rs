@@ -870,6 +870,19 @@ pub fn footer(s: &AppState, c: &Colors) -> Option<El> {
         let server =
             s.derived.status.server_us.map_or(String::new(), |u| format!(" · query {}", format::micros(u as f64)));
         let delta = s.derived.status.delta_bytes.map_or(String::new(), |b| format!(" · Δ {}", format::bytes(b)));
+        let live = match s.derived.status.live_status {
+            trk_viz_data::LiveStatus::Live => {
+                if s.direct {
+                    " · dir"
+                } else {
+                    " · sse"
+                }
+            }
+            trk_viz_data::LiveStatus::Connecting => " · connecting",
+            trk_viz_data::LiveStatus::Reconnecting => " · reconnecting",
+            trk_viz_data::LiveStatus::PollingFallback => " · poll",
+            trk_viz_data::LiveStatus::Inactive => "",
+        };
         let loading = if s.derived.status.is_loading { " · loading…" } else { "" };
         row()
             .items_center()
@@ -880,7 +893,9 @@ pub fn footer(s: &AppState, c: &Colors) -> Option<El> {
             .child(text(route_short).font(font::TICK).color(c.ink_primary))
             .child(text("·").font(font::TICK).color(c.ink_muted))
             .child(text(s.derived.status.routed_text.as_str()).font(font::TICK).color(c.ink_secondary).truncate())
-            .child(text(format!("· {snap}{server}{delta}{loading}")).font(font::TICK).color(c.ink_muted).truncate())
+            .child(
+                text(format!("· {snap}{server}{delta}{live}{loading}")).font(font::TICK).color(c.ink_muted).truncate(),
+            )
     } else {
         row()
     };

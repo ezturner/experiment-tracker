@@ -9,7 +9,9 @@ mod columns;
 mod local;
 pub mod runs;
 pub mod series;
+pub mod watch;
 
 pub use client::{Answer, Ask, Client, Failure, File, Meta, Of, Reply, Rows, encode};
 pub use runs::{Filter, RunsTable, Sort};
 pub use series::{Bands, Hit, LayerGrid, Ranks, Routing};
+pub use watch::LiveStatus;

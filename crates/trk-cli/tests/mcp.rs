@@ -316,7 +316,7 @@ fn the_protocol_of_both_generations() {
     assert_eq!(a.ask("ping", json!({}))["result"], json!({}));
     let tools = a.ask("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 8, "{names:?}");
+    assert_eq!(names.len(), 9, "{names:?}");
     assert!(tools.as_array().unwrap().iter().all(|t| t["annotations"]["readOnlyHint"] == true));
     let code = |r: Value| r["error"]["code"].as_i64().unwrap_or_else(|| panic!("{r}"));
     assert_eq!(code(a.ask("resources/list", json!({}))), -32601);
@@ -399,6 +399,12 @@ fn answers_arrive_even_after_the_last_question() {
     a.end();
 }
 
+fn http_client() -> reqwest::Client {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::new()
+}
+
 /// While a server is writing, new questions see new data and pinned ones do not.
 #[tokio::test]
 async fn an_agent_follows_a_run_that_is_being_written() {
@@ -407,7 +413,7 @@ async fn an_agent_follows_a_run_that_is_being_written() {
     let mut line = String::new();
     BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap().to_owned();
-    let http = reqwest::Client::new();
+    let http = http_client();
     let post = async |path: &str, body: Value| -> Value {
         let r = http.post(format!("{base}/v1/projects/p/runs{path}")).json(&body).send().await.unwrap();
         assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
@@ -441,6 +447,13 @@ async fn an_agent_follows_a_run_that_is_being_written() {
     assert_eq!(after["nan_samples"]["first"], json!([100, "w", "loss", "NaN"]));
     let pinned = a.tool("run_health", json!({ "run": "r", "snapshot": before["snapshot"] }));
     assert_eq!((&pinned["snapshot"], &pinned["nan_samples"]), (&before["snapshot"], &before["nan_samples"]));
+
+    // `watch_run` returns immediately when already newer than `since_snapshot`, and wakes on live WAL writes.
+    let watched = a.tool("watch_run", json!({ "run": "r", "since_snapshot": before["snapshot"], "timeout_s": 5 }));
+    assert_eq!(watched["changed"], true, "{watched}");
+    assert_eq!(watched["snapshot"], after["snapshot"], "{watched}");
+    assert_eq!(watched["step"], 102, "{watched}");
+
     a.end();
     server.kill().unwrap();
     server.wait().unwrap();
@@ -456,7 +469,7 @@ async fn eval_matrix_exact_values_snapshots_and_brief_budget() {
     let mut line = String::new();
     BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap().to_owned();
-    let http = reqwest::Client::new();
+    let http = http_client();
     let post = async |path: &str, body: Value| -> Value {
         let r = http.post(format!("{base}/v1/projects/p/runs{path}")).json(&body).send().await.unwrap();
         assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
@@ -706,7 +719,7 @@ impl Served {
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let base = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap();
-        Self { child, runs: format!("{base}/v1/projects/p/runs"), http: reqwest::Client::new() }
+        Self { child, runs: format!("{base}/v1/projects/p/runs"), http: http_client() }
     }
     async fn post(&self, path: &str, body: Value) -> Value {
         let r = self.http.post(format!("{}{path}", self.runs)).json(&body).send().await.unwrap();

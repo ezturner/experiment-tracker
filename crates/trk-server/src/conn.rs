@@ -1,13 +1,17 @@
 //! Connections that the server can cut off. Axum runs each in a task of its own, which would
 //! otherwise outlive the server for as long as the client keeps it waiting.
 
-use axum::serve::Listener;
+use axum::{
+    extract::connect_info::Connected,
+    serve::{IncomingStream, Listener},
+};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared, pending},
 };
 use std::{
     io::{self, IoSlice},
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -53,6 +57,16 @@ impl<L: Listener> Listener for Cuttable<L> {
     }
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.listener.local_addr()
+    }
+}
+
+/// Peer socket address extracted from a [`Cuttable`] listener.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+impl<L: Listener<Addr = SocketAddr>> Connected<IncomingStream<'_, Cuttable<L>>> for PeerAddr {
+    fn connect_info(stream: IncomingStream<'_, Cuttable<L>>) -> Self {
+        Self(*stream.remote_addr())
     }
 }
 

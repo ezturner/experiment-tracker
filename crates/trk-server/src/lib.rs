@@ -5,6 +5,7 @@ mod error;
 mod guard;
 mod query;
 mod routes;
+mod watch;
 
 use axum::{
     Router,
@@ -71,6 +72,11 @@ pub(crate) struct App {
     pub sql: trk_sql::Sql,
     /// Ingest has its own admission pool, so slow queries never hold up a training job.
     pub ingest: Semaphore,
+    /// Long-lived SSE control-plane watch streams have their own bounded pool.
+    pub watch_slots: Arc<Semaphore>,
+    pub watch_clients: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
+    pub watch_stats: Arc<watch::WatchStats>,
+    pub draining: tokio::sync::watch::Sender<bool>,
     pub instance: String,
     pub started: Instant,
 }
@@ -79,6 +85,10 @@ type Shared = Arc<App>;
 
 /// The complete service for an open store.
 pub fn app(store: Arc<Store>, options: Options) -> Router {
+    app_with_drain(store, options, tokio::sync::watch::channel(false).0)
+}
+
+fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::watch::Sender<bool>) -> Router {
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let web = options.web_dir.clone();
     let cors = cors(&options);
@@ -87,6 +97,10 @@ pub fn app(store: Arc<Store>, options: Options) -> Router {
         queries: query::Queries::new(result_cache_bytes, cores.max(4)),
         sql: trk_sql::Sql::new(store.clone()),
         ingest: Semaphore::new(1024),
+        watch_slots: Arc::new(Semaphore::new(2048)),
+        watch_clients: parking_lot::Mutex::default(),
+        watch_stats: Arc::default(),
+        draining,
         instance: format!("{}-{:x}", std::process::id(), trk_store::now_ms()),
         started: Instant::now(),
         store,
@@ -137,6 +151,7 @@ fn cors(options: &Options) -> CorsLayer {
 pub struct Running {
     pub addr: SocketAddr,
     pub store: Arc<Store>,
+    draining: tokio::sync::watch::Sender<bool>,
     stop: tokio::sync::oneshot::Sender<()>,
     cut: conn::Cut,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -149,7 +164,9 @@ impl Running {
     /// is closed like after any other stop: their clients got no answer and have to ask again. It is
     /// an error as well if something still uses the store, for then the directory stays locked.
     pub async fn stop(self) -> Result<()> {
-        let Self { store, stop, cut, mut task, .. } = self;
+        let Self { store, draining, stop, cut, mut task, .. } = self;
+        // Tell open SSE watch streams to emit `draining` and close cleanly before shutdown.
+        let _ = draining.send(true);
         let _ = stop.send(());
         let late = tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err();
         if late {
@@ -197,7 +214,8 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
     let listener = TcpListener::bind(options.listen).await.map_err(failed)?;
     let addr = listener.local_addr().map_err(failed)?;
     let store = Store::open(cfg).await?;
-    let service = app(store.clone(), Options { listen: addr, ..options });
+    let (draining, _) = tokio::sync::watch::channel(false);
+    let service = app_with_drain(store.clone(), Options { listen: addr, ..options }, draining.clone());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let listener = listener.tap_io(|tcp| {
         // Small responses must not wait for more data.
@@ -208,9 +226,11 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         let stopped = async move {
             let _ = stopped.await;
         };
-        axum::serve(listener, service).with_graceful_shutdown(stopped).await
+        axum::serve(listener, service.into_make_service_with_connect_info::<conn::PeerAddr>())
+            .with_graceful_shutdown(stopped)
+            .await
     });
-    Ok(Running { addr, store, stop, cut, task })
+    Ok(Running { addr, store, draining, stop, cut, task })
 }
 
 /// Serves until interrupted, then seals what is still in memory.

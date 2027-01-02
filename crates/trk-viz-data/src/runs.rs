@@ -204,6 +204,64 @@ impl RunsTable {
         filter::is_stale(self.state[row], some(self.last_visible_ms[row]), now_ms)
     }
 
+    /// Applies a control-plane [`trk_core::watch::FleetPatch`] in place. Returns `false` when a
+    /// full `/runs/columns` resync is needed (new/deleted run or server-requested reset).
+    pub fn apply_patch(&mut self, patch: &trk_core::watch::FleetPatch) -> bool {
+        if patch.resync_required {
+            return false;
+        }
+        if patch.deleted.iter().any(|id| self.id.binary_search(id).is_ok()) {
+            return false;
+        }
+        for u in &patch.upserts {
+            let Ok(row) = self.id.binary_search(&u.run_id) else {
+                return false;
+            };
+            self.state[row] = u.state;
+            self.step[row] = u.step.unwrap_or(NULL);
+            self.spikes[row] = u.spike_count;
+            self.nans[row] = u.nan_count;
+            self.last_visible_ms[row] = u.last_visible_ms.unwrap_or(NULL);
+            let set_num = |numbers: &mut HashMap<String, Numbers>, col: &str, val: Option<f64>| {
+                if let Some(c) = numbers.get_mut(col)
+                    && row < c.values.len()
+                {
+                    match val {
+                        Some(v) => {
+                            c.values[row] = v;
+                            c.missing[row] = false;
+                        }
+                        None => {
+                            c.values[row] = 0.0;
+                            c.missing[row] = true;
+                        }
+                    }
+                }
+            };
+            set_num(&mut self.numbers, "step", u.step.map(|s| s as f64));
+            set_num(&mut self.numbers, "spike_count", Some(f64::from(u.spike_count)));
+            set_num(&mut self.numbers, "nan_count", Some(f64::from(u.nan_count)));
+            set_num(&mut self.numbers, "last_visible_ms", u.last_visible_ms.map(|v| v as f64));
+            set_num(&mut self.numbers, "updated_at", Some(u.updated_at as f64));
+            if u.loss_lst.is_some() {
+                set_num(&mut self.numbers, "loss_lst", u.loss_lst);
+            }
+            if u.bpb_ckpt.is_some() {
+                set_num(&mut self.numbers, "bpb_ckpt", u.bpb_ckpt);
+            }
+            if u.grad_max.is_some() {
+                set_num(&mut self.numbers, "grad_max", u.grad_max);
+            }
+            if u.mfu.is_some() {
+                set_num(&mut self.numbers, "mfu", u.mfu);
+            }
+            if u.mfu_max.is_some() {
+                set_num(&mut self.numbers, "mfu_max", u.mfu_max);
+            }
+        }
+        true
+    }
+
     /// A loaded column. Which of several columns a short name stands for depends on all the project has,
     /// which only the server knows. So it has to be fetched under that name, or another one that always
     /// means the same.
@@ -558,5 +616,53 @@ mod tests {
             let ms = best(&|| t.order(&Sort::parse(sort)).unwrap().len());
             assert!(ms < limit, "sorting by {sort} took {ms:.3} ms");
         }
+    }
+
+    #[test]
+    fn fleet_patch_updates_existing_runs_in_place_and_flags_resync_on_new_or_deleted() {
+        use trk_core::watch::{FleetPatch, RunRowPatch};
+        let mut t = table(4);
+        let id0 = t.id[0];
+        let patch = FleetPatch {
+            project: "east".into(),
+            upserts: vec![RunRowPatch {
+                run_id: id0,
+                name: t.name(0).to_owned(),
+                state: RunState::Finished,
+                step: Some(99_999),
+                spike_count: 7,
+                nan_count: 2,
+                last_visible_ms: Some(NOW + 5000),
+                updated_at: NOW + 5000,
+                loss_lst: Some(1.234),
+                bpb_ckpt: None,
+                grad_max: Some(4.5),
+                mfu: Some(0.55),
+                mfu_max: None,
+            }],
+            deleted: vec![],
+            resync_required: false,
+        };
+        assert!(t.apply_patch(&patch));
+        assert_eq!((t.state[0], t.step[0], t.spikes[0], t.nans[0]), (RunState::Finished, 99_999, 7, 2));
+        assert_eq!(t.number("loss_lst", 0), Some(1.234));
+        assert_eq!(t.number("step", 0), Some(99_999.0));
+        assert_eq!(t.last_visible_ms[0], NOW + 5000);
+
+        // Unknown run ID or deleted run triggers clean full resync.
+        let new_run = FleetPatch {
+            project: "east".into(),
+            upserts: vec![RunRowPatch { run_id: 999_999, ..patch.upserts[0].clone() }],
+            deleted: vec![],
+            resync_required: false,
+        };
+        assert!(!t.apply_patch(&new_run));
+        assert!(!t.apply_patch(&FleetPatch {
+            project: "east".into(),
+            upserts: vec![],
+            deleted: vec![id0],
+            resync_required: false,
+        }));
+        assert!(!t.apply_patch(&FleetPatch { project: "east".into(), resync_required: true, ..Default::default() }));
     }
 }

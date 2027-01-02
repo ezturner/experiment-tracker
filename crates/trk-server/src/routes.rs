@@ -3,7 +3,7 @@
 use crate::{
     MAX_BODY, MAX_UPLOAD, Shared,
     error::{ApiError, ApiResult},
-    header, query,
+    header, query, watch,
 };
 use axum::{
     Json, Router,
@@ -65,8 +65,9 @@ pub fn router() -> Router<Shared> {
         .route(&run("/rollouts/export.parquet"), get(export_rollouts))
         .route("/perfetto", get(perfetto_page))
         .route("/v1/query/sql", post(sql))
+        .route("/v1/watch", post(watch_stream))
+        .route(&run("/stream"), get(run_stream).post(run_stream))
         // Specified, but not part of this release.
-        .route(&run("/stream"), any(later))
         .route(&run("/tables/{table}/query"), any(later))
         .route("/v1/projects/{project}/blobs/{*rest}", any(later))
         .route("/v1/projects/{project}/artifacts", any(later))
@@ -185,6 +186,7 @@ async fn stats(State(app): State<Shared>) -> Json<Value> {
             "computed": load(&q.computed), "joined": load(&q.joined), "cached": load(&q.hits), "cache_bytes": q.cached_bytes(),
             "listed": load(&app.store.listed),
         },
+        "watch": app.watch_stats.snapshot(),
     }))
 }
 
@@ -265,7 +267,7 @@ async fn delete_run(
         Some("detach") => true,
         Some(_) => return Err(Error::invalid("the only force option is 'detach'").into()),
     };
-    app.store.runs.soft_delete_run(run, force).await?;
+    app.store.delete_run(run, force).await?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -313,7 +315,7 @@ async fn events(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Js
 
 async fn add_event(State(app): State<Shared>, Named(path): RunPath, Body(e): Body<Event>) -> ApiResult<Json<Event>> {
     let (_, run) = find(&app, &path).await?;
-    Ok(Json(app.store.runs.add_event(run, &e).await?))
+    Ok(Json(app.store.add_event(run, &e).await?))
 }
 
 // ------------------------------------------------------------------------------------ ingest
@@ -368,8 +370,65 @@ async fn heartbeat(
     Body(h): Body<Heartbeat>,
 ) -> ApiResult<Json<Watermarks>> {
     let (_, run) = find(&app, &path).await?;
-    app.store.runs.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
+    app.store.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
     Ok(Json(app.store.metrics.watermarks(run).await?))
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    min_interval_ms: Option<u64>,
+}
+
+fn is_trusted_proxy(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00) || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn watch_client_key(extensions: &axum::http::Extensions, headers: &HeaderMap) -> String {
+    let peer = extensions
+        .get::<axum::extract::ConnectInfo<crate::conn::PeerAddr>>()
+        .map(|c| c.0.0)
+        .or_else(|| extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0));
+    if let Some(peer) = peer {
+        let ip = peer.ip();
+        if is_trusted_proxy(ip) {
+            if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+                && let Some(client) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+            {
+                return format!("ip:{client}");
+            }
+            if let Some(real) =
+                headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+            {
+                return format!("ip:{real}");
+            }
+        }
+        return format!("ip:{ip}");
+    }
+    "local".into()
+}
+
+async fn watch_stream(
+    State(app): State<Shared>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    Body(req): Body<trk_core::watch::WatchRequest>,
+) -> ApiResult<Response> {
+    watch::open_watch(app, req, watch_client_key(&extensions, &headers)).await
+}
+
+async fn run_stream(
+    State(app): State<Shared>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    Named((project, run)): RunPath,
+    Params(q): Params<StreamQuery>,
+) -> ApiResult<Response> {
+    watch::run_stream(app, project, run, q.min_interval_ms, watch_client_key(&extensions, &headers)).await
 }
 
 async fn seal(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<SealResponse>> {

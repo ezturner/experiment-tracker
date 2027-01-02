@@ -592,7 +592,7 @@ async fn bad_input_gets_a_clear_answer() {
     api.get("/v1/what").await.error(404, "NotFound");
     api.get("/what").await.error(404, "NotFound");
     api.get(&batches).await.error(405, "Invalid");
-    for later in ["/v1/mcp", &format!("{RUN}/stream"), "/v1/projects/demo/artifacts/x"] {
+    for later in ["/v1/mcp", "/v1/projects/demo/artifacts/x"] {
         api.post(later, json!({})).await.error(501, "Unsupported");
     }
     // None of it changed the run.
