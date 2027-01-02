@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
     PgConnection, PgPool, Postgres, Row, Transaction,
-    postgres::{PgConnectOptions, PgPoolOptions, PgRow},
+    postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode},
     types::Json as Jsonb,
 };
 use std::{
@@ -72,13 +72,51 @@ pub async fn load(url: &str, schema: Option<&str>, migrate: bool) -> Result<Open
     Ok(Opened { state, pool, store_id })
 }
 
-pub(crate) async fn connect(url: &str, schema: Option<&str>, migrate: bool) -> Result<PgPool> {
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+}
+
+fn has_explicit_sslmode(url: &str) -> bool {
+    if let Some((_, query)) = url.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        if query.split('&').any(|pair| pair.split_once('=').is_some_and(|(k, _)| k.eq_ignore_ascii_case("sslmode"))) {
+            return true;
+        }
+    }
+    url.split_whitespace().any(|tok| tok.split_once('=').is_some_and(|(k, _)| k.eq_ignore_ascii_case("sslmode")))
+}
+
+/// Parses a PostgreSQL connection URL and enforces verified TLS (`sslmode=verify-full`) by default
+/// for non-loopback hosts unless the caller explicitly specified `sslmode=...`.
+pub(crate) fn connect_options(url: &str, schema: Option<&str>) -> Result<PgConnectOptions> {
     let mut options = PgConnectOptions::from_str(url)
         .map_err(|_| Error::invalid("the database URL is not a valid postgres:// URL"))?;
+    let host = options.get_host().to_owned();
+    if !is_loopback_host(&host) {
+        if !has_explicit_sslmode(url) {
+            options = options.ssl_mode(PgSslMode::VerifyFull);
+        } else if matches!(options.get_ssl_mode(), PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer) {
+            tracing::warn!(
+                host = %host,
+                sslmode = ?options.get_ssl_mode(),
+                "connecting to non-loopback PostgreSQL without verified TLS; use sslmode=verify-full for remote hosts"
+            );
+        }
+    }
     if let Some(schema) = schema {
         trk_core::check_slug("schema", schema)?;
         options = options.options([("search_path", schema)]);
     }
+    Ok(options)
+}
+
+pub(crate) async fn connect(url: &str, schema: Option<&str>, migrate: bool) -> Result<PgPool> {
+    let options = connect_options(url, schema)?;
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .acquire_timeout(Duration::from_secs(5))
@@ -695,7 +733,8 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
 /// Used by tests to give each one an empty catalog and clean up after it.
 pub async fn drop_schema(url: &str, schema: &str) -> Result<()> {
     trk_core::check_slug("schema", schema)?;
-    let pool = PgPoolOptions::new().max_connections(1).connect(url).await.map_err(db)?;
+    let options = connect_options(url, None)?;
+    let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await.map_err(db)?;
     let known: HashSet<String> = sqlx::query_scalar("SELECT nspname::text FROM pg_namespace")
         .fetch_all(&pool)
         .await
@@ -713,6 +752,24 @@ mod tests {
     use super::*;
     use crate::{catalog::Catalog, testing::PgSchema, traits::*};
     use trk_core::{MetricSpec, SchemaOrPlacementSpec, SummaryValues};
+
+    #[test]
+    fn remote_postgres_defaults_to_verify_full_and_honors_explicit_sslmode() {
+        let local = connect_options("postgres://trk:trk@localhost:5432/trk", None).unwrap();
+        assert!(matches!(local.get_ssl_mode(), PgSslMode::Prefer));
+        let loopback = connect_options("postgres://trk:trk@127.0.0.1:5432/trk", None).unwrap();
+        assert!(matches!(loopback.get_ssl_mode(), PgSslMode::Prefer));
+
+        let remote = connect_options("postgres://trk:trk@db.prod.example.com:5432/trk", None).unwrap();
+        assert!(matches!(remote.get_ssl_mode(), PgSslMode::VerifyFull));
+
+        let explicit_disable = connect_options("postgres://trk:trk@postgres:5432/trk?sslmode=disable", None).unwrap();
+        assert!(matches!(explicit_disable.get_ssl_mode(), PgSslMode::Disable));
+
+        let explicit_require =
+            connect_options("postgres://trk:trk@db.prod.example.com:5432/trk?sslmode=require", None).unwrap();
+        assert!(matches!(explicit_require.get_ssl_mode(), PgSslMode::Require));
+    }
 
     #[tokio::test]
     async fn round_trips_and_fences() {

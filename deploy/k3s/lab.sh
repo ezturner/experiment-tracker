@@ -32,7 +32,8 @@ if [[ -z $secret ]]; then
             exit 1
         fi
         password=$(openssl rand -hex 24)
-        credentials+=("POSTGRES_PASSWORD=$password" "TRK_DATABASE_URL=postgres://trk:$password@postgres:5432/trk")
+        # Lab PostgreSQL pod runs in-cluster without TLS; remote production databases default to sslmode=verify-full.
+        credentials+=("POSTGRES_PASSWORD=$password" "TRK_DATABASE_URL=postgres://trk:$password@postgres:5432/trk?sslmode=disable")
     fi
     if [[ $profile == cluster ]]; then
         access=$(openssl rand -hex 10)

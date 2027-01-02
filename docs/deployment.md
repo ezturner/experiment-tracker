@@ -146,10 +146,14 @@ the following keys using your secret manager.
 
 Use a dedicated database or set `databaseSchema`. The server creates and migrates
 its tables on startup. Allow up to eight PostgreSQL connections per tracker pod
-and leave headroom for replacements and administration. Use an S3 endpoint
-with read-after-write consistency, list, read and write access. Pre-create
-the bucket or grant permission to create it on the first start. Later starts
-only accept the bucket that holds the cluster's objects. Use TLS for remote storage.
+and leave headroom for replacements and administration. Non-loopback PostgreSQL
+URLs default to `sslmode=verify-full` and validate certificates against the OS
+trust store (`SSL_CERT_FILE` / `/etc/ssl/certs`, shared with S3 and HTTP); pass
+`?sslmode=disable` explicitly only for private in-cluster lab pods without TLS.
+Use an S3 endpoint with read-after-write consistency, list, read and write
+access. Pre-create the bucket or grant permission to create it on the first
+start. Later starts only accept the bucket that holds the cluster's objects.
+Use TLS for remote storage.
 
 For example, to install with external stores, place a protected `KEY=value`
 file outside the checkout, set `TRK_ENV_FILE` to its path and run the following.

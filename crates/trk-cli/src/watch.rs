@@ -1,7 +1,7 @@
 //! `trk watch`: live terminal & CI/Slurm monitoring over the SSE control plane.
 
 use clap::{Args, ValueEnum};
-use std::{process::ExitCode, sync::Arc, time::Duration};
+use std::{process::ExitCode, time::Duration};
 use trk_core::{
     Error, Result, RunState,
     api::{Health, RunDetail, Verdict},
@@ -50,27 +50,7 @@ enum Format {
 }
 
 fn build_http(base: &str) -> Result<reqwest::Client> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let default_res = reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build();
-    match default_res {
-        Ok(c) => Ok(c),
-        Err(_) if base.starts_with("http://") => {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| Error::Unavailable(format!("TLS init failed: {e}")))?
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .tls_backend_preconfigured(tls)
-                .build()
-                .map_err(|e| Error::Unavailable(format!("HTTP client failed: {e}")))
-        }
-        Err(e) => Err(Error::Unavailable(format!("HTTPS client failed: {e}"))),
-    }
+    trk_core::http::build_client(base, Duration::from_secs(5), None).map_err(Error::Unavailable)
 }
 
 fn encode(s: &str) -> String {

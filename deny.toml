@@ -1,0 +1,54 @@
+# Supply-chain and dependency hygiene policy enforced by `cargo deny check`.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Unmaintained transitive dependency pulled in by `arrow-array` / `datafusion` / `object_store`.
+    # Re-evaluate when upstream Arrow/DataFusion migrates off `chrono` (reviewed 2027-01-01).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained via arrow/datafusion/object_store; no upstream replacement yet (reviewed 2027-01-01)" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained via arrow/datafusion; no upstream replacement yet (reviewed 2027-01-01)" },
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+[bans]
+# Upstream `sqlx 0.8` / `arrow` / `datafusion` pin older minor versions of shared utilities;
+# explicit bans below enforce single-TLS, single-HTTP, and unified OS CA trust store invariants.
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    { name = "aws-lc-sys", reason = "workspace uses ring exclusively for TLS; avoid pulling a second C/CMake crypto stack" },
+    { name = "aws-lc-rs", reason = "workspace uses ring exclusively for TLS; avoid pulling a second crypto stack" },
+    { name = "openssl-sys", reason = "zero OpenSSL in shipped binaries; use rustls + ring" },
+    { name = "ureq", reason = "single HTTP stack policy: use reqwest on native and web_sys::fetch on wasm32" },
+    { name = "ehttp", reason = "single HTTP stack policy: use reqwest on native and web_sys::fetch on wasm32" },
+    { name = "webpki-roots", reason = "use OS CA trust store (rustls-platform-verifier / rustls-native-certs) everywhere to prevent CA split-brain" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/anomalyco/rune"]

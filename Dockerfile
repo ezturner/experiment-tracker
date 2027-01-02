@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.99-slim-trixie AS build-base
+FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581 AS build-base
 WORKDIR /src
 ENV CARGO_INCREMENTAL=0
+COPY rust-toolchain.toml ./
 
 # Install pinned cargo-chef once in a dedicated stage cached across all source changes.
 FROM build-base AS chef
@@ -43,11 +44,10 @@ COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=experiment-tracker-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     cargo install --locked trunk --version 0.22.3
-
 # Pre-compile WebAssembly UI dependencies into a cacheable layer.
 FROM web-toolchain AS cook-web
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --target wasm32-unknown-unknown --package trk-ui --bin trk-ui --recipe-path recipe.json
+RUN cargo chef cook --profile web-release --locked --target wasm32-unknown-unknown --package trk-ui --bin trk-ui --recipe-path recipe.json
 
 # Build the WebAssembly browser UI bundle with trunk.
 FROM cook-web AS build-web
@@ -55,10 +55,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
 RUN --mount=type=cache,id=experiment-tracker-trunk,target=/root/.cache/trunk \
-    cd crates/trk-ui && trunk build --release --dist /usr/share/trk/web
+    cd crates/trk-ui && trunk build --release --locked --cargo-profile web-release --dist /usr/share/trk/web
 
 # Minimal API-only runtime image (build with `--target runtime-api`).
-FROM debian:trixie-slim AS runtime-api
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime-api
 COPY --from=build-server /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build-server /usr/local/bin/trk /usr/local/bin/trk
 COPY LICENSE /usr/share/doc/experiment-tracker/LICENSE

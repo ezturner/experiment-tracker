@@ -11,7 +11,9 @@ pub mod runs;
 pub mod series;
 pub mod watch;
 
-pub use client::{Answer, Ask, Client, Failure, File, Meta, Of, Reply, Rows, encode};
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
+pub use client::Client;
+pub use client::{Answer, Ask, Failure, File, Meta, Of, Reply, Rows, encode};
 pub use runs::{Filter, RunsTable, Sort};
 pub use series::{Bands, Hit, LayerGrid, Ranks, Routing};
 pub use watch::LiveStatus;

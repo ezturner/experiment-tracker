@@ -9,18 +9,24 @@ pub mod filter;
 pub mod float;
 pub mod fold;
 pub mod frame;
+#[cfg(all(feature = "http-client", not(target_arch = "wasm32")))]
+pub mod http;
 pub mod ingest;
+#[cfg(feature = "arrow")]
 pub mod ipc;
 pub mod model;
 pub mod redact;
 pub mod rollout;
 pub mod schema;
+#[cfg(feature = "arrow")]
 pub mod table;
 pub mod trace;
 pub mod trace_import;
 pub mod watch;
 
-pub use batch::{BatchV4, Counts, FixedCountsBatch, FixedCountsSeries, Receipt, ScalarColumns, ScalarView, Watermarks};
+#[cfg(feature = "arrow")]
+pub use batch::{BatchV4, ScalarView};
+pub use batch::{Counts, FixedCountsBatch, FixedCountsSeries, Receipt, ScalarColumns, Watermarks};
 pub use error::{Error, Result};
 pub use model::*;
 

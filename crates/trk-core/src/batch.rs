@@ -1,19 +1,27 @@
 //! Ingest batches as the DAL sees them.
 
-use crate::{Error, GlobalAttemptId, NULL, ProjectId, Result, RunId, WriterId};
+use crate::NULL;
+#[cfg(feature = "arrow")]
+use crate::{Error, GlobalAttemptId, ProjectId, Result, RunId, WriterId};
+#[cfg(feature = "arrow")]
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch,
     cast::AsArray,
     types::{Float64Type, Int32Type, Int64Type},
 };
+#[cfg(feature = "arrow")]
 use arrow_buffer::{BooleanBuffer, NullBuffer};
+#[cfg(feature = "arrow")]
 use arrow_schema::{DataType, Field, Schema};
+#[cfg(feature = "arrow")]
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "arrow")]
 use std::sync::Arc;
 
 /// Dual-clock, MVCC-aware batch from one writer. A higher `seq` wins at the same
 /// `(attempt, writer, metric, step)`.
+#[cfg(feature = "arrow")]
 #[derive(Clone, Debug)]
 pub struct BatchV4 {
     pub project: ProjectId,
@@ -97,6 +105,7 @@ pub struct ScalarColumns {
     pub value: Vec<f64>,
 }
 
+#[cfg(feature = "arrow")]
 pub(crate) fn nullable_i64(v: Vec<i64>) -> Int64Array {
     if v.contains(&NULL) {
         let nulls = NullBuffer::new(BooleanBuffer::from_iter(v.iter().map(|x| *x != NULL)));
@@ -107,6 +116,7 @@ pub(crate) fn nullable_i64(v: Vec<i64>) -> Int64Array {
 }
 
 /// `value` is NULL and `is_nan` true for a NaN, so SQL engines cannot mistake it for a number.
+#[cfg(feature = "arrow")]
 pub(crate) fn value_and_is_nan(v: Vec<f64>) -> (Float64Array, BooleanArray) {
     let is_nan = BooleanBuffer::from_iter(v.iter().map(|x| x.is_nan()));
     if is_nan.count_set_bits() == 0 {
@@ -143,6 +153,7 @@ impl ScalarColumns {
         self.metric.is_empty()
     }
 
+    #[cfg(feature = "arrow")]
     pub fn into_batch(self) -> Result<RecordBatch> {
         let (value, is_nan) = value_and_is_nan(self.value);
         let columns: Vec<ArrayRef> = vec![
@@ -157,6 +168,7 @@ impl ScalarColumns {
     }
 }
 
+#[cfg(feature = "arrow")]
 pub fn ingest_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("metric", DataType::Int32, false),
@@ -169,6 +181,7 @@ pub fn ingest_schema() -> Arc<Schema> {
 }
 
 /// Typed access to a scalar batch, checked once.
+#[cfg(feature = "arrow")]
 pub struct ScalarView<'a> {
     pub metric: &'a [i32],
     step: &'a Int64Array,
@@ -178,11 +191,13 @@ pub struct ScalarView<'a> {
     is_nan: &'a BooleanArray,
 }
 
+#[cfg(feature = "arrow")]
 #[inline]
 fn or_null(a: &Int64Array, i: usize) -> i64 {
     if a.is_null(i) { NULL } else { a.value(i) }
 }
 
+#[cfg(feature = "arrow")]
 impl<'a> ScalarView<'a> {
     pub fn new(batch: &'a RecordBatch) -> Result<Self> {
         let column = |name: &str, ty: DataType| {

@@ -46,9 +46,7 @@ fn unused_local_url() -> String {
 }
 
 fn test_http_client() -> reqwest::Client {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::new()
+    trk_core::http::build_client("http://127.0.0.1", Duration::from_secs(5), None).unwrap()
 }
 
 async fn http_get_json(url: &str, token: Option<&str>) -> Value {

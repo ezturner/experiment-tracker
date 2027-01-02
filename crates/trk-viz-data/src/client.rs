@@ -1,26 +1,44 @@
 //! Asks a server, or a data directory on native, and delivers decoded answers in the background.
 
-use crate::{
-    columns::Columns,
-    runs::{COLUMNS, RunsTable},
-    series::{Bands, Hit, LayerGrid, Ranks, Routing},
-    watch::{HttpFetcher, HttpWatcher, LiveStatus},
-};
+#[cfg(feature = "http")]
+use crate::columns::Columns;
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
+use crate::runs::COLUMNS;
+#[cfg(feature = "http")]
+use crate::runs::RunsTable;
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
+use crate::series::{Bands, Hit, LayerGrid, Ranks, Routing};
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
+use crate::watch::LiveStatus;
+#[cfg(feature = "http")]
+use crate::watch::{HttpFetcher, HttpWatcher};
+#[cfg(feature = "http")]
 use arrow_array::RecordBatch;
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 use std::sync::{Arc, mpsc};
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 use trk_core::{
     Error, Result,
-    api::{
-        ErrorBody, Health, MAX_RUNS, ProjectList, QueryKind, QueryRequest, RunDetail, SqlRequest, TableList, headers,
-    },
-    ipc,
-    rollout::{self, Healthy, RolloutPage, RolloutQuery},
-    trace::{self, Flame, Pick, TraceSummary},
+    api::QueryKind,
     watch::{WatchEvent, WatchRequest},
 };
+#[cfg(feature = "http")]
+use trk_core::{
+    api::{ErrorBody, MAX_RUNS, headers},
+    ipc,
+};
+use trk_core::{
+    api::{Health, ProjectList, QueryRequest, RunDetail, SqlRequest, TableList},
+    rollout::{Healthy, RolloutPage, RolloutQuery},
+    trace::{Flame, Pick, TraceSummary},
+};
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
+use trk_core::{rollout, trace};
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 use web_time::Instant;
 
 /// How often the runs are read again because some were deleted meanwhile.
+#[cfg(feature = "http")]
 const RETRIES: u32 = 3;
 
 #[derive(Clone, Debug)]
@@ -91,6 +109,7 @@ pub enum Of {
     },
 }
 
+#[cfg(feature = "http")]
 impl Of {
     /// Below the run's own address.
     fn path(&self) -> String {
@@ -113,6 +132,7 @@ impl Of {
     }
 }
 
+#[cfg(feature = "http")]
 fn pairs(q: &RolloutQuery) -> String {
     let number = |n: Option<i64>| n.map(|n| n.to_string());
     let all = [
@@ -136,6 +156,7 @@ pub struct File {
     pub bytes: Vec<u8>,
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 impl File {
     pub(crate) fn perfetto(run: &str, step: i64, rank: i32, bytes: Vec<u8>) -> Self {
         Self { name: trace::file_name(run, step, rank), mime: "application/json", bytes }
@@ -158,13 +179,13 @@ pub struct Rows {
 #[derive(Clone, Debug)]
 pub enum Answer {
     Projects(ProjectList),
-    Runs(Box<RunsTable>),
+    Runs(Box<crate::runs::RunsTable>),
     Run(Box<RunDetail>),
-    Bands(Bands),
-    Ranks(Ranks),
-    Grid(LayerGrid),
-    Routing(Routing),
-    Hits(Vec<Hit>),
+    Bands(crate::series::Bands),
+    Ranks(crate::series::Ranks),
+    Grid(crate::series::LayerGrid),
+    Routing(crate::series::Routing),
+    Hits(Vec<crate::series::Hit>),
     Health(Box<Health>),
     Sql(Rows),
     Tables(TableList),
@@ -241,7 +262,9 @@ pub struct Reply<T> {
     pub answer: std::result::Result<Answer, Failure>,
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 enum Source {
+    #[cfg(feature = "http")]
     Http {
         /// Without a trailing slash; empty on the web, where the page and the API share an origin.
         base: String,
@@ -252,6 +275,7 @@ enum Source {
     Local(crate::local::Local),
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 pub struct Client<T> {
     source: Source,
     send: mpsc::Sender<Reply<T>>,
@@ -261,7 +285,9 @@ pub struct Client<T> {
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 impl<T: Send + 'static> Client<T> {
+    #[cfg(feature = "http")]
     pub fn http(base: &str, token: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let base = base.trim_end_matches('/').to_owned();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
@@ -306,6 +332,7 @@ impl<T: Send + 'static> Client<T> {
     /// Sets the desired live watch subscription (or `None` when idle/pinned/sweeping).
     pub fn watch(&self, req: Option<WatchRequest>) {
         match &self.source {
+            #[cfg(feature = "http")]
             Source::Http { watcher, .. } => watcher.set_desired(req),
             #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
             Source::Local(local) => local.set_desired(req),
@@ -315,6 +342,7 @@ impl<T: Send + 'static> Client<T> {
     /// Temporarily pauses live streaming (e.g. when a browser tab is hidden).
     pub fn set_watch_paused(&self, paused: bool) {
         match &self.source {
+            #[cfg(feature = "http")]
             Source::Http { watcher, .. } => watcher.set_paused(paused),
             #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
             Source::Local(local) => local.set_paused(paused),
@@ -322,7 +350,7 @@ impl<T: Send + 'static> Client<T> {
     }
 
     /// Returns a callback that pauses/resumes live SSE streaming from browser lifecycle events.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(feature = "http", target_arch = "wasm32"))]
     pub fn watch_pauser(&self) -> std::rc::Rc<dyn Fn(bool)> {
         match &self.source {
             Source::Http { watcher, .. } => watcher.pauser(),
@@ -332,6 +360,7 @@ impl<T: Send + 'static> Client<T> {
     /// Disables background live streaming (e.g. deterministic headless snapshots).
     pub fn disable_watch(&self) {
         match &self.source {
+            #[cfg(feature = "http")]
             Source::Http { watcher, .. } => watcher.disable(),
             #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
             Source::Local(local) => local.disable(),
@@ -340,6 +369,7 @@ impl<T: Send + 'static> Client<T> {
 
     pub fn live_status(&self) -> LiveStatus {
         match &self.source {
+            #[cfg(feature = "http")]
             Source::Http { watcher, .. } => watcher.status(),
             #[cfg(all(feature = "directory", not(target_arch = "wasm32")))]
             Source::Local(local) => local.status(),
@@ -356,9 +386,11 @@ impl<T: Send + 'static> Client<T> {
             wake();
         };
         match &self.source {
+            #[cfg(feature = "http")]
             Source::Http { base, token, watcher } if matches!(ask, Ask::Runs { .. }) => {
                 fetch_runs(watcher.fetcher(), base.clone(), token.clone(), ask, Pages::default(), deliver);
             }
+            #[cfg(feature = "http")]
             Source::Http { base, token, watcher } => {
                 let request = request(base, token.as_deref(), &ask);
                 // Native runs on the shared Tokio + HTTP/2 reqwest pool; WASM uses browser fetch().
@@ -376,9 +408,11 @@ impl<T: Send + 'static> Client<T> {
     }
 }
 
+#[cfg(feature = "http")]
 type Outcome = std::result::Result<Answer, Failure>;
 
 /// Minimal platform-independent unary HTTP request (backed by `reqwest` on native and `fetch()` on WASM).
+#[cfg(feature = "http")]
 pub(crate) struct HttpRequest {
     pub method: &'static str,
     pub url: String,
@@ -386,6 +420,7 @@ pub(crate) struct HttpRequest {
     pub body: Vec<u8>,
 }
 
+#[cfg(feature = "http")]
 impl HttpRequest {
     fn get(url: String) -> Self {
         Self { method: "GET", url, headers: vec![], body: vec![] }
@@ -400,6 +435,7 @@ impl HttpRequest {
 }
 
 /// Minimal platform-independent unary HTTP response.
+#[cfg(feature = "http")]
 pub(crate) struct HttpResponse {
     pub ok: bool,
     pub status: u16,
@@ -408,6 +444,7 @@ pub(crate) struct HttpResponse {
     pub bytes: Vec<u8>,
 }
 
+#[cfg(feature = "http")]
 impl HttpResponse {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
@@ -416,6 +453,7 @@ impl HttpResponse {
 
 /// The runs of a project, a page at a time. Each page starts after the last run of the one before,
 /// so runs that come and go meanwhile do not shift the others.
+#[cfg(feature = "http")]
 #[derive(Default)]
 struct Pages {
     found: Vec<RecordBatch>,
@@ -425,6 +463,7 @@ struct Pages {
     server_us: Option<u64>,
 }
 
+#[cfg(feature = "http")]
 impl Pages {
     fn request(&self, base: &str, token: Option<&str>, ask: &Ask) -> HttpRequest {
         let mut r = request(base, token, ask);
@@ -468,6 +507,7 @@ impl Pages {
     }
 }
 
+#[cfg(feature = "http")]
 fn fetch_runs(
     fetcher: HttpFetcher,
     base: String,
@@ -483,6 +523,7 @@ fn fetch_runs(
     });
 }
 
+#[cfg(feature = "http")]
 fn request(base: &str, token: Option<&str>, ask: &Ask) -> HttpRequest {
     let project = |p: &str| format!("{base}/v1/projects/{}", encode(p));
     let at = |snapshot: &Option<i64>| snapshot.map_or(String::new(), |s| format!("?snapshot={s}"));
@@ -521,6 +562,7 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> HttpRequest {
     r
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 pub(crate) fn columns(more: &[String]) -> Vec<&str> {
     let mut all: Vec<&str> = COLUMNS.to_vec();
     all.extend(more.iter().map(String::as_str).filter(|c| !COLUMNS.contains(c)));
@@ -540,6 +582,7 @@ pub fn encode(s: &str) -> String {
 }
 
 /// What the headers say, and the response unless it is an error.
+#[cfg(feature = "http")]
 fn open(response: std::result::Result<HttpResponse, String>) -> (Meta, std::result::Result<HttpResponse, Failure>) {
     let r = match response {
         Ok(r) => r,
@@ -566,6 +609,7 @@ fn open(response: std::result::Result<HttpResponse, String>) -> (Meta, std::resu
     (meta, Ok(r))
 }
 
+#[cfg(feature = "http")]
 fn read(ask: &Ask, response: std::result::Result<HttpResponse, String>) -> (Meta, Outcome) {
     let (meta, r) = open(response);
     let r = match r {
@@ -582,10 +626,12 @@ fn read(ask: &Ask, response: std::result::Result<HttpResponse, String>) -> (Meta
     (meta, answer)
 }
 
+#[cfg(feature = "http")]
 fn json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(|e| Error::Corrupt(format!("unreadable answer: {e}")))
 }
 
+#[cfg(feature = "http")]
 fn parse(ask: &Ask, data: &[u8], meta: &Meta) -> Result<Answer> {
     Ok(match ask {
         Ask::Projects => Answer::Projects(json(data)?),
@@ -609,6 +655,7 @@ fn parse(ask: &Ask, data: &[u8], meta: &Meta) -> Result<Answer> {
     })
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 pub(crate) fn decode(
     kind: QueryKind,
     batch: &arrow_array::RecordBatch,
@@ -625,7 +672,7 @@ pub(crate) fn decode(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http"))]
 mod tests {
     use super::*;
     use trk_core::api::ViewName;

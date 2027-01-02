@@ -4107,6 +4107,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -4116,7 +4117,6 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4529,6 +4529,9 @@ dependencies = [
  "arrow-schema",
  "blake3",
  "bytes",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "thiserror",
@@ -4539,8 +4542,6 @@ dependencies = [
 name = "trk-rune"
 version = "0.1.0"
 dependencies = [
- "arrow-array",
- "arrow-schema",
  "clap",
  "rune",
  "serde_json",
@@ -4572,7 +4573,6 @@ dependencies = [
  "datafusion",
  "futures",
  "moka",
- "serde_json",
  "tokio",
  "tracing",
  "trk-core",
@@ -4601,7 +4601,6 @@ dependencies = [
  "rayon",
  "reqwest",
  "rustc-hash",
- "rustls",
  "serde",
  "serde_json",
  "sqlx",
@@ -4616,12 +4615,10 @@ name = "trk-viz-data"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
- "arrow-schema",
  "arrow-select",
  "js-sys",
  "memchr",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -4638,7 +4635,6 @@ dependencies = [
 name = "trk-viz-scene"
 version = "0.1.0"
 dependencies = [
- "arrow-array",
  "serde_json",
  "trk-core",
  "trk-shaders",
@@ -4906,24 +4902,6 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
