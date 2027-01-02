@@ -59,9 +59,20 @@ class RunHandle:
         notes: str | None = None,
         group: str | None = None,
         tags: list[str] | None = None,
+        fork_from: str | None = None,
+        fork_step: int | None = None,
+        fork_pinned_snapshot: int | None = None,
         writer_label: str | None = None,
         client_attempt_token: str | None = None,
         offline: bool = False,
+        checkpoint_inputs_json: str | None = None,
+        capture_repro: bool = True,
+        git_sha: str | None = None,
+        git_dirty: bool | None = None,
+        command: str | None = None,
+        host_meta_json: str | None = None,
+        hardware_interval_secs: float | None = None,
+        local_gpu_idx: int = 0,
     ) -> None: ...
     def log(self, step: int, metrics: Mapping[str, float] | Iterable[tuple[str, float]]) -> int: ...
     def log_with_time(
@@ -76,6 +87,52 @@ class RunHandle:
         time_ms: int,
         metrics: Mapping[str, float] | Iterable[tuple[str, float]],
     ) -> int: ...
+    def log_histogram(
+        self,
+        step: int,
+        metric: str,
+        edges: list[float],
+        counts: list[int],
+        *,
+        time_ms: int | None = None,
+    ) -> int: ...
+    def log_histogram_batch(
+        self,
+        step: int,
+        items: list[tuple[str, list[float], list[int]]],
+        *,
+        time_ms: int | None = None,
+    ) -> int: ...
+    def log_routing(
+        self,
+        step: int,
+        metric: str,
+        counts: list[int],
+        *,
+        placement: list[int] | None = None,
+        time_ms: int | None = None,
+    ) -> int: ...
+    def log_routing_batch(
+        self,
+        step: int,
+        items: list[tuple[str, list[int], list[int] | None]],
+        *,
+        time_ms: int | None = None,
+    ) -> int: ...
+    def log_trace_json(self, trace_json: str) -> int: ...
+    def import_trace_bytes(
+        self,
+        data: bytes,
+        step: int | None = None,
+        format: str = "auto",
+        rank: int | None = None,
+        source: str | None = None,
+    ) -> int: ...
+    def log_rollouts_json(self, rollouts_json: str) -> int: ...
+    def log_console(self, lines: list[str], stream: str = "combined") -> int: ...
+    def define_metric_json(self, spec_json: str) -> int: ...
+    def should_stop(self) -> bool: ...
+    def check_stop(self, timeout_secs: float = 5.0) -> bool: ...
     def flush(self, timeout_secs: float = 10.0) -> SyncStats: ...
     def finish(self, timeout_secs: float | None = None) -> SyncStats: ...
     def close(self, timeout_secs: float | None = None) -> SyncStats: ...

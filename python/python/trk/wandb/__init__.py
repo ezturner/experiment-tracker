@@ -17,6 +17,7 @@ from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from types import ModuleType
 from typing import Any
 
+from trk._api import Api
 from trk._errors import TrkError
 from trk._native import __version__
 from trk._run import Run, login
@@ -27,6 +28,7 @@ Error = TrkError
 __all__ = [
     "__version__",
     "AlertLevel",
+    "Api",
     "Artifact",
     "Config",
     "Error",
@@ -233,6 +235,14 @@ def init(
     trk_fork_step = kwargs.pop("fork_step", None)
     trk_fork_pinned_snapshot = kwargs.pop("fork_pinned_snapshot", None)
     trk_history_parent = kwargs.pop("history_parent", None)
+    trk_checkpoint_inputs = kwargs.pop("checkpoint_inputs", None)
+    trk_capture_repro = kwargs.pop("capture_repro", True)
+    trk_git_sha = kwargs.pop("git_sha", None)
+    trk_git_dirty = kwargs.pop("git_dirty", None)
+    trk_command = kwargs.pop("command", None)
+    trk_host_meta = kwargs.pop("host_meta", None)
+    trk_hardware_interval = kwargs.pop("hardware_interval", None)
+    trk_local_gpu_idx = kwargs.pop("local_gpu_idx", 0)
     if kwargs:
         unknown = ", ".join(sorted(kwargs))
         raise TypeError(f"wandb.init() got unexpected keyword argument(s): {unknown}")
@@ -287,6 +297,14 @@ def init(
         fork_step=trk_fork_step,
         fork_pinned_snapshot=trk_fork_pinned_snapshot,
         history_parent=trk_history_parent,
+        checkpoint_inputs=trk_checkpoint_inputs,
+        capture_repro=trk_capture_repro,
+        git_sha=trk_git_sha,
+        git_dirty=trk_git_dirty,
+        command=trk_command,
+        host_meta=trk_host_meta,
+        hardware_interval=trk_hardware_interval,
+        local_gpu_idx=trk_local_gpu_idx,
         on_finish=None if create_detached else _clear_active_run,
     )
     if not create_detached:

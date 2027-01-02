@@ -11,6 +11,7 @@ from typing import Any
 from trk._errors import InvalidArgumentError, ServerError, TrkError
 from trk._flatten import to_json_safe
 from trk._native import check_slug
+from trk._types import safe_logical_path
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -174,6 +175,7 @@ class TrkHttpClient:
         command: str | None = None,
         host_meta: dict[str, Any] | None = None,
         history_parent: dict[str, Any] | None = None,
+        checkpoint_inputs: list[dict[str, Any]] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         check_slug("project", project)
@@ -199,6 +201,8 @@ class TrkHttpClient:
             body["host_meta"] = host_meta
         if history_parent is not None:
             body["history_parent"] = history_parent
+        if checkpoint_inputs:
+            body["checkpoint_inputs"] = checkpoint_inputs
         return self.request_json("POST", f"/v1/projects/{project}/runs", body, timeout=timeout)
 
     def get_run(
@@ -437,6 +441,183 @@ class TrkHttpClient:
         if snapshot is not None:
             body["snapshot"] = snapshot
         return self.request_json("POST", "/v1/query/sql", body)
+
+    def query_sql_arrow(
+        self,
+        sql: str,
+        *,
+        project: str | None = None,
+        run: str | None = None,
+        snapshot: int | None = None,
+        timeout: float | None = None,
+    ) -> bytes:
+        if project is not None:
+            check_slug("project", project)
+        if run is not None:
+            check_slug("run", run)
+        body: dict[str, Any] = {"sql": sql}
+        if project is not None:
+            body["project"] = project
+        if run is not None:
+            body["run"] = run
+        if snapshot is not None:
+            body["snapshot"] = snapshot
+        raw_body = json.dumps(to_json_safe(body), allow_nan=False).encode("utf-8")
+        _, _, raw = self._request_raw(
+            "POST",
+            "/v1/query/sql",
+            body=raw_body,
+            content_type="application/json",
+            accept="application/vnd.apache.arrow.file",
+            timeout=timeout,
+        )
+        return raw
+
+    def query_run(
+        self,
+        project: str,
+        run: str,
+        query: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> bytes:
+        check_slug("project", project)
+        check_slug("run", run)
+        raw_body = json.dumps(to_json_safe(query), allow_nan=False).encode("utf-8")
+        _, _, raw = self._request_raw(
+            "POST",
+            f"/v1/projects/{project}/runs/{run}/query",
+            body=raw_body,
+            content_type="application/json",
+            accept="application/vnd.apache.arrow.file",
+            timeout=timeout,
+        )
+        return raw
+
+    def query_run_json(
+        self,
+        project: str,
+        run: str,
+        query: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
+        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/query", query, timeout=timeout)
+
+    def runs_columns_arrow(
+        self,
+        project: str,
+        *,
+        limit: int | None = None,
+        timeout: float | None = None,
+    ) -> bytes:
+        check_slug("project", project)
+        q = f"?limit={int(limit)}" if limit is not None else ""
+        _, _, raw = self._request_raw(
+            "GET",
+            f"/v1/projects/{project}/runs/columns{q}",
+            accept="application/vnd.apache.arrow.file",
+            timeout=timeout,
+        )
+        return raw
+
+    def stop_run(
+        self,
+        project: str,
+        run: str,
+        *,
+        reason: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
+        payload = {"reason": reason} if reason is not None else {}
+        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/stop", payload, timeout=timeout)
+
+    def get_logs(
+        self,
+        project: str,
+        run: str,
+        *,
+        attempt: int | None = None,
+        writer: str | None = None,
+        stream: str | None = None,
+        after_seq: int | None = None,
+        tail: int | None = None,
+        q: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
+        params: dict[str, str] = {}
+        if attempt is not None:
+            params["attempt"] = str(int(attempt))
+        if writer is not None:
+            params["writer"] = writer
+        if stream is not None:
+            params["stream"] = stream
+        if after_seq is not None:
+            params["after_seq"] = str(int(after_seq))
+        if tail is not None:
+            params["tail"] = str(int(tail))
+        if q is not None:
+            params["q"] = q
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return self.request_json("GET", f"/v1/projects/{project}/runs/{run}/logs{qs}", timeout=timeout)
+
+    def list_artifacts(
+        self,
+        project: str,
+        *,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        check_slug("project", project)
+        resp = self.request_json("GET", f"/v1/projects/{project}/artifacts", timeout=timeout)
+        return list(resp) if isinstance(resp, list) else list(resp.get("artifacts", []))
+
+    def list_traces(self, project: str, run: str, *, timeout: float | None = None) -> list[dict[str, Any]]:
+        check_slug("project", project)
+        check_slug("run", run)
+        resp = self.request_json("GET", f"/v1/projects/{project}/runs/{run}/traces", timeout=timeout)
+        return list(resp) if isinstance(resp, list) else []
+
+    def list_rollouts(
+        self,
+        project: str,
+        run: str,
+        *,
+        step: int | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        check_slug("project", project)
+        check_slug("run", run)
+        qs = f"?step={int(step)}" if step is not None else ""
+        resp = self.request_json("GET", f"/v1/projects/{project}/runs/{run}/rollouts{qs}", timeout=timeout)
+        if isinstance(resp, list):
+            return list(resp)
+        if isinstance(resp, dict):
+            return list(resp.get("episodes", []))
+        return []
+
+    def get_run_file(
+        self,
+        project: str,
+        run: str,
+        name: str,
+        *,
+        timeout: float | None = None,
+    ) -> bytes:
+        check_slug("project", project)
+        check_slug("run", run)
+        try:
+            logical = safe_logical_path(name)
+        except ValueError as exc:
+            raise InvalidArgumentError(str(exc)) from exc
+        safe = urllib.parse.quote(logical, safe="/")
+        _, _, raw = self._request_raw("GET", f"/v1/projects/{project}/runs/{run}/files/{safe}", timeout=timeout)
+        return raw
 
     # ------------------------------------------------------- spec/api.md blobs, artifacts & tables
     # Latches unsupported only on 405/501/Unsupported (not 404 for a missing resource).

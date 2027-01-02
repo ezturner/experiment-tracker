@@ -765,6 +765,9 @@ impl RunHandle {
         &self,
         #[cfg_attr(not(feature = "hardware"), allow(unused_mut))] mut upload: TraceUpload,
     ) -> Result<u64> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+        }
         trk_core::check_step(upload.step)?;
         #[cfg(feature = "hardware")]
         {

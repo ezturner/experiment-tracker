@@ -27,6 +27,10 @@ def resolve_project_slug(project: str | None, entity: str | None = None) -> str:
     proj = (project or "").strip() or "uncategorized"
     ent = (entity or "").strip()
     if ent and ent != "local":
+        ent_slug = normalize_slug(ent)
+        proj_slug = normalize_slug(proj)
+        if proj_slug.startswith(f"{ent_slug}--"):
+            return proj_slug
         return normalize_slug(f"{ent}--{proj}")
     return normalize_slug(proj)
 
