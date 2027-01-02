@@ -1,8 +1,9 @@
 //! Screen 6: RL Rollouts inspector — episode list with outcome filter (`All`/`Pass`/`Fail`/`Trunc`),
 //! prompt/completion/verifier viewer, and healthy counterpart diff toggle.
 
+use crate::chrome::{chip_btn, seg_group};
 use crate::state::AppState;
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ScrollSpec, col, row, text, text_input};
 use trk_core::rollout::{RolloutPage, Status};
 use trk_viz_scene::{
@@ -75,33 +76,40 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
         (Some(Status::Trunc), "✂ Trunc"),
     ];
 
-    let mut seg = row().h(20.0).border(1.0, c.hairline).items_center();
-    for (st, lbl) in outcomes {
-        let active = s.scene.rollouts.status == st;
-        let ink = match st {
-            Some(Status::Pass) if active => c.healthy_green,
-            Some(Status::Fail) if active => c.nan_vermilion,
-            Some(Status::Trunc) if active => c.spike_amber,
-            _ if active => c.ink_primary,
-            _ => c.ink_secondary,
-        };
-        seg = seg.child(
-            row()
-                .key(format!("rollout-filter-{lbl}"))
-                .role("button")
-                .h_full()
-                .px(7.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.rollouts.filter_by(st);
-                    s.scene.rollouts.episode = None;
-                    s.mark_dirty();
-                })
-                .child(text(lbl).font(font::SMALL).color(ink)),
-        );
-    }
+    let seg = seg_group(
+        outcomes
+            .into_iter()
+            .map(|(st, lbl)| {
+                let active = s.scene.rollouts.status == st;
+                let ink = match st {
+                    Some(Status::Pass) if active => c.healthy_green,
+                    Some(Status::Fail) if active => c.nan_vermilion,
+                    Some(Status::Trunc) if active => c.spike_amber,
+                    _ if active => c.ink_primary,
+                    _ => c.ink_secondary,
+                };
+                let mut cell = row()
+                    .key(format!("rollout-filter-{lbl}"))
+                    .role("button")
+                    .h(18.0)
+                    .px(8.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.scene.rollouts.filter_by(st);
+                        s.scene.rollouts.episode = None;
+                        s.mark_dirty();
+                    })
+                    .child(text(lbl).font(font::SMALL).color(ink));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
+            })
+            .collect(),
+        c,
+    );
 
     let step_lbl = s.derived.rollouts.step.map_or("step —".to_owned(), |st| format!("step {}", format::steps(st)));
     let agg_lbl = s.derived.rollouts.page.as_deref().map(rollouts::aggregates).unwrap_or_default();
@@ -150,19 +158,27 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
         )
         .child(seg)
         .child(
-            row().w(180.0).h(20.0).px(5.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.rollout_filter_edit, font::TICK)
-                    .key("rollout-search-input")
-                    .label("Search rollouts")
-                    .placeholder("search prompt/env…", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.rollout_filter_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.rollouts.filter = s.rollout_filter_edit.text.clone();
-                        s.mark_dirty();
-                    }),
-            ),
+            row()
+                .w(180.0)
+                .h(20.0)
+                .px(6.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
+                .child(
+                    text_input(&s.rollout_filter_edit, font::TICK)
+                        .key("rollout-search-input")
+                        .label("Search rollouts")
+                        .placeholder("search prompt/env…", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.rollout_filter_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.rollouts.filter = s.rollout_filter_edit.text.clone();
+                            s.mark_dirty();
+                        }),
+                ),
         )
         .child(text(agg_lbl).font(font::TICK).color(c.ink_secondary).truncate());
 
@@ -170,43 +186,15 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
     let right = row()
         .items_center()
         .gap(6.0)
-        .child(
-            row()
-                .key("btn-rollout-sort")
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(c.bg_canvas)
-                .border(1.0, c.hairline)
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    let cur = SORTS.iter().position(|x| *x == s.scene.rollouts.sort).unwrap_or(0);
-                    s.scene.rollouts.sort = SORTS[(cur + 1) % SORTS.len()];
-                    s.mark_dirty();
-                })
-                .child(text(format!("Sort: {sort_lbl}")).font(font::SMALL).color(c.ink_secondary)),
-        )
-        .child(
-            row()
-                .key("btn-rollout-diff")
-                .role("button")
-                .h(20.0)
-                .px(7.0)
-                .items_center()
-                .fill(if s.scene.rollouts.diff { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if s.scene.rollouts.diff { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.rollouts.diff = !s.scene.rollouts.diff;
-                    s.mark_dirty();
-                })
-                .child(text("[Diff vs Healthy]").font(font::SMALL).color(if s.scene.rollouts.diff {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
+        .child(chip_btn("btn-rollout-sort", format!("Sort: {sort_lbl}"), false, c, |s: &mut AppState| {
+            let cur = SORTS.iter().position(|x| *x == s.scene.rollouts.sort).unwrap_or(0);
+            s.scene.rollouts.sort = SORTS[(cur + 1) % SORTS.len()];
+            s.mark_dirty();
+        }))
+        .child(chip_btn("btn-rollout-diff", "Diff vs Healthy", s.scene.rollouts.diff, c, |s: &mut AppState| {
+            s.scene.rollouts.diff = !s.scene.rollouts.diff;
+            s.mark_dirty();
+        }));
 
     row()
         .key("rollouts-toolbar")

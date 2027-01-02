@@ -211,7 +211,7 @@ pub fn infer_rank_from_name(filename: &str) -> Option<i32> {
     let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
     let lower = base.to_ascii_lowercase();
     for prefix in ["rank_", "rank-", "rank", "gpu_", "gpu-", "gpu", "worker_", "worker-", "worker"] {
-        if let Some(pos) = lower.find(prefix) {
+        for (pos, _) in lower.match_indices(prefix) {
             // Require a token boundary before the prefix so `mygpu12` or `host-gpu12` won't match mid-word.
             let boundary = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
             if !boundary {
@@ -582,6 +582,9 @@ fn parse_decimal_us_to_ns(s: &str) -> Option<i64> {
             None => (false, s.strip_prefix('+').unwrap_or(s)),
         };
         let (whole_s, frac_s) = body.split_once('.').unwrap_or((body, ""));
+        if whole_s.is_empty() && frac_s.is_empty() {
+            return None;
+        }
         let whole: i128 = if whole_s.is_empty() { 0 } else { whole_s.parse().ok()? };
         let mut frac_ns: i128 = 0;
         let mut scale: i128 = 100;
@@ -595,7 +598,6 @@ fn parse_decimal_us_to_ns(s: &str) -> Option<i64> {
                 scale /= 10;
             } else if idx == 3 && d >= 5 {
                 frac_ns += 1;
-                break;
             }
         }
         let mag = whole.checked_mul(1_000)?.checked_add(frac_ns)?;
@@ -1579,7 +1581,16 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
         return Err(Error::invalid("nsys JSON contains no GPU kernel/memory rows with positive total time"));
     }
 
-    let total_instances: usize = parsed.iter().map(|r| r.instances as usize).sum();
+    // Cap distinct nsys rows to stay within `Profile::fold`'s 10,000-frame limit (reserving 1 for root `step`).
+    const MAX_NSYS_DISTINCT_ROWS: usize = 9_999;
+    let mut dropped_events = 0usize;
+    if parsed.len() > MAX_NSYS_DISTINCT_ROWS {
+        parsed.sort_by(|a, b| b.total_ns.cmp(&a.total_ns).then_with(|| a.name.cmp(&b.name)));
+        dropped_events = parsed.len() - MAX_NSYS_DISTINCT_ROWS;
+        parsed.truncate(MAX_NSYS_DISTINCT_ROWS);
+    }
+
+    let total_instances: usize = parsed.iter().fold(0usize, |acc, r| acc.saturating_add(r.instances as usize));
     let expand = total_instances <= MAX_NSYS_SPANS;
 
     let mut spans = vec![Span {
@@ -1600,6 +1611,7 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
             for i in 0..n {
                 let d = base + i64::from(i < rem);
                 if d > 0 {
+                    let next_cursor = cursor.checked_add(d).ok_or_else(|| Error::invalid("nsys timestamp overflow"))?;
                     spans.push(Span {
                         name: r.name.clone(),
                         category: r.cat,
@@ -1608,10 +1620,12 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
                         parent: Some(0),
                         track: r.track.clone(),
                     });
-                    cursor = cursor.saturating_add(d);
+                    cursor = next_cursor;
                 }
             }
         } else {
+            let next_cursor =
+                cursor.checked_add(r.total_ns).ok_or_else(|| Error::invalid("nsys timestamp overflow"))?;
             spans.push(Span {
                 name: r.name,
                 category: r.cat,
@@ -1620,7 +1634,7 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
                 parent: Some(0),
                 track: r.track,
             });
-            cursor = cursor.saturating_add(r.total_ns);
+            cursor = next_cursor;
         }
     }
 
@@ -1642,7 +1656,7 @@ fn parse_nsys_value(v: &Value, _step_override: Option<i64>, hint: &RankHint) -> 
                 spans,
             },
         }],
-        dropped_events: 0,
+        dropped_events,
     })
 }
 
@@ -2688,5 +2702,34 @@ mod tests {
         let s_nsys = Profile::fold(1, &u_nsys.ranks).unwrap().summary();
         assert!((s_nsys.ranks[0].compute_ms - 10.0).abs() < 1e-6);
         assert!((s_nsys.ranks[0].h2d_ms - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn review_edge_cases_rank_prefix_decimal_and_nsys_limits() {
+        assert_eq!(infer_rank_from_name("rank_trace_rank_3.json"), Some(3));
+        assert_eq!(infer_rank_from_name("gpu_profile_gpu_2.json.gz"), Some(2));
+
+        assert_eq!(parse_decimal_us_to_ns(""), None);
+        assert_eq!(parse_decimal_us_to_ns("-"), None);
+        assert_eq!(parse_decimal_us_to_ns("."), None);
+        assert_eq!(parse_decimal_us_to_ns("1.2349xyz"), None);
+        assert_eq!(parse_decimal_us_to_ns("1.2349"), Some(1235));
+
+        let rows: Vec<Value> = (0..10_050)
+            .map(|i| json!({ "Name": format!("kern_{i}"), "Total Time (ns)": (i as i64 + 1) * 1_000, "Instances": 1 }))
+            .collect();
+        let bytes = serde_json::to_vec(&rows).unwrap();
+        let pf = parse_trace_file(&bytes, ImportFormat::Nsys, Some(1), &RankHint::default()).unwrap();
+        assert_eq!(pf.dropped_events, 51);
+        let (up, dropped) = combine_parsed(vec![pf], Some(1)).unwrap();
+        assert_eq!(dropped, 51);
+        Profile::fold(up.step, &up.ranks).unwrap();
+
+        let overflow_nsys = serde_json::to_vec(&json!([
+            { "Name": "a", "Total Time (ns)": i64::MAX - 10, "Instances": 1 },
+            { "Name": "b", "Total Time (ns)": 1_000, "Instances": 1 }
+        ]))
+        .unwrap();
+        assert!(parse_trace_file(&overflow_nsys, ImportFormat::Nsys, Some(1), &RankHint::default()).is_err());
     }
 }

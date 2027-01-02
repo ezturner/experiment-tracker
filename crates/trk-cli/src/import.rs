@@ -94,7 +94,8 @@ fn read_maybe_gzip(path: &Path, remaining_budget: usize) -> Result<Vec<u8>> {
             .map_err(|e| Error::Invalid(format!("cannot read {}: {e}", path.display())))?;
     }
     if out.len() > limit {
-        return Err(Error::TooLarge(format!("{} exceeds {} MiB limit", path.display(), limit >> 20)));
+        let cap = if limit >= (1 << 20) { format!("{} MiB", limit >> 20) } else { format!("{limit} bytes") };
+        return Err(Error::TooLarge(format!("{} exceeds {cap} limit", path.display())));
     }
     Ok(out)
 }

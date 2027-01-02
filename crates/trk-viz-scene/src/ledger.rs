@@ -66,8 +66,10 @@ pub struct Place<'a> {
     pub snapshot: i64,
     /// Not pinned to a snapshot.
     pub live: bool,
-    /// Mode of the server, `local` or `file`.
+    /// Mode of the server, `local`, `file`, or `cluster`.
     pub mode: &'a str,
+    /// Data directory path when reading a store directly (`--dir`).
+    pub data_dir: Option<&'a str>,
     pub project: &'a str,
     /// The store holds other projects too.
     pub several: bool,
@@ -226,9 +228,20 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
     let writers =
         vec![ranks, line("watermarks", Tone::Plain, marks, format!(" · lag={} steps", format::steps(lag.max(0))))];
 
-    // The CLI's default mode needs no flag.
-    let mode = if at.mode == "local" { String::new() } else { format!("--mode {} ", at.mode) };
-    let project = if at.several { format!("--project {} ", at.project) } else { String::new() };
+    let mut cli_parts = vec!["trk query".to_owned()];
+    if let Some(dir) = at.data_dir {
+        let effective_mode = if at.mode.is_empty() { "file" } else { at.mode };
+        cli_parts.push(format!("--mode={}", shell_quote(effective_mode)));
+        cli_parts.push(format!("--data={}", shell_quote(dir)));
+    } else if !at.mode.is_empty() && at.mode != "local" {
+        cli_parts.push(format!("--mode={}", shell_quote(at.mode)));
+    }
+    if at.several {
+        cli_parts.push(format!("--project={}", shell_quote(at.project)));
+    }
+    cli_parts.push(format!("--run={}", shell_quote(&d.run.name)));
+    cli_parts.push(format!("--snap={}", at.snapshot));
+    cli_parts.push("health".to_owned());
     // As JSON, so that no name can end the string early.
     let quoted = |s: &str| serde_json::Value::from(s).to_string();
     Ledger {
@@ -238,7 +251,7 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
         checks: checks(h),
         fork: d.parent.as_ref().map(|p| format!("{} @ {}", p.name, format::steps(p.link.fork_step))),
         blend: blend(&d.run.checkpoint_inputs),
-        cli: format!("trk query {mode}{project}--run {} --snap {} health", d.run.name, at.snapshot),
+        cli: cli_parts.join(" "),
         // Always with its project: whoever reads it may talk to a store with several.
         mcp: format!(
             "run_health(project={}, run={}, snapshot={})",
@@ -246,6 +259,68 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
             quoted(&d.run.name),
             at.snapshot
         ),
+    }
+}
+
+/// MCP tool names emitted by [`env_mcp_call`], kept in sync with `trk-mcp`.
+pub const ENV_MCP_TOOLS: [&str; 2] = ["run_health", "list_runs"];
+
+/// Minimal POSIX shell quoting: leaves safe tokens unquoted and wraps anything else in single quotes.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+'))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Builds a reproducible `trk query` command for the Settings → Environment pane.
+///
+/// Preserves the active store's real mode (falling back to `file` only when mode is empty), emits
+/// `--data=<dir>` when reading a directory directly, omits `--mode` only for non-direct `local`
+/// stores (the CLI default), and uses `--flag=<quoted>` so values starting with `-` or containing
+/// whitespace/quotes parse safely.
+pub fn env_cli_command(
+    mode: &str,
+    data_dir: Option<&str>,
+    project: &str,
+    run: Option<&str>,
+    snap: Option<i64>,
+) -> String {
+    let mut parts = vec!["trk query".to_owned()];
+    if let Some(dir) = data_dir {
+        let effective_mode = if mode.is_empty() { "file" } else { mode };
+        parts.push(format!("--mode={}", shell_quote(effective_mode)));
+        parts.push(format!("--data={}", shell_quote(dir)));
+    } else if !mode.is_empty() && mode != "local" {
+        parts.push(format!("--mode={}", shell_quote(mode)));
+    }
+    parts.push(format!("--project={}", shell_quote(project)));
+    if let Some(r) = run {
+        parts.push(format!("--run={}", shell_quote(r)));
+    }
+    if let Some(s) = snap {
+        parts.push(format!("--snap={s}"));
+    }
+    if run.is_some() {
+        parts.push("\"SELECT * FROM runs LIMIT 20\"".to_owned());
+    } else {
+        parts.push("\"SELECT name, state, step FROM runs LIMIT 20\"".to_owned());
+    }
+    parts.join(" ")
+}
+
+/// Builds a reproducible MCP tool call for the Settings → Environment pane using registered `trk-mcp` tool names.
+pub fn env_mcp_call(project: &str, run: Option<&str>, snap: Option<i64>) -> String {
+    let quoted = |s: &str| serde_json::Value::from(s).to_string();
+    match run {
+        Some(r) => match snap {
+            Some(s) => format!("run_health(project={}, run={}, snapshot={s})", quoted(project), quoted(r)),
+            None => format!("run_health(project={}, run={})", quoted(project), quoted(r)),
+        },
+        None => format!("list_runs(project={}, limit=20)", quoted(project)),
     }
 }
 
@@ -318,8 +393,15 @@ mod tests {
     use crate::panels::tests::detail;
     use trk_core::api::{LayerCheck, LossCheck, NanCheck, SpikeCheck, TopSpike};
 
-    const AT: Place<'_> =
-        Place { snapshot: 4, live: true, mode: "local", project: "east", several: false, now_ms: 1_000_000 };
+    const AT: Place<'_> = Place {
+        snapshot: 4,
+        live: true,
+        mode: "local",
+        data_dir: None,
+        project: "east",
+        several: false,
+        now_ms: 1_000_000,
+    };
 
     fn healthy() -> Health {
         Health {
@@ -343,7 +425,7 @@ mod tests {
             ["✓ 0", "✓ 0", "✓ pass (σ=0.014)", "✓ pass (48/48 layers updating)", "✓ 0 gaps in Lineage"]
         );
         assert!(l.checks.iter().all(|c| c.tone == Tone::Good && c.inspect.is_none()));
-        assert_eq!(l.cli, "trk query --run hero --snap 4 health");
+        assert_eq!(l.cli, "trk query --run=hero --snap=4 health");
         assert_eq!(l.mcp, r#"run_health(project="east", run="hero", snapshot=4)"#);
 
         d.run.git_dirty = true;
@@ -372,8 +454,27 @@ mod tests {
             ["⚠ 1,400 (att #1, #2, #4, …)", "✓ 0", "× frozen loss", "× 2 of 48 L02 L31", "× 2 (1,000..4,999 …)"]
         );
         assert_eq!(l.checks[0].inspect, Some(Kinds::Nans));
-        assert_eq!(l.cli, "trk query --mode file --project east --run hero --snap 4 health");
+        assert_eq!(l.cli, "trk query --mode=file --project=east --run=hero --snap=4 health");
         assert_eq!(texts(&l.provenance)[1], "snap=4 (pinned) · mode=Mem/File");
+
+        // Direct --dir stores include --data=<quoted> and preserve real mode + POSIX quoting for special names.
+        let mut tricky = d.clone();
+        tricky.run.name = "-dash run".into();
+        let l_file_dir = build(
+            &tricky,
+            Some(&bad),
+            Place { mode: "file", data_dir: Some("/tmp/my store"), project: "east's proj", several: true, ..AT },
+        );
+        assert_eq!(
+            l_file_dir.cli,
+            "trk query --mode=file --data='/tmp/my store' --project='east'\\''s proj' --run='-dash run' --snap=4 health"
+        );
+        let l_local_dir = build(
+            &tricky,
+            Some(&bad),
+            Place { mode: "local", data_dir: Some("/tmp/local-store"), several: false, ..AT },
+        );
+        assert_eq!(l_local_dir.cli, "trk query --mode=local --data=/tmp/local-store --run='-dash run' --snap=4 health");
 
         // A run that logs neither is not reported as sound.
         let l = build(&d, Some(&Health::default()), AT);
@@ -440,5 +541,41 @@ mod tests {
         };
         let p = trust_pill(&d, Ok(Some(&with_hits)), true, 3, 14, AT.now_ms);
         assert_eq!((p.label.as_str(), p.tone), ("× Ledger", Tone::Bad));
+    }
+
+    #[test]
+    fn env_cli_and_mcp_snippets_emit_valid_flags_and_quoting() {
+        // File store via direct --dir emits --mode=file --data=... and quotes paths/names with spaces or quotes.
+        let cli = env_cli_command("file", Some("/tmp/my store"), "east's proj", Some("run 1"), Some(7));
+        assert_eq!(
+            cli,
+            "trk query --mode=file --data='/tmp/my store' --project='east'\\''s proj' --run='run 1' --snap=7 \"SELECT * FROM runs LIMIT 20\""
+        );
+        // Local store opened directly with --dir must keep --mode=local (never rewrite to file).
+        assert_eq!(
+            env_cli_command("local", Some("/tmp/local-store"), "east", Some("-dash-run"), None),
+            "trk query --mode=local --data=/tmp/local-store --project=east --run=-dash-run \"SELECT * FROM runs LIMIT 20\""
+        );
+        // Empty mode with --dir falls back to --mode=file.
+        assert_eq!(
+            env_cli_command("", Some("/tmp/store"), "east", None, None),
+            "trk query --mode=file --data=/tmp/store --project=east \"SELECT name, state, step FROM runs LIMIT 20\""
+        );
+        // Cluster mode emits --mode=cluster without --data.
+        assert_eq!(
+            env_cli_command("cluster", None, "east", None, None),
+            "trk query --mode=cluster --project=east \"SELECT name, state, step FROM runs LIMIT 20\""
+        );
+        // Local mode without --dir is the CLI default and omits --mode.
+        assert_eq!(
+            env_cli_command("local", None, "east", Some("hero"), None),
+            "trk query --project=east --run=hero \"SELECT * FROM runs LIMIT 20\""
+        );
+        // MCP snippets use registered tool names with JSON-escaped arguments.
+        assert_eq!(
+            env_mcp_call("east \"prod\"", Some("hero"), Some(12)),
+            "run_health(project=\"east \\\"prod\\\"\", run=\"hero\", snapshot=12)"
+        );
+        assert_eq!(env_mcp_call("east", None, None), "list_runs(project=\"east\", limit=20)");
     }
 }

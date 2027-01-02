@@ -2,13 +2,13 @@
 //! problem banner, SQL drawer (`Shift+S`), and opt-in developer telemetry footer.
 
 use crate::state::{AppState, compute_badge};
-use crate::theme::{Colors, font, size};
-use rune::{El, ScrollSpec, col, el, row, text, text_input};
+use crate::theme::{Colors, font, radius, size};
+use rune::{Color, El, LineCap, ScrollSpec, Shape, canvas, col, el, row, text, text_input};
 use trk_core::api::{SQL_PRESETS, ViewName};
 use trk_viz_scene::{
     evals::{EvalMode, EvalSort},
-    format,
-    link::{Align, BandMode, Colormap, ComputePolicy, Screen, Theme},
+    format, heat,
+    link::{Align, BandMode, Colormap, Screen},
 };
 
 /// Hairline vertical divider inside a horizontal bar.
@@ -16,11 +16,103 @@ pub fn vsep(c: &Colors) -> El {
     el().w(1.0).h(14.0).mx(6.0).fill(c.hairline)
 }
 
-/// Compact wireframe button styled with hover fill and optional active bottom accent bar.
+/// Crisp vector gear icon (`12x12`) for the top-bar Settings button.
+pub fn gear_icon(color: Color) -> El {
+    let mut shape = Shape::new();
+    let cx = 6.0_f32;
+    let cy = 6.0_f32;
+    let mid = 3.8_f32;
+    let inner = 1.9_f32;
+    let outer = 5.5_f32;
+    let draw_ring = |mut sh: Shape, r: f32, width: f32| -> Shape {
+        let pts: Vec<[f32; 2]> = (0..=16)
+            .map(|i| {
+                let a = std::f32::consts::TAU * (i as f32 / 16.0);
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect();
+        for w in pts.windows(2) {
+            sh = sh.segment(w[0], w[1], width, LineCap::Round, color);
+        }
+        sh
+    };
+    shape = draw_ring(shape, mid, 1.25);
+    shape = draw_ring(shape, inner, 1.05);
+    for i in 0..8 {
+        let a = std::f32::consts::TAU * (i as f32 / 8.0);
+        let (dx, dy) = (a.cos(), a.sin());
+        shape = shape.segment(
+            [cx + dx * (mid - 0.3), cy + dy * (mid - 0.3)],
+            [cx + dx * outer, cy + dy * outer],
+            1.35,
+            LineCap::Butt,
+            color,
+        );
+    }
+    shape = shape.view_box(12.0, 12.0);
+    canvas(shape).w(12.0).h(12.0)
+}
+
+/// Flat monospace keycap pill (`4 px` radius).
+pub fn keycap(label: &str, c: &Colors) -> El {
+    row()
+        .h(18.0)
+        .px(5.0)
+        .items_center()
+        .radius(radius::CONTROL)
+        .fill(c.bg_input)
+        .border(1.0, c.hairline_strong)
+        .child(text(label).font(font::TICK).color(c.ink_secondary))
+}
+
+/// Inline gradient swatch showing the exact shader LUT for `map`.
+pub fn colormap_swatch(map: Colormap, c: &Colors) -> El {
+    let ramp = heat::ramp(map, 6);
+    let mut strip = row().w(20.0).h(8.0).radius(1.0).border(1.0, c.hairline_strong);
+    for (idx, px) in ramp.into_iter().enumerate() {
+        let [r, g, b, _] = px.to_le_bytes();
+        let mut slice = el().grow(1.0).h_full().fill(Color::srgba_u8(r, g, b, 255));
+        if map == Colormap::LogRatio && idx == 3 {
+            slice = slice.border_sides([0.0, 0.0, 0.0, 1.0], Color::srgba_u8(255, 255, 255, 180));
+        }
+        strip = strip.child(slice);
+    }
+    strip
+}
+
+/// Flat Zed-normalized bordered action chip (`4 px` radius; active uses `accent_tint` + `accent_active`).
+pub fn chip_btn(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    active: bool,
+    c: &Colors,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut b = row()
+        .key(key.into())
+        .role("button")
+        .h(20.0)
+        .px(8.0)
+        .items_center()
+        .radius(radius::CONTROL)
+        .fill(if active { c.accent_tint } else { c.bg_canvas })
+        .border(1.0, if active { c.accent_active } else { c.hairline_strong })
+        .hover(c.bg_hover)
+        .on_press(on_press)
+        .child(text(label.into()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
+    if active {
+        b = b.border_sides([1.0, 1.0, 2.0, 1.0], c.accent_active);
+    }
+    b
+}
+
+/// Compact wireframe top-bar tab/action button with `accent_tint` + `2 px` bottom accent bar when active,
+/// or muted `hairline_strong` bottom indicator when `muted_origin` is set (origin tab in Settings mode).
 pub fn bar_btn(
     key: impl Into<String>,
     label: impl Into<String>,
     active: bool,
+    muted_origin: bool,
     c: &Colors,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
@@ -29,13 +121,15 @@ pub fn bar_btn(
         .key(key.into())
         .role("button")
         .h_full()
-        .px(7.0)
+        .px(8.0)
         .items_center()
         .hover(c.bg_hover)
         .on_press(on_press)
-        .child(text(label.into()).font(if active { font::UI_BOLD } else { font::UI }).color(ink));
+        .child(text(label.into()).font(font::UI).color(ink));
     if active {
-        b = b.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+        b = b.fill(c.accent_tint).border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+    } else if muted_origin {
+        b = b.border_sides([0.0, 0.0, 2.0, 0.0], c.hairline_strong);
     }
     b
 }
@@ -73,16 +167,25 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
         )
         .child(vsep(c));
 
+    let in_settings = s.scene.settings;
     // Clean screen tabs without `1:`..`7:` numeric prefixes (1-7 hotkeys remain active).
     for screen in Screen::ALL {
-        let active = s.scene.screen == screen;
-        left =
-            left.child(bar_btn(format!("tab-{}", screen.word()), screen.name(), active, c, move |s: &mut AppState| {
+        let is_current = s.scene.screen == screen;
+        let active = is_current && !in_settings;
+        let muted_origin = is_current && in_settings;
+        left = left.child(bar_btn(
+            format!("tab-{}", screen.word()),
+            screen.name(),
+            active,
+            muted_origin,
+            c,
+            move |s: &mut AppState| {
                 s.go(screen);
-            }));
+            },
+        ));
     }
 
-    // Quiet right actions (Spotify / Linear inspired): [pinned snap] | SQL | Display ▾ | Settings
+    // Quiet right actions (Zed / Linear inspired): [pinned snap] | SQL | Display ▾ | ⚙ Settings
     let mut right = row().items_center().h_full().pr(8.0).gap(2.0);
     if let Some(snap) = s.scene.snap {
         right = right
@@ -93,6 +196,7 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
                     .h(22.0)
                     .px(8.0)
                     .items_center()
+                    .radius(radius::CONTROL)
                     .fill(c.bg_canvas)
                     .border(1.0, c.spike_amber)
                     .hover(c.bg_hover)
@@ -106,33 +210,55 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
             .child(vsep(c));
     }
 
-    right = right.child(bar_btn("btn-sql", "SQL", s.scene.sql.open, c, |s: &mut AppState| {
-        s.toggle_sql();
+    let sql_active = !in_settings && s.scene.sql.open;
+    right = right.child(bar_btn("btn-sql", "SQL", sql_active, false, c, |s: &mut AppState| {
+        if s.scene.settings {
+            s.scene.close_settings();
+            if !s.scene.sql.open {
+                s.toggle_sql();
+            } else {
+                s.mark_dirty();
+            }
+        } else {
+            s.toggle_sql();
+        }
     }));
 
-    if s.scene.screen.has_display_options() {
+    if !in_settings && s.scene.screen.has_display_options() {
         right = right.child(vsep(c)).child(bar_btn(
             "btn-display",
             "Display ▾",
             s.scene.display_menu,
+            false,
             c,
             |s: &mut AppState| {
                 s.scene.display_menu = !s.scene.display_menu;
                 if s.scene.display_menu {
-                    s.scene.settings = false;
+                    s.close_settings();
+                } else {
+                    s.mark_dirty();
                 }
-                s.mark_dirty();
             },
         ));
     }
 
-    right = right.child(vsep(c)).child(bar_btn("btn-settings", "Settings", s.scene.settings, c, |s: &mut AppState| {
-        s.scene.settings = !s.scene.settings;
-        if s.scene.settings {
-            s.scene.display_menu = false;
-        }
-        s.mark_dirty();
-    }));
+    let mut settings_btn = row()
+        .key("btn-settings")
+        .role("button")
+        .h_full()
+        .px(8.0)
+        .gap(5.0)
+        .items_center()
+        .hover(c.bg_hover)
+        .on_press(|s: &mut AppState| {
+            s.toggle_settings();
+        })
+        .child(gear_icon(if in_settings { c.accent_active } else { c.ink_secondary }))
+        .child(text("Settings").font(font::UI).color(if in_settings { c.ink_primary } else { c.ink_secondary }));
+    if in_settings {
+        settings_btn = settings_btn.fill(c.accent_tint).border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+    }
+    right = right.child(vsep(c)).child(settings_btn);
 
     row()
         .key("top-bar")
@@ -146,190 +272,65 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
         .child(right)
 }
 
-fn seg_btn(
+/// Wraps segmented buttons inside a crisp `4 px` rounded bordered frame, clipping child fills to the inner radius
+/// so square segment backgrounds never overwrite the outer rounded border.
+pub fn seg_group(items: Vec<El>, c: &Colors) -> El {
+    let mut inner = row().items_center().clip_rounded((radius::CONTROL - 1.0).max(0.0));
+    for item in items {
+        inner = inner.child(item);
+    }
+    row().radius(radius::CONTROL).border(1.0, c.hairline_strong).padding(1.0).fill(c.bg_panel).child(inner)
+}
+
+pub fn seg_btn(
     key: impl Into<String>,
     label: impl Into<String>,
     active: bool,
     c: &Colors,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    row()
+    let mut b = row()
         .key(key.into())
         .role("button")
-        .h(22.0)
+        .h(20.0)
         .px(8.0)
         .items_center()
-        .fill(if active { c.bg_selected } else { c.bg_canvas })
+        .fill(if active { c.accent_tint } else { c.bg_canvas })
         .hover(c.bg_hover)
         .on_press(on_press)
-        .child(text(label.into()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }))
+        .child(text(label.into()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
+    if active {
+        b = b.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+    }
+    b
 }
 
-/// Settings panel (`Ctrl+,` or top-right `Settings`), matching `design/trk-ui.fig`.
-pub fn settings_panel(s: &AppState, c: &Colors) -> Option<El> {
-    if !s.scene.settings {
-        return None;
-    }
-    let mode_word = match s.derived.runs.mode.as_str() {
-        "local" => "PG+Local",
-        "cluster" => "Cluster",
-        _ => "File",
-    };
-    let mode_label = if s.direct { format!("{mode_word} · direct") } else { mode_word.to_owned() };
-    let snap_now = s.derived.status.snapshot;
-    let snap_label = match s.scene.snap {
-        Some(sn) => format!("Pinned snap={sn} · Resume Live"),
-        None => match snap_now {
-            Some(sn) => format!("Live (snap={sn}) · Pin"),
-            None => "Live (head)".to_owned(),
-        },
-    };
-    let snap_ink = if s.scene.snap.is_some() { c.spike_amber } else { c.accent_active };
-
-    let theme_seg = row()
-        .border(1.0, c.hairline)
-        .child(seg_btn("set-theme-dark", "Dark", s.scene.theme == Theme::Dark, c, |s| {
-            s.scene.theme = Theme::Dark;
-            s.mark_dirty();
-        }))
-        .child(seg_btn("set-theme-light", "Light", s.scene.theme == Theme::Light, c, |s| {
-            s.scene.theme = Theme::Light;
-            s.mark_dirty();
-        }));
-
-    let mut cmap_seg = row().border(1.0, c.hairline);
-    for map in Colormap::ALL {
-        cmap_seg = cmap_seg.child(seg_btn(
-            format!("set-cmap-{}", map.name()),
-            map.name(),
-            s.scene.colormap == map,
-            c,
-            move |s| {
-                s.scene.colormap = map;
-                s.mark_dirty();
-            },
-        ));
-    }
-
-    let compute_ctrl = if s.scene.gpu_available {
-        let chosen = s.scene.chosen_compute();
-        let mut compute_seg = row().border(1.0, c.hairline);
-        for (pol, lbl) in [(ComputePolicy::Auto, "Auto"), (ComputePolicy::Gpu, "GPU"), (ComputePolicy::Cpu, "CPU")] {
-            compute_seg =
-                compute_seg.child(seg_btn(format!("set-compute-{}", pol.word()), lbl, chosen == pol, c, move |s| {
-                    s.scene.choose_compute(pol);
-                    s.mark_dirty();
-                }));
-        }
-        compute_seg
-    } else {
-        text("CPU (software kernels)").font(font::MONO).color(c.ink_muted)
-    };
-
-    let telemetry_seg = row()
-        .border(1.0, c.hairline)
-        .child(seg_btn("set-telemetry-off", "Off", !s.scene.show_telemetry, c, |s| {
-            s.scene.show_telemetry = false;
-            s.mark_dirty();
-        }))
-        .child(seg_btn("set-telemetry-on", "On", s.scene.show_telemetry, c, |s| {
-            s.scene.show_telemetry = true;
-            s.mark_dirty();
-        }));
-
-    let help_seg = row()
-        .border(1.0, c.hairline)
-        .child(seg_btn("set-help-off", "Off", !s.scene.help, c, |s| {
-            s.scene.help = false;
-            s.mark_dirty();
-        }))
-        .child(seg_btn("set-help-on", "On", s.scene.help, c, |s| {
-            s.scene.help = true;
-            s.mark_dirty();
-        }));
-
-    let section_row = |label: &'static str, ctrl: El| {
-        row()
-            .w_full()
-            .h(26.0)
-            .justify_between()
-            .items_center()
-            .child(text(label).font(font::UI).color(c.ink_primary))
-            .child(ctrl)
-    };
-
-    let col_left = col()
-        .grow(1.0)
-        .min_w(260.0)
+pub fn seg_btn_with_swatch(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    active: bool,
+    swatch: Option<El>,
+    c: &Colors,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut b = row()
+        .key(key.into())
+        .role("button")
+        .h(24.0)
+        .px(9.0)
         .gap(6.0)
-        .child(text("APPEARANCE").font(font::SMALL).color(c.ink_muted))
-        .child(section_row("Theme", theme_seg))
-        .child(section_row("Heatmap palette (LogRatio: MoE)", cmap_seg))
-        .child(el().h(4.0))
-        .child(text("PERFORMANCE & COMPUTE").font(font::SMALL).color(c.ink_muted))
-        .child(section_row("Compute backend", compute_ctrl));
-
-    let col_right = col()
-        .grow(1.0)
-        .min_w(260.0)
-        .gap(6.0)
-        .child(text("WORKSPACE & SNAPSHOT").font(font::SMALL).color(c.ink_muted))
-        .child(section_row("Storage mode", text(mode_label).font(font::MONO).color(c.ink_secondary)))
-        .child(section_row(
-            "Snapshot",
-            row()
-                .key("set-snap-toggle")
-                .role("button")
-                .h(22.0)
-                .px(8.0)
-                .items_center()
-                .border(1.0, c.hairline)
-                .fill(c.bg_canvas)
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.snap = if s.scene.snap.is_some() { None } else { snap_now };
-                    s.session.refresh_run();
-                    s.mark_dirty();
-                })
-                .child(text(snap_label).font(font::MONO).color(snap_ink)),
-        ))
-        .child(el().h(4.0))
-        .child(text("DEVELOPER & SHORTCUTS").font(font::SMALL).color(c.ink_muted))
-        .child(section_row("Render telemetry footer", telemetry_seg))
-        .child(section_row("Keyboard shortcuts bar", help_seg));
-
-    Some(
-        col()
-            .key("settings-panel")
-            .w_full()
-            .px(12.0)
-            .py(10.0)
-            .gap(8.0)
-            .fill(c.bg_panel)
-            .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline_strong)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(text("Settings").font(font::BRAND).color(c.ink_primary))
-                    .child(
-                        row()
-                            .key("btn-close-settings")
-                            .role("button")
-                            .px(6.0)
-                            .h(20.0)
-                            .items_center()
-                            .hover(c.bg_hover)
-                            .on_press(|s: &mut AppState| {
-                                s.scene.settings = false;
-                                s.mark_dirty();
-                            })
-                            .child(text("×").font(font::MONO).color(c.ink_secondary)),
-                    ),
-            )
-            .child(row().w_full().gap(24.0).child(col_left).child(el().w(1.0).fill(c.hairline)).child(col_right)),
-    )
+        .items_center()
+        .fill(if active { c.accent_tint } else { c.bg_panel })
+        .hover(c.bg_hover)
+        .on_press(on_press);
+    if let Some(sw) = swatch {
+        b = b.child(sw);
+    }
+    b = b.child(text(label.into()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
+    if active {
+        b = b.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+    }
+    b
 }
 
 /// Contextual `Display ▾` panel (Linear pattern), matching `design/trk-ui.fig`.
@@ -339,52 +340,64 @@ pub fn display_panel(s: &AppState, c: &Colors) -> Option<El> {
     }
     let mut controls = row().items_center().gap(16.0).min_w(0.0).shrink();
     let labelled = |lbl: &'static str, ctrl: El| {
-        row().items_center().gap(6.0).child(text(lbl).font(font::SMALL).color(c.ink_muted)).child(ctrl)
+        row().items_center().gap(6.0).child(text(lbl).font(font::SMALL).color(c.ink_secondary)).child(ctrl)
     };
 
     match s.scene.screen {
         Screen::Run => {
-            let mut view_seg = row().border(1.0, c.hairline);
-            for (v, lbl) in
+            let view_seg = seg_group(
                 [(ViewName::Lineage, "Lineage"), (ViewName::Execution, "Exec"), (ViewName::AllAttempts, "All")]
-            {
-                view_seg = view_seg.child(seg_btn(format!("disp-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
-                    s.scene.view = v;
-                    s.mark_dirty();
-                }));
-            }
-            let band_seg = row()
-                .border(1.0, c.hairline)
-                .child(seg_btn("disp-band-bands", "Bands", s.scene.band == BandMode::Bands, c, |s| {
-                    s.scene.band = BandMode::Bands;
-                    s.scene.writer = None;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-band-ranks", "Ranks", s.scene.band == BandMode::Ranks, c, |s| {
-                    s.scene.band = BandMode::Ranks;
-                    s.scene.writer = None;
-                    s.mark_dirty();
-                }));
-            let heat_seg = row()
-                .border(1.0, c.hairline)
-                .child(seg_btn("disp-heat-on", "On", s.scene.heatmap, c, |s| {
-                    s.scene.heatmap = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-heat-off", "Off", !s.scene.heatmap, c, |s| {
-                    s.scene.heatmap = false;
-                    s.mark_dirty();
-                }));
-            let tree_seg = row()
-                .border(1.0, c.hairline)
-                .child(seg_btn("disp-tree-on", "On", s.scene.tree, c, |s| {
-                    s.scene.tree = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-tree-off", "Off", !s.scene.tree, c, |s| {
-                    s.scene.tree = false;
-                    s.mark_dirty();
-                }));
+                    .into_iter()
+                    .map(|(v, lbl)| {
+                        seg_btn(format!("disp-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
+                            s.scene.view = v;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let band_seg = seg_group(
+                vec![
+                    seg_btn("disp-band-bands", "Bands", s.scene.band == BandMode::Bands, c, |s| {
+                        s.scene.band = BandMode::Bands;
+                        s.scene.writer = None;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-band-ranks", "Ranks", s.scene.band == BandMode::Ranks, c, |s| {
+                        s.scene.band = BandMode::Ranks;
+                        s.scene.writer = None;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
+            let heat_seg = seg_group(
+                vec![
+                    seg_btn("disp-heat-on", "On", s.scene.heatmap, c, |s| {
+                        s.scene.heatmap = true;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-heat-off", "Off", !s.scene.heatmap, c, |s| {
+                        s.scene.heatmap = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
+            let tree_seg = seg_group(
+                vec![
+                    seg_btn("disp-tree-on", "On", s.scene.tree, c, |s| {
+                        s.scene.tree = true;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-tree-off", "Off", !s.scene.tree, c, |s| {
+                        s.scene.tree = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
             controls = controls
                 .child(labelled("Attempt", view_seg))
                 .child(labelled("Series", band_seg))
@@ -392,106 +405,126 @@ pub fn display_panel(s: &AppState, c: &Colors) -> Option<El> {
                 .child(labelled("Tree", tree_seg));
         }
         Screen::Routing => {
-            let mut view_seg = row().border(1.0, c.hairline);
-            for (v, lbl) in
+            let view_seg = seg_group(
                 [(ViewName::Lineage, "Lineage"), (ViewName::Execution, "Exec"), (ViewName::AllAttempts, "All")]
-            {
-                view_seg = view_seg.child(seg_btn(format!("disp-r-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
-                    s.scene.view = v;
-                    s.mark_dirty();
-                }));
-            }
-            let mut cmap_seg = row().border(1.0, c.hairline);
-            for map in Colormap::ALL {
-                cmap_seg = cmap_seg.child(seg_btn(
-                    format!("disp-r-cmap-{}", map.name()),
-                    map.name(),
-                    s.scene.colormap == map,
-                    c,
-                    move |s| {
-                        s.scene.colormap = map;
-                        s.mark_dirty();
-                    },
-                ));
-            }
+                    .into_iter()
+                    .map(|(v, lbl)| {
+                        seg_btn(format!("disp-r-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
+                            s.scene.view = v;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let cmap_seg = seg_group(
+                Colormap::ALL
+                    .into_iter()
+                    .map(|map| {
+                        seg_btn(
+                            format!("disp-r-cmap-{}", map.name()),
+                            map.name(),
+                            s.scene.colormap == map,
+                            c,
+                            move |s| {
+                                s.scene.colormap = map;
+                                s.mark_dirty();
+                            },
+                        )
+                    })
+                    .collect(),
+                c,
+            );
             controls = controls.child(labelled("Attempt", view_seg)).child(labelled("Palette", cmap_seg));
         }
         Screen::Compare => {
-            let mut align_seg = row().border(1.0, c.hairline);
-            for (a, lbl) in [(Align::Step, "Step"), (Align::Fork, "Fork"), (Align::Tokens, "Tokens")] {
-                align_seg = align_seg.child(seg_btn(
-                    format!("disp-c-align-{lbl}"),
-                    lbl,
-                    s.scene.compare.align == a,
-                    c,
-                    move |s| {
-                        s.scene.compare.align = a;
+            let align_seg = seg_group(
+                [(Align::Step, "Step"), (Align::Fork, "Fork"), (Align::Tokens, "Tokens")]
+                    .into_iter()
+                    .map(|(a, lbl)| {
+                        seg_btn(format!("disp-c-align-{lbl}"), lbl, s.scene.compare.align == a, c, move |s| {
+                            s.scene.compare.align = a;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let cfg_seg = seg_group(
+                vec![
+                    seg_btn("disp-c-cfg-on", "On", s.scene.compare.config, c, |s| {
+                        s.scene.compare.config = true;
                         s.mark_dirty();
-                    },
-                ));
-            }
-            let cfg_seg = row()
-                .border(1.0, c.hairline)
-                .child(seg_btn("disp-c-cfg-on", "On", s.scene.compare.config, c, |s| {
-                    s.scene.compare.config = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-c-cfg-off", "Off", !s.scene.compare.config, c, |s| {
-                    s.scene.compare.config = false;
-                    s.mark_dirty();
-                }));
-            let delta_seg = row()
-                .border(1.0, c.hairline)
-                .child(seg_btn("disp-c-delta-on", "On", s.scene.compare.delta, c, |s| {
-                    s.scene.compare.delta = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-c-delta-off", "Off", !s.scene.compare.delta, c, |s| {
-                    s.scene.compare.delta = false;
-                    s.mark_dirty();
-                }));
+                    }),
+                    seg_btn("disp-c-cfg-off", "Off", !s.scene.compare.config, c, |s| {
+                        s.scene.compare.config = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
+            let delta_seg = seg_group(
+                vec![
+                    seg_btn("disp-c-delta-on", "On", s.scene.compare.delta, c, |s| {
+                        s.scene.compare.delta = true;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-c-delta-off", "Off", !s.scene.compare.delta, c, |s| {
+                        s.scene.compare.delta = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
             controls = controls
                 .child(labelled("Align", align_seg))
                 .child(labelled("Config Diff", cfg_seg))
                 .child(labelled("B − A", delta_seg));
         }
         Screen::Evals => {
-            let mut mode_seg = row().border(1.0, c.hairline);
-            for m in EvalMode::ALL {
-                mode_seg = mode_seg.child(seg_btn(
-                    format!("disp-e-mode-{}", m.word()),
-                    m.label(),
-                    s.scene.evals.mode == m,
-                    c,
-                    move |s| {
-                        s.scene.evals.mode = m;
+            let mode_seg = seg_group(
+                EvalMode::ALL
+                    .into_iter()
+                    .map(|m| {
+                        seg_btn(format!("disp-e-mode-{}", m.word()), m.label(), s.scene.evals.mode == m, c, move |s| {
+                            s.scene.evals.mode = m;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let sort_seg = seg_group(
+                EvalSort::ALL
+                    .into_iter()
+                    .map(|st| {
+                        seg_btn(
+                            format!("disp-e-sort-{}", st.word()),
+                            st.label(),
+                            s.scene.evals.sort == st,
+                            c,
+                            move |s| {
+                                s.scene.evals.sort = st;
+                                s.mark_dirty();
+                            },
+                        )
+                    })
+                    .collect(),
+                c,
+            );
+            let drawer_seg = seg_group(
+                vec![
+                    seg_btn("disp-e-drawer-on", "On", s.scene.evals.drawer, c, |s| {
+                        s.scene.evals.drawer = true;
                         s.mark_dirty();
-                    },
-                ));
-            }
-            let mut sort_seg = row().border(1.0, c.hairline);
-            for st in EvalSort::ALL {
-                sort_seg = sort_seg.child(seg_btn(
-                    format!("disp-e-sort-{}", st.word()),
-                    st.label(),
-                    s.scene.evals.sort == st,
-                    c,
-                    move |s| {
-                        s.scene.evals.sort = st;
+                    }),
+                    seg_btn("disp-e-drawer-off", "Off", !s.scene.evals.drawer, c, |s| {
+                        s.scene.evals.drawer = false;
                         s.mark_dirty();
-                    },
-                ));
-            }
-            let drawer_seg = row()
-                .border(1.0, c.hairline)
-                .child(seg_btn("disp-e-drawer-on", "On", s.scene.evals.drawer, c, |s| {
-                    s.scene.evals.drawer = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-e-drawer-off", "Off", !s.scene.evals.drawer, c, |s| {
-                    s.scene.evals.drawer = false;
-                    s.mark_dirty();
-                }));
+                    }),
+                ],
+                c,
+            );
             controls = controls
                 .child(labelled("Values", mode_seg))
                 .child(labelled("Sort", sort_seg))
@@ -562,11 +595,12 @@ pub fn project_picker_bar(s: &AppState, c: &Colors) -> Option<El> {
                 row()
                     .key(format!("pick-proj-{proj}"))
                     .role("button")
-                    .h(18.0)
-                    .px(6.0)
+                    .h(20.0)
+                    .px(7.0)
                     .items_center()
-                    .fill(if active { c.bg_selected } else { c.bg_canvas })
-                    .border(1.0, if active { c.accent_active } else { c.hairline })
+                    .radius(radius::CONTROL)
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .border(1.0, if active { c.accent_active } else { c.hairline_strong })
                     .hover(c.bg_hover)
                     .on_press(move |s: &mut AppState| {
                         s.select_project(name.clone());
@@ -589,7 +623,7 @@ pub fn project_picker_bar(s: &AppState, c: &Colors) -> Option<El> {
                 s.project_menu_open = false;
                 s.mark_dirty();
             })
-            .child(text("[×]").font(font::MONO).color(c.ink_muted)),
+            .child(text("×").font(font::MONO).color(c.ink_muted)),
     );
     Some(bar)
 }
@@ -617,15 +651,18 @@ pub fn problem_bar(s: &AppState, c: &Colors) -> Option<El> {
                 row()
                     .key("btn-retry")
                     .role("button")
-                    .px(6.0)
+                    .px(8.0)
                     .h(18.0)
                     .items_center()
+                    .radius(radius::CONTROL)
+                    .fill(c.bg_canvas)
+                    .border(1.0, c.hairline_strong)
                     .hover(c.bg_hover)
                     .on_press(|s: &mut AppState| {
                         s.session.retry();
                         s.mark_dirty();
                     })
-                    .child(text("[Retry Now]").font(font::UI).color(c.ink_primary)),
+                    .child(text("Retry Now").font(font::SMALL).color(c.ink_primary)),
             ),
     )
 }
@@ -646,34 +683,44 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(text("SQL>").font(font::MONO_BOLD).color(c.ink_secondary))
         .child(
-            row().grow(1.0).min_w(0.0).h(20.0).px(6.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.sql_edit, font::MONO)
-                    .key("sql-input")
-                    .label("SQL query")
-                    .placeholder("SELECT … FROM runs | anomalies | routing | metrics", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.sql_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.sql.text = s.sql_edit.text.clone();
-                        s.scene.sql.preset = None;
-                        s.mark_dirty();
-                    })
-                    .on_submit(|s: &mut AppState, _| s.run_sql()),
-            ),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h(20.0)
+                .px(6.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
+                .child(
+                    text_input(&s.sql_edit, font::MONO)
+                        .key("sql-input")
+                        .label("SQL query")
+                        .placeholder("SELECT … FROM runs | anomalies | routing | metrics", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.sql_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.sql.text = s.sql_edit.text.clone();
+                            s.scene.sql.preset = None;
+                            s.mark_dirty();
+                        })
+                        .on_submit(|s: &mut AppState, _| s.run_sql()),
+                ),
         )
         .child(
             row()
                 .key("btn-sql-run")
                 .role("button")
                 .h(20.0)
-                .px(8.0)
+                .px(9.0)
                 .items_center()
-                .fill(c.bg_selected)
+                .radius(radius::CONTROL)
+                .fill(c.accent_tint)
                 .border(1.0, c.accent_active)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| s.run_sql())
-                .child(text("[Run]").font(font::UI_BOLD).color(c.ink_primary)),
+                .child(text("Run").font(font::SMALL).color(c.ink_primary)),
         )
         .child(
             row()
@@ -682,12 +729,13 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
                 .h(20.0)
                 .px(6.0)
                 .items_center()
+                .radius(radius::CONTROL)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
                     s.scene.sql.open = false;
                     s.mark_dirty();
                 })
-                .child(text("[×]").font(font::MONO).color(c.ink_secondary)),
+                .child(text("×").font(font::MONO).color(c.ink_secondary)),
         );
 
     // Preset chips + status readout row.
@@ -707,10 +755,11 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
                 .key(format!("sql-preset-{idx}"))
                 .role("button")
                 .h(18.0)
-                .px(6.0)
+                .px(7.0)
                 .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if active { c.accent_active } else { c.hairline })
+                .radius(radius::CONTROL)
+                .fill(if active { c.accent_tint } else { c.bg_canvas })
+                .border(1.0, if active { c.accent_active } else { c.hairline_strong })
                 .hover(c.bg_hover)
                 .on_press(move |s: &mut AppState| s.choose_sql_preset(idx))
                 .child(text(preset.name).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary })),
@@ -736,8 +785,11 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
                 .key("btn-sql-copy")
                 .role("button")
                 .h(18.0)
-                .px(6.0)
+                .px(7.0)
                 .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     if !s.derived.sql.tsv.is_empty() {
@@ -745,7 +797,7 @@ pub fn sql_drawer(s: &AppState, c: &Colors) -> Option<El> {
                         s.set_toast(format!("Copied {} SQL rows as TSV", s.derived.sql.total_rows));
                     }
                 })
-                .child(text("[Copy TSV]").font(font::SMALL).color(c.ink_primary)),
+                .child(text("Copy TSV").font(font::SMALL).color(c.ink_primary)),
         ),
     );
 
