@@ -1,0 +1,48 @@
+{{- $router := default (dict) .Values.router -}}
+{{- $hpa := default (dict) $router.autoscaling -}}
+{{- if and (eq (include "trk.routerActive" .) "true") $hpa.enabled }}
+{{- $minReplicas := int (default 2 $hpa.minReplicas) -}}
+{{- $maxReplicas := int (default 10 $hpa.maxReplicas) -}}
+{{- if lt $maxReplicas $minReplicas -}}
+  {{- fail "router.autoscaling.maxReplicas must be >= router.autoscaling.minReplicas" -}}
+{{- end -}}
+{{- $routerName := include "trk.routerName" . -}}
+{{- $hasCpu := not (kindIs "invalid" $hpa.targetCPUUtilizationPercentage) -}}
+{{- $hasMem := not (kindIs "invalid" $hpa.targetMemoryUtilizationPercentage) -}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $routerName | quote }}
+  labels:
+    {{- include "trk.routerSelectorLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $routerName | quote }}
+  minReplicas: {{ $minReplicas }}
+  maxReplicas: {{ $maxReplicas }}
+  {{- if or $hasCpu $hasMem }}
+  metrics:
+    {{- if $hasCpu }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ int $hpa.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if $hasMem }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ int $hpa.targetMemoryUtilizationPercentage }}
+    {{- end }}
+  {{- end }}
+  {{- with $hpa.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,60 @@
+# Production preset: Amazon EKS with IAM Roles for Service Accounts (IRSA).
+#
+# Runtime note (Phase 3a-2 / P3a-2):
+#   This preset provisions the IAM-annotated Kubernetes ServiceAccount, mounts the projected OIDC
+#   token ONLY onto tracker server pods (stateless HAProxy router pods keep
+#   `automountServiceAccountToken: false`), and omits static `TRK_S3_ACCESS_KEY` / `TRK_S3_SECRET_KEY`
+#   environment variables. Keyless WebIdentity / Pod Identity credential loading in `trk-store`
+#   activates automatically once P3a-2 (`AmazonS3Builder::from_env()`) is present in the server image.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL      (e.g. postgres://trk:...@rds.internal:5432/trk?sslmode=verify-full)
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+serviceAccount:
+  create: true
+  name: experiment-tracker
+  automountServiceAccountToken: true
+  annotations:
+    # Replace with the IAM Role ARN output by deploy/terraform/modules/aws (`irsa_role_arn`).
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/experiment-tracker-s3
+
+s3:
+  # Use `podIdentity` instead of `irsa` when using the EKS Pod Identity Agent addon.
+  authMode: irsa
+  endpoint: https://s3.us-east-1.amazonaws.com
+  bucket: my-org-trk-objects
+  region: us-east-1
+  prefix: ""
+  virtualHostedStyle: true
+  allowHttp: false
+  createBucket: false
+  sse: AES256
+  sseKmsKeyId: ""
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi

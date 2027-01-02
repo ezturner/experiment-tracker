@@ -1,0 +1,49 @@
+# Production preset: Cloudflare R2 S3-compatible object storage.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL
+#   - TRK_S3_ACCESS_KEY     (Cloudflare R2 S3 Access Key ID)
+#   - TRK_S3_SECRET_KEY     (Cloudflare R2 S3 Secret Access Key)
+#
+# R2 specifics:
+#   - Endpoint uses your 32-character Cloudflare Account ID (or `.eu.r2.cloudflarestorage.com` for EU jurisdiction).
+#   - Signing region MUST be `auto`.
+#   - Bucket-scoped R2 API tokens cannot call CreateBucket; keep `createBucket: false`.
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+s3:
+  authMode: secret
+  # Replace 0123456789abcdef0123456789abcdef with your Cloudflare Account ID.
+  endpoint: https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com
+  bucket: trk-objects
+  region: auto
+  virtualHostedStyle: false
+  allowHttp: false
+  createBucket: false
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi

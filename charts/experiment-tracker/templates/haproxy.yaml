@@ -1,23 +1,28 @@
-{{- if eq .Values.mode "cluster" }}
+{{- if eq (include "trk.routerActive" .) "true" }}
+{{- $router := default (dict) .Values.router -}}
+{{- $timeouts := default (dict) $router.timeouts -}}
+{{- $routerMetrics := default (dict) $router.metrics -}}
+{{- $clusterDomain := default "cluster.local" $router.clusterDomain -}}
+{{- $serverBase := include "trk.fullname" . -}}
+{{- $peersName := include "trk.peersName" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-router
+  name: {{ include "trk.routerName" . | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: router
+    {{- include "trk.routerSelectorLabels" . | nindent 4 }}
 data:
   haproxy.cfg: |
     global
-        maxconn 4096
+        maxconn {{ int (default 4096 $router.maxconn) }}
 
     defaults
         mode http
-        timeout connect 3s
-        timeout client 120s
-        timeout server 120s
-        timeout tunnel 3600s
-        timeout check 3s
+        timeout connect {{ default "3s" $timeouts.connect }}
+        timeout client {{ default "120s" $timeouts.client }}
+        timeout server {{ default "120s" $timeouts.server }}
+        timeout tunnel {{ default "3600s" $timeouts.tunnel }}
+        timeout check {{ default "3s" $timeouts.check }}
 
     resolvers kube
         parse-resolv-conf
@@ -26,14 +31,30 @@ data:
 
     frontend api
         bind :8080
+        {{- if $router.trustedProxyCidrs }}
+        # Preserve X-Forwarded-For / X-Real-IP from trusted L7 gateways; strip spoofed headers from direct callers.
+        acl trusted_proxy src {{ join " " $router.trustedProxyCidrs }}
+        http-request del-header x-forwarded-for if !trusted_proxy
+        http-request del-header x-real-ip if !trusted_proxy
+        option forwardfor
+        {{- else }}
         # Strip client-supplied forwarding headers and stamp the true peer IP for per-client watch caps.
         http-request del-header x-forwarded-for
         http-request del-header x-real-ip
         option forwardfor
+        {{- end }}
         acl is_watch path -i /v1/watch
         acl is_run_stream path_reg ^/v1/projects/[^/]+/runs/[^/]+/stream$
         use_backend trackers_watch if is_watch or is_run_stream
         default_backend trackers
+    {{- if $routerMetrics.enabled }}
+
+    frontend metrics
+        bind :{{ int (default 8404 $routerMetrics.port) }}
+        no log
+        http-request use-service prometheus-exporter if { path /metrics }
+        http-request return status 404
+    {{- end }}
 
     backend trackers
         # /v1/projects/<project>/runs/<run>/... has an empty first field.
@@ -44,9 +65,9 @@ data:
         hash-type consistent
         option httpchk GET /readyz
         http-check expect status 200
-        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none maxconn 1024
+        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none maxconn {{ int (default 1024 $router.serverMaxconn) }}
         {{- range $i := until (int .Values.replicaCount) }}
-        server trk-{{ $i }} {{ $.Release.Name }}-{{ $i }}.{{ $.Release.Name }}-peers.{{ $.Release.Namespace }}.svc.{{ $.Values.router.clusterDomain }}:8080 id {{ add1 $i }}
+        server trk-{{ $i }} {{ $serverBase }}-{{ $i }}.{{ $peersName }}.{{ $.Release.Namespace }}.svc.{{ $clusterDomain }}:8080 id {{ add1 $i }}
         {{- end }}
 
     backend trackers_watch
@@ -57,8 +78,8 @@ data:
         hash-type consistent
         option httpchk GET /readyz
         http-check expect status 200
-        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none maxconn 512
+        default-server check inter 2s fall 2 rise 1 resolvers kube init-addr none maxconn {{ int (default 512 $router.watchMaxconn) }}
         {{- range $i := until (int .Values.replicaCount) }}
-        server trk-{{ $i }} {{ $.Release.Name }}-{{ $i }}.{{ $.Release.Name }}-peers.{{ $.Release.Namespace }}.svc.{{ $.Values.router.clusterDomain }}:8080 id {{ add1 $i }}
+        server trk-{{ $i }} {{ $serverBase }}-{{ $i }}.{{ $peersName }}.{{ $.Release.Namespace }}.svc.{{ $clusterDomain }}:8080 id {{ add1 $i }}
         {{- end }}
 {{- end }}

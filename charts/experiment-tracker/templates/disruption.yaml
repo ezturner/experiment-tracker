@@ -1,20 +1,35 @@
-{{- if eq .Values.mode "cluster" }}
-{{- range $role, $count := dict "server" .Values.replicaCount "router" .Values.router.replicaCount }}
+{{- $disruption := default (dict) .Values.disruption -}}
+{{- $disruptionEnabled := ternary $disruption.enabled true (kindIs "bool" $disruption.enabled) -}}
+{{- if and (eq .Values.mode "cluster") $disruptionEnabled }}
+{{- $roles := dict "server" .Values.replicaCount -}}
+{{- if eq (include "trk.routerActive" .) "true" -}}
+  {{- $router := default (dict) .Values.router -}}
+  {{- $hpa := default (dict) $router.autoscaling -}}
+  {{- $routerCount := ternary (default 2 $hpa.minReplicas) (default 2 $router.replicaCount) (eq (default false $hpa.enabled) true) -}}
+  {{- $_ := set $roles "router" $routerCount -}}
+{{- end -}}
+{{- range $role, $count := $roles }}
 {{- if gt (int $count) 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ $.Release.Name }}-{{ $role }}
+  name: {{ include "trk.nameWithSuffix" (dict "base" $.Release.Name "suffix" (printf "-%s" $role) "limit" 63) | quote }}
   labels:
     {{- include "trk.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+    app.kubernetes.io/component: {{ $role | quote }}
 spec:
+  {{- if not (kindIs "invalid" $disruption.minAvailable) }}
+  minAvailable: {{ if kindIs "string" $disruption.minAvailable }}{{ $disruption.minAvailable | quote }}{{ else }}{{ int $disruption.minAvailable }}{{ end }}
+  {{- else if not (kindIs "invalid" $disruption.maxUnavailable) }}
+  maxUnavailable: {{ if kindIs "string" $disruption.maxUnavailable }}{{ $disruption.maxUnavailable | quote }}{{ else }}{{ int $disruption.maxUnavailable }}{{ end }}
+  {{- else }}
   maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "trk.labels" $ | nindent 6 }}
-      app.kubernetes.io/component: {{ $role }}
+      app.kubernetes.io/component: {{ $role | quote }}
 {{- end }}
 {{- end }}
 {{- end }}

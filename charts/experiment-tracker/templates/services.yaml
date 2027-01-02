@@ -1,31 +1,70 @@
+{{- $routerActive := eq (include "trk.routerActive" .) "true" -}}
+{{- $svc := default (dict) .Values.service -}}
+{{- $svcType := default "ClusterIP" $svc.type | toString -}}
+{{- $svcPort := int (default 8080 $svc.port) -}}
+{{- $publishNotReady := ternary $svc.publishNotReadyAddresses true (kindIs "bool" $svc.publishNotReadyAddresses) -}}
+{{- $metrics := default (dict) .Values.metrics -}}
+{{- $router := default (dict) .Values.router -}}
+{{- $routerMetrics := default (dict) $router.metrics -}}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ include "trk.fullname" . | quote }}
   labels:
-    {{- include "trk.labels" . | nindent 4 }}
+    {{- include "trk.serviceLabels" (dict "root" . "extra" $svc.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $svc.annotations)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
-  type: ClusterIP
+  type: {{ $svcType | quote }}
   selector:
     {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: {{ ternary "router" "server" (eq .Values.mode "cluster") }}
+    app.kubernetes.io/component: {{ ternary "router" "server" $routerActive | quote }}
   ports:
     - name: http
-      port: 8080
+      port: {{ $svcPort }}
       targetPort: http
+      {{- if and (eq $svcType "NodePort") (not (kindIs "invalid" $svc.nodePort)) }}
+      nodePort: {{ int $svc.nodePort }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-peers
+  name: {{ include "trk.peersName" . | quote }}
   labels:
     {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: "peers"
 spec:
   clusterIP: None
+  publishNotReadyAddresses: {{ $publishNotReady }}
   selector:
-    {{- include "trk.labels" . | nindent 4 }}
-    app.kubernetes.io/component: server
+    {{- include "trk.serverSelectorLabels" . | nindent 4 }}
   ports:
     - name: http
       port: 8080
       targetPort: http
+    {{- if $metrics.enabled }}
+    - name: metrics
+      port: {{ int (default 9090 $metrics.port) }}
+      targetPort: metrics
+    {{- end }}
+{{- if and $routerActive $routerMetrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trk.routerMetricsName" . | quote }}
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: "router-metrics"
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "trk.routerSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ int (default 8404 $routerMetrics.port) }}
+      targetPort: metrics
+{{- end }}

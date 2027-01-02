@@ -1,0 +1,57 @@
+# Production preset: Self-hosted / enterprise MinIO over TLS with an internal PKI CA bundle.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL
+#   - TRK_S3_ACCESS_KEY
+#   - TRK_S3_SECRET_KEY
+#
+# MinIO typically uses path-style requests (`virtualHostedStyle: false`) unless `MINIO_DOMAIN` is set.
+# If MinIO uses a publicly trusted certificate, clear `tls.caBundle.configMapName`.
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+s3:
+  authMode: secret
+  endpoint: https://minio.minio-tenant.svc.cluster.local:9000
+  bucket: trk
+  region: us-east-1
+  virtualHostedStyle: false
+  allowHttp: false
+  createBucket: false
+
+tls:
+  caBundle:
+    configMapName: minio-internal-ca
+    key: ca.crt
+
+networkPolicy:
+  egress:
+    s3Ports:
+      - 443
+      - 9000
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi

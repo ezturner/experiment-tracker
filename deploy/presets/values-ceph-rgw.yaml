@@ -1,0 +1,59 @@
+# Production preset: On-premises Ceph RADOS Gateway (RGW) S3 endpoint.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL
+#   - TRK_S3_ACCESS_KEY
+#   - TRK_S3_SECRET_KEY
+#
+# Ceph RGW specifics:
+#   - Path-style addressing (`virtualHostedStyle: false`) works without wildcard DNS setup on RGW.
+#   - Set `region` to your Ceph RGW zonegroup name (commonly `default` or `us-east-1`).
+#   - Mounts your internal enterprise CA bundle via `tls.caBundle` (`SSL_CERT_FILE`).
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+s3:
+  authMode: secret
+  endpoint: https://rgw.ceph.internal:7480
+  bucket: trk
+  region: default
+  virtualHostedStyle: false
+  allowHttp: false
+  createBucket: false
+
+tls:
+  caBundle:
+    configMapName: ceph-rgw-ca
+    key: ca.crt
+
+networkPolicy:
+  egress:
+    s3Ports:
+      - 443
+      - 7480
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi

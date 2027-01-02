@@ -1,0 +1,49 @@
+{{- $gateway := default (dict) .Values.gateway -}}
+{{- if $gateway.enabled }}
+{{- $svc := default (dict) .Values.service -}}
+{{- $svcName := include "trk.fullname" . -}}
+{{- $svcPort := int (default 8080 $svc.port) -}}
+{{- $timeouts := default (dict) $gateway.timeouts -}}
+{{- $reqTimeout := default "" $timeouts.request | toString -}}
+{{- $backendTimeout := default "" $timeouts.backendRequest | toString -}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $svcName | quote }}
+  labels:
+    {{- include "trk.serviceLabels" (dict "root" . "extra" $gateway.labels) | nindent 4 }}
+  {{- with (trim (include "trk.quoteMap" $gateway.annotations)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- toYaml $gateway.parentRefs | nindent 4 }}
+  {{- with $gateway.hostnames }}
+  hostnames:
+    {{- range . }}
+    - {{ . | toString | quote }}
+    {{- end }}
+  {{- end }}
+  rules:
+    {{- if $gateway.rules }}
+    {{- toYaml $gateway.rules | nindent 4 }}
+    {{- else }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: "/"
+      {{- if or (ne $reqTimeout "") (ne $backendTimeout "") }}
+      timeouts:
+        {{- if ne $reqTimeout "" }}
+        request: {{ $reqTimeout | quote }}
+        {{- end }}
+        {{- if ne $backendTimeout "" }}
+        backendRequest: {{ $backendTimeout | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ $svcName | quote }}
+          port: {{ $svcPort }}
+    {{- end }}
+{{- end }}

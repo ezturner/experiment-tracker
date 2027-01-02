@@ -1,0 +1,45 @@
+# Production preset: Google Cloud Storage via S3-interoperability HMAC credentials.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL      (Cloud SQL PostgreSQL 17 connection URL with ?sslmode=verify-full)
+#   - TRK_S3_ACCESS_KEY     (GCS service account HMAC Access ID, e.g. GOOG1E...)
+#   - TRK_S3_SECRET_KEY     (GCS service account HMAC Secret)
+#
+# See deploy/terraform/modules/gcp for automated Cloud SQL + GCS + scoped HMAC provisioning.
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+s3:
+  authMode: secret
+  endpoint: https://storage.googleapis.com
+  bucket: my-gcp-project-trk-objects
+  region: us-central1
+  virtualHostedStyle: false
+  allowHttp: false
+  createBucket: false
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
