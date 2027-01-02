@@ -875,6 +875,7 @@ fn build_kineto_rank(
     let mut gpu_events: Vec<RawEvent> = Vec::new();
     let mut in_window_corrs: HashSet<i64> = HashSet::new();
     let mut in_window_exts: HashSet<i64> = HashSet::new();
+    let mut in_window_flow_keys: HashSet<FlowKey> = HashSet::new();
     let mut outside_corrs: HashSet<i64> = HashSet::new();
     let mut outside_exts: HashSet<i64> = HashSet::new();
     let mut outside_flow_keys: HashSet<FlowKey> = HashSet::new();
@@ -882,6 +883,8 @@ fn build_kineto_rank(
         for (fkey, (_, _, fts)) in &flow_starts {
             if *fts < ws || *fts >= we {
                 outside_flow_keys.insert(fkey.clone());
+            } else {
+                in_window_flow_keys.insert(fkey.clone());
             }
         }
     }
@@ -996,7 +999,7 @@ fn build_kineto_rank(
                 .correlation
                 .is_some_and(|c| in_window_corrs.contains(&c) || corr_to_cpu_idx.contains_key(&c))
                 || e.external_id.is_some_and(|ext| in_window_exts.contains(&ext) || ext_to_cpu_idx.contains_key(&ext))
-                || fk.is_some_and(|k| flow_start_to_cpu.contains_key(k) || !outside_flow_keys.contains(k));
+                || fk.is_some_and(|k| flow_start_to_cpu.contains_key(k) || in_window_flow_keys.contains(k));
             if in_window {
                 return true;
             }
@@ -1313,6 +1316,9 @@ fn select_traceml_entries(arr: &[Value], step_override: Option<i64>, from_steps_
                 "TraceML file has no step {wanted}; available steps: {}",
                 avail.join(", ")
             )));
+        }
+        if from_steps_wrapper && arr.len() > 1 {
+            return Err(Error::invalid("TraceML file has multiple unnumbered steps; cannot select one with --step"));
         }
     }
     if let Some(&last_step) = steps_present.last() {
@@ -1932,6 +1938,62 @@ fn extract_xplane_step_window(
     Ok(windows.last().copied())
 }
 
+fn is_summary_xplane_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "steps"
+            | "xla modules"
+            | "framework name scope"
+            | "framework ops"
+            | "launch stats"
+            | "source info"
+            | "source code"
+            | "host threads"
+            | "async xla ops"
+    )
+}
+
+fn pick_traceviewer_tids(
+    evs: &[Value],
+    pid: &str,
+    thread_names: &HashMap<(String, String), String>,
+    step_tids: &HashSet<String>,
+) -> HashSet<String> {
+    // Collect TIDs that actually carry timed events on this device PID.
+    let mut active_tids: BTreeSet<String> = BTreeSet::new();
+    for ev in evs {
+        let Some(o) = ev.as_object() else { continue };
+        if json_id(o.get("pid")) == pid && matches!(o.get("ph").and_then(Value::as_str), Some("X" | "B")) {
+            let tid = json_id(o.get("tid"));
+            if !step_tids.contains(&tid) {
+                active_tids.insert(tid);
+            }
+        }
+    }
+    let label_of =
+        |tid: &str| -> &str { thread_names.get(&(pid.to_owned(), tid.to_owned())).map_or("", String::as_str) };
+    for wanted in ["xla ops", "device ops", "gpu ops", "tpu ops"] {
+        let matched: HashSet<String> =
+            active_tids.iter().filter(|t| label_of(t).eq_ignore_ascii_case(wanted)).cloned().collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    let streams: HashSet<String> = active_tids
+        .iter()
+        .filter(|t| {
+            let l = label_of(t).to_ascii_lowercase();
+            l.starts_with("stream ") || l.starts_with("stream#")
+        })
+        .cloned()
+        .collect();
+    if !streams.is_empty() {
+        return streams;
+    }
+    let first_non_summary = active_tids.iter().find(|t| !is_summary_xplane_name(label_of(t)));
+    first_non_summary.or_else(|| active_tids.iter().next()).cloned().into_iter().collect()
+}
+
 fn pick_xplane_lines<'a>(lines: &[&'a serde_json::Map<String, Value>]) -> Vec<&'a serde_json::Map<String, Value>> {
     for wanted in ["xla ops", "device ops", "gpu ops", "tpu ops"] {
         if let Some(l) =
@@ -1953,21 +2015,8 @@ fn pick_xplane_lines<'a>(lines: &[&'a serde_json::Map<String, Value>]) -> Vec<&'
     if !streams.is_empty() {
         return streams;
     }
-    let non_summary = lines.iter().copied().find(|l| {
-        let n = l.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-        !matches!(
-            n.as_str(),
-            "steps"
-                | "xla modules"
-                | "framework name scope"
-                | "framework ops"
-                | "launch stats"
-                | "source info"
-                | "source code"
-                | "host threads"
-                | "async xla ops"
-        )
-    });
+    let non_summary =
+        lines.iter().copied().find(|l| !is_summary_xplane_name(l.get("name").and_then(Value::as_str).unwrap_or("")));
     non_summary.or_else(|| lines.first().copied()).into_iter().collect()
 }
 
@@ -2041,11 +2090,7 @@ fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankH
             step = step.or(Some(s));
         }
 
-        let xla_tids: HashSet<String> = thread_names
-            .iter()
-            .filter(|((p, _), label)| p == &pid && label.eq_ignore_ascii_case("XLA Ops"))
-            .map(|((_, t), _)| t.clone())
-            .collect();
+        let allowed_tids = pick_traceviewer_tids(evs, &pid, &thread_names, &step_tids);
         let filtered: Vec<Value> = evs
             .iter()
             .filter(|e| {
@@ -2056,7 +2101,8 @@ fn parse_jax_traceviewer(evs: &[Value], step_override: Option<i64>, hint: &RankH
                 if o.get("ph").and_then(Value::as_str) == Some("M") {
                     return true;
                 }
-                if !xla_tids.is_empty() && !xla_tids.contains(&json_id(o.get("tid"))) {
+                let tid = json_id(o.get("tid"));
+                if step_tids.contains(&tid) || !allowed_tids.contains(&tid) {
                     return false;
                 }
                 if let Some((_, ws, we)) = step_window
@@ -2481,12 +2527,31 @@ mod tests {
         assert!((Profile::fold(10, &j10.ranks).unwrap().summary().ranks[0].compute_ms - 5.0).abs() < 1e-6);
         assert!((Profile::fold(11, &j11.ranks).unwrap().summary().ranks[0].compute_ms - 12.0).abs() < 1e-6);
 
-        // 2) Kineto kernel launched in step 10 still running into step 11 must NOT be counted in step 11.
+        // Multi-step JAX TraceViewer without `XLA Ops` prefers `Stream #` and excludes `Steps` / `Framework Ops`.
+        let jax_stream_only = serde_json::to_vec(&json!({
+            "traceEvents": [
+                { "ph": "M", "name": "process_name", "pid": 1, "args": { "name": "/device:GPU:0" } },
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 1, "args": { "name": "Stream #7 (Compute)" } },
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 2, "args": { "name": "Framework Ops" } },
+                { "ph": "M", "name": "thread_name", "pid": 1, "tid": 3, "args": { "name": "Steps" } },
+                { "ph": "X", "name": "step_10", "pid": 1, "tid": 3, "ts": 0, "dur": 15000 },
+                { "ph": "X", "name": "MatMul", "pid": 1, "tid": 2, "ts": 1000, "dur": 7000 },
+                { "ph": "X", "name": "gemm", "pid": 1, "tid": 1, "ts": 1000, "dur": 7000 }
+            ]
+        }))
+        .unwrap();
+        let js = import_traces(&[(&jax_stream_only, RankHint::default())], ImportFormat::Xprof, Some(10)).unwrap();
+        assert!((Profile::fold(10, &js.ranks).unwrap().summary().ranks[0].compute_ms - 7.0).abs() < 1e-6);
+
+        // 2) Kineto kernel launched in step 10 still running into step 11 AND orphan flow-end (`f` without `s`)
+        // from step 10 must NOT be counted in step 11.
         let lagging = json!({
             "traceEvents": [
                 { "ph": "X", "name": "ProfilerStep#10", "cat": "user_annotation", "pid": 1, "tid": 1, "ts": 0, "dur": 20000 },
                 { "ph": "X", "name": "cudaLaunchKernel", "cat": "cuda_runtime", "pid": 1, "tid": 1, "ts": 1000, "dur": 50, "args": { "correlation": 101 } },
                 { "ph": "X", "name": "gemm_prev", "cat": "kernel", "pid": 0, "tid": 7, "ts": 15000, "dur": 10500, "args": { "correlation": 101 } },
+                { "ph": "f", "name": "ac2g", "cat": "ac2g", "id": 555, "pid": 0, "tid": 7, "ts": 2000 },
+                { "ph": "X", "name": "orphan_prev", "cat": "kernel", "pid": 0, "tid": 7, "ts": 2000, "dur": 4000 },
                 { "ph": "X", "name": "ProfilerStep#11", "cat": "user_annotation", "pid": 1, "tid": 1, "ts": 25000, "dur": 40000 },
                 { "ph": "X", "name": "cudaLaunchKernel", "cat": "cuda_runtime", "pid": 1, "tid": 1, "ts": 25200, "dur": 50, "args": { "correlation": 102 } },
                 { "ph": "X", "name": "gemm_curr", "cat": "kernel", "pid": 0, "tid": 7, "ts": 26000, "dur": 25000, "args": { "correlation": 102 } }
@@ -2495,7 +2560,7 @@ mod tests {
         let lb = serde_json::to_vec(&lagging).unwrap();
         let u10 = import_traces(&[(&lb, RankHint::default())], ImportFormat::Kineto, Some(10)).unwrap();
         let u11 = import_traces(&[(&lb, RankHint::default())], ImportFormat::Kineto, Some(11)).unwrap();
-        assert!((Profile::fold(10, &u10.ranks).unwrap().summary().ranks[0].compute_ms - 10.5).abs() < 1e-6);
+        assert!((Profile::fold(10, &u10.ranks).unwrap().summary().ranks[0].compute_ms - 14.5).abs() < 1e-6);
         assert!((Profile::fold(11, &u11.ranks).unwrap().summary().ranks[0].compute_ms - 25.0).abs() < 1e-6);
 
         // 3) Kineto without ProfilerStep windows rejects mismatched `--step` vs `otherData.step`.
