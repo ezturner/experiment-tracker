@@ -1221,12 +1221,18 @@ async fn mcp(State(app): State<Shared>, Auth(principal): Auth, Body(message): Bo
     const MAX_MCP_BATCH: usize = 32;
     let mut cached_default = None;
     match message {
-        Value::Array(items) if items.is_empty() || items.len() > MAX_MCP_BATCH => {
-            Ok(match app.mcp.handle(Value::Array(items)).await {
-                Some(reply) => Json(reply).into_response(),
-                None => StatusCode::ACCEPTED.into_response(),
-            })
-        }
+        Value::Array(items) if items.is_empty() => Ok(Json(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "a batch request must not be empty" }
+        }))
+        .into_response()),
+        Value::Array(items) if items.len() > MAX_MCP_BATCH => Ok(Json(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": format!("a batch holds at most {MAX_MCP_BATCH} requests") }
+        }))
+        .into_response()),
         Value::Array(items) => {
             let mut replies = Vec::with_capacity(items.len());
             for mut item in items {

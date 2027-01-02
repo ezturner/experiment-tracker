@@ -701,6 +701,19 @@ async fn rbac_project_memberships_scoped_api_keys_sql_mcp_and_compat() {
     assert!(arr[0].get("result").is_some(), "authorized call succeeded: {batch}");
     assert_eq!(arr[1]["id"], 11);
     assert_eq!(arr[1]["error"]["code"], -32003, "unauthorized call returned per-item JSON-RPC error: {batch}");
+    // Empty and oversized (>32) batches must be rejected directly with -32600 without ever bypassing RBAC.
+    let empty_batch = api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!([]))).await.ok().json();
+    assert_eq!(empty_batch["error"]["code"], -32600, "empty batch rejected: {empty_batch}");
+    let mut oversized = vec![json!({
+        "jsonrpc": "2.0", "id": 100, "method": "tools/call",
+        "params": { "name": "list_runs", "arguments": { "project": "beta" } }
+    })];
+    for i in 1..=32 {
+        oversized.push(json!({ "jsonrpc": "2.0", "id": 100 + i, "method": "ping" }));
+    }
+    let oversized_resp = api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&oversized)).await.ok().json();
+    assert_eq!(oversized_resp["error"]["code"], -32600, "oversized batch rejected: {oversized_resp}");
+    assert!(oversized_resp.get("result").is_none(), "oversized batch must not execute tools: {oversized_resp}");
     // Non-string `arguments.project` is rejected as Invalid rather than silently falling back to default project.
     api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!({
         "jsonrpc": "2.0", "id": 12, "method": "tools/call",

@@ -132,8 +132,9 @@ async fn resolve_principal(app: &Shared, headers: &HeaderMap) -> Option<Principa
 
     // In multi-node cluster mode, ensure revocations, disabled users, and role demotions
     // committed on other replicas are visible immediately before authorizing this request.
+    // Fail closed if catalog synchronization fails so stale credentials cannot be accepted.
     if app.store.runs.is_shared() {
-        let _ = app.store.runs.sync().await;
+        app.store.runs.sync().await.ok()?;
     }
 
     let now_ms = trk_store::now_ms();
