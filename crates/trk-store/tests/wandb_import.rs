@@ -487,6 +487,96 @@ async fn synthetic_wandb_parquet_rewinds_nans_histograms_forks_and_catalog() {
     store.close().await.unwrap();
 }
 
+/// Verifies that re-importing an existing run fails fast with `Error::Conflict` (without
+/// duplicating or corrupting the catalog), and that re-running `import_marin_dir` as new runs
+/// arrive (Tier S -> M -> L) skips existing runs while stitching new children to them.
+#[tokio::test]
+async fn import_wandb_run_is_conflict_safe_and_marin_dir_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("store");
+    let marin_dir = tmp.path().join("marin_cache");
+    let parent_dir = marin_dir.join("hero_runs/hero-ctx65k-step372k");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_step", DataType::Float64, true),
+        Field::new("_timestamp", DataType::Float64, false),
+        Field::new("train/loss", DataType::Float64, true),
+    ]));
+    // Include one NULL `_step` row to verify it is skipped rather than overwriting the prior step.
+    let parent_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Float64Array::from(vec![Some(390_249.0), None, Some(390_250.0)])),
+            Arc::new(Float64Array::from(vec![1_793_893_300.0, 1_793_893_310.0, 1_793_893_320.0])),
+            Arc::new(Float64Array::from(vec![Some(1.05), Some(999.0), Some(1.04)])),
+        ],
+    )
+    .unwrap();
+    write_snappy_parquet(&parent_dir.join("history.parquet"), &parent_batch);
+
+    let store =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, &store_dir) }).await.unwrap();
+
+    // First import succeeds; NULL `_step` row (999.0) must not overwrite step 390_249 (1.05).
+    let r1 = import_marin_dir(&store, "marin_moe", &marin_dir, true).await.unwrap();
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].scalar_rows, 2);
+
+    // Direct re-import of the same run name must fail fast with Error::Conflict.
+    let dup = import_wandb_run(
+        &store,
+        "marin_moe",
+        WandbRunInput {
+            run_name: "hero-ctx65k-step372k".into(),
+            history_parquet: parent_dir.join("history.parquet"),
+            events_parquet: None,
+            meta_json: None,
+            mtracker_events: vec![],
+            parent_run: None,
+            fork_step: None,
+            recount: false,
+        },
+    )
+    .await;
+    assert!(matches!(dup, Err(trk_core::Error::Conflict(_))), "expected Conflict, got {dup:?}");
+
+    // Add a forked child run and re-run `import_marin_dir` (Tier S -> M upgrade pattern).
+    let child_dir = marin_dir.join("hero_runs/hero-lce-global184-step390k");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let child_batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Float64Array::from(vec![Some(390_251.0), Some(390_252.0)])),
+            Arc::new(Float64Array::from(vec![1_793_893_400.0, 1_793_893_410.0])),
+            Arc::new(Float64Array::from(vec![Some(0.95), Some(0.94)])),
+        ],
+    )
+    .unwrap();
+    write_snappy_parquet(&child_dir.join("history.parquet"), &child_batch);
+
+    let r2 = import_marin_dir(&store, "marin_moe", &marin_dir, true).await.unwrap();
+    assert_eq!(r2.len(), 1, "already-imported parent must be skipped; only new child imported");
+    assert_eq!(r2[0].run_name, "hero-lce-global184-step390k");
+    assert_eq!(r2[0].parent_run.as_deref(), Some("hero-ctx65k-step372k"));
+    assert_eq!(r2[0].fork_step, Some(390_250));
+
+    // Exactly 2 runs total in catalog (no duplicate/orphaned RunIds) and stitched scan has 4 rows.
+    let proj = store.runs.get_project("marin_moe").await.unwrap();
+    assert_eq!(store.runs.all_runs(proj.id).await.unwrap().len(), 2);
+
+    let child_rec = store.run("marin_moe", "hero-lce-global184-step390k").await.unwrap();
+    let mut scan_q = QueryRequest::new(QueryKind::Scan);
+    scan_q.metrics = vec![MetricRef::Name("train/loss".into())];
+    let (_, scan_ans) = store.query(child_rec.id, &scan_q).await.unwrap();
+    let vals = scan_ans.batch.column_by_name("value").unwrap().as_primitive::<Float64Type>().values();
+    assert_eq!(vals, &[1.05, 1.04, 0.95, 0.94]);
+
+    let integrity = trk_store::check::integrity(&store).await.unwrap();
+    assert!(integrity.problems.is_empty(), "integrity problems: {:?}", integrity.problems);
+    store.close().await.unwrap();
+}
+
 /// Opt-in E2E test against the real cached Marin Tier S dataset (`TRK_MARIN_CACHE_DIR`).
 #[tokio::test]
 async fn real_marin_tier_s_import_and_integrity() {

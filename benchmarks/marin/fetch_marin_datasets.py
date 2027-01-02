@@ -287,8 +287,27 @@ class Manifest:
         os.replace(tmp, self.path)
 
 
+def _safe_dest(dest: Path, cache_dir: Path) -> tuple[Path, str]:
+    """Resolve `dest` and enforce that it stays strictly inside `cache_dir`."""
+    root = cache_dir.resolve()
+    resolved = dest.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError(f"path traversal refused: {dest} resolves outside cache_dir {root}")
+    return resolved, resolved.relative_to(root).as_posix()
+
+
+def _validate_project_name(project: str) -> str:
+    if (
+        not project
+        or project in (".", "..")
+        or not all(c.isalnum() or c in "._-" for c in project)
+    ):
+        raise ValueError(f"invalid W&B project name: {project!r}")
+    return project
+
+
 def fetch_simple_json(url: str, dest: Path, manifest: Manifest, cache_dir: Path, force: bool = False) -> None:
-    rel = dest.relative_to(cache_dir).as_posix()
+    dest, rel = _safe_dest(dest, cache_dir)
     if not force and manifest.has_valid(rel):
         log(f"[skip] {rel} ({dest.stat().st_size:,} B)")
         return
@@ -312,8 +331,7 @@ def fetch_simple_json(url: str, dest: Path, manifest: Manifest, cache_dir: Path,
 
 
 def fetch_hero_meta(run_name: str, cache_dir: Path, manifest: Manifest, force: bool = False) -> None:
-    dest = cache_dir / "hero_runs" / run_name / "meta.json"
-    rel = dest.relative_to(cache_dir).as_posix()
+    dest, rel = _safe_dest(cache_dir / "hero_runs" / run_name / "meta.json", cache_dir)
     if not force and manifest.has_valid(rel):
         log(f"[skip] {rel} ({dest.stat().st_size:,} B)")
         return
@@ -380,7 +398,7 @@ def download_resumable(
     extra: dict[str, Any] | None = None,
     max_attempts: int = 8,
 ) -> None:
-    rel = dest.relative_to(cache_dir).as_posix()
+    dest, rel = _safe_dest(dest, cache_dir)
     if manifest.has_valid(rel, expected_size=expected_size):
         log(f"[skip] {rel} ({dest.stat().st_size:,} B)")
         return
@@ -539,11 +557,11 @@ def fetch_catalog(
 
     `limit=0` paginates all runs in the project.
     """
+    project = _validate_project_name(project)
     cat_dir = cache_dir / "catalog"
     cat_dir.mkdir(parents=True, exist_ok=True)
-    jsonl_path = cat_dir / f"{project}_runs.jsonl"
-    cursor_path = cat_dir / f"{project}_runs.cursor.json"
-    rel = jsonl_path.relative_to(cache_dir).as_posix()
+    jsonl_path, rel = _safe_dest(cat_dir / f"{project}_runs.jsonl", cache_dir)
+    cursor_path, _ = _safe_dest(cat_dir / f"{project}_runs.cursor.json", cache_dir)
 
     fetched = 0
     done = False
@@ -745,7 +763,7 @@ def fetch_representative_artifacts(cache_dir: Path, manifest: Manifest, max_byte
         log(f"[art]  {atype}: {seq_name} ({len(files)} files)")
         for fnode in files[:5]:
             fname = fnode["name"].lstrip("/")
-            dest = cache_dir / "artifacts" / atype / safe_seq / fname
+            dest, _ = _safe_dest(cache_dir / "artifacts" / atype / safe_seq / fname, cache_dir)
             expected_size = int(fnode["sizeBytes"])
             url = fnode["directUrl"]
             download_resumable(
@@ -788,7 +806,7 @@ def main() -> int:
     cache_dir: Path = args.cache_dir.expanduser().resolve()
     # Guard against accidentally caching inside a git repo.
     repo_root = Path(__file__).resolve().parents[2]
-    if str(cache_dir).startswith(str(repo_root)):
+    if cache_dir == repo_root or cache_dir.is_relative_to(repo_root):
         sys.exit(f"ERROR: --cache-dir ({cache_dir}) must be outside the git repository ({repo_root})")
 
     cache_dir.mkdir(parents=True, exist_ok=True)

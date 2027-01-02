@@ -649,7 +649,6 @@ fn scan_history_timeline(path: &Path, default_started_ms: i64) -> Result<Timelin
             .map_err(|e| Error::Invalid(format!("read history timeline {}: {e}", path.display())))?;
         let step_pos = step_idx.and_then(|i| roots.iter().position(|r| *r == i));
         let ts_pos = ts_idx.and_then(|i| roots.iter().position(|r| *r == i));
-        let mut last_valid_step: Option<i64> = None;
         let mut global_row = 0usize;
         for batch in reader {
             let batch = batch.map_err(|e| Error::Invalid(format!("decode history timeline: {e}")))?;
@@ -657,12 +656,9 @@ fn scan_history_timeline(path: &Path, default_started_ms: i64) -> Result<Timelin
             let ts_col = ts_pos.map(|p| batch.column(p));
             for i in 0..batch.num_rows() {
                 let s = match step_col {
-                    Some(c) => array_to_step(c.as_ref(), i).or(last_valid_step),
+                    Some(c) => array_to_step(c.as_ref(), i),
                     None => Some(global_row as i64),
                 };
-                if s.is_some() {
-                    last_valid_step = s;
-                }
                 let t = match ts_col {
                     Some(c) => array_to_time_ms(c.as_ref(), i),
                     None => NULL,
@@ -822,6 +818,10 @@ fn descend_struct<'a>(mut arr: &'a dyn Array, path: &[usize]) -> Option<&'a dyn 
     Some(arr)
 }
 
+/// Upper bound on Parquet root columns projected per reader pass so even short rewind attempts
+/// stay bounded in memory.
+const MAX_ROOT_COLS_PER_PASS: usize = 256;
+
 fn extract_scalar_rows_from_file(
     path: &Path,
     items: &[(usize, &BoundScalar)],
@@ -833,6 +833,13 @@ fn extract_scalar_rows_from_file(
 ) -> Result<Vec<(usize, Rows)>> {
     if items.is_empty() || row_range.is_empty() {
         return Ok(items.iter().map(|(pos, _)| (*pos, Rows::default())).collect());
+    }
+    if items.len() > MAX_ROOT_COLS_PER_PASS {
+        let mut merged = Vec::with_capacity(items.len());
+        for chunk in items.chunks(MAX_ROOT_COLS_PER_PASS) {
+            merged.extend(extract_scalar_rows_from_file(path, chunk, row_range, rg_spans, steps, times_ms, data_rev)?);
+        }
+        return Ok(merged);
     }
     let (rgs, first_global_row) = overlapping_row_groups(rg_spans, row_range);
     if rgs.is_empty() {
@@ -865,6 +872,9 @@ fn extract_scalar_rows_from_file(
         let batch_end = global_row + batch_len;
         global_row = batch_end;
 
+        if batch_start >= row_range.end {
+            break;
+        }
         let lo = row_range.start.max(batch_start) - batch_start;
         let hi = row_range.end.min(batch_end).saturating_sub(batch_start);
         if lo >= hi {
@@ -1258,6 +1268,9 @@ impl CountSource for ParquetCountSource {
             let batch_end = global_row + batch.num_rows();
             global_row = batch_end;
 
+            if batch_start >= self.attempt.row_range.end {
+                break;
+            }
             let lo = self.attempt.row_range.start.max(batch_start) - batch_start;
             let hi = self.attempt.row_range.end.min(batch_end).saturating_sub(batch_start);
             if lo >= hi {
@@ -1324,6 +1337,16 @@ pub async fn import_wandb_run(store: &Arc<Store>, project_slug: &str, input: Wan
     check_slug("run", &slug)?;
 
     let project = store.runs.ensure_project("marin", project_slug).await?.id;
+    match store.runs.get_run(project, &slug).await {
+        Ok((existing, _)) => {
+            return Err(Error::Conflict(format!(
+                "run '{project_slug}/{slug}' already exists (run_id={}); refusing to overwrite or duplicate it",
+                existing.id.0
+            )));
+        }
+        Err(Error::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
 
     // 1. Parse optional meta.json
     let meta: Option<WandbMeta> = match &input.meta_json {
@@ -2139,8 +2162,21 @@ pub async fn import_marin_dir(
         }
     }
 
+    let project = store.runs.ensure_project("marin", project_slug).await?.id;
     let mut reports = Vec::with_capacity(ordered.len());
     for name in ordered {
+        let slug = sanitize_slug(&name);
+        match store.runs.get_run(project, &slug).await {
+            Ok((existing, _)) => {
+                // Skip already-imported runs cleanly (idempotent Tier S -> M -> L re-runs),
+                // leaving them in place to serve as `HistoryParent` for newly added children.
+                tracing::info!("skipping already-imported run '{project_slug}/{slug}' (run_id={})", existing.id.0);
+                let _ = events_by_run.remove(&name);
+                continue;
+            }
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
         let dir = &discovered[&name];
         let meta_path = dir.join("meta.json");
         let events_path = dir.join("events.parquet");
@@ -2149,9 +2185,7 @@ pub async fn import_marin_dir(
             None => (None, None),
         };
         let mut run_events = events_by_run.remove(&name).unwrap_or_default();
-        // Also attach phase/unassigned mtracker events matching this run's meta step range?
-        // Attach after we know first/last step, or attach all unassigned events to the root run if single.
-        let report = import_wandb_run(
+        let mut report = import_wandb_run(
             store,
             project_slug,
             WandbRunInput {
@@ -2178,9 +2212,9 @@ pub async fn import_marin_dir(
                 }
             }
             unassigned_events = rest;
-            for ev in matched {
+            for ev in &matched {
                 let time_ms = ev.date.as_deref().and_then(parse_iso8601_ms).unwrap_or_else(now_ms);
-                let _ = store
+                store
                     .runs
                     .add_event(
                         RunId(report.run_id),
@@ -2189,7 +2223,7 @@ pub async fn import_marin_dir(
                             attempt: None,
                             time_ms,
                             step: ev.step,
-                            kind: ev.kind.unwrap_or_else(|| "note".into()),
+                            kind: ev.kind.clone().unwrap_or_else(|| "note".into()),
                             detail: json!({
                                 "text": ev.text,
                                 "label": ev.label,
@@ -2198,8 +2232,9 @@ pub async fn import_marin_dir(
                             }),
                         },
                     )
-                    .await;
+                    .await?;
             }
+            report.events_imported += matched.len();
         }
         reports.push(report);
     }
