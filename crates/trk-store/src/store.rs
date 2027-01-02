@@ -1155,8 +1155,7 @@ impl Store {
 
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
-        let epoch = self.engine.lease_epoch(run);
-        let counted_rev = self.metrics.head(run).await?;
+        let (epoch, counted_rev) = self.engine.recount_head(run).await?;
         let all = self.tally(run, Some(counted_rev)).await?;
         let counts = [all.spikes, all.nans].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
         let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;

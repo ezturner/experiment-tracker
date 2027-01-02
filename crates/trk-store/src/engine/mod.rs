@@ -641,7 +641,17 @@ impl Engine {
         }
         self.evict(run);
         if let Some(node) = &self.node {
-            let hot = self.load_fresh(node, run, 0).await?;
+            let epoch = node.epoch(run);
+            if epoch.is_some() {
+                // Direct lease acquisition (e.g. `Shared::lease`) can advance `node.epoch` without
+                // syncing the catalog first; sync before binding a fresh `Hot` to that epoch.
+                self.runs.sync().await?;
+            }
+            let hot = self.load_fresh(node, run, epoch.unwrap_or(0)).await?;
+            if epoch.is_some() && node.epoch(run) != epoch {
+                self.release_memory(&hot);
+                return Err(Error::Conflict(cluster::FENCED.into()));
+            }
             self.keep(&hot);
             return Ok(hot);
         }
@@ -683,9 +693,10 @@ impl Engine {
         if hot.stale.load(Acquire) {
             return Ok(None);
         }
-        // Its own changes are in memory before anyone hears of them.
-        if node.holds(run) {
-            return Ok(Some(hot));
+        // Its own changes are in memory before anyone hears of them, provided this `Hot` was
+        // synced and bound to the currently held lease epoch.
+        if let Some(epoch) = node.epoch(run) {
+            return Ok((hot.lease_epoch == epoch).then_some(hot));
         }
         if hot.version != self.runs.manifest_version(run).await? {
             return Ok(None);
@@ -897,6 +908,22 @@ impl Engine {
         if let Some(node) = &self.node {
             node.forget_if(run, epoch);
         }
+    }
+
+    /// Returns `(lease_epoch, head)` from a validated `Hot` instance for [`crate::Store::recount`].
+    /// In cluster mode, ensures `hot` is synced to the currently held lease epoch (or unleased)
+    /// so a stale cached `Hot` can never be paired with a replacement epoch.
+    pub(crate) async fn recount_head(&self, run: RunId) -> Result<(Option<i64>, i64)> {
+        let hot = self.hot(run).await?;
+        let head = hot.head();
+        if self.node.is_none() {
+            return Ok((None, head));
+        }
+        let bound = (hot.lease_epoch > 0).then_some(hot.lease_epoch);
+        if self.lease_epoch(run) != bound || hot.stale.load(Acquire) {
+            return self.lost_for(&hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
+        Ok((bound, head))
     }
 
     /// Returns the immutable lease epoch bound to `hot` if this node still holds that exact epoch
@@ -1121,18 +1148,38 @@ impl Engine {
         self.hot.read().values().filter(|h| h.needs_seal() && self.mine(h.run)).map(|h| h.run).collect()
     }
 
+    fn is_current_hot(&self, hot: &Arc<Hot>) -> bool {
+        !hot.stale.load(Acquire) && self.hot.read().get(&hot.run).is_some_and(|cur| Arc::ptr_eq(cur, hot))
+    }
+
     /// Pushes the newest values of runs that changed since the last call into the runs table.
     pub async fn refresh_live(&self) -> Result<()> {
         self.last_live_refresh_ms.store(crate::now_ms(), Relaxed);
         let dirty: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| h.dirty.swap(false, Relaxed)).cloned().collect();
         let mut told = vec![];
         for h in dirty {
+            if !self.is_current_hot(&h) {
+                continue;
+            }
+            let bound = (h.lease_epoch > 0).then_some(h.lease_epoch);
             let live = self.live_summary(&h, false).await;
+            if !self.is_current_hot(&h) {
+                continue;
+            }
+            if self.node.is_some() && self.lease_epoch(h.run) != bound {
+                continue;
+            }
             self.runs.update_live(h.run, &live).await?;
-            told.push((h.run, live));
+            if let Some(epoch) = bound {
+                told.push((h.run, epoch, live));
+            }
         }
         if let Some(node) = &self.node {
-            told.retain(|(run, _)| node.holds(*run));
+            let told: Vec<_> = told
+                .into_iter()
+                .filter(|(run, epoch, _)| node.epoch(*run) == Some(*epoch))
+                .map(|(run, _, live)| (run, live))
+                .collect();
             for (run, live) in node.exchange(told).await? {
                 // Runs this node has not heard of yet come with the next change of the catalog.
                 let _ = self.runs.update_live(run, &live).await;

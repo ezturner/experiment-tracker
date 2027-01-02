@@ -876,3 +876,45 @@ async fn unleased_recount_succeeds_and_fences_once_leased() {
     drop((a, b));
     c.close().await;
 }
+
+/// Direct lease reacquisition (`Shared::lease`) without going through `Engine::own` must neither
+/// let `refresh_live` overwrite newer summaries with a stale `Hot` nor let `recount` pair a stale
+/// `Hot` with the replacement lease epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_lease_reacquisition_invalidates_stale_hot_for_recount_and_refresh_live() {
+    let Some(c) = Cluster::new("aba_recount_live").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let t = target(&a, "aba-run").await;
+    // Node A acquires epoch 1 via normal write, seals (leaving `Hot(lease_epoch=1)` dirty in
+    // memory), and releases its lease without evicting `Hot`.
+    log(&a, t, 1, 1.0).await.unwrap();
+    a.seal(t.run).await.unwrap();
+    a.engine().leave().await.unwrap();
+    // Node B takes over (epoch 2), writes a NaN batch + a higher step value, and seals.
+    log(&b, t, 2, f64::NAN).await.unwrap();
+    log(&b, t, 3, 99.0).await.unwrap();
+    b.seal(t.run).await.unwrap();
+    b.engine().leave().await.unwrap();
+    // Sync A's catalog so A sees B's newer summary, then reacquire epoch 3 directly via
+    // `Shared::lease` (bypassing `Engine::own` so stale `Hot(lease_epoch=1)` stays cached).
+    a.runs.sync().await.unwrap();
+    let before = a.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(before.nan_count, 10);
+    assert_eq!(before.summary["loss"].lst, Some(99.0));
+    let e3 = a.runs.acquire_or_renew_lease(t.run, "direct-a", Duration::from_secs(30)).await.unwrap();
+    assert_eq!(e3, 3);
+    // `refresh_live` must not overwrite B's summary with dirty stale `Hot(lease_epoch=1)` values.
+    a.engine().refresh_live().await.unwrap();
+    let after_live = a.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(after_live.summary["loss"].lst, Some(99.0));
+    assert_eq!(after_live.nan_count, 10);
+    // `recount` must reload a fresh `Hot(lease_epoch=3)` rather than pairing stale `Hot(1)` with e3.
+    a.recount(t.run).await.unwrap();
+    let after_recount = a.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(after_recount.nan_count, 10);
+    assert_eq!(after_recount.summary["loss"].lst, Some(99.0));
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
