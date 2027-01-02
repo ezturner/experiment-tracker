@@ -675,7 +675,7 @@ fn table(
     let path = crate::tables::table_path(run, kind, step);
     io.put(&path, data)?;
     let bytes = data.len() as i64;
-    Ok(TableFile { path, run, kind, step, rows, bytes, facts, created_at: now_ms(), retired_at: None })
+    Ok(TableFile { path, run, kind, name: None, step, rows, bytes, facts, created_at: now_ms(), retired_at: None })
 }
 
 /// The step before the rewind, when rank 7 held everyone up; the hero's last step, with all ranks in

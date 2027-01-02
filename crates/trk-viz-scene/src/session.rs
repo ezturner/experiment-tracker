@@ -697,7 +697,11 @@ impl Session {
         }
         let mut need_detail = tick.dirty.detail || tick.dirty.events || tick.dirty.tables || tick.deleted;
         if let Some(have) = self.run.have.as_mut() {
-            if have.value.lineage_epoch != tick.lineage_epoch || have.value.run.state != tick.state {
+            if have.value.lineage_epoch != tick.lineage_epoch {
+                self.restarted = self.restarted.max(Some(tick.snapshot));
+                need_detail = true;
+            }
+            if have.value.run.state != tick.state {
                 need_detail = true;
             }
             let detail = Arc::make_mut(&mut have.value);
@@ -846,6 +850,7 @@ impl Session {
         // Loaded from the table screen too, so opening the pinned run is instant.
         let (snapshot, refresh) = (scene.snap, self.run_round);
         let key = Key { project: project.clone(), run: run.clone(), snapshot, refresh, ..Key::default() };
+        let prev_epoch = self.run.have.as_ref().map(|h| h.value.lineage_epoch);
         let version = self.run.version();
         if self.run.due(&key, Pace::Now, now, wake) {
             let seq = self.next();
@@ -854,6 +859,9 @@ impl Session {
             self.client.ask((Part::Run, seq), Ask::Run { project, run, snapshot });
         }
         if let Some(h) = self.run.have.as_ref().filter(|h| h.version != version) {
+            if prev_epoch.is_some_and(|e| e != h.value.lineage_epoch) {
+                self.restarted = self.restarted.max(Some(h.value.snapshot));
+            }
             self.head = self.head.max(Some(h.value.snapshot));
             // The others load what the run describes, even if its curves are further already.
             self.followed = self.followed.max(Some(h.value.snapshot));

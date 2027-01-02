@@ -17,6 +17,9 @@ use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, MetricDef, MetricSpec, ProjectId, ProjectRecord, Result, RunId,
     RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord, WriterSpec,
     api::{PatchRun, RunsTableQuery},
+    artifact::{
+        ArtifactDetail, ArtifactSummary, ArtifactVersionId, BlobRecord, CreateArtifact, PatchArtifact, SweepRecord,
+    },
 };
 
 /// What other nodes changed.
@@ -571,6 +574,89 @@ impl RunStoreV4 for Catalog {
 
     async fn all_heads(&self) -> Result<HashMap<RunId, RunHead>> {
         self.read(|s| Ok(s.heads()))
+    }
+
+    async fn put_blob(&self, blob: &BlobRecord) -> Result<BlobRecord> {
+        let blob = blob.clone();
+        self.write(|s| s.plan_put_blob(&blob)).await
+    }
+
+    async fn get_blob(&self, org: &str, blake3: &str) -> Result<Option<BlobRecord>> {
+        let got = self.read(|s| Ok(s.get_blob(org, blake3)))?;
+        if got.is_some() {
+            return Ok(got);
+        }
+        self.sync().await?;
+        self.read(|s| Ok(s.get_blob(org, blake3)))
+    }
+
+    async fn pin_blob(&self, org: &str, blake3: &str, pending_until_ms: i64) -> Result<Option<BlobRecord>> {
+        self.sync().await?;
+        let (org, blake3) = (org.to_owned(), blake3.to_owned());
+        self.write(|s| s.plan_pin_blob(&org, &blake3, pending_until_ms)).await
+    }
+
+    async fn blob_gc_status(&self, now_ms: i64) -> Result<HashMap<String, Option<i64>>> {
+        self.sync().await?;
+        self.read(|s| Ok(s.blob_gc_status(now_ms)))
+    }
+
+    async fn create_artifact_version(&self, project: ProjectId, req: &CreateArtifact) -> Result<ArtifactDetail> {
+        let req = req.clone();
+        let vid = self.write(|s| s.plan_create_artifact_version(project, &req)).await?;
+        self.read(|s| s.get_artifact_by_version_id(vid))
+    }
+
+    async fn get_artifact(&self, project: ProjectId, name: &str, version_or_alias: &str) -> Result<ArtifactDetail> {
+        self.find(|s| s.get_artifact(project, name, version_or_alias)).await
+    }
+
+    async fn get_artifact_by_version_id(&self, id: ArtifactVersionId) -> Result<ArtifactDetail> {
+        self.find(|s| s.get_artifact_by_version_id(id)).await
+    }
+
+    async fn list_artifacts(&self, project: ProjectId) -> Result<Vec<ArtifactSummary>> {
+        self.sync().await?;
+        self.read(|s| s.list_artifacts(project))
+    }
+
+    async fn patch_artifact(
+        &self,
+        project: ProjectId,
+        name: &str,
+        version_or_alias: &str,
+        patch: &PatchArtifact,
+    ) -> Result<ArtifactDetail> {
+        let (name, voa, patch) = (name.to_owned(), version_or_alias.to_owned(), patch.clone());
+        let vid = self.write(|s| s.plan_patch_artifact(project, &name, &voa, &patch)).await?;
+        self.read(|s| s.get_artifact_by_version_id(vid))
+    }
+
+    async fn patch_artifact_by_id(&self, id: ArtifactVersionId, patch: &PatchArtifact) -> Result<ArtifactDetail> {
+        let patch = patch.clone();
+        let vid = self.write(|s| s.plan_patch_artifact_by_id(id, &patch)).await?;
+        self.read(|s| s.get_artifact_by_version_id(vid))
+    }
+
+    async fn upsert_sweep(
+        &self,
+        project: ProjectId,
+        name: Option<&str>,
+        config: Option<serde_json::Value>,
+        description: Option<String>,
+        state: Option<String>,
+    ) -> Result<SweepRecord> {
+        let name = name.map(str::to_owned);
+        self.write(|s| s.plan_upsert_sweep(project, name.as_deref(), config, description, state)).await
+    }
+
+    async fn get_sweep(&self, project: ProjectId, name: &str) -> Result<SweepRecord> {
+        self.find(|s| s.get_sweep(project, name)).await
+    }
+
+    async fn bump_sweep_runs(&self, project: ProjectId, name: &str) -> Result<SweepRecord> {
+        let name = name.to_owned();
+        self.write(|s| s.plan_bump_sweep_runs(project, &name)).await
     }
 
     async fn ping(&self) -> Result<()> {

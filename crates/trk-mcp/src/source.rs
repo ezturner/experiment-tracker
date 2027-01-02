@@ -26,8 +26,12 @@ pub struct Opened {
 }
 
 pub struct Source {
-    cfg: StoreConfig,
-    open: Mutex<Option<Arc<Opened>>>,
+    inner: SourceKind,
+}
+
+enum SourceKind {
+    Config { cfg: Box<StoreConfig>, open: Mutex<Option<Arc<Opened>>> },
+    Live(Arc<Opened>),
 }
 
 fn stamp(data: &Path) -> Stamp {
@@ -40,53 +44,72 @@ fn stamp(data: &Path) -> Stamp {
 
 impl Source {
     pub fn new(cfg: StoreConfig) -> Self {
-        Self { cfg: StoreConfig { read_only: true, background: false, ..cfg }, open: Mutex::default() }
+        Self {
+            inner: SourceKind::Config {
+                cfg: Box::new(StoreConfig { read_only: true, background: false, ..cfg }),
+                open: Mutex::default(),
+            },
+        }
+    }
+
+    /// Reuses an already-open live store (used by the HTTP `/v1/mcp` endpoint).
+    pub fn from_store(store: Arc<Store>) -> Self {
+        let opened = Arc::new(Opened { sql: Sql::new(store.clone()), store, at: Instant::now(), stamp: vec![] });
+        Self { inner: SourceKind::Live(opened) }
     }
 
     /// The store as of now. With `pinned`, one that was opened earlier does: a snapshot never changes.
     pub async fn get(&self, pinned: bool) -> Result<Arc<Opened>> {
-        let mut open = self.open.lock().await;
-        if let Some(o) = &*open {
-            if pinned || self.is_current(o) {
+        match &self.inner {
+            SourceKind::Live(o) => {
                 o.store.runs.touch_samples().await;
-                return Ok(o.clone());
+                Ok(o.clone())
             }
-            // In Mode::File, incrementally tail newly appended WAL & catalog frames in place instead
-            // of tearing down and reopening the entire store from scratch. Take the stamp BEFORE
-            // syncing so any write arriving concurrently counts as new on the next call.
-            if self.cfg.mode == Mode::File {
-                let next_stamp = stamp(&self.cfg.data);
-                if o.store.sync_tail().await.is_ok() {
-                    o.store.runs.touch_samples().await;
-                    let refreshed = Arc::new(Opened {
-                        sql: Sql::new(o.store.clone()),
-                        store: o.store.clone(),
-                        at: Instant::now(),
-                        stamp: next_stamp,
-                    });
-                    *open = Some(refreshed.clone());
-                    return Ok(refreshed);
+            SourceKind::Config { cfg, open } => {
+                let mut open = open.lock().await;
+                if let Some(o) = &*open {
+                    if pinned || is_current(cfg, o) {
+                        o.store.runs.touch_samples().await;
+                        return Ok(o.clone());
+                    }
+                    // In Mode::File, incrementally tail newly appended WAL & catalog frames in place instead
+                    // of tearing down and reopening the entire store from scratch. Take the stamp BEFORE
+                    // syncing so any write arriving concurrently counts as new on the next call.
+                    if cfg.mode == Mode::File {
+                        let next_stamp = stamp(&cfg.data);
+                        if o.store.sync_tail().await.is_ok() {
+                            o.store.runs.touch_samples().await;
+                            let refreshed = Arc::new(Opened {
+                                sql: Sql::new(o.store.clone()),
+                                store: o.store.clone(),
+                                at: Instant::now(),
+                                stamp: next_stamp,
+                            });
+                            *open = Some(refreshed.clone());
+                            return Ok(refreshed);
+                        }
+                    }
                 }
+                // Taken first: what is written while the store opens counts as new next time.
+                let (at, stamp) = (Instant::now(), stamp(&cfg.data));
+                let store = Store::open((**cfg).clone()).await?;
+                store.runs.touch_samples().await;
+                tracing::debug!("opened the store in {:?}", at.elapsed());
+                let new = Arc::new(Opened { sql: Sql::new(store.clone()), store, at: Instant::now(), stamp });
+                *open = Some(new.clone());
+                Ok(new)
             }
         }
-        // Taken first: what is written while the store opens counts as new next time.
-        let (at, stamp) = (Instant::now(), stamp(&self.cfg.data));
-        let store = Store::open(self.cfg.clone()).await?;
-        store.runs.touch_samples().await;
-        tracing::debug!("opened the store in {:?}", at.elapsed());
-        let new = Arc::new(Opened { sql: Sql::new(store.clone()), store, at: Instant::now(), stamp });
-        *open = Some(new.clone());
-        Ok(new)
     }
+}
 
-    fn is_current(&self, o: &Opened) -> bool {
-        match self.cfg.mode {
-            // Hears of every change from the database.
-            Mode::Cluster => true,
-            mode => {
-                let age = o.at.elapsed();
-                age < RECENT || (mode == Mode::File || age < LONGEST) && stamp(&self.cfg.data) == o.stamp
-            }
+fn is_current(cfg: &StoreConfig, o: &Opened) -> bool {
+    match cfg.mode {
+        // Hears of every change from the database.
+        Mode::Cluster => true,
+        mode => {
+            let age = o.at.elapsed();
+            age < RECENT || (mode == Mode::File || age < LONGEST) && stamp(&cfg.data) == o.stamp
         }
     }
 }

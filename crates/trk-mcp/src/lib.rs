@@ -10,12 +10,42 @@ mod rpc;
 mod source;
 mod tools;
 
+use futures::StreamExt;
+use serde_json::Value;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
-use trk_store::StoreConfig;
+use trk_store::{Store, StoreConfig};
 
 pub use answer::{BRIEF, WIDE};
 pub use rpc::{LEGACY, MODERN};
+
+/// In-process JSON-RPC 2.0 MCP handler over an already-open [`Store`], used by `POST /v1/mcp`.
+pub struct HttpMcp {
+    tools: Arc<tools::Tools>,
+}
+
+impl HttpMcp {
+    pub fn from_store(store: Arc<Store>, project: Option<String>) -> Self {
+        Self { tools: Arc::new(tools::Tools::new(source::Source::from_store(store), project)) }
+    }
+
+    /// Evaluates one JSON-RPC 2.0 request object or batch array. Returns `None` for notifications.
+    pub async fn handle(&self, message: Value) -> Option<Value> {
+        match message {
+            Value::Array(all) if all.is_empty() => Some(rpc::bad_request("a batch request must not be empty")),
+            Value::Array(all) if all.len() > rpc::MAX_BATCH => {
+                Some(rpc::bad_request(&format!("a batch holds at most {} requests", rpc::MAX_BATCH)))
+            }
+            Value::Array(all) => {
+                let answers: Vec<Option<Value>> =
+                    futures::stream::iter(all).map(|m| rpc::answer(self.tools.clone(), m)).buffered(8).collect().await;
+                let answers: Vec<Value> = answers.into_iter().flatten().collect();
+                (!answers.is_empty()).then_some(answers.into())
+            }
+            single => rpc::answer(self.tools.clone(), single).await,
+        }
+    }
+}
 
 /// Answers requests from `input` until it ends. `project` stands in where a call names none.
 ///

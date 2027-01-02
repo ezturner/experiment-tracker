@@ -19,6 +19,7 @@ required-features = ["compat"]
 
 [dependencies]
 trk-core.workspace = true
+trk-mcp.workspace = true
 trk-sql.workspace = true
 trk-store.workspace = true
 trk-compat = { workspace = true, optional = true }

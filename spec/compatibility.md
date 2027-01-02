@@ -51,26 +51,30 @@ the persisted writer labels needed to resume runs from earlier builds.
 | Operation | Behavior |
 | --- | --- |
 | Start or update | Accept run identity, display name, group, tags, notes and configuration |
-| Log | Flatten nested scalar keys with dots and preserve non-finite values |
-| Retry | Assign a sequence number per line so an overlapping retry can append new records without duplicating the earlier ones |
+| Log | Flatten nested scalar keys with dots, preserve non-finite values, store histograms as native `FixedCounts` with `Histogram` schemas, index inline and uploaded `.table.json` tables as queryable Parquet tables, and record images, media descriptors, lists and redacted text as deduplicated structured events |
+| Live console output | Merge streamed `output.log` chunks idempotently by line offset, scrub credentials, expose `logLineCount` on resume, and serve the live log via run file download |
+| Retry | Assign a sequence number per line so an overlapping retry can append new records without duplicating earlier scalars, histograms, tables or structured events |
+| Shared mode | Writers carrying `X-WANDB-LABEL` / `label` attach to the active attempt under distinct native writers (`wandb:<label>`), avoiding sequence collisions; non-primary writers (`X-WANDB-PRIMARY: false` / `primary: false`) finish without closing the run while primary writers remain active |
 | Monitor | Record hardware samples on a separate writer and accept heartbeats and alerts |
+| Artifacts | Handle `createArtifactType`, `createArtifact`, `createArtifactManifest`, `createArtifactFiles`, `commitArtifact`, `useArtifact`, `addAliases`, `deleteAliases`, file upload/download, and `artifact`/`artifactType`/`artifactCollection` queries backed by native content-addressed blobs and run DAG edges |
+| Sweeps | Handle `upsertSweep` (JSON or YAML configs), `createAgent`, `agentHeartbeat` (`grid`, `random`, and `bayes`-fallback parameter generation), and `project.sweep` queries |
 | Finish and resume | Store the summary and exit state, then resume at the newest attempt's history offset in a new attempt |
-| Upload | Save run files on the tracker server |
+| Upload | Save run files on the tracker server and index `.table.json` uploads for native table queries |
 
-A process that resumes is told how many lines the newest attempt with any has.
-An attempt that starts over from line 0 replaces the lines of those before it,
-even if it has fewer.
+A process that resumes is told how many lines the newest attempt with any has,
+along with the current `logLineCount` of `output.log`. An attempt that starts
+over from line 0 replaces the lines of those before it, even if it has fewer.
 
-The client sends no id for a process, so a startup that arrives again cannot be
-told from a new process. Until the newest attempt has a line of history or a
-hardware sample, every startup joins it. This makes a retry harmless, and a
-process that dies before its first line leaves no attempt of its own. A startup
-that arrives after the first line counts as a restart.
+The client sends no id for a process unless shared mode is enabled with a writer
+label, so an unlabeled startup that arrives again cannot be told from a new
+process. Until the newest attempt has a line of history or a hardware sample,
+every startup joins it. This makes a retry harmless, and a process that dies
+before its first line leaves no attempt of its own. A startup that arrives after
+the first line counts as a restart unless the caller attaches in shared mode
+with a writer label.
 
-The adapter skips unsupported values such as images, tables and histograms in the
-scalar stream and reports a warning. Artifact creation, sweeps and concurrent
-writers sharing one history stream are outside its scope. Use native attempts
-and writers for explicit rewind and multi-rank control.
+Use native attempts and writers for explicit step rewind and fine-grained
+multi-rank control.
 
 ## Verification
 

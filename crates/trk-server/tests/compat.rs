@@ -211,8 +211,8 @@ async fn what_is_not_supported_says_so() {
     let post = |query: &str| api.post("/graphql", json!({ "query": query }));
 
     // Losing data must look like a failure, and one the client does not retry.
-    let r = post(r#"mutation { createArtifact(input: {entityName: "team"}) { artifact { id } } }"#).await;
-    assert!(r.error(501, "Unsupported").contains("createArtifact"));
+    let r = post(r#"mutation { deleteOrganization(input: {entityName: "team"}) { success } }"#).await;
+    assert!(r.error(501, "Unsupported").contains("deleteOrganization"));
     // Saving a chart layout may fail without stopping a script.
     let r = post(r#"mutation { upsertView(input: {name: "x"}) { view { id } } }"#).await.ok().json();
     assert_eq!(
@@ -445,5 +445,369 @@ both_modes!(a_shorter_rerun_resumes_from_its_own_lines, env, {
     // Without a step of its own, a line counts from the offset the client was given.
     api.post(STREAM, history(1, &[r#"{"loss":5}"#])).await.ok();
     assert_eq!(values(&api, "loss").await, [(0, 6.0), (1, 5.0)]);
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(compat_media_structured_types_and_live_console_logs, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+
+    // Stream scalars, histograms (bins + packedBins), inline table, image/gallery media, lists, text, and live output.log.
+    let line0 = json!({
+        "_step": 0,
+        "_timestamp": 1700000000.0,
+        "loss": 1.2,
+        "grad_hist": { "_type": "histogram", "bins": [0.0, 1.0, 2.0], "values": [5, 9] },
+        "weight_hist": { "_type": "histogram", "packedBins": { "min": -1.0, "size": 0.5, "count": 2 }, "values": [3, 7] },
+        "eval_table": { "_type": "table", "columns": ["id", "score"], "data": [[1, 0.9], [2, 0.4]] },
+        "sample_img": { "_type": "image-file", "path": "media/images/sample.png", "width": 64, "height": 64 },
+        "tokens": [10, 20, 30],
+        "prompt": "train --api-key hunter2"
+    })
+    .to_string();
+    let post = json!({
+        "files": {
+            (wire::HISTORY): { "offset": 0, "content": [line0] },
+            "output.log": { "offset": 0, "content": ["epoch 0 loss=1.2\n", "HF_TOKEN=hunter2\n"] }
+        }
+    });
+    api.post(STREAM, post.clone()).await.ok();
+    // Overlapping retry of both history and output.log must not duplicate events or log lines.
+    let retry = json!({
+        "files": {
+            (wire::HISTORY): { "offset": 0, "content": [line0] },
+            "output.log": { "offset": 1, "content": ["HF_TOKEN=hunter2\n", "epoch 1 loss=0.8\n"] }
+        }
+    });
+    api.post(STREAM, retry).await.ok();
+
+    // Histograms became native FixedCounts metrics + Histogram schemas.
+    let detail = api.get(RUN_PATH).await.ok().json();
+    let schemas = detail["schemas"].as_array().unwrap();
+    assert!(schemas.iter().any(|s| s["type"] == "histogram" && s["edges"] == json!([0.0, 1.0, 2.0])), "{schemas:?}");
+    let metrics = detail["metrics"].as_array().unwrap();
+    assert!(metrics.iter().any(|m| m["name"] == "grad_hist" && m["kind"] == "fixed_counts"), "{metrics:?}");
+    assert!(metrics.iter().any(|m| m["name"] == "weight_hist" && m["kind"] == "fixed_counts"), "{metrics:?}");
+
+    // Inline table is queryable via native `/tables/{table}/query`.
+    let tbl = api.post(&format!("{RUN_PATH}/tables/eval_table/query"), json!({ "sort": "score:desc" })).await.table();
+    assert_eq!(tbl.num_rows(), 2);
+
+    // Structured media, list, and redacted text events exist once each (deduplicated across retry).
+    let events = api.get(&format!("{RUN_PATH}/events")).await.ok().json();
+    let evs = events.as_array().unwrap();
+    assert_eq!(evs.iter().filter(|e| e["kind"] == "media" && e["detail"]["key"] == "sample_img").count(), 1);
+    assert_eq!(evs.iter().filter(|e| e["kind"] == "list" && e["detail"]["key"] == "tokens").count(), 1);
+    let text_evs: Vec<_> = evs.iter().filter(|e| e["kind"] == "text" && e["detail"]["key"] == "prompt").collect();
+    assert_eq!(text_evs.len(), 1);
+    assert!(!text_evs[0]["detail"]["value"].as_str().unwrap().contains("hunter2"));
+
+    // Live output.log was merged idempotently, redacted, reflected in GraphQL logLineCount, and downloadable.
+    let resume = RESUME.replace("CONFIG_FIELD", wire::CONFIG);
+    let bucket =
+        gql(&api, &resume, json!({ "project": "demo", "entity": "team", "name": "abc" })).await["model"]["bucket"]
+            .clone();
+    assert_eq!(bucket["logLineCount"], 3);
+    let log_body = api.get(&format!("{RUN_PATH}/files/output.log")).await.ok().body;
+    let log_text = String::from_utf8_lossy(&log_body);
+    assert_eq!(log_text.lines().count(), 3, "{log_text}");
+    assert!(log_text.contains("epoch 0") && log_text.contains("epoch 1") && !log_text.contains("hunter2"));
+
+    // Uploaded `.table.json` files are also indexed as queryable custom tables.
+    let table_json = r#"{"columns":["k","v"],"data":[["a",10],["b",20]]}"#;
+    let put = api
+        .request(Method::PUT, "/files/team/demo/abc/upload/media/table/uploaded_5_deadbeef.table.json")
+        .body(table_json);
+    api.send(put).await.ok();
+    let utbl = api.post(&format!("{RUN_PATH}/tables/uploaded/query"), json!({ "sort": "v:desc" })).await.table();
+    assert_eq!(utbl.num_rows(), 2);
+
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(compat_artifacts_and_sweeps_graphql, env, {
+    let api = env.serve(Options::default()).await;
+    init(&api).await;
+    // Create a second consumer run.
+    let consumer_vars = json!({ "name": "eval-1", "project": "demo", "entity": "team", "host": "box" });
+    gql(&api, UPSERT, consumer_vars).await;
+
+    // 1. Artifact GraphQL lifecycle: type -> create -> manifest -> files -> upload -> commit -> aliases -> use -> query.
+    let atype = gql(
+        &api,
+        r#"mutation { createArtifactType(input: {entityName: "team", projectName: "demo", name: "model"}) { artifactType { id name } } }"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!(atype["createArtifactType"]["artifactType"]["name"], "model");
+
+    let created = gql(
+        &api,
+        r#"mutation CreateArt($in: CreateArtifactInput!) {
+            createArtifact(input: $in) {
+                artifact { id versionIndex state aliases { alias } artifactType { name } artifactSequence { name } }
+            }
+        }"#,
+        json!({
+            "in": {
+                "entityName": "team",
+                "projectName": "demo",
+                "artifactTypeName": "model",
+                "artifactCollectionName": "my-ckpt",
+                "runName": "abc",
+                "description": "compat ckpt",
+                "metadata": "{\"acc\":0.95}",
+                "aliases": [{ "artifactCollectionName": "my-ckpt", "alias": "best" }]
+            }
+        }),
+    )
+    .await;
+    let art_id = created["createArtifact"]["artifact"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["createArtifact"]["artifact"]["versionIndex"], 0);
+    assert_eq!(created["createArtifact"]["artifact"]["state"], "PENDING");
+
+    let manifest = gql(
+        &api,
+        r#"mutation M($in: CreateArtifactManifestInput!) {
+            createArtifactManifest(input: $in) { artifactManifest { id file { name uploadUrl } } }
+        }"#,
+        json!({ "in": { "entityName": "team", "projectName": "demo", "artifactID": art_id, "name": "wandb_manifest.json" } }),
+    )
+    .await;
+    let manifest_url = manifest["createArtifactManifest"]["artifactManifest"]["file"]["uploadUrl"].as_str().unwrap();
+    api.send(api.http.put(manifest_url).body(r#"{"version":1,"contents":{"w.bin":{"size":5}}}"#)).await.ok();
+
+    let files = gql(
+        &api,
+        r#"mutation F($in: CreateArtifactFilesInput!) {
+            createArtifactFiles(input: $in) { files { edges { node { name uploadUrl } } } }
+        }"#,
+        json!({ "in": { "artifactFiles": [{ "artifactID": art_id, "name": "w.bin" }] } }),
+    )
+    .await;
+    let file_url = files["createArtifactFiles"]["files"]["edges"][0]["node"]["uploadUrl"].as_str().unwrap();
+    api.send(api.http.put(file_url).body("hello")).await.ok();
+
+    let committed = gql(
+        &api,
+        r#"mutation C($in: CommitArtifactInput!) { commitArtifact(input: $in) { artifact { id state digest } } }"#,
+        json!({ "in": { "artifactID": art_id } }),
+    )
+    .await;
+    assert_eq!(committed["commitArtifact"]["artifact"]["state"], "COMMITTED");
+
+    gql(
+        &api,
+        r#"mutation U($in: UseArtifactInput!) { useArtifact(input: $in) { artifact { id } } }"#,
+        json!({ "in": { "entityName": "team", "projectName": "demo", "runName": "eval-1", "artifactID": art_id } }),
+    )
+    .await;
+
+    let fetched = gql(
+        &api,
+        r#"query Q {
+            project(name: "demo", entityName: "team") {
+                artifact(name: "my-ckpt:v0") { id state versionIndex files { edges { node { name directUrl sizeBytes } } } }
+            }
+        }"#,
+        json!({}),
+    )
+    .await;
+    let art = &fetched["project"]["artifact"];
+    assert_eq!((&art["id"], &art["state"]), (&json!(art_id), &json!("COMMITTED")));
+    let dl_url = art["files"]["edges"][0]["node"]["directUrl"].as_str().unwrap();
+    assert_eq!(api.send(api.http.get(dl_url)).await.ok().body.as_ref(), b"hello");
+
+    // Native `/v1/projects/team--demo/artifacts/my-ckpt/best` and `/v1` see the exact same artifact & DAG edges!
+    let native = api.get("/v1/projects/team--demo/artifacts/my-ckpt/best").await.ok().json();
+    assert_eq!(native["version_label"], "v1");
+    let edges = native["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e["run_name"] == "abc" && e["direction"] == "logged"), "{edges:?}");
+    assert!(edges.iter().any(|e| e["run_name"] == "eval-1" && e["direction"] == "used"), "{edges:?}");
+
+    // Creating a second wandb artifact version (`v1` in wandb 0-based = native `v2`) keeps both `:v0`/`:v1`
+    // in compat and `v1`/`v2` in native `/v1` completely distinct without alias shadowing.
+    let created2 = gql(
+        &api,
+        r#"mutation CreateArt($in: CreateArtifactInput!) {
+            createArtifact(input: $in) { artifact { id versionIndex state } }
+        }"#,
+        json!({
+            "in": {
+                "entityName": "team",
+                "projectName": "demo",
+                "artifactTypeName": "model",
+                "artifactCollectionName": "my-ckpt",
+                "runName": "abc"
+            }
+        }),
+    )
+    .await;
+    let art_id2 = created2["createArtifact"]["artifact"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created2["createArtifact"]["artifact"]["versionIndex"], 1);
+    gql(
+        &api,
+        r#"mutation C($in: CommitArtifactInput!) { commitArtifact(input: $in) { artifact { id state } } }"#,
+        json!({ "in": { "artifactID": art_id2 } }),
+    )
+    .await;
+    let col = gql(
+        &api,
+        r#"query Col {
+            project(name: "demo", entityName: "team") {
+                v0: artifact(name: "my-ckpt:v0") { id versionIndex }
+                v1: artifact(name: "my-ckpt:v1") { id versionIndex }
+                artifactCollection(name: "my-ckpt") { artifacts { edges { node { id versionIndex } } } }
+            }
+        }"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!((&col["project"]["v0"]["id"], &col["project"]["v0"]["versionIndex"]), (&json!(art_id), &json!(0)));
+    assert_eq!((&col["project"]["v1"]["id"], &col["project"]["v1"]["versionIndex"]), (&json!(art_id2), &json!(1)));
+    assert_eq!(col["project"]["artifactCollection"]["artifacts"]["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(api.get("/v1/projects/team--demo/artifacts/my-ckpt/v1").await.ok().json()["version_label"], "v1");
+    assert_eq!(api.get("/v1/projects/team--demo/artifacts/my-ckpt/v2").await.ok().json()["version_label"], "v2");
+
+    // 2. Sweep GraphQL lifecycle: upsertSweep (YAML grid) -> createAgent -> agentHeartbeat until exit -> query sweep.
+    let yaml_cfg = "method: grid\nparameters:\n  lr:\n    values: [0.001, 0.01]\n";
+    let sw = gql(
+        &api,
+        r#"mutation S($in: UpsertSweepInput!) {
+            upsertSweep(input: $in) { sweep { id name state runCount } configValidationWarnings }
+        }"#,
+        json!({ "in": { "entityName": "team", "projectName": "demo", "config": yaml_cfg } }),
+    )
+    .await;
+    let sweep_name = sw["upsertSweep"]["sweep"]["name"].as_str().unwrap().to_owned();
+    assert_eq!(sw["upsertSweep"]["sweep"]["state"], "RUNNING");
+
+    let agent = gql(
+        &api,
+        r#"mutation A($in: CreateAgentInput!) { createAgent(input: $in) { agent { id state } } }"#,
+        json!({ "in": { "entityName": "team", "projectName": "demo", "sweep": sweep_name, "host": "gpu-0" } }),
+    )
+    .await;
+    let agent_id = agent["createAgent"]["agent"]["id"].as_str().unwrap().to_owned();
+
+    let mut lrs = vec![];
+    for _ in 0..2 {
+        let hb = gql(
+            &api,
+            r#"mutation H($in: AgentHeartbeatInput!) { agentHeartbeat(input: $in) { agent { state } commands } }"#,
+            json!({ "in": { "id": agent_id, "runState": "{}" } }),
+        )
+        .await;
+        let cmds: Value = serde_json::from_str(hb["agentHeartbeat"]["commands"].as_str().unwrap()).unwrap();
+        assert_eq!(cmds[0]["type"], "run");
+        lrs.push(cmds[0]["args"]["lr"]["value"].clone());
+    }
+    assert_eq!(lrs, [json!(0.001), json!(0.01)]);
+    // Third heartbeat exhausts the grid and emits exit.
+    let done = gql(
+        &api,
+        r#"mutation H($in: AgentHeartbeatInput!) { agentHeartbeat(input: $in) { commands } }"#,
+        json!({ "in": { "id": agent_id, "runState": "{}" } }),
+    )
+    .await;
+    let cmds: Value = serde_json::from_str(done["agentHeartbeat"]["commands"].as_str().unwrap()).unwrap();
+    assert_eq!(cmds[0]["type"], "exit");
+
+    let sw_q = gql(
+        &api,
+        r#"query Sw($s: String!) { project(name: "demo", entityName: "team") { sweep(sweepName: $s) { name state runCount } } }"#,
+        json!({ "s": sweep_name }),
+    )
+    .await;
+    assert_eq!(
+        (&sw_q["project"]["sweep"]["state"], &sw_q["project"]["sweep"]["runCount"]),
+        (&json!("FINISHED"), &json!(2))
+    );
+
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(compat_shared_mode_multi_writer, env, {
+    let api = env.serve(Options::default()).await;
+    // Primary trainer starts the run in shared mode.
+    let trainer_vars = json!({
+        "name": "shared-run", "project": "demo", "entity": "team", "host": "node0",
+        "jobType": "trainer", "shared": true
+    });
+    let r = api
+        .request(Method::POST, "/graphql")
+        .header("x-wandb-label", "trainer-0")
+        .header("x-wandb-primary", "true")
+        .json(&json!({ "query": UPSERT, "variables": trainer_vars }));
+    api.send(r).await.ok();
+
+    // Non-primary evaluator joins the same running run in shared mode without creating a second attempt.
+    let eval_vars = json!({
+        "name": "shared-run", "project": "demo", "entity": "team", "host": "node1",
+        "jobType": "evaluator", "shared": true
+    });
+    let r = api
+        .request(Method::POST, "/graphql")
+        .header("x-wandb-label", "evaluator-0")
+        .header("x-wandb-primary", "false")
+        .json(&json!({ "query": UPSERT, "variables": eval_vars }));
+    api.send(r).await.ok();
+
+    let stream_url = "/files/team/demo/shared-run/file_stream";
+    // Both writers log independently starting at offset 0 with zero 409 conflicts!
+    let t_req = api
+        .request(Method::POST, stream_url)
+        .header("x-wandb-label", "trainer-0")
+        .header("x-wandb-primary", "true")
+        .json(&history(0, &[r#"{"_step":0,"loss":2.0}"#, r#"{"_step":1,"loss":1.5}"#]));
+    let e_req = api
+        .request(Method::POST, stream_url)
+        .header("x-wandb-label", "evaluator-0")
+        .header("x-wandb-primary", "false")
+        .json(&json!({
+            "files": { (wire::HISTORY): { "offset": 0, "content": [r#"{"_step":0,"eval/acc":0.85}"#] } },
+            "complete": true,
+            "exitcode": 0
+        }));
+    let (tr, er) = tokio::join!(api.send(t_req), api.send(e_req));
+    tr.ok();
+    er.ok();
+
+    // Evaluator finished, but primary trainer is still active, so the run stays `running` with 1 attempt and 2 writers!
+    let shared_path = "/v1/projects/team--demo/runs/shared-run";
+    let d = api.get(shared_path).await.ok().json();
+    assert_eq!(d["run"]["state"], "running");
+    assert_eq!(d["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(d["writers"].as_array().unwrap().len(), 2);
+
+    // Per-writer resume status reflects each labeled writer's own line count (2 for trainer-0, 1 for evaluator-0, 0 for new).
+    let resume_q = RESUME.replace("CONFIG_FIELD", wire::CONFIG);
+    for (lbl, want_lines) in [("trainer-0", 2), ("evaluator-0", 1), ("sampler-0", 0)] {
+        let resp = api
+            .send(api.request(Method::POST, "/graphql").header("x-wandb-label", lbl).json(&json!({
+                "query": resume_q,
+                "variables": { "project": "demo", "entity": "team", "name": "shared-run" }
+            })))
+            .await
+            .ok()
+            .json();
+        assert_eq!(resp["data"]["model"]["bucket"]["historyLineCount"], want_lines, "{lbl}");
+    }
+
+    // Primary trainer finishes -> run transitions to `finished`.
+    let finish = api
+        .request(Method::POST, stream_url)
+        .header("x-wandb-label", "trainer-0")
+        .header("x-wandb-primary", "true")
+        .json(&json!({ "complete": true, "exitcode": 0 }));
+    api.send(finish).await.ok();
+    let d = api.get(shared_path).await.ok().json();
+    assert_eq!(d["run"]["state"], "finished");
+
+    // Both metrics are queryable in native Arrow scan.
+    let loss = api.query(shared_path, json!({ "kind": "scan", "metric": "loss" })).await.table();
+    let acc = api.query(shared_path, json!({ "kind": "scan", "metric": "eval/acc" })).await.table();
+    assert_eq!((loss.num_rows(), acc.num_rows()), (2, 1));
+
     api.server.stop().await.unwrap();
 });
