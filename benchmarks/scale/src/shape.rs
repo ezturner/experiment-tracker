@@ -22,6 +22,13 @@ fn asb_u32(b: &[u32]) -> Vec<u8> {
     }
     out
 }
+fn asb_f32(b: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 4);
+    for &x in b {
+        out.extend_from_slice(&x.to_ne_bytes());
+    }
+    out
+}
 fn asb_pair(b: &[(u32, f32)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len() * 8);
     for &(k, v) in b {
@@ -132,10 +139,10 @@ pub fn hw(which: &str, dir: &str) -> R<()> {
         println!("clickhouse\tbytes per sample: {}", String::from_utf8(ch("select table, round(sum(bytes_on_disk)/197120000,2) from system.parts where active and table in ('hw','hwr') group by table format TSV", &[])?)?.replace(['\n', '\t'], " "));
     } else {
         let f = file(format!("{dir}/hw")); let at = AtomicU64::new(0); let rf = file(format!("{dir}/hwraw")); let t = Instant::now();
-        par(HM * HH, TH, |s| { let (m, h) = (s / HH, s % HH); let v: Vec<f32> = (0..HS).map(|t| hv(m, h, t)).collect(); let a: Vec<P2> = v.chunks_exact(BK).map(|c| c.iter().fold([f32::MAX, f32::MIN], |a, x| [a[0].min(*x), a[1].max(*x)])).collect(); f.write_all_at(asb(&a), (s * HB * 8) as u64).unwrap(); for c in v.chunks(1000) { let z = zstd::bulk::compress(asb(c), 1).unwrap(); rf.write_all_at(&z, at.fetch_add(z.len() as u64, SeqCst)).unwrap(); } });
+        par(HM * HH, TH, |s| { let (m, h) = (s / HH, s % HH); let v: Vec<f32> = (0..HS).map(|t| hv(m, h, t)).collect(); let a: Vec<P2> = v.chunks_exact(BK).map(|c| c.iter().fold([f32::MAX, f32::MIN], |a, x| [a[0].min(*x), a[1].max(*x)])).collect(); f.write_all_at(&asb_p2(&a), (s * HB * 8) as u64).unwrap(); for c in v.chunks(1000) { let z = zstd::bulk::compress(&asb_f32(c), 1).unwrap(); rf.write_all_at(&z, at.fetch_add(z.len() as u64, SeqCst)).unwrap(); } });
         f.sync_all()?; rf.sync_all()?; let e = t.elapsed().as_secs_f64(); println!("files\tpacked in {e:.1} s, {:.1} M/s\t{:.2} bytes per sample + {:.2} chart files", n / e / 1e6, at.into_inner() as f64 / n, (HM * HH * HB * 8) as f64 / n);
-        let b = |m: usize| band(&rd::<P2>(&f, m * HH * HB, HH * HB), HH, HB); assert_eq!(b(7)[SP.2 / BK][2], 999.0); dash("files", |m| { std::hint::black_box(b(m)); });
-        println!("files\tfind the host with the spike: {}", med(5, || { let r: Vec<P2> = rd(&f, 0, HM * HH * HB); let i = r.iter().position(|x| x[1] > 500.0).unwrap() / HB; assert_eq!((i / HH, i % HH), (7, 99)); }));
+        let b = |m: usize| band(&rd_p2(&f, m * HH * HB, HH * HB), HH, HB); assert_eq!(b(7)[SP.2 / BK][2], 999.0); dash("files", |m| { std::hint::black_box(b(m)); });
+        println!("files\tfind the host with the spike: {}", med(5, || { let r = rd_p2(&f, 0, HM * HH * HB); let i = r.iter().position(|x| x[1] > 500.0).unwrap() / HB; assert_eq!((i / HH, i % HH), (7, 99)); }));
     }
     Ok(())
 }

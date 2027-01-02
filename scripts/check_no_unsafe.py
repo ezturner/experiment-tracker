@@ -273,6 +273,11 @@ def check_cargo_configs(root: pathlib.Path) -> list[str]:
                                 flags.extend(v.split())
                             elif isinstance(v, list):
                                 flags.extend(str(item) for item in v)
+                        elif k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+                            raw = v.get("value") if isinstance(v, dict) else v
+                            if isinstance(raw, str):
+                                sep = "\x1f" if k == "CARGO_ENCODED_RUSTFLAGS" else None
+                                flags.extend(raw.split(sep))
                         else:
                             collect_flags(v)
                 elif isinstance(node, list):
