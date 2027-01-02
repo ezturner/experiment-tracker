@@ -595,7 +595,7 @@ def main() -> int:
                 str(cstore),
                 "--project",
                 "marin",
-                "--catalog",
+                "--catalog-jsonl",
                 str(cat_marin),
                 "--json",
             ]

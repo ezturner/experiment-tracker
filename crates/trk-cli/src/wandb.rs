@@ -46,11 +46,11 @@ pub struct WandbParquet {
     pub marin_dir: Option<PathBuf>,
     /// Paginated W&B catalog JSONL file(s) to bulk-import into the catalog.
     #[arg(long)]
-    pub catalog: Vec<PathBuf>,
-    /// Project slug for `--catalog` imports (defaults to `--project`).
+    pub catalog_jsonl: Vec<PathBuf>,
+    /// Project slug for `--catalog-jsonl` imports (defaults to `--project`).
     #[arg(long)]
     pub catalog_project: Option<String>,
-    /// Maximum runs to import per `--catalog` JSONL file (omit or 0 for all runs).
+    /// Maximum runs to import per `--catalog-jsonl` file (omit or 0 for all runs).
     #[arg(long)]
     pub catalog_limit: Option<usize>,
     /// Skip post-import `recount` (spike/NaN catalog tally) for faster ingestion.
@@ -68,8 +68,8 @@ fn mib(bytes: u64) -> String {
 }
 
 pub async fn run(args: WandbParquet) -> Result<bool> {
-    if args.history.is_none() && args.marin_dir.is_none() && args.catalog.is_empty() {
-        return Err(Error::invalid("pass at least one of --history, --marin-dir, or --catalog"));
+    if args.history.is_none() && args.marin_dir.is_none() && args.catalog_jsonl.is_empty() {
+        return Err(Error::invalid("pass at least one of --history, --marin-dir, or --catalog-jsonl"));
     }
     if args.history.is_some() && args.marin_dir.is_some() {
         return Err(Error::invalid("pass either --history (single run) or --marin-dir (directory), not both"));
@@ -118,7 +118,7 @@ pub async fn run(args: WandbParquet) -> Result<bool> {
 
         let cat_project = args.catalog_project.as_deref().unwrap_or(&args.project);
         let limit = args.catalog_limit.filter(|&n| n > 0);
-        for path in &args.catalog {
+        for path in &args.catalog_jsonl {
             let rep = import_wandb_catalog_jsonl(&store, cat_project, path, limit).await?;
             catalog_reports.push(rep);
         }

@@ -581,3 +581,14 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_has_no_clap_conflicts() {
+        Cli::command().debug_assert();
+    }
+}
