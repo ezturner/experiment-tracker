@@ -603,7 +603,7 @@ pub(crate) type HardwareSampleEmitter = Box<dyn Fn(i64, Vec<(String, f64)>) + Se
 impl HardwareSampler {
     pub(crate) fn spawn(
         interval: Duration,
-        mut probes: Vec<Box<dyn HardwareProbe>>,
+        local_gpu_idx: u32,
         custom: Vec<Arc<Mutex<dyn HardwareProbe>>>,
         emit: HardwareSampleEmitter,
     ) -> std::io::Result<Self> {
@@ -616,6 +616,7 @@ impl HardwareSampler {
         let thermals_c = Arc::clone(&thermals);
 
         let join = std::thread::Builder::new().name("trk-hw-sampler".into()).spawn(move || {
+            let mut probes = default_probes(local_gpu_idx);
             let interval = interval.max(Duration::from_millis(50));
             loop {
                 let mut points = Vec::new();

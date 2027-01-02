@@ -241,6 +241,12 @@ def check_manifests(root: pathlib.Path) -> list[str]:
             continue
         pkg_data = tomllib.loads(manifest.read_text(encoding="utf-8"))
         if "package" not in pkg_data:
+            if "workspace" in pkg_data:
+                nested_ws_unsafe = pkg_data.get("workspace", {}).get("lints", {}).get("rust", {}).get("unsafe_code")
+                if not is_forbid_setting(nested_ws_unsafe):
+                    errors.append(
+                        f"{rel.as_posix()}: virtual workspace must set `[workspace.lints.rust] unsafe_code = \"forbid\"`"
+                    )
             continue
         lints = pkg_data.get("lints", {})
         is_standalone_ws = "workspace" in pkg_data

@@ -278,7 +278,7 @@ impl HandleInner {
     /// Drops only the inherited `SpoolLock` (closing this child's duplicate FD without unlocking
     /// the parent) and forgets the remaining pre-fork mutex/thread fields.
     fn release_lock_and_forget(mut self) {
-        let lock = self.lock.get_mut().ok().and_then(Option::take);
+        let lock = self.lock.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         std::mem::forget(self);
         drop(lock);
     }
@@ -462,11 +462,10 @@ impl HandleInner {
         #[cfg(feature = "hardware")]
         let hw_sampler = if let (Some(interval), Some(w)) = (cfg.hardware_interval, worker.as_ref()) {
             let tx = w.tx.clone();
-            let probes = hardware::default_probes(cfg.local_gpu_idx);
             let custom = cfg.custom_probes.clone();
             match hardware::HardwareSampler::spawn(
                 interval,
-                probes,
+                cfg.local_gpu_idx,
                 custom,
                 Box::new(move |time_ms, points| {
                     let _ = tx.send(WorkerCommand::HardwareSamples { time_ms, points });
@@ -774,10 +773,16 @@ impl RunHandle {
     }
 
     /// Actively polls the server heartbeat (up to `timeout`) and returns whether stop has been requested.
+    /// Side-effect-free in uninitialized forked children or closed handles (never creates a child spool).
     pub fn check_stop(&self, timeout: Duration) -> Result<bool> {
-        let inner = self.current_inner()?;
+        let Some(inner) = self.inner.get_if_owned(current_pid()) else {
+            return Ok(false);
+        };
         if inner.progress.stop_requested.load(Ordering::Acquire) {
             return Ok(true);
+        }
+        if self.closed.load(Ordering::Acquire) || inner.closed.load(Ordering::Acquire) {
+            return Ok(false);
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
@@ -1261,7 +1266,9 @@ mod tests {
         assert_eq!(handle.spool_dir(), dir.path());
         assert_eq!(handle.stats().unwrap(), SyncStats::default());
         assert_eq!(handle.flush(Duration::from_millis(50)).unwrap(), SyncStats::default());
-        assert!(!child_dir.exists(), "spool_dir/stats/flush in child must not create fork-<pid>");
+        assert!(!handle.should_stop());
+        assert!(!handle.check_stop(Duration::from_millis(50)).unwrap());
+        assert!(!child_dir.exists(), "spool_dir/stats/flush/check_stop in child must not create fork-<pid>");
 
         // Closing an uninitialized child handle must also create no fork-<pid> directory.
         assert_eq!(handle.close_in_place(Duration::from_millis(50)).unwrap(), SyncStats::default());
