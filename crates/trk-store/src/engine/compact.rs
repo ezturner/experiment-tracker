@@ -151,6 +151,7 @@ impl Engine {
     /// The caller holds the maintenance lock.
     async fn merge(&self, hot: &Hot, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
         let run = hot.run;
+        let epoch = self.node.as_ref().and_then(|n| n.epoch(run));
         let archive = min_parts < 3;
         let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
         let (segments, covered) = {
@@ -187,20 +188,27 @@ impl Engine {
                 Ok(part)
             })
             .await?;
-            let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
-            // Dropping replaced samples changes what snapshots at or below the retired inputs'
-            // newest revision would read; snapshots strictly newer than all retired inputs are
-            // unaffected.
-            let floor = if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
-            let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
-            let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
-            let done = self.runs.commit_compaction(run, &swap).await;
+            // Guard against committing a compaction built under an earlier lease epoch if this
+            // node lost and re-acquired the run while Parquet segments were being merged.
+            let done = if self.node.as_ref().and_then(|n| n.epoch(run)) != epoch {
+                Err(Error::Conflict(crate::cluster::FENCED.into()))
+            } else {
+                let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
+                // Dropping replaced samples changes what snapshots at or below the retired inputs'
+                // newest revision would read; snapshots strictly newer than all retired inputs are
+                // unaffected.
+                let floor =
+                    if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
+                let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
+                let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
+                self.runs.commit_compaction(run, &swap).await.map(|()| (swap, floor))
+            };
             if let Err(Error::Conflict(_)) = &done {
                 // Refused, so nothing will ever name the new file.
                 let (io, files) = (self.io.clone(), [Some(part.path.clone()), part.sidecar.clone()]);
                 let _ = blocking(move || io.remove(&files.into_iter().flatten().collect::<Vec<_>>())).await;
             }
-            self.lost(run, done)?;
+            let (swap, floor) = self.lost(run, done)?;
             self.changed(hot).await;
             let mut s = hot.state.write();
             let mut list: Vec<Arc<Segment>> =

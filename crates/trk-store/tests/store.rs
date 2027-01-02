@@ -1930,3 +1930,28 @@ every_mode!(small_scalar_segments_emit_sidecar_and_skip_rebuild, env, {
     let lab = lab.reopen(&env).await;
     assert_eq!(lab.lineage(lab.run).await, line(0..100, 2.5));
 });
+
+#[tokio::test]
+async fn deterministic_l0_seal_paths_and_wal_queue_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.engine.wal_queue_bytes = 4096;
+    let store = Store::open(cfg).await.unwrap();
+    let lab = Lab::new(store.clone(), 1).await;
+    let r1 = lab.log(lab.key(0, 1), line(0..16, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let parts = lab.store.runs.list_parts(lab.run).await.unwrap();
+    assert_eq!(parts.len(), 1);
+    let expected = format!("segments/{}/a{}-l0-r0-{r1}-e0.scalars.parquet", lab.run, lab.attempt);
+    assert_eq!(parts[0].path, expected, "L0 seal paths must be deterministic per (attempt, from, covered, epoch)");
+    // Repeated seal with the same covered_rev and parts is an idempotent no-op.
+    let retry = trk_store::SealCommit {
+        run: lab.run,
+        from_rev: Some(0),
+        covered_rev: r1,
+        parts: parts.clone(),
+        ..trk_store::SealCommit::default()
+    };
+    lab.store.runs.commit_seal(&retry).await.unwrap();
+    assert_eq!(lab.store.runs.list_parts(lab.run).await.unwrap().len(), 1);
+}

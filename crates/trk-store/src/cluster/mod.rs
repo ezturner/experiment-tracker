@@ -78,8 +78,9 @@ pub struct Node {
     pub id: String,
     ttl: Duration,
     held: RwLock<FxHashMap<RunId, Held>>,
-    /// One acquisition at a time: the state of a run is loaded before its lease counts.
-    pub(crate) acquiring: tokio::sync::Mutex<()>,
+    /// Per-run acquisition locks so concurrent takeovers of distinct runs proceed in parallel while
+    /// callers racing on the same run serialize until its state is loaded.
+    acquiring: Mutex<FxHashMap<RunId, Weak<tokio::sync::Mutex<()>>>>,
     /// Newest entry of `trk_live` this node has read, by the clock of the database.
     live_ms: AtomicI64,
     exchanged_ms: AtomicI64,
@@ -124,7 +125,7 @@ impl Node {
             id,
             ttl,
             held: RwLock::default(),
-            acquiring: tokio::sync::Mutex::default(),
+            acquiring: Mutex::default(),
             live_ms: AtomicI64::new(0),
             exchanged_ms: AtomicI64::new(0),
             live_pending: Mutex::default(),
@@ -142,13 +143,26 @@ impl Node {
         }
     }
 
+    pub(crate) fn acquire_lock(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.acquiring.lock();
+        if let Some(lock) = map.get(&run).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if map.len() > 1024 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(run, Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn holds(&self, run: RunId) -> bool {
         self.held.read().contains_key(&run)
     }
     pub fn held(&self) -> Vec<RunId> {
         self.held.read().keys().copied().collect()
     }
-    fn epoch(&self, run: RunId) -> Option<i64> {
+    pub(crate) fn epoch(&self, run: RunId) -> Option<i64> {
         self.held.read().get(&run).map(|h| h.epoch)
     }
     pub(crate) fn hold(&self, run: RunId, epoch: i64) {
@@ -194,6 +208,26 @@ impl Node {
             h.epoch
         };
         self.expire(run, epoch).await
+    }
+
+    /// Releases every lease held by this node in one batched SQL statement, locking lease rows in
+    /// `run_id` order to match [`Self::renew`].
+    pub(crate) async fn release_all(&self) -> Result<()> {
+        let mut drained: Vec<(i64, i64)> = {
+            let mut held = self.held.write();
+            held.drain().map(|(run, h)| (run.0, h.epoch)).collect()
+        };
+        if drained.is_empty() {
+            return Ok(());
+        }
+        drained.sort_unstable_by_key(|(run, _)| *run);
+        let (runs, epochs): (Vec<i64>, Vec<i64>) = drained.into_iter().unzip();
+        let sql = "WITH l AS (SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) ORDER BY run_id FOR UPDATE) \
+                   UPDATE trk_run_leases t SET expires_at_ms = 0 \
+                   FROM l JOIN unnest($1::bigint[], $2::bigint[]) AS mine(run_id, epoch) \
+                     ON mine.run_id = l.run_id AND mine.epoch = l.lease_epoch \
+                   WHERE t.run_id = l.run_id";
+        sqlx::query(sql).bind(runs).bind(epochs).execute(&self.pool).await.map(drop).map_err(db)
     }
 
     async fn expire(&self, run: RunId, epoch: i64) -> Result<()> {
@@ -359,10 +393,12 @@ impl BatchLog {
 const LIVE_NOTIFY_MS: i64 = 150;
 
 async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<Job>) {
-    // Their run was let go of while they waited.
-    let (group, late): (Vec<Job>, Vec<Job>) =
-        group.into_iter().partition(|j| !j.hot.stale.load(Relaxed) && node.holds(j.hot.run));
-    for job in late {
+    // Their run was let go of or re-acquired under a different lease epoch while they waited.
+    let (group, late): (Vec<Job>, Vec<Job>) = group
+        .into_iter()
+        .partition(|j| !j.hot.stale.load(Relaxed) && j.epoch.is_some() && j.epoch == node.epoch(j.hot.run));
+    for mut job in late {
+        drop(job._permit.take());
         let _ = job.reply.send(Err(Error::Unavailable("the run is moving to another node; retry".into())));
     }
     let now = now_ms();
@@ -375,7 +411,7 @@ async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<
         *sent.entry(run).or_default() += 1;
         runs.push(run.0);
         revisions.push(*revision);
-        epochs.push(node.epoch(run).unwrap_or(-1));
+        epochs.push(job.epoch.unwrap_or(-1));
         frames.push(if let Body::Batch { frame, .. } = &job.body { Some(&frame[..]) } else { None });
     }
     let mut stored: FxHashMap<RunId, i64> = FxHashMap::default();

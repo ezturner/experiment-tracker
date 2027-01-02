@@ -154,8 +154,10 @@ impl SegmentIo for LocalIo {
     }
 
     fn staging(&self, path: &str) -> Result<PathBuf> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let id = SERIAL.fetch_add(1, Relaxed);
         let mut full = self.root.join(path).into_os_string();
-        full.push(".tmp");
+        full.push(format!(".{}.{id:x}.tmp", std::process::id()));
         let full = PathBuf::from(full);
         if let Some(dir) = full.parent() {
             std::fs::create_dir_all(dir).map_err(io_err("create segment directory"))?;

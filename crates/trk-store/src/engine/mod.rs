@@ -40,7 +40,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
     },
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use trk_core::{
     BatchV4, Clock, Error, GlobalAttemptId, MetricId, MetricKind, NULL, Receipt, Result, RunId, ScalarColumns,
     ScalarView, SchemaOrPlacementSpec, ViewMode, Watermarks, WriterId,
@@ -58,6 +58,9 @@ const MAX_HOT: usize = 4096;
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
     pub live_ring_bytes: usize,
+    /// Maximum encoded+decoded bytes allowed in flight inside the WAL commit queue before pushing
+    /// back with `Error::Busy` (HTTP 429).
+    pub wal_queue_bytes: usize,
     pub tile_cache_bytes: u64,
     /// Seal a run once its live tail reaches this size or age.
     pub seal_bytes: usize,
@@ -71,6 +74,7 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             live_ring_bytes: 1 << 30,
+            wal_queue_bytes: 64 << 20,
             tile_cache_bytes: 512 << 20,
             seal_bytes: 64 << 20,
             seal_age_ms: 5 * 60_000,
@@ -304,6 +308,9 @@ pub struct Engine {
     initial_wal_offsets: RwLock<BTreeMap<u64, u64>>,
     /// Timestamp of the last `refresh_live` run, used to coalesce concurrent fleet-patch refreshes.
     last_live_refresh_ms: AtomicI64,
+    /// Bounded in-flight WAL queue byte budget (in 1 KiB units) to prevent OOM during disk/PG stalls.
+    wal_budget: Arc<Semaphore>,
+    wal_budget_kib: u32,
 }
 
 /// Where batches become durable before they are acknowledged.
@@ -354,6 +361,7 @@ impl Unsealed {
 
 impl Engine {
     fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
+        let wal_budget_kib = options.wal_queue_bytes.div_ceil(1024).clamp(1, u32::MAX as usize) as u32;
         Self {
             log: None,
             runs,
@@ -375,6 +383,8 @@ impl Engine {
             events: Arc::new(EventBus::new()),
             initial_wal_offsets: RwLock::default(),
             last_live_refresh_ms: AtomicI64::new(0),
+            wal_budget: Arc::new(Semaphore::new(wal_budget_kib as usize)),
+            wal_budget_kib,
         }
     }
 
@@ -780,7 +790,8 @@ impl Engine {
         if let Some(node) = &self.node
             && !node.holds(run)
         {
-            let _guard = node.acquiring.lock().await;
+            let lock = node.acquire_lock(run);
+            let _guard = lock.lock().await;
             if !node.holds(run) {
                 self.runs.graph(run).await?;
                 let epoch = node.acquire(run).await?;
@@ -845,17 +856,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Hands every run back, so that other nodes need not wait for the leases to run out.
+    /// Hands every run back in a single batched statement, so other nodes need not wait for leases.
     pub async fn leave(&self) -> Result<()> {
         let Some(node) = &self.node else { return Ok(()) };
-        let mut first_err = None;
-        for run in node.held() {
-            if let Err(e) = node.release(run, i64::MAX).await {
-                tracing::warn!("releasing lease for run {run} failed: {e}");
-                first_err.get_or_insert(e);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        node.release_all().await
     }
 
     fn mine(&self, run: RunId) -> bool {
@@ -966,10 +970,11 @@ impl Engine {
         Ok(Body::Batch { digest, frame, decoded: Box::new(Frame { key, digest, scalars, counts }) })
     }
 
-    async fn submit(&self, hot: Arc<Hot>, body: Body) -> Result<Receipt> {
+    async fn submit(&self, hot: Arc<Hot>, body: Body, permit: Option<OwnedSemaphorePermit>) -> Result<Receipt> {
         let run = hot.run;
+        let epoch = self.node.as_ref().and_then(|n| n.epoch(run));
         let (reply, done) = oneshot::channel();
-        let job = Job { hot, body, reply };
+        let job = Job { hot, body, epoch, _permit: permit, reply };
         match &self.log {
             None => return Err(Error::Unsupported("the store is open read-only".into())),
             Some(Log::Local(wal)) => wal.submit(job)?,
@@ -1087,26 +1092,32 @@ impl Engine {
     /// A commit goes on when its caller is cancelled, and its reply can get lost. So whoever repeats
     /// the seal names the same files, which changes nothing if they have been published already.
     async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
+        let epoch = self.node.as_ref().and_then(|n| n.epoch(hot.run));
         let graph = self.runs.graph(hot.run).await?;
+        let from = hot.state.read().covered;
         // A seal that was interrupted has used up what had changed, so this one repeats it.
         let mut live = self.live_summary(hot, true).await;
         let mut parts = match parts {
             Some(parts) => parts,
             None => {
-                let parts = self.write_out(hot.run, graph.clone(), table.clone(), covered).await?;
+                let parts =
+                    self.write_out(hot.run, graph.clone(), table.clone(), from, covered, epoch.unwrap_or(0)).await?;
                 if let Some(s) = &mut hot.state.write().sealing {
                     s.parts = Some(parts.clone());
                 }
                 parts
             }
         };
+        // Refuse to commit under a newer re-acquired lease epoch if ownership moved mid-seal.
+        if self.node.as_ref().and_then(|n| n.epoch(hot.run)) != epoch {
+            return self.lost(hot.run, Err(Error::Conflict(cluster::FENCED.into())));
+        }
         // An attempt may have been deleted since they were written.
         parts.retain(|p| graph.attempt(p.attempt).is_some_and(|a| !a.deleted));
         let receipts = hot.take_receipts(covered);
         if live.last_visible_ms.is_none() {
             live.last_visible_ms = Some(crate::now_ms());
         }
-        let from = hot.state.read().covered;
         let commit = SealCommit {
             run: hot.run,
             covered_rev: covered,
@@ -1141,10 +1152,11 @@ impl Engine {
         run: RunId,
         graph: Arc<RunGraph>,
         table: Arc<RwLock<MemTable>>,
+        from_rev: i64,
         covered: i64,
+        epoch: i64,
     ) -> Result<Vec<SegmentPart>> {
         let io = self.io.clone();
-        let serial = self.serial.fetch_add(1, Relaxed);
         blocking(move || {
             let t = table.read();
             let mut parts = vec![];
@@ -1152,7 +1164,7 @@ impl Engine {
                 if graph.attempt(GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
                     continue;
                 }
-                let name = |kind| segment_path(run, attempt, 0, covered, serial, kind);
+                let name = |kind| seal_segment_path(run, attempt, from_rev, covered, epoch, kind);
                 let scalars = LiveScalars::new(&t, attempt);
                 if !scalars.is_empty() {
                     let path = name("scalars");
@@ -1219,6 +1231,19 @@ impl Engine {
     pub fn cache(&self) -> &TileCache {
         &self.cache
     }
+}
+
+/// Deterministic path for L0 seals so retrying an ambiguous commit under the same lease epoch
+/// names the identical key without leaking duplicate orphan segments.
+pub(crate) fn seal_segment_path(
+    run: RunId,
+    attempt: i32,
+    from_rev: i64,
+    covered: i64,
+    epoch: i64,
+    kind: &str,
+) -> String {
+    format!("segments/{run}/a{attempt}-l0-r{from_rev}-{covered}-e{epoch}.{kind}.parquet")
 }
 
 pub(crate) fn segment_path(run: RunId, attempt: i32, level: i16, covered: i64, serial: u64, kind: &str) -> String {
@@ -1379,6 +1404,23 @@ fn check_counts(dict: &MetricDict, graph: &RunGraph, c: &trk_core::FixedCountsBa
     Ok(())
 }
 
+/// Estimates encoded + decoded in-flight WAL bytes for `batch` in 1 KiB units, capped to the
+/// semaphore's total capacity so a single valid batch can always proceed when the queue is empty.
+fn batch_weight_kib(batch: &BatchV4, cap_kib: u32) -> u32 {
+    let bytes = match &batch.frame {
+        Some(frame) => frame.len().saturating_mul(2),
+        None => {
+            let scalars = batch.scalars.as_ref().map_or(0, |b| b.num_rows().saturating_mul(48));
+            let counts: usize = batch
+                .fixed_counts
+                .as_ref()
+                .map_or(0, |c| c.series.iter().map(|s| s.steps.len().saturating_mul(s.width as usize * 8 + 16)).sum());
+            scalars.saturating_add(counts).saturating_mul(2)
+        }
+    };
+    (bytes.div_ceil(1024).max(1)).min(cap_kib as usize) as u32
+}
+
 #[async_trait]
 impl MetricStoreV4 for Engine {
     async fn append(&self, batch: BatchV4) -> Result<Receipt> {
@@ -1390,9 +1432,15 @@ impl MetricStoreV4 for Engine {
         if live > self.options.live_ring_bytes / 100 * 95 {
             return Err(Error::Busy("the live ring is full; retry shortly".into()));
         }
+        let units = batch_weight_kib(&batch, self.wal_budget_kib);
+        let permit = self
+            .wal_budget
+            .clone()
+            .try_acquire_many_owned(units)
+            .map_err(|_| Error::Busy("the write queue is full; retry shortly".into()))?;
         let hot = self.own(batch.run).await?;
         let body = self.prepare(&hot, batch).await?;
-        self.submit(hot, body).await
+        self.submit(hot, body, Some(permit)).await
     }
 
     async fn seal(&self, run: RunId) -> Result<usize> {
@@ -1492,7 +1540,7 @@ impl MetricStoreV4 for Engine {
     }
     async fn bump_revision(&self, run: RunId) -> Result<i64> {
         let hot = self.own(run).await?;
-        Ok(self.submit(hot, Body::Bump).await?.snapshot)
+        Ok(self.submit(hot, Body::Bump, None).await?.snapshot)
     }
 
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
@@ -1563,5 +1611,32 @@ impl MetricStoreV4 for Engine {
             range_bytes,
             tile_cache_bytes: self.cache.weighted_size(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_budget_enforces_backpressure_and_recovers_on_drop() {
+        let sem = Arc::new(Semaphore::new(4));
+        let batch = BatchV4 {
+            project: trk_core::ProjectId(1),
+            run: RunId(1),
+            attempt: GlobalAttemptId(1),
+            writer: WriterId(1),
+            seq: 1,
+            digest: [0; 32],
+            scalars: None,
+            fixed_counts: None,
+            frame: Some(bytes::Bytes::from(vec![0u8; 2048])),
+        };
+        let units = batch_weight_kib(&batch, 4);
+        assert_eq!(units, 4);
+        let permit = sem.clone().try_acquire_many_owned(units).expect("first batch fits");
+        assert!(sem.clone().try_acquire_many_owned(1).is_err(), "queue full must push back");
+        drop(permit);
+        assert!(sem.clone().try_acquire_many_owned(units).is_ok(), "dropping job releases budget");
     }
 }

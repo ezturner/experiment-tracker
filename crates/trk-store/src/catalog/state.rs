@@ -1015,12 +1015,16 @@ impl State {
             Some(_) => false,
             None => entry.head.recount || !new.is_empty(),
         };
-        let mut ops: Vec<Op> = new.into_iter().cloned().map(Op::Part).collect();
-        ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
         let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, recount, ..entry.head };
-        ops.push(Op::Head { run: seal.run, head });
         let mut record = entry.record.clone();
         merge_live(&mut record, &seal.live);
+        // True no-op retry of an already-committed seal: emit zero redundant catalog ops.
+        if new.is_empty() && seal.receipts.is_empty() && head == entry.head && record == entry.record {
+            return Ok(vec![]);
+        }
+        let mut ops: Vec<Op> = new.into_iter().cloned().map(Op::Part).collect();
+        ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
+        ops.push(Op::Head { run: seal.run, head });
         ops.push(Op::Run(Box::new(record)));
         Ok(ops)
     }

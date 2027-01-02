@@ -827,3 +827,28 @@ async fn nodes_share_one_catalog() {
     drop((nodes, late));
     c.close().await;
 }
+
+/// Closing a node releases all its leases in one batch, and another node takes them over in
+/// parallel without colliding on a global acquisition mutex.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batched_release_and_parallel_takeover_across_many_runs() {
+    let Some(c) = Cluster::new("batch_takeover").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let mut targets = vec![];
+    for i in 0..8 {
+        let t = target(&a, &format!("parallel-{i}")).await;
+        log(&a, t, 1, 1.0 + i as f64).await.unwrap();
+        targets.push(t);
+    }
+    // Node A closes cleanly, batch-releasing all 8 leases.
+    a.close().await.unwrap();
+    // Node B takes over all 8 runs concurrently.
+    let res = futures::future::try_join_all(targets.iter().map(|&t| log(&b, t, 2, 10.0))).await.unwrap();
+    assert_eq!(res.len(), 8);
+    for (i, t) in targets.iter().enumerate() {
+        assert_eq!(values(&b, *t).await, tens(&[1.0 + i as f64, 10.0]));
+    }
+    b.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
