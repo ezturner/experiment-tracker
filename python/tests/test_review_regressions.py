@@ -326,3 +326,93 @@ def test_native_handle_timeout_cap_close_then_finish_and_credentials_mode(tmp_pa
     assert resolve_server_and_token(server="http://server-a:8080") == ("http://server-a:8080", "token-a")
     assert resolve_server_and_token(server="http://server-b:8080") == ("http://server-b:8080", "token-b")
     assert resolve_server_and_token(server="http://other:9999") == ("http://other:9999", None)
+
+    # Switching host without passing a key must NOT leak the previous host's token to the new host
+    trk_wandb.login(host="http://server-c:8080")
+    assert resolve_server_and_token() == ("http://server-c:8080", None)
+
+
+def test_non_leader_finish_does_not_finish_run_or_overwrite_summary(tmp_path: Path, trk_server) -> None:
+    run_id = "multi-rank-shared"
+    # Leader opens run, logs step 0, and stays running
+    leader = trk.init(
+        project="leader-proj",
+        id=run_id,
+        dir=tmp_path / "leader",
+        server=trk_server.url,
+        writer_label="rank-0",
+        leader=True,
+        flush_interval=0.05,
+    )
+    leader.log({"loss": 1.0})
+    leader.summary["leader_only"] = 42.0
+    leader.flush()
+
+    # Non-leader worker calls explicit finish() -> must close only, NOT mark run finished or patch summary
+    worker = trk.init(
+        project="leader-proj",
+        id=run_id,
+        dir=tmp_path / "worker",
+        server=trk_server.url,
+        writer_label="rank-1",
+        client_attempt_token=leader.native_handle.active_attempt_token,  # type: ignore[union-attr]
+        leader=False,
+        flush_interval=0.05,
+    )
+    worker.log({"worker/loss": 2.0})
+    worker.summary["leader_only"] = 999.0
+    worker.finish()
+
+    client = trk.Client(trk_server.url)
+    mid_detail = client.get_run("leader-proj", run_id)
+    assert mid_detail["run"]["state"] == "running"
+    assert mid_detail["run"]["summary"]["leader_only"]["sum"] == pytest.approx(42.0)
+
+    leader.finish()
+    end_detail = client.get_run("leader-proj", run_id)
+    assert end_detail["run"]["state"] == "finished"
+
+
+def test_fractional_step_metric_permanently_disables_custom_step_routing(tmp_path: Path, trk_server) -> None:
+    with trk_wandb.init(
+        project="frac-step-proj",
+        id="frac-run",
+        dir=tmp_path,
+        server=trk_server.url,
+        flush_interval=0.05,
+    ):
+        trk_wandb.define_metric("val/*", step_metric="epoch")
+        trk_wandb.log({"epoch": 0.0, "val/loss": 2.0})  # step 0
+        trk_wandb.log({"epoch": 0.5, "val/loss": 1.5})  # fractional -> default step 1 (NOT stale 0!)
+        trk_wandb.log({"epoch": 1.0, "val/loss": 1.0})  # stays on default step 2
+
+    client = trk.Client(trk_server.url)
+    detail = client.get_run("frac-step-proj", "frac-run")
+    metrics = {m["name"]: m for m in detail["metrics"]}
+    assert metrics["val/loss"]["samples"] == 3
+    assert metrics["val/loss"]["first"] == 0
+    assert metrics["val/loss"]["last"] == 2
+
+
+def test_aux_backlog_never_starves_final_metadata_patch(tmp_path: Path, trk_server) -> None:
+    import time as _time
+
+    with trk_wandb.init(
+        project="aux-budget-proj",
+        id="aux-budget-run",
+        dir=tmp_path,
+        server=trk_server.url,
+        flush_interval=0.05,
+        finish_timeout=1.5,
+    ) as run:
+        trk_wandb.log({"loss": 0.5})
+        trk_wandb.summary["final_metric"] = 7.5
+        # Enqueue a slow aux job that exceeds finish_timeout; final PATCH must still succeed!
+        run._enqueue_aux(lambda: _time.sleep(3.0))
+        run.finish(exit_code=1, timeout=1.5)
+
+    client = trk.Client(trk_server.url)
+    detail = client.get_run("aux-budget-proj", "aux-budget-run")
+    assert detail["run"]["state"] == "failed"
+    assert detail["run"]["summary"]["final_metric"]["sum"] == pytest.approx(7.5)
+

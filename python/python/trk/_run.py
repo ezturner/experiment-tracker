@@ -71,29 +71,23 @@ class _MetricDefinition:
 class _LoginState:
     server: str | None = None
     tokens_by_server: dict[str, str] | None = None
-    default_token: str | None = None
 
     def get_token(self, server: str) -> str | None:
         if self.tokens_by_server and server in self.tokens_by_server:
             return self.tokens_by_server[server]
-        if self.server is None or self.server == server:
-            return self.default_token
         return None
 
     def set(self, server: str | None, token: str | None) -> None:
         if server is not None:
             self.server = server
-        if token is not None:
-            if server is not None:
-                if self.tokens_by_server is None:
-                    self.tokens_by_server = {}
-                self.tokens_by_server[server] = token
-            self.default_token = token
+        if token is not None and server is not None:
+            if self.tokens_by_server is None:
+                self.tokens_by_server = {}
+            self.tokens_by_server[server] = token
 
     def clear(self) -> None:
         self.server = None
         self.tokens_by_server = None
-        self.default_token = None
 
 
 _LOGIN_STATE = _LoginState()
@@ -158,7 +152,7 @@ def _read_saved_credentials() -> dict[str, Any]:
 
 
 def _write_saved_credentials(server: str | None, token: str | None) -> None:
-    """Atomically writes credentials to a 0600 file inside a 0700 directory."""
+    """Atomically writes server-scoped credentials to a 0600 file inside a 0700 directory."""
     try:
         existing = _read_saved_credentials()
         servers = existing.get("servers")
@@ -168,10 +162,10 @@ def _write_saved_credentials(server: str | None, token: str | None) -> None:
             existing["server"] = server
             if token:
                 servers[server] = token
-        elif token:
-            existing["token"] = token
         if servers:
             existing["servers"] = servers
+        # Never persist unscoped legacy top-level tokens that could leak across servers.
+        existing.pop("token", None)
 
         parent = _CREDENTIALS_PATH.parent
         parent.mkdir(parents=True, exist_ok=True)
@@ -251,13 +245,13 @@ def login(
 ) -> bool:
     """Configures `trk` authentication token and server URL (drop-in for `wandb.login`)."""
     _ = (anonymous, relogin, force, referrer)
-    norm_host = _normalize_server_url(host) if host is not None else _LOGIN_STATE.server
+    resolved_host, _ = resolve_server_and_token(server=host, token=None)
     clean_key = key.strip() if key is not None else None
     if host is not None or key is not None:
-        _LOGIN_STATE.set(norm_host, clean_key)
-        _write_saved_credentials(norm_host, clean_key)
+        _LOGIN_STATE.set(resolved_host, clean_key)
+        _write_saved_credentials(resolved_host, clean_key)
 
-    server, token = resolve_server_and_token(server=norm_host, token=clean_key)
+    server, token = resolve_server_and_token(server=resolved_host, token=clean_key)
     if verify:
         client = TrkHttpClient(server, token, timeout=float(timeout or 10))
         client.stats()
@@ -462,6 +456,7 @@ class Run:
         self._pending_media: dict[str, Any] = {}
         self._metric_defs: dict[str, _MetricDefinition] = {}
         self._custom_step_values: dict[str, int] = {}
+        self._fractional_step_metrics: set[str] = set()
 
         # Alert rate limiting: (title, level) -> last_sent_monotonic
         self._alert_timestamps: dict[tuple[str, str], float] = {}
@@ -725,13 +720,19 @@ class Run:
             if self._finished:
                 raise InvalidArgumentError("Cannot call log() on a finished run")
 
-            # Record integer custom step metric values (leave fractional axes on default step)
+            # Record integer custom step metric values; if any fractional value is observed for a
+            # step metric (e.g. epoch=0.1), permanently disable custom-step routing for it so later
+            # logs never collapse onto a stale cached integer step.
             step_metric_names = {d.step_metric for d in self._metric_defs.values() if d.step_metric}
             for sm in step_metric_names:
                 if sm in scalars:
                     val = scalars[sm]
-                    if math.isfinite(val) and val >= 0 and val.is_integer():
-                        self._custom_step_values[sm] = int(val)
+                    if math.isfinite(val) and val >= 0:
+                        if sm not in self._fractional_step_metrics and val.is_integer():
+                            self._custom_step_values[sm] = int(val)
+                        else:
+                            self._fractional_step_metrics.add(sm)
+                            self._custom_step_values.pop(sm, None)
 
             default_scalars: dict[str, float] = {}
             custom_step_groups: dict[int, dict[str, float]] = {}
@@ -1541,7 +1542,7 @@ class Run:
         stats = self._handle.flush(budget)
         self._drain_aux(deadline, stop=False)
         rem = max(0.0, deadline - time.monotonic())
-        if os.getpid() == self._owner_pid:
+        if os.getpid() == self._owner_pid and self._leader:
             self._sync_metadata_remote(timeout=min(rem, 5.0) if rem > 0 else 0.0)
         return stats
 
@@ -1575,8 +1576,9 @@ class Run:
         # Validate timeout BEFORE mutating _finished so invalid args never wedge the handle open.
         budget = self._finish_timeout if timeout is None else _validate_timeout(timeout, "timeout")
         is_owner = os.getpid() == self._owner_pid
-        if not is_owner:
-            # Forked children must never finish or overwrite parent run metadata.
+        can_manage_run = is_owner and self._leader
+        if not can_manage_run:
+            # Forked children and non-leader ranks must never finish or overwrite leader run metadata.
             mark_finished = False
 
         with self._lock:
@@ -1609,21 +1611,25 @@ class Run:
         deadline = time.monotonic() + budget
         try:
             if self._handle is not None:
-                if self.mode == "online" and is_owner:
-                    # Reserve a small slice of budget for metadata PATCH & final finish/close.
-                    flush_budget = max(0.0, budget * 0.7) if budget > 0.2 else budget
+                if self.mode == "online" and can_manage_run:
+                    # Allocate bounded slices so an aux media/histogram backlog can never starve
+                    # the final config/summary/state metadata PATCH.
+                    flush_budget = max(0.0, budget * 0.5) if budget > 0.2 else budget
                     stats = self._handle.flush(flush_budget)
-                    self._drain_aux(deadline, stop=True)
-                    rem = max(0.0, deadline - time.monotonic())
-                    patch_timeout = min(rem * 0.5, 5.0) if rem > 0 else 0.0
+                    rem_after_flush = max(0.0, deadline - time.monotonic())
+                    patch_timeout = min(rem_after_flush * 0.5, 5.0) if rem_after_flush > 0 else min(budget, 1.0)
                     if exit_code != 0:
                         self._sync_metadata_remote(state="failed", timeout=patch_timeout)
-                        remaining = max(0.0, deadline - time.monotonic())
-                        stats = self._handle.close(remaining)
                     else:
                         self._sync_metadata_remote(timeout=patch_timeout)
-                        remaining = max(0.0, deadline - time.monotonic())
-                        stats = self._handle.finish(remaining) if mark_finished else self._handle.close(remaining)
+                    rem_for_aux = max(0.0, deadline - time.monotonic())
+                    aux_deadline = time.monotonic() + rem_for_aux * 0.5
+                    self._drain_aux(aux_deadline, stop=True)
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if exit_code != 0 or not mark_finished:
+                        stats = self._handle.close(remaining)
+                    else:
+                        stats = self._handle.finish(remaining)
                 else:
                     self._drain_aux(deadline, stop=True)
                     remaining = max(0.0, deadline - time.monotonic())
