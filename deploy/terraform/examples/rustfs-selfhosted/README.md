@@ -5,7 +5,7 @@ Deploys `experiment-tracker` in **cluster mode** on Kubernetes backed by self-ho
 - **`modules/s3-compatible` (`provider_preset = "rustfs"`)**:
   - Configures path-style S3 requests (`virtual_hosted_style = false`), HTTPS enforcement (`allow_http = false` by default), optional custom PEM CA bundle `ConfigMap`, and the `trk-credentials` Kubernetes `Secret`.
 - **`modules/helm-release`**:
-  - Deploys `charts/experiment-tracker` across multiple StatefulSet server replicas and HAProxy consistent-hash routers.
+  - Deploys `charts/experiment-tracker` v0.2.0 across multiple StatefulSet server replicas and HAProxy consistent-hash routers using typed `s3`, `tls_ca_bundle`, `network_policy` (`egress_s3_ports = [443, 9000]`), `metrics`, `service_monitor`, and `backup` CronJob inputs.
 
 ## Usage
 
@@ -17,6 +17,7 @@ export TF_VAR_database_url="postgresql://trk:PASSWORD@pg.internal:5432/trk?sslmo
 
 tofu init
 tofu validate
+tofu test
 tofu plan -out=tfplan
 tofu apply tfplan
 ```

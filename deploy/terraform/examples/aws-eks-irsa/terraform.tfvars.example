@@ -10,11 +10,16 @@ db_instance_class = "db.t4g.medium"
 multi_az          = true
 postgres_ssl_mode = "require"
 
-# Until Wave 2 chart + P3a-2 runtime ambient IAM support land, keep enable_keyless_irsa = false
-# and export scoped S3 credentials via environment variables:
+# Helm chart v0.2.0 natively supports keyless `s3.authMode = "irsa"`. Set enable_keyless_irsa = true
+# once your server image includes P3a-2 ambient IAM credential loading in trk-store; otherwise keep
+# enable_keyless_irsa = false and supply scoped S3 credentials via environment variables:
 # export TF_VAR_s3_access_key="..."
 # export TF_VAR_s3_secret_key="..."
 enable_keyless_irsa = false
+
+enable_metrics         = true
+enable_service_monitor = false
+enable_network_policy  = true
 
 kubeconfig_path  = "~/.kube/config"
 namespace        = "experiments"

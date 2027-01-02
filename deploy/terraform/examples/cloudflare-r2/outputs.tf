@@ -18,6 +18,11 @@ output "service_endpoint" {
   value       = module.helm.service_endpoint
 }
 
+output "helm_values_yaml" {
+  description = "Rendered non-sensitive Helm chart values YAML passed to charts/experiment-tracker."
+  value       = module.helm.helm_values_yaml
+}
+
 output "trk_token" {
   description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients."
   value       = module.s3_secret.trk_token

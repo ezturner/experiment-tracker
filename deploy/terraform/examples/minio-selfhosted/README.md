@@ -6,7 +6,7 @@ Deploys `experiment-tracker` in **cluster mode** on Kubernetes (on-prem, k3s, or
   - Enforces path-style addressing (`virtual_hosted_style = false`), HTTPS validation (`allow_http = false` by default), and `create_bucket = false`.
   - Provisions the `trk-credentials` Kubernetes `Secret` and an optional `trk-ca-bundle` `ConfigMap` when `ca_bundle_pem` is supplied for internal PKI / `cert-manager` certificates.
 - **`modules/helm-release`**:
-  - Deploys `charts/experiment-tracker` and wires `tls.caBundle` automatically when `ca_bundle_pem` is set.
+  - Deploys `charts/experiment-tracker` v0.2.0 using typed `s3`, `tls_ca_bundle`, `network_policy` (`egress_s3_ports = [443, 9000]`), `metrics`, `service_monitor`, and `backup` CronJob inputs.
 
 ## Usage
 
@@ -18,6 +18,7 @@ export TF_VAR_database_url="postgresql://trk:PASSWORD@pg.internal:5432/trk?sslmo
 
 tofu init
 tofu validate
+tofu test
 tofu plan -out=tfplan
 tofu apply tfplan
 ```

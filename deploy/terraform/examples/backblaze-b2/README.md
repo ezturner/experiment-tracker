@@ -7,7 +7,7 @@ Deploys `experiment-tracker` in **cluster mode** backed by **Backblaze B2** S3-c
   - Defaults `virtual_hosted_style = true`, `allow_http = false`, and `create_bucket = false` (matching bucket-scoped B2 Application Keys, which cannot create new buckets).
   - Provisions the `trk-credentials` Kubernetes `Secret`.
 - **`modules/helm-release`**:
-  - Deploys `charts/experiment-tracker` in `cluster` mode.
+  - Deploys `charts/experiment-tracker` v0.2.0 in `cluster` mode using typed `s3`, `metrics`, `service_monitor`, `network_policy`, and `backup` CronJob inputs.
 
 ## Prerequisites
 
@@ -21,6 +21,7 @@ Deploys `experiment-tracker` in **cluster mode** backed by **Backblaze B2** S3-c
 cp terraform.tfvars.example terraform.tfvars
 tofu init
 tofu validate
+tofu test
 tofu plan -out=tfplan
 tofu apply tfplan
 ```

@@ -1,0 +1,22 @@
+do_region            = "nyc3"
+spaces_bucket        = "trk-prod-objects"
+database_egress_port = 25060
+
+# Optional DigitalOcean Managed PostgreSQL CA certificate PEM (for ?sslmode=verify-full):
+# ca_bundle_pem = file("do-ca-certificate.crt")
+
+# Supply secrets via environment variables:
+# export TF_VAR_spaces_access_key="..."
+# export TF_VAR_spaces_secret_key="..."
+# export TF_VAR_database_url="postgresql://trk:PASSWORD@private-db-postgresql-nyc3.db.ondigitalocean.com:25060/trk?sslmode=require"
+
+enable_metrics         = true
+enable_service_monitor = false
+enable_network_policy  = true
+
+kubeconfig_path  = "~/.kube/config"
+namespace        = "experiments"
+image_repository = "registry.digitalocean.com/example-org/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2

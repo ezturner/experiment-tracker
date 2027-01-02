@@ -98,3 +98,35 @@ variable "router_replicas" {
   type        = number
   default     = 2
 }
+
+variable "enable_metrics" {
+  description = "Enable internal Prometheus metrics listeners on server and HAProxy router pods."
+  type        = bool
+  default     = false
+}
+
+variable "enable_service_monitor" {
+  description = "Create Prometheus Operator ServiceMonitor CRDs (requires enable_metrics = true)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_network_policy" {
+  description = "Enable Kubernetes NetworkPolicies scoping ingress and egress traffic."
+  type        = bool
+  default     = false
+}
+
+variable "backup" {
+  description = "Optional scheduled point-in-time backup CronJob configuration."
+  type = object({
+    enabled          = optional(bool, false)
+    schedule         = optional(string, "0 3 * * *")
+    command          = optional(list(string), [])
+    args             = optional(list(string), [])
+    image_repository = optional(string, "")
+    image_tag        = optional(string, "")
+    existing_claim   = optional(string, "")
+  })
+  default = {}
+}

@@ -8,7 +8,7 @@ Deploys `experiment-tracker` in **cluster mode** on Google Kubernetes Engine (GK
   - Dedicated **GCP Service Account** granted `roles/storage.objectUser` on the bucket only (no bucket creation privileges), pre-wired with **GKE Workload Identity** (`roles/iam.workloadIdentityUser`) and a scoped **GCS HMAC key** for `https://storage.googleapis.com` S3 interoperability.
   - **Google Secret Manager** secrets for `TRK_DATABASE_URL`, `TRK_TOKEN`, and HMAC credentials.
 - **`modules/helm-release`**:
-  - Deploys `charts/experiment-tracker` wired to the `trk-credentials` Kubernetes `Secret` and passes `serviceAccount` + `s3` values via `extra_values`.
+  - Deploys `charts/experiment-tracker` v0.2.0 using typed `service_account` (`iam.gke.io/gcp-service-account`), `s3`, `metrics`, `service_monitor`, `network_policy`, and `backup` CronJob inputs.
 
 ## Usage
 
@@ -17,6 +17,7 @@ cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars with your GCP project_id and GKE VPC self_link.
 tofu init
 tofu validate
+tofu test
 tofu plan -out=tfplan
 tofu apply tfplan
 ```

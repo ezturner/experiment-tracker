@@ -40,31 +40,6 @@ module "aws" {
 
 locals {
   has_rds_ca_bundle = trimspace(var.rds_ca_bundle_pem) != ""
-
-  helm_overlay = merge(
-    {
-      serviceAccount = merge(
-        module.aws.helm_values.serviceAccount,
-        {
-          automountServiceAccountToken = var.enable_keyless_irsa
-        },
-      )
-      s3 = merge(
-        module.aws.helm_values.s3,
-        {
-          authMode = var.enable_keyless_irsa ? "irsa" : "secret"
-        },
-      )
-    },
-    local.has_rds_ca_bundle ? {
-      tls = {
-        caBundle = {
-          configMapName = kubernetes_config_map_v1.rds_ca_bundle[0].metadata[0].name
-          key           = "ca.crt"
-        }
-      }
-    } : {},
-  )
 }
 
 resource "kubernetes_namespace_v1" "tracker" {
@@ -89,8 +64,9 @@ resource "kubernetes_config_map_v1" "rds_ca_bundle" {
   }
 }
 
-# Chart v0.1.0 requires TRK_S3_ACCESS_KEY and TRK_S3_SECRET_KEY in existingSecret (`enable_keyless_irsa = false`).
-# Set `enable_keyless_irsa = true` once Wave 2 chart + P3a-2 runtime ambient AWS credential support are active.
+# Helm chart v0.2.0 decouples non-secret S3 settings into a ConfigMap and supports keyless
+# `s3.authMode = "irsa"` (omitting TRK_S3_ACCESS_KEY/TRK_S3_SECRET_KEY). Enable
+# `enable_keyless_irsa = true` once your server image includes P3a-2 ambient IAM auth in trk-store.
 resource "kubernetes_secret_v1" "credentials" {
   metadata {
     name      = "trk-credentials"
@@ -103,9 +79,6 @@ resource "kubernetes_secret_v1" "credentials" {
     {
       TRK_TOKEN        = module.aws.trk_token
       TRK_DATABASE_URL = module.aws.database_url
-      TRK_S3_ENDPOINT  = module.aws.s3_endpoint
-      TRK_S3_BUCKET    = module.aws.s3_bucket_name
-      TRK_S3_REGION    = module.aws.s3_region
     },
     var.enable_keyless_irsa ? {} : {
       TRK_S3_ACCESS_KEY = var.s3_access_key != null ? var.s3_access_key : ""
@@ -123,7 +96,7 @@ resource "kubernetes_secret_v1" "credentials" {
           (var.s3_secret_key == null ? false : trimspace(var.s3_secret_key) != "")
         )
       )
-      error_message = "s3_access_key and s3_secret_key must be non-empty when enable_keyless_irsa = false (required by chart v0.1.0)."
+      error_message = "s3_access_key and s3_secret_key must be non-empty when enable_keyless_irsa = false."
     }
   }
 }
@@ -142,7 +115,34 @@ module "helm" {
   image_tag        = var.image_tag
   existing_secret  = kubernetes_secret_v1.credentials.metadata[0].name
 
-  extra_values = [
-    yamlencode(local.helm_overlay),
-  ]
+  service_account = {
+    create                          = true
+    name                            = var.service_account_name
+    automount_service_account_token = var.enable_keyless_irsa
+    annotations                     = module.aws.helm_values.serviceAccount.annotations
+  }
+
+  s3 = {
+    auth_mode            = var.enable_keyless_irsa ? "irsa" : "secret"
+    endpoint             = module.aws.s3_endpoint
+    bucket               = module.aws.s3_bucket_name
+    region               = module.aws.s3_region
+    prefix               = module.aws.helm_values.s3.prefix
+    virtual_hosted_style = true
+    allow_http           = false
+    create_bucket        = false
+    sse                  = module.aws.helm_values.s3.sse
+    sse_kms_key_id       = module.aws.helm_values.s3.sseKmsKeyId
+  }
+
+  tls_ca_bundle = local.has_rds_ca_bundle ? {
+    config_map_name = kubernetes_config_map_v1.rds_ca_bundle[0].metadata[0].name
+    key             = "ca.crt"
+  } : {}
+
+  metrics         = { enabled = var.enable_metrics }
+  router_metrics  = { enabled = var.enable_metrics }
+  service_monitor = { enabled = var.enable_service_monitor }
+  network_policy  = { enabled = var.enable_network_policy }
+  backup          = var.backup
 }

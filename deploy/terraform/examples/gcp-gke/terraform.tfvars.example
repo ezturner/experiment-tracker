@@ -5,6 +5,10 @@ private_network   = "projects/my-gcp-project-id/global/networks/gke-vpc"
 availability_type = "REGIONAL"
 db_tier           = "db-custom-2-8192"
 
+enable_metrics         = true
+enable_service_monitor = false
+enable_network_policy  = true
+
 kubeconfig_path  = "~/.kube/config"
 namespace        = "experiments"
 image_repository = "us-central1-docker.pkg.dev/my-gcp-project-id/containers/experiment-tracker"

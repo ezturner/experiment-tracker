@@ -54,9 +54,6 @@ resource "kubernetes_secret_v1" "credentials" {
   data = {
     TRK_TOKEN         = module.gcp.trk_token
     TRK_DATABASE_URL  = module.gcp.database_url
-    TRK_S3_ENDPOINT   = module.gcp.s3_endpoint
-    TRK_S3_BUCKET     = module.gcp.gcs_bucket_name
-    TRK_S3_REGION     = module.gcp.s3_region
     TRK_S3_ACCESS_KEY = module.gcp.hmac_access_id
     TRK_S3_SECRET_KEY = module.gcp.hmac_secret
   }
@@ -76,10 +73,26 @@ module "helm" {
   image_tag        = var.image_tag
   existing_secret  = kubernetes_secret_v1.credentials.metadata[0].name
 
-  extra_values = [
-    yamlencode({
-      serviceAccount = module.gcp.helm_values.serviceAccount
-      s3             = module.gcp.helm_values.s3
-    }),
-  ]
+  service_account = {
+    create                          = true
+    name                            = var.service_account_name
+    automount_service_account_token = true
+    annotations                     = module.gcp.helm_values.serviceAccount.annotations
+  }
+
+  s3 = {
+    auth_mode            = "secret"
+    endpoint             = module.gcp.s3_endpoint
+    bucket               = module.gcp.gcs_bucket_name
+    region               = module.gcp.s3_region
+    virtual_hosted_style = false
+    allow_http           = false
+    create_bucket        = false
+  }
+
+  metrics         = { enabled = var.enable_metrics }
+  router_metrics  = { enabled = var.enable_metrics }
+  service_monitor = { enabled = var.enable_service_monitor }
+  network_policy  = { enabled = var.enable_network_policy }
+  backup          = var.backup
 }
