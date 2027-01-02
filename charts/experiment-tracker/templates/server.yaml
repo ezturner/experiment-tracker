@@ -6,6 +6,7 @@
   {{- fail "cluster mode and multi-replica deployments cannot use single-node file/sqlite catalog or local blob backends" -}}
 {{- end -}}
 {{- $needsPg := eq (include "trk.needsPg" .) "true" -}}
+{{- $googleAuth := and .Values.auth .Values.auth.google .Values.auth.google.enabled -}}
 {{- $hasS3Cm := eq (include "trk.hasS3ConfigMap" .) "true" -}}
 {{- $hasCa := eq (include "trk.hasCaBundle" .) "true" -}}
 {{- $tls := default (dict) .Values.tls -}}
@@ -135,6 +136,62 @@ spec:
             {{- end }}
             {{- with (trim (include "trk.backendsEnv" .)) }}
             {{- . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.auth }}
+            {{- if .required }}
+            - name: TRK_AUTH_REQUIRED
+              value: "true"
+            {{- end }}
+            {{- if .publicUrl }}
+            - name: TRK_PUBLIC_URL
+              value: {{ .publicUrl | toString | quote }}
+            {{- end }}
+            {{- if or .required $googleAuth }}
+            {{- if .defaultRole }}
+            - name: TRK_AUTH_DEFAULT_ROLE
+              value: {{ .defaultRole | toString | quote }}
+            {{- end }}
+            {{- if .sessionTtlSecs }}
+            - name: TRK_AUTH_SESSION_TTL_SECS
+              value: {{ .sessionTtlSecs | toString | quote }}
+            {{- end }}
+            - name: TRK_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret | toString | quote }}
+                  key: "TRK_AUTH_SECRET"
+                  optional: true
+            {{- end }}
+            {{- if $googleAuth }}
+            {{- with .google }}
+            {{- if .redirectUri }}
+            - name: TRK_GOOGLE_REDIRECT_URI
+              value: {{ .redirectUri | toString | quote }}
+            {{- end }}
+            {{- if .allowedDomains }}
+            - name: TRK_GOOGLE_ALLOWED_DOMAINS
+              value: {{ join "," .allowedDomains | quote }}
+            {{- end }}
+            {{- if .allowedEmails }}
+            - name: TRK_GOOGLE_ALLOWED_EMAILS
+              value: {{ join "," .allowedEmails | quote }}
+            {{- end }}
+            {{- if .adminEmails }}
+            - name: TRK_GOOGLE_ADMIN_EMAILS
+              value: {{ join "," .adminEmails | quote }}
+            {{- end }}
+            {{- end }}
+            - name: TRK_GOOGLE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret | toString | quote }}
+                  key: "TRK_GOOGLE_CLIENT_ID"
+            - name: TRK_GOOGLE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret | toString | quote }}
+                  key: "TRK_GOOGLE_CLIENT_SECRET"
+            {{- end }}
             {{- end }}
             - name: TRK_TOKEN
               valueFrom:

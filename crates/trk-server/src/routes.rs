@@ -2,6 +2,7 @@
 
 use crate::{
     MAX_BODY, MAX_UPLOAD, Shared,
+    auth::{self, Auth},
     error::{ApiError, ApiResult},
     header, query, watch,
 };
@@ -20,7 +21,7 @@ use axum::{
         request::Parts,
     },
     response::{IntoResponse, Response},
-    routing::{any, get, post, put},
+    routing::{any, delete, get, patch, post, put},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -30,6 +31,7 @@ use trk_core::{
     WriterSpec,
     api::*,
     artifact::{BlobPresignRequest, BlobPresignResponse, BlobUploaded, CreateArtifact, PatchArtifact},
+    auth::{Principal, ProjectAction, Role},
     batch::ScalarView,
     console::{ConsoleChunkInfo, ConsoleChunkUpload, ConsoleLogPage, ConsoleLogQuery},
     frame::Key,
@@ -48,7 +50,24 @@ pub fn router(expose_metrics_on_main: bool) -> Router<Shared> {
         .route("/readyz", get(readyz))
         .route("/metrics", metrics_route)
         .route("/v1/stats", get(stats))
+        .route("/auth/login", get(auth::login_page))
+        .route("/v1/auth/providers", get(auth::providers))
+        .route("/v1/auth/google/login", get(auth::google_login))
+        .route("/v1/auth/google/callback", get(auth::google_callback))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/me", get(auth::me))
+        .route("/v1/auth/api-keys", get(auth::list_api_keys).post(auth::create_api_key))
+        .route("/v1/auth/api-keys/{id}", delete(auth::revoke_api_key))
+        .route("/v1/auth/sessions", get(auth::list_sessions))
+        .route("/v1/auth/sessions/{id}", delete(auth::revoke_session))
+        .route("/v1/auth/users", get(auth::list_users).post(auth::create_user))
+        .route("/v1/auth/users/{id}", patch(auth::patch_user))
         .route("/v1/projects", get(projects))
+        .route("/v1/projects/{project}/members", get(auth::list_project_members))
+        .route(
+            "/v1/projects/{project}/members/{user_id}",
+            put(auth::set_project_member).delete(auth::remove_project_member),
+        )
         .route("/v1/projects/{project}/metrics:intern", post(intern))
         .route("/v1/projects/{project}/tables", get(table_list))
         .route("/v1/projects/{project}/runs", post(create_run))
@@ -105,7 +124,7 @@ pub(crate) async fn wrong_method() -> ApiError {
 
 /// A request body as JSON. Demands the content type, because a web page elsewhere can send any
 /// other one to localhost without asking first.
-struct Body<T, const MAX: usize = MAX_BODY>(T);
+pub(crate) struct Body<T, const MAX: usize = MAX_BODY>(pub(crate) T);
 
 /// What [`Body`] is for whole files.
 type Upload<T> = Body<T, MAX_UPLOAD>;
@@ -148,7 +167,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
 }
 
 /// Path parameters with the usual error body.
-struct Named<T>(T);
+pub(crate) struct Named<T>(pub(crate) T);
 
 impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Named<T> {
     type Rejection = ApiError;
@@ -158,7 +177,7 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Named<T
     }
 }
 
-struct Params<T>(T);
+pub(crate) struct Params<T>(pub(crate) T);
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Params<T> {
     type Rejection = ApiError;
@@ -202,7 +221,7 @@ async fn stats(State(app): State<Shared>) -> Json<Value> {
 
 // ------------------------------------------------------------------------------ registration
 
-async fn projects(State(app): State<Shared>) -> ApiResult<Json<ProjectList>> {
+async fn projects(State(app): State<Shared>, Auth(principal): Auth) -> ApiResult<Json<ProjectList>> {
     let info = |(p, runs): (trk_core::ProjectRecord, usize)| ProjectInfo {
         id: p.id.0,
         org: p.org,
@@ -210,15 +229,25 @@ async fn projects(State(app): State<Shared>) -> ApiResult<Json<ProjectList>> {
         runs,
         created_at: p.created_at,
     };
-    let projects = app.store.runs.list_projects().await?.into_iter().map(info).collect();
+    let projects = app
+        .store
+        .runs
+        .list_projects()
+        .await?
+        .into_iter()
+        .filter(|(p, _)| principal.can_project(&p.slug, ProjectAction::Read))
+        .map(info)
+        .collect();
     Ok(Json(ProjectList { mode: app.store.mode.as_str().into(), projects }))
 }
 
 async fn intern(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(project): Named<String>,
     Body(req): Body<InternRequest>,
 ) -> ApiResult<Json<InternResponse>> {
+    principal.require_project(&project, ProjectAction::Write)?;
     let project = app.store.runs.ensure_project("local", &project).await?.id;
     let defs = app.store.runs.intern_metrics(project, &req.metrics).await?;
     Ok(Json(InternResponse { ids: defs.iter().map(|d| d.id.0).collect() }))
@@ -226,9 +255,11 @@ async fn intern(
 
 async fn create_run(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(project): Named<String>,
     Body(req): Body<CreateRun>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Write)?;
     if req.name == "columns" {
         return Err(Error::invalid("'columns' is a route; pick another run name").into());
     }
@@ -240,19 +271,23 @@ async fn create_run(
 
 async fn run_detail(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(at): Params<At>,
 ) -> ApiResult<Json<RunDetail>> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.run_detail_at(run, at.snapshot).await?))
 }
 
 async fn patch_run(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     headers: HeaderMap,
     Body(patch): Body<PatchRun>,
 ) -> ApiResult<Json<trk_core::RunRecordV4>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     let expected = match headers.get(IF_MATCH).map(|v| v.to_str().unwrap_or("?").trim_matches('"')) {
         None | Some("*") => None,
@@ -268,9 +303,11 @@ struct Delete {
 
 async fn delete_run(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(p): Params<Delete>,
 ) -> ApiResult<Json<Value>> {
+    principal.require_project(&path.0, ProjectAction::Admin)?;
     let (_, run) = find(&app, &path).await?;
     let force = match p.force.as_deref() {
         None => false,
@@ -283,18 +320,22 @@ async fn delete_run(
 
 async fn create_attempt(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Body(spec): Body<AttemptSpec>,
 ) -> ApiResult<Json<AttemptCreated>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.create_attempt(run, spec).await?))
 }
 
 async fn create_writer(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, run, attempt)): Named<(String, String, i32)>,
     Body(spec): Body<WriterSpec>,
 ) -> ApiResult<Json<WriterCreated>> {
+    principal.require_project(&project, ProjectAction::Write)?;
     let (_, run) = find(&app, &(project, run)).await?;
     // A writer belongs to the run; naming the attempt only proves that it exists.
     let graph = app.store.runs.graph(run).await?;
@@ -307,9 +348,11 @@ async fn create_writer(
 
 async fn create_schema(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Body(spec): Body<SchemaOrPlacementSpec>,
 ) -> ApiResult<Json<SchemaCreated>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     let id = Some(app.store.runs.register_schema(run, &spec).await?);
     Ok(Json(match spec {
@@ -318,12 +361,19 @@ async fn create_schema(
     }))
 }
 
-async fn events(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<Vec<Event>>> {
+async fn events(State(app): State<Shared>, Auth(principal): Auth, Named(path): RunPath) -> ApiResult<Json<Vec<Event>>> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.runs.events(run).await?))
 }
 
-async fn add_event(State(app): State<Shared>, Named(path): RunPath, Body(e): Body<Event>) -> ApiResult<Json<Event>> {
+async fn add_event(
+    State(app): State<Shared>,
+    Auth(principal): Auth,
+    Named(path): RunPath,
+    Body(e): Body<Event>,
+) -> ApiResult<Json<Event>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.add_event(run, &e).await?))
 }
@@ -340,11 +390,13 @@ struct BatchKey {
 
 async fn batches(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(key): Params<BatchKey>,
     headers: HeaderMap,
     data: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<Receipt>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let data = body(data, MAX_BODY)?;
     let waited = tokio::time::timeout(Duration::from_secs(10), app.ingest.acquire()).await;
     let _slot = waited.map_err(|_| Error::Busy("too many batches are waiting".into()))?;
@@ -376,9 +428,11 @@ async fn batches(
 
 async fn heartbeat(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Body(h): Body<Heartbeat>,
 ) -> ApiResult<Json<HeartbeatResponse>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     app.store.heartbeat(run, WriterId(h.writer), h.step_finalized).await?;
     let watermarks = app.store.metrics.watermarks(run).await?;
@@ -388,10 +442,12 @@ async fn heartbeat(
 
 async fn request_stop(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     headers: HeaderMap,
     data: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<trk_core::RunRecordV4>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     let data = body(data, MAX_BODY)?;
     let req = if data.is_empty() {
@@ -409,18 +465,22 @@ async fn request_stop(
 
 async fn add_console_log(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Body(chunk): Body<ConsoleChunkUpload>,
 ) -> ApiResult<Json<ConsoleChunkInfo>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.put_console_chunk(run, chunk).await?))
 }
 
 async fn console_logs(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<ConsoleLogQuery>,
 ) -> ApiResult<Json<ConsoleLogPage>> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.console_logs(run, &q).await?))
 }
@@ -465,24 +525,29 @@ fn watch_client_key(extensions: &axum::http::Extensions, headers: &HeaderMap) ->
 
 async fn watch_stream(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     extensions: axum::http::Extensions,
     headers: HeaderMap,
     Body(req): Body<trk_core::watch::WatchRequest>,
 ) -> ApiResult<Response> {
+    principal.require_project(&req.project, ProjectAction::Read)?;
     watch::open_watch(app, req, watch_client_key(&extensions, &headers)).await
 }
 
 async fn run_stream(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     extensions: axum::http::Extensions,
     headers: HeaderMap,
     Named((project, run)): RunPath,
     Params(q): Params<StreamQuery>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     watch::run_stream(app, project, run, q.min_interval_ms, watch_client_key(&extensions, &headers)).await
 }
 
-async fn seal(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json<SealResponse>> {
+async fn seal(State(app): State<Shared>, Auth(principal): Auth, Named(path): RunPath) -> ApiResult<Json<SealResponse>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(SealResponse { sealed: app.store.seal(run).await? }))
 }
@@ -491,10 +556,12 @@ async fn seal(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Json
 
 async fn run_query(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     headers: HeaderMap,
     Body(q): Body<QueryRequest>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     query::run(&app, run, q, &headers, start).await
@@ -502,10 +569,12 @@ async fn run_query(
 
 async fn columns(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(project): Named<String>,
     Params(q): Params<RunsTableQuery>,
     request: HeaderMap,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let start = Instant::now();
     let compression = query::compression(&request)?;
     let project = app.store.project(&project).await?.id;
@@ -531,7 +600,13 @@ struct At {
 }
 
 /// [`Health`] with the verdict it amounts to right now.
-async fn health(State(app): State<Shared>, Named(path): RunPath, Params(at): Params<At>) -> ApiResult<Response> {
+async fn health(
+    State(app): State<Shared>,
+    Auth(principal): Auth,
+    Named(path): RunPath,
+    Params(at): Params<At>,
+) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let h = app.store.health(run, at.snapshot).await?;
@@ -570,7 +645,12 @@ fn download(app: &Shared, name: &str, kind: &'static str, body: Vec<u8>, start: 
     response
 }
 
-async fn table_list(State(app): State<Shared>, Named(project): Named<String>) -> ApiResult<Response> {
+async fn table_list(
+    State(app): State<Shared>,
+    Auth(principal): Auth,
+    Named(project): Named<String>,
+) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let start = Instant::now();
     let list = app.store.table_list(app.store.project(&project).await?.id).await?;
     let rows = list.traces.len() + list.rollouts.len();
@@ -596,7 +676,8 @@ impl TraceQuery {
     }
 }
 
-async fn traces(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Response> {
+async fn traces(State(app): State<Shared>, Auth(principal): Auth, Named(path): RunPath) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let all = app.store.traces(run).await?;
@@ -606,18 +687,22 @@ async fn traces(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Re
 
 async fn add_trace(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Body(up): Upload<TraceUpload>,
 ) -> ApiResult<Json<TraceInfo>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(app.store.put_trace(run, up).await?))
 }
 
 async fn trace_summary(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<TraceQuery>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let s = app.store.trace_summary(run, q.step).await?;
@@ -627,9 +712,11 @@ async fn trace_summary(
 
 async fn trace_flame(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<TraceQuery>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let (target, reference) = (TraceQuery::pick(&q.target, Pick::Slowest)?, TraceQuery::pick(&q.r#ref, Pick::Median)?);
@@ -649,9 +736,11 @@ async fn trace_flame(
 /// The calls of one rank as Chrome Trace Event JSON.
 async fn trace_perfetto(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<TraceQuery>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let (name, step, rank) = app.store.rank_trace(run, q.step, TraceQuery::pick(&q.rank, Pick::Slowest)?).await?;
@@ -682,9 +771,11 @@ async fn perfetto_page(State(app): State<Shared>) -> Response {
 
 async fn rollouts(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<RolloutQuery>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let page = app.store.rollouts(run, &q).await?;
@@ -694,9 +785,11 @@ async fn rollouts(
 
 async fn add_rollouts(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Body(up): Upload<RolloutUpload>,
 ) -> ApiResult<Json<Value>> {
+    principal.require_project(&path.0, ProjectAction::Write)?;
     let (_, run) = find(&app, &path).await?;
     Ok(Json(json!({ "step": up.step, "episodes": app.store.put_rollouts(run, up).await? })))
 }
@@ -709,9 +802,11 @@ struct EpisodeKey {
 
 async fn healthy_rollout(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<EpisodeKey>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let found = app.store.healthy_rollout(run, q.step, q.ep).await?;
@@ -720,9 +815,11 @@ async fn healthy_rollout(
 
 async fn export_rollouts(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(path): RunPath,
     Params(q): Params<RolloutQuery>,
 ) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let (step, body) = app.store.export_rollouts(run, &q).await?;
@@ -730,10 +827,46 @@ async fn export_rollouts(
     Ok(download(&app, &name, "application/vnd.apache.parquet", body, start))
 }
 
+/// Resolves and authorizes the project scope for SQL / MCP requests that may omit `project`.
+async fn authorize_optional_project(
+    app: &Shared,
+    principal: &Principal,
+    requested: Option<&str>,
+) -> ApiResult<Option<String>> {
+    if let Some(slug) = requested.filter(|s| !s.is_empty()) {
+        principal.require_project(slug, ProjectAction::Read)?;
+        return Ok(Some(slug.to_owned()));
+    }
+    let all = app.store.runs.list_projects().await?;
+    if all.is_empty() {
+        if principal.is_system_admin
+            || (principal.global_role.allows(Role::Viewer) && principal.scoped_projects.is_none())
+        {
+            return Ok(None);
+        }
+        return Err(ApiError::Forbidden("no readable projects available"));
+    }
+    let readable: Vec<String> =
+        all.into_iter().map(|(p, _)| p.slug).filter(|slug| principal.can_project(slug, ProjectAction::Read)).collect();
+    match readable.as_slice() {
+        [] => Err(ApiError::Forbidden("insufficient permissions (read) for any project")),
+        [only] => Ok(Some(only.clone())),
+        _ => Ok(None),
+    }
+}
+
 /// Read-only SQL. Arrow by default, JSON for whoever asks for it.
-async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlRequest>) -> ApiResult<Response> {
+async fn sql(
+    State(app): State<Shared>,
+    Auth(principal): Auth,
+    request: HeaderMap,
+    Body(mut q): Body<SqlRequest>,
+) -> ApiResult<Response> {
     let start = Instant::now();
     let compression = query::compression(&request)?;
+    if let Some(resolved) = authorize_optional_project(&app, &principal, q.project.as_deref()).await? {
+        q.project = Some(resolved);
+    }
     let a = app.sql.query(&q).await?;
     let accept = request.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
@@ -768,10 +901,12 @@ async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlReq
 
 async fn trace_query(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, run, trace)): Named<(String, String, String)>,
     request: HeaderMap,
     Body(q): Body<TraceQueryRequest>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let start = Instant::now();
     let compression = query::compression(&request)?;
     let (project_id, run_id) = find(&app, &(project, run)).await?;
@@ -793,7 +928,8 @@ async fn trace_query(
     Ok(response)
 }
 
-async fn run_tables(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Response> {
+async fn run_tables(State(app): State<Shared>, Auth(principal): Auth, Named(path): RunPath) -> ApiResult<Response> {
+    principal.require_project(&path.0, ProjectAction::Read)?;
     let start = Instant::now();
     let (_, run) = find(&app, &path).await?;
     let tables = app.store.list_run_tables(run).await?;
@@ -808,11 +944,13 @@ struct StepParam {
 
 async fn add_table(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, run, table)): Named<(String, String, String)>,
     Params(p): Params<StepParam>,
     headers: HeaderMap,
     mut req: Request,
 ) -> ApiResult<Json<RunTableInfo>> {
+    principal.require_project(&project, ProjectAction::Write)?;
     let (_, run) = find(&app, &(project, run)).await?;
     let kind = content_type(&headers);
     DefaultBodyLimit::max(MAX_UPLOAD).apply(&mut req);
@@ -857,10 +995,12 @@ async fn add_table(
 
 async fn table_query(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, run, table)): Named<(String, String, String)>,
     request: HeaderMap,
     Body(q): Body<TableQueryRequest>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let start = Instant::now();
     let compression = query::compression(&request)?;
     let (_, run) = find(&app, &(project, run)).await?;
@@ -904,8 +1044,10 @@ fn raw_file_response(content_type: &str, bytes: Bytes) -> Response {
 
 async fn get_run_file(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, run, name)): Named<(String, String, String)>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let (_, run) = find(&app, &(project, run)).await?;
     let bytes = app.store.read_file(run, &name).await?;
     let kind = if name.ends_with(".json") || name.ends_with(".jsonl") {
@@ -920,7 +1062,7 @@ async fn get_run_file(
 
 // ------------------------------------------------------------------------ blobs, artifacts & MCP
 
-fn request_base_url(headers: &HeaderMap) -> String {
+pub(crate) fn request_base_url(headers: &HeaderMap) -> String {
     let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
     let scheme = match get("x-forwarded-proto").and_then(|v| v.split(',').next()).map(str::trim) {
         Some(s) if s.eq_ignore_ascii_case("https") => "https",
@@ -932,15 +1074,17 @@ fn request_base_url(headers: &HeaderMap) -> String {
 }
 
 fn upload_secret(app: &Shared) -> &str {
-    app.options.token.as_deref().unwrap_or("")
+    &app.auth.signing_secret
 }
 
 async fn blob_presign(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(project): Named<String>,
     headers: HeaderMap,
     Body(req): Body<BlobPresignRequest>,
 ) -> ApiResult<Json<BlobPresignResponse>> {
+    principal.require_project(&project, ProjectAction::Write)?;
     let project = app.store.runs.ensure_project("local", &project).await?;
     let base = request_base_url(&headers);
     let resp = app.store.presign_blob(&project, &req, &base, upload_secret(&app)).await?;
@@ -959,8 +1103,10 @@ async fn blob_upload(
 
 async fn blob_download(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, blake3)): Named<(String, String)>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let project = app.store.project(&project).await?;
     let (rec, bytes) = app.store.get_blob(&project, &blake3).await?;
     let ct = rec.content_type.as_deref().unwrap_or("application/octet-stream");
@@ -971,7 +1117,12 @@ async fn blob_download(
     Ok(resp)
 }
 
-async fn list_artifacts(State(app): State<Shared>, Named(project): Named<String>) -> ApiResult<Response> {
+async fn list_artifacts(
+    State(app): State<Shared>,
+    Auth(principal): Auth,
+    Named(project): Named<String>,
+) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let start = Instant::now();
     let project = app.store.project(&project).await?;
     let all = app.store.list_artifacts(&project).await?;
@@ -981,9 +1132,11 @@ async fn list_artifacts(State(app): State<Shared>, Named(project): Named<String>
 
 async fn create_artifact(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named(project): Named<String>,
     Body(req): Body<CreateArtifact>,
 ) -> ApiResult<Response> {
+    principal.require_project(&project, ProjectAction::Write)?;
     let project = app.store.runs.ensure_project("local", &project).await?;
     let detail = app.store.create_artifact(&project, &req).await?;
     Ok((StatusCode::CREATED, Json(detail)).into_response())
@@ -991,25 +1144,59 @@ async fn create_artifact(
 
 async fn get_artifact(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, name, version_or_alias)): Named<(String, String, String)>,
 ) -> ApiResult<Json<trk_core::artifact::ArtifactDetail>> {
+    principal.require_project(&project, ProjectAction::Read)?;
     let project = app.store.project(&project).await?;
     Ok(Json(app.store.get_artifact(&project, &name, &version_or_alias).await?))
 }
 
 async fn patch_artifact(
     State(app): State<Shared>,
+    Auth(principal): Auth,
     Named((project, name, version_or_alias)): Named<(String, String, String)>,
     Body(patch): Body<PatchArtifact>,
 ) -> ApiResult<Json<trk_core::artifact::ArtifactDetail>> {
+    principal.require_project(&project, ProjectAction::Write)?;
     let project = app.store.project(&project).await?;
     Ok(Json(app.store.patch_artifact(&project, &name, &version_or_alias, &patch).await?))
 }
 
+async fn authorize_mcp_item(app: &Shared, principal: &Principal, item: &mut Value) -> ApiResult<()> {
+    if item.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return Ok(());
+    }
+    let requested = item
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("project"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(resolved) = authorize_optional_project(app, principal, requested.as_deref()).await?
+        && requested.as_deref().is_none_or(str::is_empty)
+        && let Some(params) = item.get_mut("params").and_then(Value::as_object_mut)
+    {
+        let args = params.entry("arguments").or_insert_with(|| json!({}));
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("project".into(), Value::String(resolved));
+        }
+    }
+    Ok(())
+}
+
 /// JSON-RPC 2.0 MCP endpoint over HTTP.
-async fn mcp(State(app): State<Shared>, Body(message): Body<Value>) -> Response {
-    match app.mcp.handle(message).await {
+async fn mcp(State(app): State<Shared>, Auth(principal): Auth, Body(mut message): Body<Value>) -> ApiResult<Response> {
+    match &mut message {
+        Value::Array(items) => {
+            for item in items {
+                authorize_mcp_item(&app, &principal, item).await?;
+            }
+        }
+        single => authorize_mcp_item(&app, &principal, single).await?,
+    }
+    Ok(match app.mcp.handle(message).await {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
-    }
+    })
 }

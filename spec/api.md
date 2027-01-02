@@ -7,7 +7,13 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 ## 1. Conventions, Auth & Headers
 
 - **Base path:** `/v1/projects/{project}/runs/{run}/...` (`[A-Za-z0-9._-]{1,128}`, `.` and `..` forbidden).
-- Use `Authorization: Bearer <token>` for authenticated requests. The server requires a token for non-loopback listeners. Project scopes are proposed for shared deployments.
+- Use `Authorization: Bearer <token>` (or `Basic` password) for static admin tokens (`TRK_TOKEN`), scoped API keys (`trk_k_...`), or session tokens (`trk_s_...`). Interactive browsers authenticate via `HttpOnly; SameSite=Lax` session cookie (`trk_session`) issued after Google OAuth 2.0 / OIDC sign-in (with Origin/CSRF checks on state-changing cookie requests). Non-loopback listeners require `--token`, Google OAuth, or `--auth-required`.
+- **RBAC roles (`none < viewer < writer < admin`):**
+  - `viewer`: read-only access (runs, queries, traces, rollouts, logs, artifacts, blob downloads, SQL, MCP, watch streams).
+  - `writer`: `viewer` + create/patch runs, attempts, writers, schemas, events, batches, heartbeats, stop, logs, seal, traces, rollouts, tables, blobs, artifacts.
+  - `admin`: `writer` + delete runs, manage project memberships; global `admin` also manages users and all API keys/sessions.
+  - `none`: no default project access unless explicitly granted via per-project memberships (`/v1/projects/{project}/members/{user_id}`).
+  - Scoped API keys bound effective permissions by `min(user_role, key.role)` and optional `projects` allowlist.
 - **Standard response headers on queries:**
   - `X-Trk-Snapshot`: pinned monotonic run revision (`i64`)
   - `X-Trk-Lineage-Epoch`: increments on any rewind/fork change, including the first step sample of an attempt that declared no `resume_step` (clients invalidate cached buckets when changed)
@@ -66,6 +72,17 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON. `anomalies`, `routing` and `metrics` are pinned to `snapshot`; `runs` and `rollouts` have no history, and an answer that read them as they are now says so in `x-trk-live-tables` / `live_tables` |
 | `POST /v1/mcp` | Compact JSON-RPC 2.0 MCP tool surface over HTTP (`initialize`, `tools/list`, `tools/call`: `list_runs`, `run_health`, `find_anomalies`, `compare_runs`, `straggler_summary`, `rollout_failures`, `query_sql`, `eval_matrix`, `watch_run`) |
 | `GET /livez` · `GET /readyz` · `GET /v1/stats` | Unauthenticated liveness/readiness probes + storage mode & telemetry counters |
+
+### Authentication, Google OAuth & RBAC
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /auth/login` · `GET /v1/auth/providers` | Self-contained sign-in & API key page + public provider discovery (`google`, `auth_required`, `static_token_enabled`) |
+| `GET /v1/auth/google/login` · `GET /v1/auth/google/callback` | Google OAuth 2.0 / OIDC Authorization Code + PKCE (S256) flow with stateless AES-256-GCM state/nonce cookie and RS256/ES256 JWKS verification |
+| `GET /v1/auth/me` · `POST /v1/auth/logout` | Inspect resolved identity/roles/project scopes; revoke active session & clear cookie |
+| `GET/POST /v1/auth/api-keys` · `DELETE /v1/auth/api-keys/{id}` | List, mint (returns `trk_k_...` once; least-privilege scoped by role and projects), and revoke API keys |
+| `GET /v1/auth/sessions` · `DELETE /v1/auth/sessions/{id}` | List and revoke interactive sessions |
+| `GET/POST /v1/auth/users` · `PATCH /v1/auth/users/{id}` | System-admin user listing, pre-provisioning, global role updates, and account disable/enable |
+| `GET /v1/projects/{project}/members` · `PUT/DELETE .../members/{user_id}` | Project-admin management of per-project role overrides (`none`, `viewer`, `writer`, `admin`) |
 
 ## 3. Binary Columnar Ingest Frame (`application/vnd.trk.batch.v1`)
 

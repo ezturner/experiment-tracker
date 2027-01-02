@@ -518,6 +518,14 @@ pub fn problem(cx: &mut Cx<'_>, ui: &mut Ui) {
         {
             cx.session.retry();
         }
+        if p.failure.status == 401
+            && !cx.local.direct
+            && bar
+                .chip(Side::Right, "sign_in", Spans::new("Sign In", font::small(), t.ink_primary), true)
+                .is_some_and(|r| r.clicked())
+        {
+            let _ = (cx.local.page)("/auth/login");
+        }
         let mut text = p.failure.title();
         match p.retry_in {
             Some(s) => text += &format!(" — retrying in {}s", s.ceil().max(1.0)),

@@ -22,6 +22,10 @@ use trk_core::{
     artifact::{
         ArtifactDetail, ArtifactSummary, ArtifactVersionId, BlobRecord, CreateArtifact, PatchArtifact, SweepRecord,
     },
+    auth::{
+        ApiKeyId, ApiKeyRecord, CreateUserRequest, PatchUserRequest, ProjectMembership, Role, SessionRecord, UserId,
+        UserRecord,
+    },
 };
 
 /// What other nodes changed.
@@ -765,6 +769,160 @@ impl RunStoreV4 for Catalog {
     async fn bump_sweep_runs(&self, project: ProjectId, name: &str) -> Result<SweepRecord> {
         let name = name.to_owned();
         self.write(|s| s.plan_bump_sweep_runs(project, &name)).await
+    }
+
+    async fn upsert_oauth_user(
+        &self,
+        provider: &str,
+        sub: &str,
+        email: &str,
+        name: Option<String>,
+        picture: Option<String>,
+        default_role: Role,
+        promote_admin: bool,
+    ) -> Result<UserRecord> {
+        let (provider, sub, email) = (provider.to_owned(), sub.to_owned(), email.to_owned());
+        self.write(|s| {
+            s.plan_upsert_oauth_user(
+                &provider,
+                &sub,
+                &email,
+                name.clone(),
+                picture.clone(),
+                default_role,
+                promote_admin,
+            )
+        })
+        .await
+    }
+
+    async fn create_user(&self, req: &CreateUserRequest) -> Result<UserRecord> {
+        let req = req.clone();
+        self.write(|s| s.plan_create_user(&req)).await
+    }
+
+    async fn patch_user(&self, id: UserId, patch: &PatchUserRequest) -> Result<UserRecord> {
+        let patch = patch.clone();
+        self.write(|s| s.plan_patch_user(id, &patch)).await
+    }
+
+    async fn get_user(&self, id: UserId) -> Result<UserRecord> {
+        self.find(|s| s.get_user(id)).await
+    }
+
+    async fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>> {
+        if let Some(u) = self.read(|s| Ok(s.get_user_by_email(email)))? {
+            return Ok(Some(u));
+        }
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.get_user_by_email(email)))
+    }
+
+    async fn list_users(&self) -> Result<Vec<UserRecord>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_users()))
+    }
+
+    async fn set_project_member(&self, project: &str, user_id: UserId, role: Role) -> Result<ProjectMembership> {
+        let project = project.to_owned();
+        self.write(|s| s.plan_set_project_member(&project, user_id, role)).await
+    }
+
+    async fn remove_project_member(&self, project: &str, user_id: UserId) -> Result<()> {
+        let project = project.to_owned();
+        self.write(|s| Ok(((), s.plan_remove_project_member(&project, user_id)?))).await
+    }
+
+    async fn list_project_members(&self, project: &str) -> Result<Vec<ProjectMembership>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_project_members(project)))
+    }
+
+    async fn user_memberships(&self, user_id: UserId) -> Result<Vec<ProjectMembership>> {
+        self.read(|s| Ok(s.user_memberships(user_id)))
+    }
+
+    async fn create_api_key(&self, key: &ApiKeyRecord) -> Result<ApiKeyRecord> {
+        let key = key.clone();
+        self.write(|s| s.plan_create_api_key(&key)).await
+    }
+
+    async fn revoke_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord> {
+        self.write(|s| s.plan_revoke_api_key(id)).await
+    }
+
+    async fn get_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord> {
+        self.find(|s| s.get_api_key(id)).await
+    }
+
+    async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRecord>> {
+        if let Some(k) = self.read(|s| Ok(s.find_api_key_by_hash(key_hash)))? {
+            return Ok(Some(k));
+        }
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.find_api_key_by_hash(key_hash)))
+    }
+
+    async fn list_api_keys(&self, user_id: Option<UserId>) -> Result<Vec<ApiKeyRecord>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_api_keys(user_id)))
+    }
+
+    async fn touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> Result<()> {
+        let op = self.inner.state.write().touch_api_key(id, at_ms);
+        match op {
+            Some(op) => self.write(|_| Ok(((), vec![op.clone()]))).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn create_session(&self, session: &SessionRecord) -> Result<SessionRecord> {
+        let session = session.clone();
+        self.write(|s| s.plan_create_session(&session)).await
+    }
+
+    async fn find_session_by_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>> {
+        if let Some(sess) = self.read(|s| Ok(s.find_session_by_hash(token_hash)))? {
+            return Ok(Some(sess));
+        }
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.find_session_by_hash(token_hash)))
+    }
+
+    async fn get_session(&self, id: &str) -> Result<SessionRecord> {
+        self.find(|s| s.get_session(id)).await
+    }
+
+    async fn list_sessions(&self, user_id: Option<UserId>) -> Result<Vec<SessionRecord>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_sessions(user_id)))
+    }
+
+    async fn revoke_session(&self, id: &str) -> Result<SessionRecord> {
+        let id = id.to_owned();
+        self.write(|s| s.plan_revoke_session(&id)).await
+    }
+
+    async fn touch_session(&self, id: &str, at_ms: i64) -> Result<()> {
+        let op = self.inner.state.write().touch_session(id, at_ms);
+        match op {
+            Some(op) => self.write(|_| Ok(((), vec![op.clone()]))).await,
+            None => Ok(()),
+        }
     }
 
     async fn ping(&self) -> Result<()> {

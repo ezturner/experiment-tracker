@@ -3,9 +3,14 @@
 use crate::{
     Adapter, CLIENT, Failure, LOCAL, Shared, TAKEN, check_name, full_name,
     graphql::{self, Field},
-    history_writer_for, project_slug, rows, slug, sweeps, system_writer_for, wire,
+    history_writer_for, principal_from, project_slug, rows, slug, sweeps, system_writer_for, wire,
 };
-use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{Extensions, HeaderMap},
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -16,6 +21,7 @@ use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
     api::{CreateRun, PatchRun},
     artifact::SweepRecord,
+    auth::{Principal, ProjectAction},
     float::Float,
 };
 
@@ -97,9 +103,10 @@ fn sweep_json(sw: &SweepRecord, entity: &str, project: &str, runs: Vec<Value>) -
 impl Adapter {
     /// Creates or updates a run. The client sends this once when a process starts, and again
     /// whenever the config or name changes.
-    async fn upsert(&self, input: &Value, headers: &HeaderMap) -> Result<Value> {
+    async fn upsert(&self, principal: &Principal, input: &Value, headers: &HeaderMap) -> Result<Value> {
         let entity = text(input, "entityName").unwrap_or(LOCAL);
         let project = text(input, "modelName").unwrap_or("uncategorized");
+        principal.require_project(&project_slug(entity, project), ProjectAction::Write)?;
         let project_id = self.project(entity, project).await?;
         let raw = owned(input, "name").unwrap_or_else(|| {
             let seed = format!("{}/{}/{input}", trk_store::now_ms(), std::process::id());
@@ -273,9 +280,10 @@ impl Adapter {
     }
 
     /// `model(name, entityName) { bucket(name) artifact(name) artifactType(name) sweep(sweepName) }`.
-    async fn model(&self, f: &Field, headers: &HeaderMap) -> Result<Value> {
+    async fn model(&self, principal: &Principal, f: &Field, headers: &HeaderMap) -> Result<Value> {
         let entity = f.text("entityName").filter(|e| !e.is_empty()).unwrap_or(LOCAL);
         let project = f.text("name").unwrap_or("uncategorized");
+        principal.require_project(&project_slug(entity, project), ProjectAction::Read)?;
         let mut out = project_json(entity, project);
         for child in &f.fields {
             match child.name.as_str() {
@@ -366,9 +374,10 @@ impl Adapter {
         }))
     }
 
-    async fn upsert_sweep(&self, input: &Value) -> Result<Value> {
+    async fn upsert_sweep(&self, principal: &Principal, input: &Value) -> Result<Value> {
         let entity = text(input, "entityName").unwrap_or(LOCAL);
         let project = text(input, "projectName").unwrap_or("uncategorized");
+        principal.require_project(&project_slug(entity, project), ProjectAction::Write)?;
         let project_id = self.project(entity, project).await?;
         let config = text(input, "config").map(sweeps::parse_config);
         let sw = self
@@ -404,9 +413,10 @@ impl Adapter {
         Ok(sweep_json(&sw, entity, project_name, run_nodes))
     }
 
-    async fn create_agent(&self, input: &Value) -> Result<Value> {
+    async fn create_agent(&self, principal: &Principal, input: &Value) -> Result<Value> {
         let entity = text(input, "entityName").unwrap_or(LOCAL);
         let project = text(input, "projectName").unwrap_or("uncategorized");
+        principal.require_project(&project_slug(entity, project), ProjectAction::Write)?;
         let sweep_name = text(input, "sweep").ok_or_else(|| Error::invalid("createAgent needs sweep"))?;
         let proj = self.store.project(&project_slug(entity, project)).await?;
         let _sw = self.store.runs.get_sweep(proj.id, sweep_name).await?;
@@ -417,10 +427,11 @@ impl Adapter {
         }))
     }
 
-    async fn agent_heartbeat(&self, input: &Value) -> Result<Value> {
+    async fn agent_heartbeat(&self, principal: &Principal, input: &Value) -> Result<Value> {
         let id = text(input, "id").ok_or_else(|| Error::invalid("agentHeartbeat needs id"))?;
         let (entity, project, sweep_name) = verify_agent_token(&self.store.store_id, id)
             .ok_or_else(|| Error::NotFound(format!("agent '{id}' not found")))?;
+        principal.require_project(&project_slug(&entity, &project), ProjectAction::Write)?;
         let proj = self.store.project(&project_slug(&entity, &project)).await?;
         let sw = self.store.runs.get_sweep(proj.id, &sweep_name).await?;
         let commands = if sw.state != "RUNNING" {
@@ -459,8 +470,9 @@ impl Adapter {
         }))
     }
 
-    async fn alert(&self, input: &Value) -> Result<Value> {
+    async fn alert(&self, principal: &Principal, input: &Value) -> Result<Value> {
         let field = |k: &str| text(input, k).unwrap_or("");
+        principal.require_project(&project_slug(field("entityName"), field("projectName")), ProjectAction::Write)?;
         let run = self.run(field("entityName"), field("projectName"), field("runName")).await?;
         let detail =
             json!({ "title": text(input, "title"), "text": text(input, "text"), "severity": text(input, "severity") });
@@ -470,32 +482,35 @@ impl Adapter {
         Ok(json!({ "success": true }))
     }
 
-    async fn mutate(&self, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
+    async fn mutate(&self, principal: &Principal, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
         let input = f.args.get("input").unwrap_or(&Value::Null);
         Ok(Some(match f.name.as_str() {
-            "upsertBucket" => self.upsert(input, headers).await?,
-            "createRunFiles" => self.create_files(input, headers).await?,
-            "notifyScriptableRunAlert" => self.alert(input).await?,
+            "upsertBucket" => self.upsert(principal, input, headers).await?,
+            "createRunFiles" => self.create_files(principal, input, headers).await?,
+            "notifyScriptableRunAlert" => self.alert(principal, input).await?,
             "upsertModel" => {
                 let entity = text(input, "entityName").unwrap_or(LOCAL);
                 let project = text(input, "name").ok_or_else(|| Error::invalid("a project needs a name"))?;
+                principal.require_project(&project_slug(entity, project), ProjectAction::Write)?;
                 self.project(entity, project).await?;
                 json!({ "model": project_json(entity, project), "project": project_json(entity, project), "inserted": true })
             }
             // Artifacts
-            "createArtifactType" => self.create_artifact_type(input).await?,
-            "createArtifactCollection" | "createArtifactSequence" => self.create_artifact_collection(input).await?,
-            "createArtifact" => self.create_artifact(input, headers).await?,
-            "createArtifactManifest" => self.create_artifact_manifest(input, headers).await?,
-            "createArtifactFiles" => self.create_artifact_files(input, headers).await?,
-            "commitArtifact" => self.commit_artifact(input, headers).await?,
-            "useArtifact" => self.use_artifact(input, headers).await?,
-            "addAliases" => self.update_aliases(input, true).await?,
-            "deleteAliases" => self.update_aliases(input, false).await?,
+            "createArtifactType" => self.create_artifact_type(principal, input).await?,
+            "createArtifactCollection" | "createArtifactSequence" => {
+                self.create_artifact_collection(principal, input).await?
+            }
+            "createArtifact" => self.create_artifact(principal, input, headers).await?,
+            "createArtifactManifest" => self.create_artifact_manifest(principal, input, headers).await?,
+            "createArtifactFiles" => self.create_artifact_files(principal, input, headers).await?,
+            "commitArtifact" => self.commit_artifact(principal, input, headers).await?,
+            "useArtifact" => self.use_artifact(principal, input, headers).await?,
+            "addAliases" => self.update_aliases(principal, input, true).await?,
+            "deleteAliases" => self.update_aliases(principal, input, false).await?,
             // Sweeps
-            "upsertSweep" => self.upsert_sweep(input).await?,
-            "createAgent" => self.create_agent(input).await?,
-            "agentHeartbeat" => self.agent_heartbeat(input).await?,
+            "upsertSweep" => self.upsert_sweep(principal, input).await?,
+            "createAgent" => self.create_agent(principal, input).await?,
+            "agentHeartbeat" => self.agent_heartbeat(principal, input).await?,
             // Views and reports only arrange charts, so a script that saves one may go on.
             name if ["view", "report"].iter().any(|w| name.to_ascii_lowercase().contains(w)) => return Ok(None),
             // Anything else would lose data if it seemed to work.
@@ -503,17 +518,17 @@ impl Adapter {
         }))
     }
 
-    async fn query(&self, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
+    async fn query(&self, principal: &Principal, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
         Ok(Some(match f.name.as_str() {
-            "viewer" => viewer(),
+            "viewer" => viewer(principal),
             "serverInfo" => json!({
                 "cliVersionInfo": { "max_cli_version": "99.0.0", "min_cli_version": "0.10.0" },
                 "latestLocalVersionInfo": { "outOfDate": false, "latestVersionString": "99.0.0", "versionOnThisInstanceString": "99.0.0" },
                 "features": [], "supportsLargeFilesInUploadUrls": false,
             }),
             "entity" => entity_json(f.text("name").unwrap_or(LOCAL)),
-            "model" | "project" => self.model(f, headers).await?,
-            "artifact" => self.query_artifact_by_id(f, headers).await?,
+            "model" | "project" => self.model(principal, f, headers).await?,
+            "artifact" => self.query_artifact_by_id(principal, f, headers).await?,
             _ => return Ok(None),
         }))
     }
@@ -525,9 +540,12 @@ fn entity_json(name: &str) -> Value {
 fn project_json(entity: &str, name: &str) -> Value {
     json!({ "id": format!("project-{}", full_name(entity, name)), "name": name, "entityName": entity, "entity": entity_json(entity) })
 }
-fn viewer() -> Value {
+fn viewer(principal: &Principal) -> Value {
+    let id = principal.user_id.map_or_else(|| "user-local".into(), |u| format!("user-{}", u.0));
+    let email = principal.email.as_deref().unwrap_or("");
+    let name = principal.name.as_deref().or(principal.email.as_deref()).unwrap_or(LOCAL);
     json!({
-        "id": "user-local", "entity": LOCAL, "username": LOCAL, "name": LOCAL, "email": "", "admin": true,
+        "id": id, "entity": LOCAL, "username": LOCAL, "name": name, "email": email, "admin": principal.is_system_admin,
         "flags": "{}", "deletedAt": null, "teams": { "edges": [{ "node": entity_json(LOCAL) }] },
         "apiKeys": { "edges": [] }, "entities": [entity_json(LOCAL)],
     })
@@ -543,7 +561,13 @@ fn is_mistake(e: &Error) -> bool {
     }
 }
 
-pub async fn graphql(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, Failure> {
+pub async fn graphql(
+    State(app): State<Shared>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, Failure> {
+    let principal = principal_from(&extensions);
     let request: Request = serde_json::from_slice(&body).map_err(|e| Error::Invalid(format!("GraphQL body: {e}")))?;
     let variables = request.variables.unwrap_or_default();
     let op = graphql::parse(&request.query, request.operation.as_deref(), &variables)
@@ -554,7 +578,11 @@ pub async fn graphql(State(app): State<Shared>, headers: HeaderMap, body: Bytes)
             tracing::warn!("compat client: {message}");
             errors.push(json!({ "message": message, "path": [f.key], "extensions": { "code": code } }));
         };
-        let answer = if op.mutation { app.mutate(f, &headers).await } else { app.query(f, &headers).await };
+        let answer = if op.mutation {
+            app.mutate(&principal, f, &headers).await
+        } else {
+            app.query(&principal, f, &headers).await
+        };
         let value = match answer {
             Ok(Some(v)) => {
                 let mut missing = vec![];

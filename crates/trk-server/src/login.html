@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>trk — Sign In</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1013;
+      --panel: #161a20;
+      --border: #272d37;
+      --ink: #e8ecf2;
+      --muted: #98a2b3;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --danger: #ef4444;
+      --ok: #22c55e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 28px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+    p.sub { margin: 0 0 22px; color: var(--muted); font-size: 13px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      width: 100%;
+      padding: 10px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: #1f2530;
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn:hover { background: #262e3c; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+    .btn.small { width: auto; padding: 6px 10px; font-size: 12px; }
+    .sep { display: flex; align-items: center; gap: 10px; margin: 18px 0; color: var(--muted); font-size: 12px; }
+    .sep::before, .sep::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    input, select {
+      width: 100%;
+      padding: 9px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0e1013;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 13px;
+      margin-bottom: 10px;
+    }
+    .msg { font-size: 12px; margin-top: 10px; padding: 8px 10px; border-radius: 6px; display: none; }
+    .msg.err { display: block; background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .msg.ok { display: block; background: rgba(34, 197, 94, 0.12); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .user-box { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 16px; background: #0e1013; }
+    .user-box .email { font-family: var(--mono); font-size: 13px; }
+    .user-box .meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .keys { margin-top: 14px; font-size: 12px; }
+    .key-item { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-top: 1px solid var(--border); }
+    code { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>trk experiment tracker</h1>
+    <p class="sub" id="subtitle">Checking server authentication…</p>
+
+    <section id="signed-out" class="hidden">
+      <div id="google-wrap" class="hidden">
+        <a id="google-btn" class="btn primary" href="/v1/auth/google/login">Continue with Google</a>
+        <div class="sep">or</div>
+      </div>
+      <form id="token-form">
+        <label for="token-input">API Key or Bearer Token</label>
+        <input id="token-input" type="password" autocomplete="off" placeholder="trk_k_… or TRK_TOKEN" />
+        <button class="btn" type="submit">Sign in with Token</button>
+      </form>
+    </section>
+
+    <section id="signed-in" class="hidden">
+      <div class="user-box">
+        <div class="email" id="me-email"></div>
+        <div class="meta" id="me-meta"></div>
+      </div>
+      <div class="row" style="margin-bottom: 14px;">
+        <a class="btn primary" href="/">Open Tracker UI</a>
+        <button class="btn danger" id="logout-btn" type="button">Sign Out</button>
+      </div>
+
+      <div id="keys-section" class="hidden">
+        <div class="sep">API Keys</div>
+        <form id="key-form">
+          <label for="key-name">New API key name</label>
+          <input id="key-name" type="text" placeholder="training-cluster" required />
+          <div class="row">
+            <select id="key-role">
+              <option value="viewer">viewer</option>
+              <option value="writer" selected>writer</option>
+              <option value="admin">admin</option>
+            </select>
+            <input id="key-projects" type="text" placeholder="projects (optional, comma-sep)" />
+          </div>
+          <button class="btn" type="submit">Create API Key</button>
+        </form>
+        <div id="new-key-out" class="msg ok hidden"></div>
+        <div class="keys" id="keys-list"></div>
+      </div>
+    </section>
+
+    <div id="feedback" class="msg"></div>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const params = new URLSearchParams(location.search);
+    const nextPath = params.get("next") || "/";
+
+    function showMsg(text, kind) {
+      const el = $("feedback");
+      el.textContent = text;
+      el.className = "msg " + kind;
+    }
+
+    function authHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      const tok = localStorage.getItem("trk_token");
+      if (tok) h["Authorization"] = "Bearer " + tok;
+      return h;
+    }
+
+    async function loadKeys() {
+      const res = await fetch("/v1/auth/api-keys", { headers: authHeaders() });
+      if (!res.ok) return;
+      const keys = await res.json();
+      const list = $("keys-list");
+      list.innerHTML = "";
+      for (const k of keys) {
+        if (k.revoked_at) continue;
+        const row = document.createElement("div");
+        row.className = "key-item";
+        const info = document.createElement("div");
+        const scope = k.projects && k.projects.length ? " [" + k.projects.join(", ") + "]" : " [all]";
+        info.textContent = k.name + " (" + k.prefix + "…) · " + k.role + scope;
+        const btn = document.createElement("button");
+        btn.className = "btn danger small";
+        btn.textContent = "Revoke";
+        btn.onclick = async () => {
+          await fetch("/v1/auth/api-keys/" + k.id, { method: "DELETE", headers: authHeaders() });
+          loadKeys();
+        };
+        row.appendChild(info);
+        row.appendChild(btn);
+        list.appendChild(row);
+      }
+    }
+
+    async function boot() {
+      const pRes = await fetch("/v1/auth/providers");
+      const providers = await pRes.json();
+      if (providers.google && providers.google.enabled) {
+        $("google-wrap").classList.remove("hidden");
+        $("google-btn").href = providers.google.login_url + "?next=" + encodeURIComponent(nextPath);
+      }
+      const meRes = await fetch("/v1/auth/me", { headers: authHeaders() });
+      if (meRes.ok) {
+        const me = await meRes.json();
+        $("subtitle").textContent = "Signed in";
+        $("signed-in").classList.remove("hidden");
+        $("me-email").textContent = me.email || me.name || me.kind;
+        $("me-meta").textContent = "auth=" + me.kind + " · role=" + me.role + (me.is_system_admin ? " (system admin)" : "");
+        if (me.user_id) {
+          $("keys-section").classList.remove("hidden");
+          loadKeys();
+        }
+      } else {
+        $("subtitle").textContent = providers.auth_required ? "Sign in to access this tracker" : "Authentication optional";
+        $("signed-out").classList.remove("hidden");
+      }
+    }
+
+    $("token-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const tok = $("token-input").value.trim();
+      if (!tok) return;
+      const res = await fetch("/v1/auth/me", { headers: { Authorization: "Bearer " + tok } });
+      if (!res.ok) {
+        showMsg("Invalid token or API key.", "err");
+        return;
+      }
+      localStorage.setItem("trk_token", tok);
+      location.href = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
+    };
+
+    $("logout-btn").onclick = async () => {
+      localStorage.removeItem("trk_token");
+      await fetch("/v1/auth/logout", { method: "POST", headers: authHeaders() });
+      location.reload();
+    };
+
+    $("key-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const name = $("key-name").value.trim();
+      const role = $("key-role").value;
+      const projects = $("key-projects").value.split(",").map((s) => s.trim()).filter(Boolean);
+      const res = await fetch("/v1/auth/api-keys", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ name, role, projects }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        showMsg(body.message || "Failed to create API key", "err");
+        return;
+      }
+      const out = $("new-key-out");
+      out.textContent = "Copy now (shown once): " + body.token;
+      out.classList.remove("hidden");
+      out.style.display = "block";
+      $("key-name").value = "";
+      loadKeys();
+    };
+
+    boot().catch((e) => showMsg("Error: " + e, "err"));
+  </script>
+</body>
+</html>

@@ -156,6 +156,27 @@
         "nvmeCacheMiB": { "type": "integer", "minimum": 0 }
       }
     },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": { "type": "boolean" },
+        "publicUrl": { "type": "string" },
+        "defaultRole": { "enum": ["none", "viewer", "writer"] },
+        "sessionTtlSecs": { "type": "integer", "minimum": 60 },
+        "google": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "redirectUri": { "type": "string" },
+            "allowedDomains": { "type": "array", "items": { "type": "string" } },
+            "allowedEmails": { "type": "array", "items": { "type": "string" } },
+            "adminEmails": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
     "metrics": {
       "type": "object",
       "additionalProperties": false,

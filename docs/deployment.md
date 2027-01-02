@@ -140,9 +140,27 @@ the following keys using your secret manager.
 
 | Applies to | Required keys |
 | --- | --- |
-| All modes | `TRK_TOKEN`, a random bearer token of at least 16 characters |
+| All modes | `TRK_TOKEN`, a random bearer token of at least 16 characters (or enable Google OAuth via `TRK_GOOGLE_CLIENT_ID` + `TRK_GOOGLE_CLIENT_SECRET`) |
+| Google OAuth (`auth.google.enabled: true`) | `TRK_GOOGLE_CLIENT_ID`, `TRK_GOOGLE_CLIENT_SECRET`, and optional `TRK_AUTH_SECRET` (recommended across multi-replica clusters so OAuth state cookies and presigned upload tokens share one signing key) |
 | `local` and `cluster` | `TRK_DATABASE_URL`, a PostgreSQL connection URL for a writable primary |
 | `cluster` | `TRK_S3_ENDPOINT`, `TRK_S3_BUCKET`, `TRK_S3_REGION`, `TRK_S3_ACCESS_KEY`, `TRK_S3_SECRET_KEY` |
+
+### Authentication, RBAC & Google OAuth
+
+`trk` supports static admin tokens (`TRK_TOKEN`), interactive **Google OAuth 2.0 / OIDC** (Authorization Code + PKCE S256 + RS256/ES256 JWKS verification + `HttpOnly` session cookies), **scoped API keys** (`trk_k_...`), and **role-based access control** (`none < viewer < writer < admin`) globally and per project.
+
+Configure Google OAuth via CLI flags or environment variables (or `auth.*` values in the Helm chart):
+
+- `TRK_GOOGLE_CLIENT_ID` / `--google-client-id` and `TRK_GOOGLE_CLIENT_SECRET` / `--google-client-secret`
+- `TRK_PUBLIC_URL` / `--public-url` (e.g. `https://trk.example.com`) or explicit `TRK_GOOGLE_REDIRECT_URI` / `--google-redirect-uri` (`https://trk.example.com/v1/auth/google/callback`)
+- `TRK_GOOGLE_ALLOWED_DOMAINS` / `--google-allowed-domains` (comma-separated Google Workspace / email domains)
+- `TRK_GOOGLE_ALLOWED_EMAILS` / `--google-allowed-emails` (optional explicit email allowlist)
+- `TRK_GOOGLE_ADMIN_EMAILS` / `--google-admin-emails` (emails automatically promoted to system `admin`)
+- `TRK_AUTH_DEFAULT_ROLE` / `--auth-default-role` (`none`, `viewer` [default], or `writer` for newly signed-in users)
+- `TRK_AUTH_SESSION_TTL_SECS` / `--auth-session-ttl-secs` (default `604800`, 7 days)
+- `TRK_AUTH_SECRET` / `--auth-secret` (shared 16+ char signing secret for cluster deployments)
+
+Open `/auth/login` in a browser to sign in with Google and mint scoped API keys for training jobs (`TRK_TOKEN=trk_k_...`). Operators can also bootstrap users, roles, and API keys directly against a store with `trk auth create-user`, `trk auth set-role`, `trk auth create-key`, and `trk auth list-users`.
 
 Use a dedicated database or set `databaseSchema`. The server creates and migrates
 its tables on startup. Allow up to eight PostgreSQL connections per tracker pod
