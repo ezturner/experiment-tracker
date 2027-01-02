@@ -43,16 +43,21 @@ def _find_trk_binary() -> Path:
     )
 
 
-def _wait_ready(url: str, timeout: float = 15.0) -> None:
+def _wait_ready(url: str, proc: subprocess.Popen[bytes], stderr_log: Path, timeout: float = 15.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            tail = stderr_log.read_text(encoding="utf-8", errors="replace")[-4000:] if stderr_log.is_file() else ""
+            raise RuntimeError(f"trk server exited early with code {rc}:\n{tail}")
         try:
             with urllib.request.urlopen(f"{url}/readyz", timeout=1.0) as resp:
                 if resp.status == 200:
                     return
         except Exception:
             time.sleep(0.05)
-    raise RuntimeError(f"trk server at {url} did not become ready within {timeout}s")
+    tail = stderr_log.read_text(encoding="utf-8", errors="replace")[-4000:] if stderr_log.is_file() else ""
+    raise RuntimeError(f"trk server at {url} did not become ready within {timeout}s:\n{tail}")
 
 
 @dataclass
@@ -68,6 +73,7 @@ def _start_trk_server(token: str | None = None) -> Iterator[ServerFixture]:
     port = _free_port()
     with tempfile.TemporaryDirectory(prefix="trk-py-test-store-") as tmp:
         data_dir = Path(tmp) / "store"
+        stderr_log = Path(tmp) / "trk-server.stderr.log"
         cmd = [
             str(binary),
             "serve",
@@ -80,14 +86,15 @@ def _start_trk_server(token: str | None = None) -> Iterator[ServerFixture]:
         ]
         if token:
             cmd.extend(["--token", token])
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        with open(stderr_log, "wb") as stderr_fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_fh,
+            )
         url = f"http://127.0.0.1:{port}"
         try:
-            _wait_ready(url)
+            _wait_ready(url, proc, stderr_log)
             yield ServerFixture(url=url, token=token, data_dir=data_dir, proc=proc)
         finally:
             proc.terminate()
@@ -113,8 +120,7 @@ def reset_global_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
     """Isolates global wandb singleton, login state, credentials path, and env vars per test."""
     trk_wandb.finish()
     trk_wandb.uninstall()
-    _LOGIN_STATE.server = None
-    _LOGIN_STATE.token = None
+    _LOGIN_STATE.clear()
     monkeypatch.setattr("trk._run._CREDENTIALS_PATH", tmp_path / "creds.json")
     for var in (
         "TRK_SERVER",
@@ -128,6 +134,7 @@ def reset_global_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
         "WANDB_PROJECT",
         "WANDB_ENTITY",
         "WANDB_NAME",
+        "WANDB_RUN_ID",
         "WANDB_DIR",
         "WANDB_RUN_GROUP",
         "WANDB_TAGS",
@@ -137,8 +144,7 @@ def reset_global_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
     yield
     trk_wandb.finish()
     trk_wandb.uninstall()
-    _LOGIN_STATE.server = None
-    _LOGIN_STATE.token = None
+    _LOGIN_STATE.clear()
 
 
 @dataclass

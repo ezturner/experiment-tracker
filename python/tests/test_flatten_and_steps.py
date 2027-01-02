@@ -125,6 +125,7 @@ def test_define_metric_summary_rules_and_custom_step_metric(tmp_path: Path, trk_
     with wandb.init(
         project="define-metric-proj",
         name="dm-run",
+        id="dm-run",
         dir=tmp_path,
         server=trk_server.url,
         flush_interval=0.05,

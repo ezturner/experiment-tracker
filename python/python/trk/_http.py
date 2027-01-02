@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
-from trk._errors import ServerError, TrkError
+from trk._errors import InvalidArgumentError, ServerError, TrkError
 from trk._flatten import to_json_safe
+from trk._native import check_slug
+
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        raise InvalidArgumentError(f"Invalid BLAKE3 digest: {digest!r}")
+    return digest
 
 
 class TrkHttpClient:
     """Zero-dependency HTTP client for the `trk-server` `/v1` API (`spec/api.md`).
 
     Gracefully degrades when optional/planned endpoints (blobs, artifacts, tables) return
-    HTTP 404/405/501 (`Unsupported`) on servers that have not implemented them yet.
+    HTTP 405/501 (`Unsupported`) on servers that have not implemented them yet.
     """
 
     def __init__(
@@ -42,8 +53,6 @@ class TrkHttpClient:
             hdrs["Content-Type"] = content_type
         if accept:
             hdrs["Accept"] = accept
-        if self.token:
-            hdrs["Authorization"] = f"Bearer {self.token}"
         if extra:
             hdrs.update(extra)
         return hdrs
@@ -69,8 +78,11 @@ class TrkHttpClient:
         url = self._url(path)
         headers = self._headers(content_type=content_type, accept=accept, extra=extra_headers)
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        # Use unredirected header so Authorization is never forwarded across cross-origin redirects.
+        if self.token and "Authorization" not in headers:
+            req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout if timeout is not None else self.timeout) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 return resp.status, resp_headers, resp.read()
         except urllib.error.HTTPError as exc:
@@ -91,8 +103,8 @@ class TrkHttpClient:
             raise err from exc
         except urllib.error.URLError as exc:
             raise TrkError(f"HTTP transport error for {method} {url}: {exc.reason}") from exc
-        except TimeoutError as exc:
-            raise TrkError(f"HTTP request timed out for {method} {url}") from exc
+        except (TimeoutError, http.client.HTTPException, OSError) as exc:
+            raise TrkError(f"HTTP request failed for {method} {url}: {exc}") from exc
 
     def request_json(
         self,
@@ -122,15 +134,20 @@ class TrkHttpClient:
         return json.loads(raw.decode("utf-8"))
 
     @staticmethod
-    def _is_unimplemented(exc: ServerError) -> bool:
+    def _is_endpoint_unsupported(exc: ServerError) -> bool:
+        """True only when the server explicitly signals an unimplemented endpoint (405/501/Unsupported)."""
         status = getattr(exc, "status", 0)
         code = str(getattr(exc, "code", "")).lower()
-        return status in (404, 405, 501) or code == "unsupported"
+        return status in (405, 501) or code == "unsupported"
+
+    @staticmethod
+    def _is_not_found(exc: ServerError) -> bool:
+        return getattr(exc, "status", 0) == 404
 
     # ------------------------------------------------------------------ core /v1 endpoints
 
-    def stats(self) -> dict[str, Any]:
-        return self.request_json("GET", "/v1/stats")
+    def stats(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return self.request_json("GET", "/v1/stats", timeout=timeout)
 
     def readyz(self) -> bool:
         try:
@@ -157,7 +174,10 @@ class TrkHttpClient:
         command: str | None = None,
         host_meta: dict[str, Any] | None = None,
         history_parent: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", name)
         body: dict[str, Any] = {"name": name}
         if display_name is not None:
             body["display_name"] = display_name
@@ -179,11 +199,20 @@ class TrkHttpClient:
             body["host_meta"] = host_meta
         if history_parent is not None:
             body["history_parent"] = history_parent
-        return self.request_json("POST", f"/v1/projects/{project}/runs", body)
+        return self.request_json("POST", f"/v1/projects/{project}/runs", body, timeout=timeout)
 
-    def get_run(self, project: str, run: str, *, snapshot: int | None = None) -> dict[str, Any]:
-        q = f"?snapshot={snapshot}" if snapshot is not None else ""
-        return self.request_json("GET", f"/v1/projects/{project}/runs/{run}{q}")
+    def get_run(
+        self,
+        project: str,
+        run: str,
+        *,
+        snapshot: int | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
+        q = f"?snapshot={int(snapshot)}" if snapshot is not None else ""
+        return self.request_json("GET", f"/v1/projects/{project}/runs/{run}{q}", timeout=timeout)
 
     def patch_run(
         self,
@@ -198,7 +227,10 @@ class TrkHttpClient:
         config: dict[str, Any] | None = None,
         summary: dict[str, Any] | None = None,
         if_match: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         body: dict[str, Any] = {}
         if state is not None:
             body["state"] = state
@@ -215,14 +247,29 @@ class TrkHttpClient:
         if summary is not None:
             body["summary"] = summary
         extra = {"If-Match": str(if_match)} if if_match is not None else None
-        return self.request_json("PATCH", f"/v1/projects/{project}/runs/{run}", body, extra_headers=extra)
+        return self.request_json(
+            "PATCH",
+            f"/v1/projects/{project}/runs/{run}",
+            body,
+            extra_headers=extra,
+            timeout=timeout,
+        )
 
     def delete_run(self, project: str, run: str, *, force_detach: bool = False) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         q = "?force=detach" if force_detach else ""
         return self.request_json("DELETE", f"/v1/projects/{project}/runs/{run}{q}")
 
-    def intern_metrics(self, project: str, metrics: list[dict[str, Any]]) -> list[int]:
-        resp = self.request_json("POST", f"/v1/projects/{project}/metrics:intern", {"metrics": metrics})
+    def intern_metrics(
+        self,
+        project: str,
+        metrics: list[dict[str, Any]],
+        *,
+        timeout: float | None = None,
+    ) -> list[int]:
+        check_slug("project", project)
+        resp = self.request_json("POST", f"/v1/projects/{project}/metrics:intern", {"metrics": metrics}, timeout=timeout)
         return list(resp.get("ids", []))
 
     def create_attempt(
@@ -233,7 +280,10 @@ class TrkHttpClient:
         client_attempt_token: str | None = None,
         resume_step: int | None = None,
         started_at: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         body: dict[str, Any] = {}
         if client_attempt_token is not None:
             body["client_attempt_token"] = client_attempt_token
@@ -241,7 +291,7 @@ class TrkHttpClient:
             body["resume_step"] = resume_step
         if started_at is not None:
             body["started_at"] = started_at
-        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/attempts", body)
+        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/attempts", body, timeout=timeout)
 
     def create_writer(
         self,
@@ -255,7 +305,10 @@ class TrkHttpClient:
         local_rank: int | None = None,
         node: str | None = None,
         gpu: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         body: dict[str, Any] = {"label": label, "role": role}
         if rank is not None:
             body["rank"] = rank
@@ -265,13 +318,36 @@ class TrkHttpClient:
             body["node"] = node
         if gpu is not None:
             body["gpu"] = gpu
-        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/attempts/{attempt_id}/writers", body)
+        return self.request_json(
+            "POST",
+            f"/v1/projects/{project}/runs/{run}/attempts/{int(attempt_id)}/writers",
+            body,
+            timeout=timeout,
+        )
 
-    def register_schema(self, project: str, run: str, spec: dict[str, Any]) -> dict[str, Any]:
-        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/schemas", spec)
+    def register_schema(
+        self,
+        project: str,
+        run: str,
+        spec: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
+        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/schemas", spec, timeout=timeout)
 
-    def append_json_batch(self, project: str, run: str, batch: dict[str, Any]) -> dict[str, Any]:
-        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/batches", batch)
+    def append_json_batch(
+        self,
+        project: str,
+        run: str,
+        batch: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
+        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/batches", batch, timeout=timeout)
 
     def add_event(
         self,
@@ -283,7 +359,10 @@ class TrkHttpClient:
         step: int | None = None,
         time_ms: int | None = None,
         attempt: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         body: dict[str, Any] = {"kind": kind, "detail": detail}
         if step is not None:
             body["step"] = step
@@ -291,22 +370,30 @@ class TrkHttpClient:
             body["time_ms"] = time_ms
         if attempt is not None:
             body["attempt"] = attempt
-        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/events", body)
+        return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/events", body, timeout=timeout)
 
     def list_events(self, project: str, run: str) -> list[dict[str, Any]]:
+        check_slug("project", project)
+        check_slug("run", run)
         return self.request_json("GET", f"/v1/projects/{project}/runs/{run}/events")
 
     def heartbeat(self, project: str, run: str, writer: int, step_finalized: int | None = None) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         body: dict[str, Any] = {"writer": writer}
         if step_finalized is not None:
             body["step_finalized"] = step_finalized
         return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/heartbeat", body)
 
     def seal(self, project: str, run: str) -> dict[str, Any]:
+        check_slug("project", project)
+        check_slug("run", run)
         return self.request_json("POST", f"/v1/projects/{project}/runs/{run}/seal", {})
 
     def health(self, project: str, run: str, *, snapshot: int | None = None) -> dict[str, Any]:
-        q = f"?snapshot={snapshot}" if snapshot is not None else ""
+        check_slug("project", project)
+        check_slug("run", run)
+        q = f"?snapshot={int(snapshot)}" if snapshot is not None else ""
         return self.request_json("GET", f"/v1/projects/{project}/runs/{run}/health{q}")
 
     def query_sql(
@@ -317,6 +404,10 @@ class TrkHttpClient:
         run: str | None = None,
         snapshot: int | None = None,
     ) -> dict[str, Any]:
+        if project is not None:
+            check_slug("project", project)
+        if run is not None:
+            check_slug("run", run)
         body: dict[str, Any] = {"sql": sql}
         if project is not None:
             body["project"] = project
@@ -327,8 +418,7 @@ class TrkHttpClient:
         return self.request_json("POST", "/v1/query/sql", body)
 
     # ------------------------------------------------------- spec/api.md blobs, artifacts & tables
-    # These endpoints are specified in spec/api.md and may not be present on older servers.
-    # They degrade gracefully (returning None) when the server answers 404/405/501 Unsupported.
+    # Latches unsupported only on 405/501/Unsupported (not 404 for a missing resource).
 
     def presign_blob(
         self,
@@ -337,7 +427,10 @@ class TrkHttpClient:
         size: int,
         *,
         content_type: str = "application/octet-stream",
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
+        check_slug("project", project)
+        _validate_digest(blake3_hex)
         if self._blobs_supported is False:
             return None
         try:
@@ -345,12 +438,15 @@ class TrkHttpClient:
                 "POST",
                 f"/v1/projects/{project}/blobs/presign",
                 {"blake3": blake3_hex, "size": size, "content_type": content_type},
+                timeout=timeout,
             )
             self._blobs_supported = True
             return resp
         except ServerError as exc:
-            if self._is_unimplemented(exc):
+            if self._is_endpoint_unsupported(exc):
                 self._blobs_supported = False
+                return None
+            if self._is_not_found(exc):
                 return None
             raise
 
@@ -361,9 +457,10 @@ class TrkHttpClient:
         *,
         blake3_hex: str,
         content_type: str = "application/octet-stream",
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
         """Uploads a content-addressed blob via `/blobs/presign` + `PUT`, or returns `None` if unsupported."""
-        presign = self.presign_blob(project, blake3_hex, len(data), content_type=content_type)
+        presign = self.presign_blob(project, blake3_hex, len(data), content_type=content_type, timeout=timeout)
         if presign is None:
             return None
         if presign.get("exists"):
@@ -371,52 +468,66 @@ class TrkHttpClient:
         upload_url = presign.get("upload_url") or presign.get("url")
         if not upload_url:
             return {"blake3": blake3_hex, "size": len(data), "exists": False, "uploaded": False}
-        # Only send Authorization header to our own server origin, never to presigned third-party S3 URLs.
-        parsed_target = urllib.parse.urlparse(self._url(upload_url))
+        target_url = self._url(upload_url)
+        parsed_target = urllib.parse.urlparse(target_url)
         parsed_base = urllib.parse.urlparse(self.base)
         same_origin = (parsed_target.scheme, parsed_target.netloc) == (parsed_base.scheme, parsed_base.netloc)
         headers: dict[str, str] = {"Content-Type": content_type}
         if isinstance(presign.get("headers"), dict):
             headers.update({str(k): str(v) for k, v in presign["headers"].items()})
+        req = urllib.request.Request(target_url, data=data, headers=headers, method="PUT")
         if same_origin and self.token and "Authorization" not in headers:
-            headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(self._url(upload_url), data=data, headers=headers, method="PUT")
+            req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout, 60.0)) as resp:
+            with urllib.request.urlopen(req, timeout=timeout if timeout is not None else max(self.timeout, 60.0)) as resp:
                 resp.read()
         except urllib.error.HTTPError as exc:
-            if exc.code in (404, 405, 501):
+            if exc.code in (405, 501):
                 self._blobs_supported = False
                 return None
+            if exc.code == 404:
+                return None
             raise ServerError(f"blob PUT failed with HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
-        except urllib.error.URLError as exc:
-            raise TrkError(f"blob PUT transport error: {exc.reason}") from exc
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+            raise TrkError(f"blob PUT transport error: {exc}") from exc
         return {"blake3": blake3_hex, "size": len(data), "exists": False, "uploaded": True}
 
-    def download_blob(self, project: str, blake3_hex: str) -> bytes | None:
+    def download_blob(self, project: str, blake3_hex: str, *, timeout: float | None = None) -> bytes | None:
+        check_slug("project", project)
+        _validate_digest(blake3_hex)
         if self._blobs_supported is False:
             return None
         try:
-            _, _, raw = self._request_raw("GET", f"/v1/projects/{project}/blobs/{blake3_hex}")
+            _, _, raw = self._request_raw("GET", f"/v1/projects/{project}/blobs/{blake3_hex}", timeout=timeout)
             self._blobs_supported = True
             return raw
         except ServerError as exc:
-            if self._is_unimplemented(exc):
-                if getattr(exc, "status", 0) in (405, 501) or str(getattr(exc, "code", "")).lower() == "unsupported":
-                    self._blobs_supported = False
+            if self._is_endpoint_unsupported(exc):
+                self._blobs_supported = False
+                return None
+            if self._is_not_found(exc):
                 return None
             raise
 
-    def register_artifact(self, project: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    def register_artifact(
+        self,
+        project: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        check_slug("project", project)
         if self._artifacts_supported is False:
             return None
         try:
-            resp = self.request_json("POST", f"/v1/projects/{project}/artifacts", payload)
+            resp = self.request_json("POST", f"/v1/projects/{project}/artifacts", payload, timeout=timeout)
             self._artifacts_supported = True
             return resp
         except ServerError as exc:
-            if self._is_unimplemented(exc):
+            if self._is_endpoint_unsupported(exc):
                 self._artifacts_supported = False
+                return None
+            if self._is_not_found(exc):
                 return None
             raise
 
@@ -425,19 +536,27 @@ class TrkHttpClient:
         project: str,
         name: str,
         version_or_alias: str = "latest",
+        *,
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
+        check_slug("project", project)
         if self._artifacts_supported is False:
             return None
         safe_name = urllib.parse.quote(name, safe="")
         safe_ver = urllib.parse.quote(version_or_alias, safe="")
         try:
-            resp = self.request_json("GET", f"/v1/projects/{project}/artifacts/{safe_name}/{safe_ver}")
+            resp = self.request_json(
+                "GET",
+                f"/v1/projects/{project}/artifacts/{safe_name}/{safe_ver}",
+                timeout=timeout,
+            )
             self._artifacts_supported = True
             return resp
         except ServerError as exc:
-            if self._is_unimplemented(exc):
-                if getattr(exc, "status", 0) in (405, 501) or str(getattr(exc, "code", "")).lower() == "unsupported":
-                    self._artifacts_supported = False
+            if self._is_endpoint_unsupported(exc):
+                self._artifacts_supported = False
+                return None
+            if self._is_not_found(exc):
                 return None
             raise
 
@@ -447,7 +566,11 @@ class TrkHttpClient:
         run: str,
         table: str,
         query: dict[str, Any],
+        *,
+        timeout: float | None = None,
     ) -> bytes | dict[str, Any] | None:
+        check_slug("project", project)
+        check_slug("run", run)
         if self._tables_supported is False:
             return None
         safe_table = urllib.parse.quote(table, safe="")
@@ -458,13 +581,16 @@ class TrkHttpClient:
                 f"/v1/projects/{project}/runs/{run}/tables/{safe_table}/query",
                 body=body,
                 content_type="application/json",
+                timeout=timeout,
             )
             self._tables_supported = True
             if "json" in hdrs.get("content-type", ""):
                 return json.loads(raw.decode("utf-8"))
             return raw
         except ServerError as exc:
-            if self._is_unimplemented(exc):
+            if self._is_endpoint_unsupported(exc):
                 self._tables_supported = False
+                return None
+            if self._is_not_found(exc):
                 return None
             raise

@@ -148,6 +148,9 @@ struct HandleInner {
     worker: Mutex<Option<WorkerHandle>>,
     progress: Arc<SharedProgress>,
     closed: AtomicBool,
+    /// Serializes concurrent `finish_in_place` / `close_in_place` calls and caches
+    /// `(marked_finished, final_stats)` once shutdown completes.
+    shutdown_state: Mutex<Option<(bool, SyncStats)>>,
     lock: Mutex<Option<SpoolLock>>,
 }
 
@@ -295,6 +298,7 @@ impl HandleInner {
             worker: Mutex::new(worker),
             progress,
             closed: AtomicBool::new(false),
+            shutdown_state: Mutex::new(None),
             lock: Mutex::new(Some(lock)),
         })
     }
@@ -315,6 +319,9 @@ pub struct RunHandle {
     owner_pid: AtomicU32,
     lock_fd: AtomicI32,
     fork_init_pid: AtomicU32,
+    /// Mirrors closed state across `fork()` so a handle closed before `fork()` stays closed in
+    /// forked children without spawning a fresh child spool.
+    closed: AtomicBool,
 }
 
 // SAFETY: `HandleInner` is `Send + Sync` and `inner` is only mutated during exclusive post-fork
@@ -348,6 +355,7 @@ impl RunHandle {
             owner_pid: AtomicU32::new(pid),
             lock_fd: AtomicI32::new(lock_fd),
             fork_init_pid: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -460,12 +468,15 @@ impl RunHandle {
     }
 
     fn append_record(&self, step: Option<i64>, time_ms: Option<i64>, metrics: &[(&str, f64)]) -> Result<u64> {
-        let inner = self.current_inner()?;
-        if inner.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) {
             return Err(ClientError::Invalid("run handle is already finished or closed".into()));
         }
+        let inner = self.current_inner()?;
         let (seq, wal_len, logged_points) = {
             let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+            }
             let seq = w.append(step, time_ms, metrics)?;
             (seq, w.wal_len(), w.logged_points())
         };
@@ -479,6 +490,11 @@ impl RunHandle {
 
     /// Waits up to `timeout` for all currently logged records to be acknowledged by the server.
     pub fn flush(&self, timeout: Duration) -> Result<SyncStats> {
+        if self.closed.load(Ordering::Acquire) {
+            let inner = self.current_inner()?;
+            let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+            return Ok(inner.progress.snapshot(target_seq, None));
+        }
         let inner = self.current_inner()?;
         let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
         if inner.config.offline || inner.closed.load(Ordering::Acquire) {
@@ -533,21 +549,44 @@ impl RunHandle {
         self.shutdown_ref(timeout, false)
     }
 
-    /// True if [`Self::finish_in_place`] or [`Self::close_in_place`] has already been called in
-    /// the current process.
+    /// True if [`Self::finish_in_place`] or [`Self::close_in_place`] has already been called.
     pub fn is_closed(&self) -> bool {
-        self.current_inner().map_or(true, |inner| inner.closed.load(Ordering::Acquire))
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.owner_pid.load(Ordering::Acquire) != current_pid() {
+            return false;
+        }
+        // SAFETY: `owner_pid == current_pid()`, so `inner` belongs to this process.
+        unsafe { &*self.inner.load(Ordering::Acquire) }.closed.load(Ordering::Acquire)
     }
 
     fn shutdown_ref(&self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
         let inner = self.current_inner()?;
-        inner.closed.store(true, Ordering::Release);
-        let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+        // Serialize concurrent shutdown callers so the spool lock is never dropped while another
+        // thread is still draining the background uploader.
+        let mut state_guard = inner.shutdown_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((was_finished, cached)) = state_guard.as_ref() {
+            if mark_finished && !*was_finished {
+                return Err(ClientError::Invalid("run handle was already closed without finishing".into()));
+            }
+            return Ok(cached.clone());
+        }
+
+        // Atomically mark closed and capture exact `target_seq` while holding `inner.writer`,
+        // eliminating any race with concurrent `append_record()` calls.
+        let target_seq = {
+            let w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed.store(true, Ordering::Release);
+            self.closed.store(true, Ordering::Release);
+            w.last_seq().max(inner.progress.latest_seq.load(Ordering::Acquire))
+        };
+
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 
         let worker = inner.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let stats = if let Some(mut worker) = worker {
+        let (stats, worker_joined) = if let Some(mut worker) = worker {
             let send_ok =
                 worker.tx.send(WorkerCommand::Finish { target_seq, deadline, mark_finished, reply: reply_tx }).is_ok();
 
@@ -564,17 +603,20 @@ impl RunHandle {
                 inner.progress.snapshot(target_seq, Some(err))
             };
 
-            worker.stop_and_wait(Duration::from_millis(200));
-            stats
+            let joined = worker.stop_and_wait(Duration::from_millis(200));
+            (stats, joined)
         } else {
-            inner.progress.snapshot(target_seq, None)
+            (inner.progress.snapshot(target_seq, None), true)
         };
 
-        // Release the exclusive spool directory lock now that the writer and background uploader
-        // are permanently stopped, so immediate `sync_spool()` or reopening works before Drop/GC.
-        self.lock_fd.store(-1, Ordering::Release);
-        let _ = inner.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Release the exclusive spool directory lock ONLY once the worker thread is confirmed
+        // stopped and joined, so no concurrent sync or reopen can race with a still-running worker.
+        if worker_joined {
+            self.lock_fd.store(-1, Ordering::Release);
+            let _ = inner.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
 
+        *state_guard = Some((mark_finished, stats.clone()));
         Ok(stats)
     }
 

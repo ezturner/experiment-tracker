@@ -25,9 +25,9 @@ create_exception!(trk._native, UploaderError, TrkError, "Background uploader or 
 fn to_py_err(err: ClientError) -> PyErr {
     let msg = err.to_string();
     match err {
-        ClientError::Invalid(_) => InvalidArgumentError::new_err(msg),
+        ClientError::Invalid(_) | ClientError::Core(trk_core::Error::Invalid(_)) => InvalidArgumentError::new_err(msg),
         ClientError::Locked(_) => SpoolLockedError::new_err(msg),
-        ClientError::Corrupt(_) => SpoolCorruptError::new_err(msg),
+        ClientError::Corrupt(_) | ClientError::Core(trk_core::Error::Corrupt(_)) => SpoolCorruptError::new_err(msg),
         ClientError::Server { .. } => ServerError::new_err(msg),
         ClientError::Uploader(_) => UploaderError::new_err(msg),
         ClientError::Io(_) | ClientError::Json(_) | ClientError::Core(_) | ClientError::Http(_) => {
@@ -36,11 +36,16 @@ fn to_py_err(err: ClientError) -> PyErr {
     }
 }
 
+const MAX_TIMEOUT_SECS: f64 = 86_400.0;
+
 fn duration_from_secs(secs: f64, name: &str) -> PyResult<Duration> {
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(InvalidArgumentError::new_err(format!("{name} must be a non-negative finite number, got {secs}")));
+    if !secs.is_finite() || secs < 0.0 || secs > MAX_TIMEOUT_SECS {
+        return Err(InvalidArgumentError::new_err(format!(
+            "{name} must be finite and in [0, {MAX_TIMEOUT_SECS}], got {secs}"
+        )));
     }
-    Ok(Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| InvalidArgumentError::new_err(format!("{name} is out of valid duration range: {secs}")))
 }
 
 fn extract_metrics(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, f64)>> {
@@ -188,6 +193,7 @@ impl PyRunHandle {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         server: String,
         project: String,
         run_name: String,
@@ -234,7 +240,7 @@ impl PyRunHandle {
         }
         cfg.offline = offline;
         let default_finish_timeout = cfg.finish_timeout;
-        let inner = RunHandle::open(cfg).map_err(to_py_err)?;
+        let inner = py.detach(|| RunHandle::open(cfg)).map_err(to_py_err)?;
         Ok(Self { inner, default_finish_timeout })
     }
 
@@ -370,7 +376,11 @@ fn sync_spool(
 
 /// Computes the hex-encoded BLAKE3 digest of an in-memory byte buffer.
 #[pyfunction]
-fn blake3_bytes(data: &[u8]) -> String {
+fn blake3_bytes(py: Python<'_>, data: &[u8]) -> String {
+    if data.len() > 64 * 1024 {
+        let owned = data.to_vec();
+        return py.detach(move || blake3::hash(&owned).to_hex().to_string());
+    }
     blake3::hash(data).to_hex().to_string()
 }
 

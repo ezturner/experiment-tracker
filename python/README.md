@@ -30,6 +30,8 @@ import wandb  # backed by trk.wandb
 
 Or install the optional shim package in `python/wandb_shim` (or add it to `PYTHONPATH`).
 
+> **Note:** Do not install `python/wandb_shim` into the same Python environment as the official `wandb` package, because both provide top-level `wandb/__init__.py`. When both packages coexist, use `import trk.wandb as wandb` or `trk.install_wandb_shim()`.
+
 ## Development
 
 ```sh

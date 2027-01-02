@@ -9,19 +9,27 @@ Usage:
 
 from __future__ import annotations
 
+import datetime
 import os
 import sys
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from types import ModuleType
 from typing import Any
 
+from trk._errors import TrkError
+from trk._native import __version__
 from trk._run import Run, login
 from trk._types import AlertLevel, Artifact, Config, Histogram, Image, Settings, Summary, Table
 
+Error = TrkError
+
 __all__ = [
+    "__version__",
     "AlertLevel",
     "Artifact",
     "Config",
+    "Error",
     "Histogram",
     "Image",
     "Run",
@@ -47,11 +55,11 @@ __all__ = [
 ]
 
 run: Run | None = None
-_SAVED_WANDB_MODULE: ModuleType | None = None
+_SAVED_WANDB_MODULES: dict[str, ModuleType] = {}
 _SHIM_INSTALLED: bool = False
 
 
-class _RunConfigProxy:
+class _RunConfigProxy(MutableMapping[str, Any]):
     """Module-level `wandb.config` proxy delegating to the active `wandb.run.config`."""
 
     def _target(self) -> Config:
@@ -71,26 +79,28 @@ class _RunConfigProxy:
     def __contains__(self, key: object) -> bool:
         return key in self._target()
 
-    def __iter__(self) -> Any:
+    def __iter__(self) -> Iterator[str]:
         return iter(self._target())
 
     def __len__(self) -> int:
         return len(self._target())
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
         return getattr(self._target(), name)
 
     def __setattr__(self, name: str, value: Any) -> None:
         setattr(self._target(), name, value)
 
-    def update(self, *args: Any, **kwargs: Any) -> None:
+    def __delattr__(self, name: str) -> None:
+        delattr(self._target(), name)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:  # type: ignore[override]
         self._target().update(*args, **kwargs)
 
     def setdefaults(self, d: Any) -> None:
         self._target().setdefaults(d)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self._target().get(key, default)
 
     def as_dict(self) -> dict[str, Any]:
         return self._target().as_dict()
@@ -99,7 +109,7 @@ class _RunConfigProxy:
         return repr(run.config) if run is not None else "<wandb.config (no active run)>"
 
 
-class _RunSummaryProxy:
+class _RunSummaryProxy(MutableMapping[str, Any]):
     """Module-level `wandb.summary` proxy delegating to the active `wandb.run.summary`."""
 
     def _target(self) -> Summary:
@@ -119,23 +129,25 @@ class _RunSummaryProxy:
     def __contains__(self, key: object) -> bool:
         return key in self._target()
 
-    def __iter__(self) -> Any:
+    def __iter__(self) -> Iterator[str]:
         return iter(self._target())
 
     def __len__(self) -> int:
         return len(self._target())
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
         return getattr(self._target(), name)
 
     def __setattr__(self, name: str, value: Any) -> None:
         setattr(self._target(), name, value)
 
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        self._target().update(*args, **kwargs)
+    def __delattr__(self, name: str) -> None:
+        delattr(self._target(), name)
 
-    def get(self, key: str, default: Any = None) -> Any:
-        return self._target().get(key, default)
+    def update(self, *args: Any, **kwargs: Any) -> None:  # type: ignore[override]
+        self._target().update(*args, **kwargs)
 
     def as_dict(self) -> dict[str, Any]:
         return self._target().as_dict()
@@ -167,7 +179,7 @@ def init(
     project: str | None = None,
     entity: str | None = None,
     reinit: bool | str | None = None,
-    tags: Sequence[str] | None = None,
+    tags: str | Sequence[str] | None = None,
     group: str | None = None,
     name: str | None = None,
     notes: str | None = None,
@@ -191,26 +203,43 @@ def init(
 ) -> Run:
     """Starts a new `trk` run with drop-in `wandb.init()` signature and singleton semantics."""
     global run
-    _ = (
-        magic,
-        anonymous,
-        allow_val_change,
-        force,
-        tensorboard,
-        sync_tensorboard,
-        monitor_gym,
-        save_code,
-        fork_from,
-        resume_from,
-    )
+    _ = (magic, anonymous, allow_val_change, force, save_code)
 
+    for opt_name, opt_val in (
+        ("fork_from", fork_from),
+        ("resume_from", resume_from),
+        ("tensorboard", tensorboard),
+        ("sync_tensorboard", sync_tensorboard),
+        ("monitor_gym", monitor_gym),
+    ):
+        if opt_val:
+            warnings.warn(
+                f"trk.wandb.init(): option {opt_name!r} is not yet supported and will be ignored.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    # Extract recognized trk-native extension kwargs and reject misspelled unknown kwargs.
+    trk_server = kwargs.pop("server", None)
+    trk_token = kwargs.pop("token", None)
+    trk_flush_interval = kwargs.pop("flush_interval", 1.0)
+    trk_finish_timeout = kwargs.pop("finish_timeout", 10.0)
+    trk_max_batch_points = kwargs.pop("max_batch_points", 8192)
+    trk_writer_label = kwargs.pop("writer_label", "rank-0")
+    trk_attempt_token = kwargs.pop("client_attempt_token", None)
+    trk_spool_dir = kwargs.pop("spool_dir", None)
+    trk_leader = kwargs.pop("leader", True)
+    if kwargs:
+        unknown = ", ".join(sorted(kwargs))
+        raise TypeError(f"wandb.init() got unexpected keyword argument(s): {unknown}")
+
+    # Match wandb reinit semantics: default (None / False / "return_previous") returns the active run.
+    create_detached = reinit == "create_new"
     if run is not None and not run.is_finished:
         if reinit in (True, "finish_previous"):
             run.finish()
-        elif reinit == "return_previous":
+        elif not create_detached:
             return run
-        else:
-            run.finish()
 
     # Filter config keys if include/exclude specified
     filtered_config: Any = config
@@ -241,17 +270,19 @@ def init(
         resume=resume,
         reinit=reinit,
         settings=settings,
-        server=kwargs.pop("server", None),
-        token=kwargs.pop("token", None),
-        flush_interval=kwargs.pop("flush_interval", 1.0),
-        finish_timeout=kwargs.pop("finish_timeout", 10.0),
-        max_batch_points=kwargs.pop("max_batch_points", 8192),
-        writer_label=kwargs.pop("writer_label", "rank-0"),
-        client_attempt_token=kwargs.pop("client_attempt_token", None),
-        spool_dir=kwargs.pop("spool_dir", None),
-        on_finish=_clear_active_run,
+        server=trk_server,
+        token=trk_token,
+        flush_interval=trk_flush_interval,
+        finish_timeout=trk_finish_timeout,
+        max_batch_points=trk_max_batch_points,
+        writer_label=trk_writer_label,
+        client_attempt_token=trk_attempt_token,
+        spool_dir=trk_spool_dir,
+        leader=trk_leader,
+        on_finish=None if create_detached else _clear_active_run,
     )
-    run = new_run
+    if not create_detached:
+        run = new_run
     return new_run
 
 
@@ -323,7 +354,7 @@ def alert(
     title: str,
     text: str,
     level: AlertLevel | str | None = None,
-    wait_duration: int | float = 300,
+    wait_duration: int | float | datetime.timedelta = 300,
 ) -> bool:
     return _require_run("alert").alert(title=title, text=text, level=level, wait_duration=wait_duration)
 
@@ -340,9 +371,12 @@ def log_artifact(
     artifact_or_path: Artifact | str | os.PathLike[str],
     name: str | None = None,
     type: str | None = None,
-    aliases: Sequence[str] | None = None,
+    aliases: str | Sequence[str] | None = None,
+    tags: str | Sequence[str] | None = None,
 ) -> Artifact:
-    return _require_run("log_artifact").log_artifact(artifact_or_path, name=name, type=type, aliases=aliases)
+    return _require_run("log_artifact").log_artifact(
+        artifact_or_path, name=name, type=type, aliases=aliases, tags=tags
+    )
 
 
 def use_artifact(
@@ -357,24 +391,31 @@ def use_artifact(
 
 
 def install() -> ModuleType:
-    """Installs `trk.wandb` as `sys.modules['wandb']` so `import wandb` uses `trk` seamlessly."""
-    global _SAVED_WANDB_MODULE, _SHIM_INSTALLED
+    """Installs `trk.wandb` as `sys.modules['wandb']`, saving any existing `wandb` & `wandb.*` modules."""
+    global _SAVED_WANDB_MODULES, _SHIM_INSTALLED
     if not _SHIM_INSTALLED:
-        _SAVED_WANDB_MODULE = sys.modules.get("wandb")
+        _SAVED_WANDB_MODULES = {
+            k: v for k, v in sys.modules.items() if k == "wandb" or k.startswith("wandb.")
+        }
         _SHIM_INSTALLED = True
+    for key in [k for k in list(sys.modules) if k.startswith("wandb.")]:
+        sys.modules.pop(key, None)
     this_mod = sys.modules[__name__]
     sys.modules["wandb"] = this_mod
     return this_mod
 
 
 def uninstall() -> None:
-    """Restores the previous `sys.modules['wandb']` state after `install()`."""
-    global _SAVED_WANDB_MODULE, _SHIM_INSTALLED
+    """Restores the previous `sys.modules['wandb']` and `wandb.*` submodules after `install()`."""
+    global _SAVED_WANDB_MODULES, _SHIM_INSTALLED
     if not _SHIM_INSTALLED:
         return
-    if _SAVED_WANDB_MODULE is not None:
-        sys.modules["wandb"] = _SAVED_WANDB_MODULE
-    else:
-        sys.modules.pop("wandb", None)
-    _SAVED_WANDB_MODULE = None
+    for key in [k for k in list(sys.modules) if k == "wandb" or k.startswith("wandb.")]:
+        sys.modules.pop(key, None)
+    sys.modules.update(_SAVED_WANDB_MODULES)
+    _SAVED_WANDB_MODULES = {}
     _SHIM_INSTALLED = False
+
+
+def __getattr__(name: str) -> Any:
+    raise AttributeError(f"module 'trk.wandb' has no attribute {name!r}")

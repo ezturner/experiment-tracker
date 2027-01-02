@@ -175,7 +175,8 @@ def test_artifact_building_and_local_roundtrip(tmp_path: Path) -> None:
     with wandb.init(project="art-proj", name="consumer", dir=tmp_path / "trk", mode="offline") as run:
         used = run.use_artifact("my-model:best")
         assert used.version == "v0"
-        out = Path(used.download(root=tmp_path / "downloaded"))
+        with pytest.warns(UserWarning, match="Skipping external reference"):
+            out = Path(used.download(root=tmp_path / "downloaded"))
         assert (out / "weights.bin").read_bytes() == b"\x00\x01\x02weights"
         assert (out / "data" / "train.txt").read_text(encoding="utf-8") == "hello"
         assert (out / "notes.txt").read_text(encoding="utf-8") == "created inline"

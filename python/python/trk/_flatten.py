@@ -5,6 +5,7 @@ import math
 import os
 import secrets
 import string
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from trk._native import normalize_slug
 
 _INTERNAL_LOG_KEYS = frozenset({"_step", "_timestamp", "_runtime", "_wandb"})
 _ID_ALPHABET = string.ascii_lowercase + string.digits
+_MAX_METRIC_NAME_BYTES = 512
 
 
 def generate_run_id(length: int = 8) -> str:
@@ -39,7 +41,7 @@ def encode_trk_float(value: float) -> float | str:
 
 
 def coerce_scalar(value: Any) -> float | None:
-    """Coerces Python, NumPy, or PyTorch 0-d scalar values to `float`, preserving NaN/Inf.
+    """Coerces Python, NumPy, or PyTorch 0-d / 1-element scalar values to `float`, preserving NaN/Inf.
 
     Returns `None` for non-scalar objects (strings, lists, dicts, media, multi-element tensors).
     """
@@ -48,13 +50,24 @@ def coerce_scalar(value: Any) -> float | None:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
-        return float(value)
-    # Duck-type NumPy scalars, 0-d ndarrays, and 0-d PyTorch/JAX tensors without importing them.
+        try:
+            return float(value)
+        except OverflowError:
+            return None
+    # Duck-type NumPy scalars, 0-d/1-element ndarrays, and 0-d/1-element PyTorch/JAX tensors.
     item_fn = getattr(value, "item", None)
     if callable(item_fn):
-        ndim = getattr(value, "ndim", 0)
-        size = getattr(value, "size", None)
-        if ndim == 0 or size == 1:
+        ndim = getattr(value, "ndim", None)
+        numel_fn = getattr(value, "numel", None)
+        if callable(numel_fn):
+            try:
+                size: Any = numel_fn()
+            except Exception:
+                size = None
+        else:
+            raw_size = getattr(value, "size", None)
+            size = None if callable(raw_size) else raw_size
+        if ndim == 0 or size == 1 or (ndim is None and size is None):
             try:
                 scalar = item_fn()
             except Exception:
@@ -62,12 +75,22 @@ def coerce_scalar(value: Any) -> float | None:
             if isinstance(scalar, bool):
                 return 1.0 if scalar else 0.0
             if isinstance(scalar, (int, float)):
-                return float(scalar)
+                try:
+                    return float(scalar)
+                except OverflowError:
+                    return None
     return None
 
 
+def _is_tensor_or_array(value: Any) -> bool:
+    return (
+        not isinstance(value, (str, bytes, bytearray, Mapping, list, tuple, set, frozenset))
+        and (hasattr(value, "detach") or hasattr(value, "tolist"))
+    )
+
+
 def to_json_safe(value: Any) -> Any:
-    """Recursively converts Python/NumPy/dataclass/Path values into strict RFC-8259 JSON values.
+    """Recursively converts Python/NumPy/dataclass/Path/media values into strict RFC-8259 JSON.
 
     Non-finite floats (`NaN`, `Infinity`, `-Infinity`) are encoded as strings matching
     `trk_core::float` so `serde_json` on `trk-server` never rejects them.
@@ -78,13 +101,25 @@ def to_json_safe(value: Any) -> Any:
         return value
     if isinstance(value, float):
         return encode_trk_float(value)
+    if hasattr(value, "_trk_media_type") and hasattr(value, "to_json_dict"):
+        return to_json_safe(value.to_json_dict())
     if isinstance(value, (Path, os.PathLike)):
         return os.fspath(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return to_json_safe(dataclasses.asdict(value))
+        return {f.name: to_json_safe(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, Mapping):
         return {str(k): to_json_safe(v) for k, v in value.items()}
-    # Duck-type numpy / torch scalars & arrays
+    # Duck-type numpy / torch scalars & arrays (detach/cpu first so autograd/GPU aren't held).
+    if hasattr(value, "detach"):
+        try:
+            value = value.detach()
+        except Exception:
+            pass
+    if hasattr(value, "cpu"):
+        try:
+            value = value.cpu()
+        except Exception:
+            pass
     item_fn = getattr(value, "item", None)
     if callable(item_fn) and getattr(value, "ndim", None) == 0:
         try:
@@ -121,10 +156,11 @@ def flatten_log_payload(
 
     - Nested dictionaries are flattened with `sep` (`.` by default, matching `wandb` and
       `trk-compat`).
-    - Scalars (including `bool`, 0-d numpy/torch values, `NaN`, `+Inf`, `-Inf`) go into `scalars`.
+    - Scalars (including `bool`, 0-d/1-element numpy/torch values, `NaN`, `+Inf`, `-Inf`) go into `scalars`.
     - Media objects (`Table`, `Image`, `Histogram`, or `{"_type": ...}` dicts) go into `media`.
+    - Multi-element tensors/arrays are detached to plain CPU data so GPU memory / autograd graphs
+      are never pinned in `summary`.
     - `None` values and internal `_step`/`_timestamp`/`_runtime`/`_wandb` keys are skipped.
-    - Other values (e.g. strings, lists of non-media) go into `other` (for summary tracking).
     """
     scalars: dict[str, float] = {}
     media: dict[str, Any] = {}
@@ -149,10 +185,19 @@ def flatten_log_payload(
                 return
         num = coerce_scalar(val)
         if num is not None:
-            if len(prefix) <= 512 and "\0" not in prefix:
-                scalars[prefix] = num
+            if "\0" in prefix or len(prefix.encode("utf-8")) > _MAX_METRIC_NAME_BYTES:
+                warnings.warn(
+                    f"Skipping invalid metric name {prefix!r} (exceeds {_MAX_METRIC_NAME_BYTES} UTF-8 bytes or contains NUL).",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                return
+            scalars[prefix] = num
             return
-        other[prefix] = val
+        if _is_tensor_or_array(val):
+            other[prefix] = to_json_safe(val)
+        else:
+            other[prefix] = val
 
     for raw_key, raw_val in data.items():
         key = str(raw_key)

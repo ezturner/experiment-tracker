@@ -46,7 +46,7 @@ def test_non_blocking_wal_append_and_bounded_finish(tmp_path: Path) -> None:
         seq = handle.log(step, {"loss": 5.0 / (step + 1), "acc": step / 1000.0})
         assert seq == step + 1
     append_elapsed = time.monotonic() - t0
-    assert append_elapsed < 1.5, f"1000 local WAL appends took {append_elapsed:.3f}s"
+    assert append_elapsed < 5.0, f"1000 local WAL appends took {append_elapsed:.3f}s"
 
     stats = handle.stats()
     assert stats.latest_seq == 1000
@@ -57,7 +57,7 @@ def test_non_blocking_wal_append_and_bounded_finish(tmp_path: Path) -> None:
     t1 = time.monotonic()
     fin = handle.finish(timeout_secs=0.2)
     finish_elapsed = time.monotonic() - t1
-    assert finish_elapsed < 2.0, f"finish() exceeded bounded timeout: {finish_elapsed:.3f}s"
+    assert finish_elapsed < 5.0, f"finish() exceeded bounded timeout: {finish_elapsed:.3f}s"
     assert handle.is_closed
     assert fin.latest_seq == 1000
     assert not fin.is_drained

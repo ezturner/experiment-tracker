@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
+import datetime
 import fnmatch
 import glob as glob_mod
 import json
+import math
 import os
+import queue
 import re
 import shutil
+import sys
+import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -23,12 +29,31 @@ from trk._flatten import (
     to_json_safe,
 )
 from trk._http import TrkHttpClient
-from trk._native import RunHandle, SyncStats, blake3_bytes, blake3_file, normalize_slug, sync_spool
-from trk._types import AlertLevel, Artifact, ArtifactEntry, Config, Histogram, Image, Settings, Summary, Table
+from trk._native import RunHandle, SyncStats, blake3_bytes, blake3_file, check_slug, normalize_slug, sync_spool
+from trk._types import (
+    AlertLevel,
+    Artifact,
+    ArtifactEntry,
+    Config,
+    Histogram,
+    Image,
+    Settings,
+    Summary,
+    Table,
+    safe_logical_path,
+    validate_digest,
+)
 from trk.wandb._watch import _ModelWatcher
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-Unix platforms
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_SERVER = "http://127.0.0.1:8080"
 _CREDENTIALS_PATH = Path.home() / ".trk" / "credentials.json"
+_MAX_TIMEOUT_SECS = 86_400.0
+_VERSION_RE = re.compile(r"^v(\d+)$")
 
 
 @dataclass
@@ -45,21 +70,61 @@ class _MetricDefinition:
 @dataclass
 class _LoginState:
     server: str | None = None
-    token: str | None = None
+    tokens_by_server: dict[str, str] | None = None
+    default_token: str | None = None
+
+    def get_token(self, server: str) -> str | None:
+        if self.tokens_by_server and server in self.tokens_by_server:
+            return self.tokens_by_server[server]
+        if self.server is None or self.server == server:
+            return self.default_token
+        return None
+
+    def set(self, server: str | None, token: str | None) -> None:
+        if server is not None:
+            self.server = server
+        if token is not None:
+            if server is not None:
+                if self.tokens_by_server is None:
+                    self.tokens_by_server = {}
+                self.tokens_by_server[server] = token
+            self.default_token = token
+
+    def clear(self) -> None:
+        self.server = None
+        self.tokens_by_server = None
+        self.default_token = None
 
 
 _LOGIN_STATE = _LoginState()
-_OPEN_RUNS_LOCK = threading.Lock()
+_OPEN_RUNS_LOCK = threading.RLock()
 _OPEN_RUNS: list[Run] = []
+_UNCAUGHT_EXCEPTION = False
+_PREV_EXCEPTHOOK = sys.excepthook
+
+
+def _trk_excepthook(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+    global _UNCAUGHT_EXCEPTION
+    if exc_type is not SystemExit or getattr(exc_value, "code", 0) not in (None, 0):
+        _UNCAUGHT_EXCEPTION = True
+    _PREV_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _trk_excepthook
 
 
 def _atexit_finish_runs() -> None:
     with _OPEN_RUNS_LOCK:
         runs = list(_OPEN_RUNS)
+    pid = os.getpid()
+    exit_code = 1 if _UNCAUGHT_EXCEPTION else 0
     for run in runs:
         if not run.is_finished:
             try:
-                run.finish(timeout=2.0)
+                if run._owner_pid != pid or not run._leader:
+                    run.close(timeout=2.0)
+                else:
+                    run.finish(exit_code=exit_code, timeout=2.0)
             except Exception:
                 pass
 
@@ -67,32 +132,67 @@ def _atexit_finish_runs() -> None:
 atexit.register(_atexit_finish_runs)
 
 
-def _read_saved_credentials() -> dict[str, str]:
+def _after_fork_in_child() -> None:
+    """Resets global & per-run Python locks/buffers/queues cleanly in a forked child."""
+    global _OPEN_RUNS_LOCK, _OPEN_RUNS
+    prev_runs = list(_OPEN_RUNS)
+    _OPEN_RUNS_LOCK = threading.RLock()
+    _OPEN_RUNS = []
+    for run in prev_runs:
+        run._reset_after_fork_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+def _read_saved_credentials() -> dict[str, Any]:
     try:
         if _CREDENTIALS_PATH.is_file():
             raw = json.loads(_CREDENTIALS_PATH.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+                return raw
     except Exception:
         pass
     return {}
 
 
 def _write_saved_credentials(server: str | None, token: str | None) -> None:
+    """Atomically writes credentials to a 0600 file inside a 0700 directory."""
     try:
         existing = _read_saved_credentials()
+        servers = existing.get("servers")
+        if not isinstance(servers, dict):
+            servers = {}
         if server:
             existing["server"] = server
-        if token:
+            if token:
+                servers[server] = token
+        elif token:
             existing["token"] = token
-        _CREDENTIALS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CREDENTIALS_PATH.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        if servers:
+            existing["servers"] = servers
+
+        parent = _CREDENTIALS_PATH.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(parent, 0o700)
+
+        payload = json.dumps(existing, indent=2).encode("utf-8")
+        tmp_file = parent / f".credentials.{os.getpid()}.{time.time_ns()}.tmp"
+        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.chmod(_CREDENTIALS_PATH, 0o600)
-        except OSError:
-            pass
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_file, _CREDENTIALS_PATH)
     except Exception:
         pass
+
+
+def _normalize_server_url(url: str) -> str:
+    return url.strip().rstrip("/")
 
 
 def resolve_server_and_token(
@@ -100,31 +200,43 @@ def resolve_server_and_token(
     token: str | None = None,
     settings: Mapping[str, Any] | None = None,
 ) -> tuple[str, str | None]:
-    """Resolves server URL and bearer token from explicit args, settings, login(), env, or credentials."""
+    """Resolves server URL and server-scoped bearer token from explicit args, settings, login, env, or disk."""
     saved = _read_saved_credentials()
     settings_url = settings.get("base_url") if settings else None
     settings_key = settings.get("api_key") if settings else None
 
-    resolved_server = (
-        server
-        or settings_url
-        or _LOGIN_STATE.server
-        or os.environ.get("TRK_SERVER")
-        or os.environ.get("WANDB_BASE_URL")
-        or saved.get("server")
-        or DEFAULT_SERVER
+    resolved_server = _normalize_server_url(
+        str(
+            server
+            or settings_url
+            or _LOGIN_STATE.server
+            or os.environ.get("TRK_SERVER")
+            or os.environ.get("WANDB_BASE_URL")
+            or saved.get("server")
+            or DEFAULT_SERVER
+        )
     )
+
+    saved_servers = saved.get("servers") if isinstance(saved.get("servers"), dict) else {}
+    saved_token = saved_servers.get(resolved_server)
+    if saved_token is None and saved.get("server") == resolved_server:
+        saved_token = saved.get("token")
+
+    env_server = os.environ.get("TRK_SERVER") or os.environ.get("WANDB_BASE_URL")
+    env_token: str | None = None
+    if env_server is None or _normalize_server_url(env_server) == resolved_server:
+        env_token = os.environ.get("TRK_TOKEN") or os.environ.get("WANDB_API_KEY")
+
     resolved_token = (
         token
         or settings_key
-        or _LOGIN_STATE.token
-        or os.environ.get("TRK_TOKEN")
-        or os.environ.get("WANDB_API_KEY")
-        or saved.get("token")
+        or _LOGIN_STATE.get_token(resolved_server)
+        or env_token
+        or saved_token
     )
-    if resolved_token is not None and not resolved_token.strip():
+    if resolved_token is not None and not str(resolved_token).strip():
         resolved_token = None
-    return str(resolved_server).strip().rstrip("/"), resolved_token
+    return resolved_server, (str(resolved_token) if resolved_token is not None else None)
 
 
 def login(
@@ -139,14 +251,13 @@ def login(
 ) -> bool:
     """Configures `trk` authentication token and server URL (drop-in for `wandb.login`)."""
     _ = (anonymous, relogin, force, referrer)
-    if host is not None:
-        _LOGIN_STATE.server = host.strip().rstrip("/")
-    if key is not None:
-        _LOGIN_STATE.token = key.strip()
+    norm_host = _normalize_server_url(host) if host is not None else _LOGIN_STATE.server
+    clean_key = key.strip() if key is not None else None
     if host is not None or key is not None:
-        _write_saved_credentials(_LOGIN_STATE.server, _LOGIN_STATE.token)
+        _LOGIN_STATE.set(norm_host, clean_key)
+        _write_saved_credentials(norm_host, clean_key)
 
-    server, token = resolve_server_and_token()
+    server, token = resolve_server_and_token(server=norm_host, token=clean_key)
     if verify:
         client = TrkHttpClient(server, token, timeout=float(timeout or 10))
         client.stats()
@@ -154,12 +265,70 @@ def login(
 
 
 def _safe_filename(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
-    return cleaned[:100] or "item"
+    return normalize_slug(name)
 
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _validate_timeout(value: float, name: str = "timeout") -> float:
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0 or val > _MAX_TIMEOUT_SECS:
+        raise InvalidArgumentError(f"{name} must be finite and in [0, {_MAX_TIMEOUT_SECS}], got {value!r}")
+    return val
+
+
+@contextlib.contextmanager
+def _artifact_store_lock(store_dir: Path) -> Any:
+    store_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = store_dir / ".index.lock"
+    fh = open(lock_file, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _atomic_copy_blob(src: Path, dst: Path, expected_digest: str) -> None:
+    if dst.is_file():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".blob-", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(fd)
+        shutil.copy2(src, tmp_path)
+        actual, _ = blake3_file(tmp_path)
+        if actual != expected_digest:
+            raise ValueError(f"Blob digest mismatch for {src}: expected {expected_digest}, got {actual}")
+        os.replace(tmp_path, dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 class Run:
@@ -175,7 +344,7 @@ class Run:
         config: Mapping[str, Any] | Any = None,
         group: str | None = None,
         job_type: str | None = None,
-        tags: Sequence[str] | None = None,
+        tags: str | Sequence[str] | None = None,
         notes: str | None = None,
         dir: str | os.PathLike[str] | None = None,
         spool_dir: str | os.PathLike[str] | None = None,
@@ -190,12 +359,18 @@ class Run:
         max_batch_points: int = 8192,
         writer_label: str = "rank-0",
         client_attempt_token: str | None = None,
+        leader: bool = True,
         on_finish: Any = None,
     ) -> None:
-        _ = (resume, reinit)
+        _ = reinit
         self.settings = Settings(settings) if settings is not None else Settings()
+        self._owner_pid: int = os.getpid()
+        self._leader: bool = bool(leader)
+        self._writer_label: str = writer_label
+        self._lock = threading.RLock()
+        self._watched_model_count: int = 0
 
-        # Resolve mode: explicit arg > settings > WANDB_MODE / TRK_MODE > online
+        # Resolve mode: explicit arg > settings > TRK_SDK_MODE / WANDB_MODE > online
         raw_mode = (
             mode
             or self.settings.get("mode")
@@ -215,6 +390,7 @@ class Run:
         env_entity = os.environ.get("WANDB_ENTITY")
         env_project = os.environ.get("TRK_PROJECT") or os.environ.get("WANDB_PROJECT")
         env_name = os.environ.get("WANDB_NAME")
+        env_run_id = os.environ.get("WANDB_RUN_ID")
         env_group = os.environ.get("WANDB_RUN_GROUP")
         env_notes = os.environ.get("WANDB_NOTES")
         env_tags = os.environ.get("WANDB_TAGS")
@@ -224,8 +400,9 @@ class Run:
         self.project: str = resolve_project_slug(raw_project, self.entity)
 
         raw_name = name if name is not None else env_name
-        raw_id = id if id is not None else (raw_name if raw_name else generate_run_id())
-        self.id: str = normalize_slug(str(raw_id))
+        # Never fall back `id` to `name`: display names are not unique in wandb!
+        explicit_id = id if id is not None else env_run_id
+        self.id: str = normalize_slug(str(explicit_id)) if explicit_id is not None else generate_run_id()
         self.name: str = str(raw_name) if raw_name is not None else self.id
         self.group: str | None = group if group is not None else env_group
         self.job_type: str | None = job_type
@@ -242,8 +419,12 @@ class Run:
         resolved_server, resolved_token = resolve_server_and_token(server, token, self.settings)
         self._server: str = resolved_server
         self._token: str | None = resolved_token
-        self._finish_timeout: float = float(self.settings.get("finish_timeout", finish_timeout))
-        self._flush_interval: float = float(self.settings.get("flush_interval", flush_interval))
+        self._finish_timeout: float = _validate_timeout(
+            self.settings.get("finish_timeout", finish_timeout), "finish_timeout"
+        )
+        self._flush_interval: float = _validate_timeout(
+            self.settings.get("flush_interval", flush_interval), "flush_interval"
+        )
         self._on_finish = on_finish
 
         # Determine root directory & local spool directory
@@ -254,6 +435,15 @@ class Run:
         else:
             self.spool_dir = self._root_dir / "runs" / self.project / self.id
         self.dir: str = str(self.spool_dir)
+
+        self._http: TrkHttpClient | None = (
+            TrkHttpClient(self._server, self._token, timeout=10.0) if self.mode == "online" else None
+        )
+
+        # Resume validation & step restoration
+        self._step: int = 0
+        self._last_committed_step: int = -1
+        self._apply_resume_policy(resume)
 
         self._config_dirty = False
         self._summary_dirty = False
@@ -267,8 +457,6 @@ class Run:
         self.summary = Summary(on_change=self._on_summary_change)
 
         # Step tracking & partial step buffer
-        self._step: int = 0
-        self._last_committed_step: int = -1
         self._pending_step: int | None = None
         self._pending_scalars: dict[str, float] = {}
         self._pending_media: dict[str, Any] = {}
@@ -278,7 +466,9 @@ class Run:
         # Alert rate limiting: (title, level) -> last_sent_monotonic
         self._alert_timestamps: dict[tuple[str, str], float] = {}
 
-        # Auxiliary writers/schemas for histograms & media
+        # Auxiliary background worker for non-blocking media/histogram/event HTTP uploads
+        self._aux_queue: queue.Queue[Callable[[], None] | None] | None = None
+        self._aux_thread: threading.Thread | None = None
         self._hist_attempt_id: int | None = None
         self._hist_writer_id: int | None = None
         self._hist_seq: int = 0
@@ -288,9 +478,6 @@ class Run:
 
         self._finished: bool = False
         self._final_stats: SyncStats | None = None
-        self._http: TrkHttpClient | None = (
-            TrkHttpClient(self._server, self._token, timeout=10.0) if self.mode == "online" else None
-        )
         self._handle: RunHandle | None = None
 
         if not self.disabled:
@@ -313,8 +500,102 @@ class Run:
                 client_attempt_token=client_attempt_token,
                 offline=self.offline,
             )
+            if self.mode == "online":
+                self._start_aux_worker()
             with _OPEN_RUNS_LOCK:
                 _OPEN_RUNS.append(self)
+
+    def _apply_resume_policy(self, resume: bool | str | None) -> None:
+        if self.disabled or resume is None or resume is False:
+            return
+        policy = "allow" if resume is True else str(resume).strip().lower()
+        local_exists = (self.spool_dir / "meta.json").is_file()
+        remote_last_step: int | None = None
+        remote_exists = False
+        if self._http is not None:
+            try:
+                detail = self._http.get_run(self.project, self.id, timeout=3.0)
+                remote_exists = True
+                last_step = detail.get("run", {}).get("last_step")
+                if isinstance(last_step, int):
+                    remote_last_step = last_step
+            except Exception:
+                pass
+
+        exists = local_exists or remote_exists
+        if policy == "never" and exists:
+            raise InvalidArgumentError(f"Run {self.project}/{self.id} already exists and resume='never'")
+        if policy == "must" and not exists:
+            raise InvalidArgumentError(f"Run {self.project}/{self.id} does not exist and resume='must'")
+        if remote_last_step is not None and remote_last_step >= 0:
+            self._last_committed_step = remote_last_step
+            self._step = remote_last_step + 1
+        elif local_exists:
+            state_path = self.spool_dir / "step.json"
+            if state_path.is_file():
+                try:
+                    st = json.loads(state_path.read_text(encoding="utf-8"))
+                    last = st.get("last_committed_step")
+                    if isinstance(last, int) and last >= 0:
+                        self._last_committed_step = last
+                        self._step = last + 1
+                except Exception:
+                    pass
+
+    def _start_aux_worker(self) -> None:
+        q: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._aux_queue = q
+
+        def _loop() -> None:
+            while True:
+                task = q.get()
+                try:
+                    if task is None:
+                        return
+                    task()
+                except Exception:
+                    pass
+                finally:
+                    q.task_done()
+
+        t = threading.Thread(target=_loop, name=f"trk-aux-{self.id[:8]}", daemon=True)
+        t.start()
+        self._aux_thread = t
+
+    def _enqueue_aux(self, fn: Callable[[], None]) -> None:
+        q = self._aux_queue
+        if q is not None:
+            q.put(fn)
+
+    def _drain_aux(self, deadline: float, *, stop: bool) -> None:
+        q = self._aux_queue
+        t = self._aux_thread
+        if q is None or t is None:
+            return
+        if stop:
+            q.put(None)
+            self._aux_queue = None
+            self._aux_thread = None
+            remaining = max(0.0, deadline - time.monotonic())
+            t.join(timeout=remaining)
+            return
+        # Non-stopping flush: enqueue a barrier event and wait up to deadline.
+        done = threading.Event()
+        q.put(done.set)
+        remaining = max(0.0, deadline - time.monotonic())
+        done.wait(timeout=remaining)
+
+    def _reset_after_fork_in_child(self) -> None:
+        self._lock = threading.RLock()
+        self._pending_scalars = {}
+        self._pending_media = {}
+        self._pending_step = None
+        self._hist_attempt_id = None
+        self._hist_writer_id = None
+        self._hist_seq = 0
+        self._hist_schema_cache = {}
+        self._aux_queue = None
+        self._aux_thread = None
 
     # ------------------------------------------------------------------ properties
 
@@ -371,21 +652,22 @@ class Run:
         """Defines custom x-axis (`step_metric`), summary aggregation, and optimization `goal`."""
         if not name or not name.strip():
             raise InvalidArgumentError("metric name cannot be empty")
-        if name in self._metric_defs and overwrite is False:
-            return self._metric_defs[name]
+        with self._lock:
+            if name in self._metric_defs and overwrite is False:
+                return self._metric_defs[name]
 
-        defn = _MetricDefinition(
-            name=name,
-            step_metric=step_metric,
-            step_sync=step_sync,
-            hidden=hidden,
-            summary=summary,
-            goal=goal,
-            unit=unit,
-        )
-        self._metric_defs[name] = defn
+            defn = _MetricDefinition(
+                name=name,
+                step_metric=step_metric,
+                step_sync=step_sync,
+                hidden=hidden,
+                summary=summary,
+                goal=goal,
+                unit=unit,
+            )
+            self._metric_defs[name] = defn
 
-        # Best-effort server interning for concrete (non-glob) metric names in online mode.
+        # Non-blocking server interning for concrete (non-glob) metric names in online mode.
         if self._http is not None and not any(ch in name for ch in "*?["):
             spec: dict[str, Any] = {"name": name, "kind": "scalar", "clock": "step"}
             if unit is not None:
@@ -396,17 +678,21 @@ class Run:
                 spec["summary"] = summary
             if step_metric is not None:
                 spec["step_metric"] = step_metric
-            try:
-                self._http.intern_metrics(self.project, [spec])
-            except Exception:
-                pass
+            http = self._http
+
+            def _intern() -> None:
+                try:
+                    http.intern_metrics(self.project, [spec])
+                except Exception:
+                    pass
+
+            self._enqueue_aux(_intern)
         return defn
 
     def _match_metric_def(self, metric_name: str) -> _MetricDefinition | None:
         exact = self._metric_defs.get(metric_name)
         if exact is not None:
             return exact
-        # Check glob patterns (longest pattern wins)
         best: _MetricDefinition | None = None
         for pattern, defn in self._metric_defs.items():
             if any(ch in pattern for ch in "*?[") and fnmatch.fnmatchcase(metric_name, pattern):
@@ -426,86 +712,86 @@ class Run:
     ) -> None:
         """Logs metrics, nested dicts, and media (`Table`, `Image`, `Histogram`) at `step`.
 
-        Scalar writes append to the native Rust WAL spool and return immediately without
-        blocking on the network.
+        Scalar writes append to the native Rust WAL spool and media uploads are queued on a
+        background thread so `log()` never blocks training on the network.
         """
         _ = sync
-        if self._finished:
-            raise InvalidArgumentError("Cannot call log() on a finished run")
         if not isinstance(data, Mapping):
             raise TypeError(f"log() expects a mapping, got {type(data).__name__}")
 
         scalars, media, other = flatten_log_payload(data)
 
-        # Update custom step metric values if present in this log call
-        step_metric_names = {d.step_metric for d in self._metric_defs.values() if d.step_metric}
-        for sm in step_metric_names:
-            if sm in scalars:
-                val = scalars[sm]
-                if val == val and val >= 0:  # finite / non-NaN non-negative
-                    try:
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log() on a finished run")
+
+            # Record integer custom step metric values (leave fractional axes on default step)
+            step_metric_names = {d.step_metric for d in self._metric_defs.values() if d.step_metric}
+            for sm in step_metric_names:
+                if sm in scalars:
+                    val = scalars[sm]
+                    if math.isfinite(val) and val >= 0 and val.is_integer():
                         self._custom_step_values[sm] = int(val)
-                    except OverflowError:
-                        pass
 
-        # Separate metrics bound to a custom step_metric from default-step scalars
-        default_scalars: dict[str, float] = {}
-        custom_step_groups: dict[int, dict[str, float]] = {}
-        for k, v in scalars.items():
-            defn = self._match_metric_def(k)
-            if defn is not None and defn.step_metric and defn.step_metric != k:
-                custom_step = self._custom_step_values.get(defn.step_metric)
-                if custom_step is not None and custom_step >= 0:
-                    custom_step_groups.setdefault(custom_step, {})[k] = v
-                    continue
-            default_scalars[k] = v
+            default_scalars: dict[str, float] = {}
+            custom_step_groups: dict[int, dict[str, float]] = {}
+            for k, v in scalars.items():
+                defn = self._match_metric_def(k)
+                if defn is not None and defn.step_metric and defn.step_metric != k:
+                    custom_step = self._custom_step_values.get(defn.step_metric)
+                    if custom_step is not None and custom_step >= 0:
+                        custom_step_groups.setdefault(custom_step, {})[k] = v
+                        continue
+                default_scalars[k] = v
 
-        # Always emit custom-step metrics immediately at their custom x-axis step
-        for custom_step, group_metrics in custom_step_groups.items():
-            self._emit_scalars(custom_step, group_metrics, time_ms=time_ms)
+            for custom_step, group_metrics in custom_step_groups.items():
+                self._emit_scalars(custom_step, group_metrics, time_ms=time_ms)
 
-        # Handle default-step scalars & media with partial/monotonic step semantics
-        if step is None:
-            effective_commit = True if commit is None else bool(commit)
-            target_step = self._step
-            self._pending_step = target_step
-            self._pending_scalars.update(default_scalars)
-            self._pending_media.update(media)
-            for k, v in other.items():
-                self.summary._set_auto(k, v)
-            if effective_commit:
-                self._commit_pending(time_ms=time_ms)
-                self._last_committed_step = max(self._last_committed_step, target_step)
-                self._step = target_step + 1
-        else:
-            step_int = int(step)
-            if step_int < 0:
-                raise InvalidArgumentError(f"step must be non-negative, got {step_int}")
-            if step_int < self._last_committed_step:
-                warnings.warn(
-                    f"Step {step_int} is less than previous committed step {self._last_committed_step}; "
-                    "ignoring out-of-order log.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-                return
-            if self._pending_step is not None and step_int > self._pending_step:
-                prev_step = self._pending_step
-                self._commit_pending(time_ms=time_ms)
-                self._last_committed_step = max(self._last_committed_step, prev_step)
-
-            self._pending_step = step_int
-            self._pending_scalars.update(default_scalars)
-            self._pending_media.update(media)
-            for k, v in other.items():
-                self.summary._set_auto(k, v)
-
-            if commit is False:
-                self._step = step_int
+            if step is None:
+                effective_commit = True if commit is None else bool(commit)
+                target_step = self._step
+                self._pending_step = target_step
+                self._pending_scalars.update(default_scalars)
+                self._pending_media.update(media)
+                for k, v in other.items():
+                    self.summary._set_auto(k, v)
+                if effective_commit:
+                    self._commit_pending(time_ms=time_ms)
+                    self._last_committed_step = max(self._last_committed_step, target_step)
+                    self._step = target_step + 1
             else:
-                self._commit_pending(time_ms=time_ms)
-                self._last_committed_step = max(self._last_committed_step, step_int)
-                self._step = step_int + 1
+                step_int = int(step)
+                if step_int < 0:
+                    raise InvalidArgumentError(f"step must be non-negative, got {step_int}")
+                # Check monotonicity against BOTH committed step and buffered pending step.
+                min_allowed = max(
+                    self._last_committed_step,
+                    self._pending_step if self._pending_step is not None else -1,
+                )
+                if step_int < min_allowed:
+                    warnings.warn(
+                        f"Step {step_int} is less than previous step {min_allowed}; ignoring out-of-order log.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    return
+                if self._pending_step is not None and step_int > self._pending_step:
+                    prev_step = self._pending_step
+                    self._commit_pending(time_ms=time_ms)
+                    self._last_committed_step = max(self._last_committed_step, prev_step)
+
+                self._pending_step = step_int
+                self._pending_scalars.update(default_scalars)
+                self._pending_media.update(media)
+                for k, v in other.items():
+                    self.summary._set_auto(k, v)
+
+                if commit is False:
+                    self._step = step_int
+                else:
+                    self._commit_pending(time_ms=time_ms)
+                    self._last_committed_step = max(self._last_committed_step, step_int)
+                    self._step = step_int + 1
 
     def _commit_pending(self, *, time_ms: int | None = None) -> None:
         step = self._pending_step if self._pending_step is not None else self._step
@@ -540,33 +826,35 @@ class Run:
 
     def log_point(self, step: int, metric: str, value: float) -> int:
         """Native fast path for logging a single scalar point at `step`."""
-        if self._finished:
-            raise InvalidArgumentError("Cannot call log_point() on a finished run")
-        val = float(value)
-        defn = self._match_metric_def(metric)
-        self.summary._observe_scalar(
-            metric,
-            val,
-            summary_rule=defn.summary if defn else None,
-            goal=defn.goal if defn else None,
-        )
-        self._summary_dirty = True
-        if self._handle is None:
-            return 0
-        return self._handle.log_point(step, metric, val)
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_point() on a finished run")
+            val = float(value)
+            defn = self._match_metric_def(metric)
+            self.summary._observe_scalar(
+                metric,
+                val,
+                summary_rule=defn.summary if defn else None,
+                goal=defn.goal if defn else None,
+            )
+            self._summary_dirty = True
+            if self._handle is None:
+                return 0
+            return self._handle.log_point(step, metric, val)
 
     def log_wall_time(self, time_ms: int, metrics: Mapping[str, float]) -> int:
         """Native fast path for logging wall-time-only metrics (e.g. hardware telemetry)."""
-        if self._finished:
-            raise InvalidArgumentError("Cannot call log_wall_time() on a finished run")
-        flat = {str(k): float(v) for k, v in metrics.items()}
-        if self._handle is None:
-            return 0
-        return self._handle.log_wall_time(int(time_ms), flat)
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_wall_time() on a finished run")
+            flat = {str(k): float(v) for k, v in metrics.items()}
+            if self._handle is None:
+                return 0
+            return self._handle.log_wall_time(int(time_ms), flat)
 
     # ------------------------------------------------------------------ media & histograms
 
-    def _ensure_remote_run(self) -> bool:
+    def _ensure_remote_run(self, *, timeout: float | None = None) -> bool:
         if self._http is None:
             return False
         if self._run_ensured_remote:
@@ -580,6 +868,7 @@ class Run:
                 tags=list(self.tags),
                 notes=self.notes,
                 config=self.config.as_dict(),
+                timeout=timeout,
             )
             self._run_ensured_remote = True
             return True
@@ -599,11 +888,13 @@ class Run:
             )
             att = self._http.create_attempt(self.project, self.id, client_attempt_token=attempt_token)
             attempt_id = int(att["attempt_id"])
+            # Unique per-rank and per-process label prevents (writer, seq) collisions across resumes/forks.
+            hist_label = f"histogram-{self._writer_label}-pid-{os.getpid()}-{attempt_token[-8:]}"
             writer = self._http.create_writer(
                 self.project,
                 self.id,
                 attempt_id,
-                label="histogram",
+                label=hist_label[:128],
                 role="trainer",
             )
             self._hist_attempt_id = attempt_id
@@ -640,36 +931,41 @@ class Run:
         self.summary._set_auto(key, hist.to_json_dict())
         if self._http is None:
             return
-        writer_info = self._ensure_histogram_writer()
-        if writer_info is None:
-            return
-        attempt_id, writer_id = writer_info
-        try:
-            edges_key = tuple(hist.bins)
-            schema_id = self._hist_schema_cache.get(edges_key)
-            if schema_id is None:
-                resp = self._http.register_schema(self.project, self.id, hist.to_schema_spec())
-                schema_id = int(resp["schema_id"])
-                self._hist_schema_cache[edges_key] = schema_id
-            self._hist_seq += 1
-            batch = {
-                "attempt": attempt_id,
-                "writer": writer_id,
-                "seq": self._hist_seq,
-                "fixed_counts": [
-                    {
-                        "metric": key,
-                        "step": step,
-                        "time_ms": _now_ms(),
-                        "schema_id": schema_id,
-                        "counts": hist.histogram,
-                    }
-                ],
-            }
-            self._http.append_json_batch(self.project, self.id, batch)
-        except Exception:
-            # Never fail training due to histogram schema/upload errors.
-            pass
+        ts = _now_ms()
+
+        def _upload() -> None:
+            assert self._http is not None
+            writer_info = self._ensure_histogram_writer()
+            if writer_info is None:
+                return
+            attempt_id, writer_id = writer_info
+            try:
+                edges_key = tuple(hist.bins)
+                schema_id = self._hist_schema_cache.get(edges_key)
+                if schema_id is None:
+                    resp = self._http.register_schema(self.project, self.id, hist.to_schema_spec())
+                    schema_id = int(resp["schema_id"])
+                    self._hist_schema_cache[edges_key] = schema_id
+                self._hist_seq += 1
+                batch = {
+                    "attempt": attempt_id,
+                    "writer": writer_id,
+                    "seq": self._hist_seq,
+                    "fixed_counts": [
+                        {
+                            "metric": key,
+                            "step": step,
+                            "time_ms": ts,
+                            "schema_id": schema_id,
+                            "counts": hist.histogram,
+                        }
+                    ],
+                }
+                self._http.append_json_batch(self.project, self.id, batch)
+            except Exception:
+                pass
+
+        self._enqueue_aux(_upload)
 
     def _log_table(self, step: int, key: str, table: Table) -> None:
         payload = table.to_json_dict()
@@ -683,30 +979,53 @@ class Run:
             key,
             {"_type": "table-file", "nrows": len(table), "ncols": len(table.columns), "blake3": digest},
         )
+        # Collect any embedded Image objects inside table cells so their bytes are uploaded too.
+        embedded_images: list[Image] = [
+            cell for row in table.data for cell in row if isinstance(cell, Image)
+        ]
         if self._http is None:
             return
-        try:
-            self._http.upload_blob(self.project, raw, blake3_hex=digest, content_type="application/json")
-        except Exception:
-            pass
-        if self._ensure_remote_run():
+        ts = _now_ms()
+        columns = list(table.columns)
+        nrows = len(table)
+
+        def _upload() -> None:
+            assert self._http is not None
+            self._ensure_remote_run()
+            for img in embedded_images:
+                try:
+                    self._http.upload_blob(
+                        self.project,
+                        img.data,
+                        blake3_hex=img.sha256_or_blake3,
+                        content_type=img.content_type,
+                    )
+                except Exception:
+                    pass
             try:
-                self._http.add_event(
-                    self.project,
-                    self.id,
-                    "table",
-                    {
-                        "name": key,
-                        "columns": list(table.columns),
-                        "nrows": len(table),
-                        "blake3": digest,
-                        "size": len(raw),
-                    },
-                    step=step,
-                    time_ms=_now_ms(),
-                )
+                self._http.upload_blob(self.project, raw, blake3_hex=digest, content_type="application/json")
             except Exception:
                 pass
+            if self._ensure_remote_run():
+                try:
+                    self._http.add_event(
+                        self.project,
+                        self.id,
+                        "table",
+                        {
+                            "name": key,
+                            "columns": columns,
+                            "nrows": nrows,
+                            "blake3": digest,
+                            "size": len(raw),
+                        },
+                        step=step,
+                        time_ms=ts,
+                    )
+                except Exception:
+                    pass
+
+        self._enqueue_aux(_upload)
 
     def _log_image(self, step: int, key: str, image: Image) -> None:
         out_dir = self.spool_dir / "media" / "images"
@@ -718,36 +1037,43 @@ class Run:
         self.summary._set_auto(key, meta)
         if self._http is None:
             return
-        try:
-            self._http.upload_blob(
-                self.project,
-                image.data,
-                blake3_hex=image.sha256_or_blake3,
-                content_type=image.content_type,
-            )
-        except Exception:
-            pass
-        if self._ensure_remote_run():
+        ts = _now_ms()
+
+        def _upload() -> None:
+            assert self._http is not None
+            self._ensure_remote_run()
             try:
-                self._http.add_event(
+                self._http.upload_blob(
                     self.project,
-                    self.id,
-                    "media",
-                    {
-                        "name": key,
-                        "media_type": "image",
-                        "format": image.format,
-                        "width": image.width,
-                        "height": image.height,
-                        "size": image.size,
-                        "blake3": image.sha256_or_blake3,
-                        "caption": image.caption,
-                    },
-                    step=step,
-                    time_ms=_now_ms(),
+                    image.data,
+                    blake3_hex=image.sha256_or_blake3,
+                    content_type=image.content_type,
                 )
             except Exception:
                 pass
+            if self._ensure_remote_run():
+                try:
+                    self._http.add_event(
+                        self.project,
+                        self.id,
+                        "media",
+                        {
+                            "name": key,
+                            "media_type": "image",
+                            "format": image.format,
+                            "width": image.width,
+                            "height": image.height,
+                            "size": image.size,
+                            "blake3": image.sha256_or_blake3,
+                            "caption": image.caption,
+                        },
+                        step=step,
+                        time_ms=ts,
+                    )
+                except Exception:
+                    pass
+
+        self._enqueue_aux(_upload)
 
     # ------------------------------------------------------------------ artifacts
 
@@ -759,24 +1085,30 @@ class Run:
         artifact_or_path: Artifact | str | os.PathLike[str],
         name: str | None = None,
         type: str | None = None,
-        aliases: Sequence[str] | None = None,
+        aliases: str | Sequence[str] | None = None,
+        tags: str | Sequence[str] | None = None,
     ) -> Artifact:
         """Logs an `Artifact` (or local file/dir) with content-addressed BLAKE3 blobs."""
         if isinstance(artifact_or_path, Artifact):
             artifact = artifact_or_path
             if name is not None:
+                check_slug("artifact", name)
                 artifact.name = name
             if type is not None:
                 artifact.type = type
         else:
             p = Path(artifact_or_path)
-            art_name = name or p.stem or p.name
+            art_name = normalize_slug(name or p.stem or p.name)
             art_type = type or "dataset"
             artifact = Artifact(name=art_name, type=art_type)
             if p.is_dir():
                 artifact.add_dir(p)
             else:
                 artifact.add_file(p)
+
+        if tags is not None:
+            tag_list = [tags] if isinstance(tags, str) else [str(t) for t in tags]
+            artifact.metadata = {**artifact.metadata, "_tags": tag_list}
 
         if isinstance(aliases, str):
             resolved_aliases = [aliases]
@@ -795,34 +1127,10 @@ class Run:
             artifact._state = "COMMITTED"
             return artifact
 
-        # 1. Persist locally in content-addressed project store so use_artifact() works offline or
-        #    when the server does not yet implement /v1/projects/{p}/artifacts.
-        store_dir = self._project_artifact_store()
-        blobs_dir = store_dir / "blobs"
-        manifests_dir = store_dir / "manifests" / _safe_filename(artifact.name)
-        blobs_dir.mkdir(parents=True, exist_ok=True)
-        manifests_dir.mkdir(parents=True, exist_ok=True)
-
-        index_path = store_dir / "index.json"
-        index: dict[str, Any] = {}
-        if index_path.is_file():
-            try:
-                index = json.loads(index_path.read_text(encoding="utf-8"))
-            except Exception:
-                index = {}
-
-        art_idx = index.setdefault(artifact.name, {"versions": [], "aliases": {}})
-        version = artifact.version or f"v{len(art_idx['versions'])}"
-
-        for entry in artifact.files():
-            if entry.ref is None and entry.local_path and Path(entry.local_path).is_file():
-                blob_dst = blobs_dir / entry.digest
-                if not blob_dst.exists():
-                    shutil.copy2(entry.local_path, blob_dst)
-
-        # 2. Attempt remote blob upload + artifact registration per spec/api.md (graceful on 404/501)
+        # 1. Remote upload (best-effort, ensures remote run/project exists first)
         remote_version: str | None = None
         if self._http is not None:
+            self._ensure_remote_run()
             for entry in artifact.files():
                 if entry.ref is None and entry.local_path and Path(entry.local_path).is_file():
                     try:
@@ -850,45 +1158,86 @@ class Run:
                     },
                 )
                 if isinstance(resp, dict) and resp.get("version"):
-                    remote_version = str(resp["version"])
+                    cand = str(resp["version"])
+                    check_slug("artifact version", cand)
+                    remote_version = cand
             except Exception:
                 pass
-            if self._ensure_remote_run():
-                try:
-                    self._http.add_event(
-                        self.project,
-                        self.id,
-                        "artifact",
-                        {
-                            "name": artifact.name,
-                            "type": artifact.type,
-                            "version": remote_version or version,
-                            "aliases": artifact.aliases,
-                            "digest": artifact.digest,
-                            "size": artifact.size,
-                            "files": len(artifact.files()),
-                        },
-                        step=self._step,
-                        time_ms=_now_ms(),
-                    )
-                except Exception:
-                    pass
 
-        artifact.version = remote_version or version
-        artifact._local_store_dir = store_dir
-        artifact._state = "COMMITTED"
+        # 2. Persist locally with advisory lock + atomic temp-file writes + monotonic v{max+1}
+        store_dir = self._project_artifact_store()
+        blobs_dir = store_dir / "blobs"
+        manifests_dir = store_dir / "manifests" / _safe_filename(artifact.name)
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        manifests_dir.mkdir(parents=True, exist_ok=True)
 
-        manifest = artifact.manifest
-        manifest["version_label"] = artifact.version
-        manifest["producer_run"] = self.id
-        (manifests_dir / f"{artifact.version}.json").write_text(
-            json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8"
-        )
-        if artifact.version not in art_idx["versions"]:
-            art_idx["versions"].append(artifact.version)
-        for alias in artifact.aliases:
-            art_idx["aliases"][alias] = artifact.version
-        index_path.write_text(json.dumps(index, indent=2), encoding="utf-8")
+        for entry in artifact.files():
+            if entry.ref is None and entry.local_path and Path(entry.local_path).is_file():
+                validate_digest(entry.digest)
+                _atomic_copy_blob(Path(entry.local_path), blobs_dir / entry.digest, entry.digest)
+
+        with _artifact_store_lock(store_dir):
+            index_path = store_dir / "index.json"
+            index: dict[str, Any] = {}
+            if index_path.is_file():
+                raw_idx = json.loads(index_path.read_text(encoding="utf-8"))
+                if not isinstance(raw_idx, dict):
+                    raise ValueError(f"Corrupt artifact index at {index_path}")
+                index = raw_idx
+
+            art_idx = index.setdefault(artifact.name, {"versions": [], "aliases": {}})
+            if remote_version is not None:
+                version = remote_version
+            elif artifact.version is not None:
+                check_slug("artifact version", artifact.version)
+                version = artifact.version
+            else:
+                max_num = -1
+                for v in art_idx.get("versions", []):
+                    m = _VERSION_RE.match(str(v))
+                    if m:
+                        max_num = max(max_num, int(m.group(1)))
+                version = f"v{max_num + 1}"
+
+            artifact.version = version
+            artifact._local_store_dir = store_dir
+            artifact._state = "COMMITTED"
+
+            manifest = artifact.manifest
+            manifest["version_label"] = version
+            manifest["producer_run"] = self.id
+            _atomic_write_text(
+                manifests_dir / f"{version}.json",
+                json.dumps(manifest, indent=2, allow_nan=False),
+            )
+            if version not in art_idx["versions"]:
+                art_idx["versions"].append(version)
+            for alias in artifact.aliases:
+                art_idx["aliases"][alias] = version
+            _atomic_write_text(index_path, json.dumps(index, indent=2))
+
+        if self._http is not None:
+            ts = _now_ms()
+            step_now = self._step
+            detail = {
+                "name": artifact.name,
+                "type": artifact.type,
+                "version": artifact.version,
+                "aliases": list(artifact.aliases),
+                "digest": artifact.digest,
+                "size": artifact.size,
+                "files": len(artifact.files()),
+            }
+
+            def _emit_art_event() -> None:
+                assert self._http is not None
+                if self._ensure_remote_run():
+                    try:
+                        self._http.add_event(self.project, self.id, "artifact", detail, step=step_now, time_ms=ts)
+                    except Exception:
+                        pass
+
+            self._enqueue_aux(_emit_art_event)
 
         return artifact
 
@@ -899,7 +1248,7 @@ class Run:
         aliases: Sequence[str] | None = None,
         use_as: str | None = None,
     ) -> Artifact:
-        """Declares an artifact as an input to this run and returns a downloadable `Artifact`."""
+        """Declares an artifact as an input to this run and returns a validated, downloadable `Artifact`."""
         _ = aliases
         if isinstance(artifact_or_name, Artifact):
             artifact_or_name.use_as = use_as
@@ -910,19 +1259,22 @@ class Run:
             art_name, ver_or_alias = spec.rsplit(":", 1)
         else:
             art_name, ver_or_alias = spec, "latest"
+        check_slug("artifact", art_name)
 
         # 1. Try remote GET /v1/projects/{p}/artifacts/{name}/{version_or_alias}
         if self._http is not None:
             try:
                 remote = self._http.get_artifact(self.project, art_name, ver_or_alias)
                 if isinstance(remote, dict):
+                    resolved_ver = str(remote.get("version", ver_or_alias))
+                    check_slug("artifact version", resolved_ver)
                     art = Artifact(
                         name=str(remote.get("name", art_name)),
                         type=str(remote.get("type", type or "dataset")),
                         description=remote.get("description"),
                         metadata=dict(remote.get("metadata") or {}),
                         aliases=list(remote.get("aliases") or []),
-                        version=str(remote.get("version", ver_or_alias)),
+                        version=resolved_ver,
                         use_as=use_as,
                     )
                     art._project = self.project
@@ -934,9 +1286,11 @@ class Run:
                         raw_files = list(raw_files.values())
                     for item in raw_files:
                         if isinstance(item, dict) and "path" in item:
+                            logical = safe_logical_path(str(item["path"]))
+                            digest = validate_digest(str(item.get("digest", "")))
                             entry = ArtifactEntry(
-                                path=str(item["path"]),
-                                digest=str(item.get("digest", "")),
+                                path=logical,
+                                digest=digest,
                                 size=int(item.get("size", 0)),
                                 ref=item.get("ref"),
                                 content_type=str(item.get("content_type", "application/octet-stream")),
@@ -944,6 +1298,8 @@ class Run:
                             art._entries[entry.path] = entry
                     self._record_artifact_use_event(art)
                     return art
+            except ValueError:
+                raise
             except Exception:
                 pass
 
@@ -954,7 +1310,8 @@ class Run:
             index = json.loads(index_path.read_text(encoding="utf-8"))
             art_idx = index.get(art_name)
             if isinstance(art_idx, dict):
-                resolved_ver = art_idx.get("aliases", {}).get(ver_or_alias, ver_or_alias)
+                resolved_ver = str(art_idx.get("aliases", {}).get(ver_or_alias, ver_or_alias))
+                check_slug("artifact version", resolved_ver)
                 manifest_path = store_dir / "manifests" / _safe_filename(art_name) / f"{resolved_ver}.json"
                 if manifest_path.is_file():
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -971,10 +1328,12 @@ class Run:
                     art._client = self._http
                     art._local_store_dir = store_dir
                     art._state = "COMMITTED"
-                    for logical, item in (manifest.get("contents") or {}).items():
+                    for item in (manifest.get("contents") or {}).values():
+                        logical = safe_logical_path(str(item["path"]))
+                        digest = validate_digest(str(item["digest"]))
                         art._entries[logical] = ArtifactEntry(
-                            path=str(item["path"]),
-                            digest=str(item["digest"]),
+                            path=logical,
+                            digest=digest,
                             size=int(item.get("size", 0)),
                             ref=item.get("ref"),
                             content_type=str(item.get("content_type", "application/octet-stream")),
@@ -985,18 +1344,21 @@ class Run:
         raise FileNotFoundError(f"Artifact {artifact_or_name!r} not found in project {self.project!r}")
 
     def _record_artifact_use_event(self, art: Artifact) -> None:
-        if self._http is not None and self._ensure_remote_run():
-            try:
-                self._http.add_event(
-                    self.project,
-                    self.id,
-                    "artifact_use",
-                    {"name": art.name, "version": art.version, "type": art.type, "digest": art.digest},
-                    step=self._step,
-                    time_ms=_now_ms(),
-                )
-            except Exception:
-                pass
+        if self._http is None:
+            return
+        ts = _now_ms()
+        step_now = self._step
+        detail = {"name": art.name, "version": art.version, "type": art.type, "digest": art.digest}
+
+        def _emit() -> None:
+            assert self._http is not None
+            if self._ensure_remote_run():
+                try:
+                    self._http.add_event(self.project, self.id, "artifact_use", detail, step=step_now, time_ms=ts)
+                except Exception:
+                    pass
+
+        self._enqueue_aux(_emit)
 
     # ------------------------------------------------------------------ alert, save, watch
 
@@ -1005,25 +1367,25 @@ class Run:
         title: str,
         text: str,
         level: AlertLevel | str | None = None,
-        wait_duration: int | float = 300,
+        wait_duration: int | float | datetime.timedelta = 300,
     ) -> bool:
-        """Emits a rate-limited alert event (`POST /v1/projects/{p}/runs/{r}/events`).
-
-        Returns `True` if the alert was emitted, or `False` if suppressed by `wait_duration` or
-        disabled mode.
-        """
+        """Emits a rate-limited alert event (`POST /v1/projects/{p}/runs/{r}/events`)."""
         if self.disabled:
             return False
+        wait_secs = wait_duration.total_seconds() if isinstance(wait_duration, datetime.timedelta) else float(wait_duration)
         level_str = level.value if isinstance(level, AlertLevel) else str(level or AlertLevel.INFO.value).upper()
         key = (title, level_str)
-        now_mono = time.monotonic()
-        last = self._alert_timestamps.get(key)
-        if last is not None and wait_duration > 0 and (now_mono - last) < wait_duration:
-            return False
-        self._alert_timestamps[key] = now_mono
+        with self._lock:
+            now_mono = time.monotonic()
+            last = self._alert_timestamps.get(key)
+            if last is not None and wait_secs > 0 and (now_mono - last) < wait_secs:
+                return False
+            self._alert_timestamps[key] = now_mono
+            step_now = self._step
 
+        ts = _now_ms()
         detail = {"title": title, "text": text, "level": level_str}
-        event_record = {"kind": "alert", "step": self._step, "time_ms": _now_ms(), "detail": detail}
+        event_record = {"kind": "alert", "step": step_now, "time_ms": ts, "detail": detail}
         try:
             self.spool_dir.mkdir(parents=True, exist_ok=True)
             with open(self.spool_dir / "events.jsonl", "a", encoding="utf-8") as fh:
@@ -1031,18 +1393,23 @@ class Run:
         except Exception:
             pass
 
-        if self._http is not None and self._ensure_remote_run():
-            try:
-                self._http.add_event(
-                    self.project,
-                    self.id,
-                    "alert",
-                    detail,
-                    step=self._step,
-                    time_ms=event_record["time_ms"],
-                )
-            except Exception:
-                pass
+        if self._http is not None:
+            def _send_alert() -> None:
+                assert self._http is not None
+                if self._ensure_remote_run():
+                    try:
+                        self._http.add_event(
+                            self.project,
+                            self.id,
+                            "alert",
+                            detail,
+                            step=step_now,
+                            time_ms=ts,
+                        )
+                    except Exception:
+                        pass
+
+            self._enqueue_aux(_send_alert)
         return True
 
     def save(
@@ -1051,7 +1418,7 @@ class Run:
         base_path: str | os.PathLike[str] | None = None,
         policy: str = "live",
     ) -> list[str]:
-        """Saves matched file(s) into the run spool directory and attempts blob upload."""
+        """Saves matched file(s) into the run spool directory and queues blob upload."""
         _ = policy
         if self.disabled:
             return []
@@ -1062,7 +1429,7 @@ class Run:
         if not matches and Path(pattern).is_file():
             matches = [Path(pattern)]
 
-        files_root = self.spool_dir / "files"
+        files_root = (self.spool_dir / "files").resolve()
         files_root.mkdir(parents=True, exist_ok=True)
         saved: list[str] = []
         for src in matches:
@@ -1071,16 +1438,25 @@ class Run:
                 rel = src_resolved.relative_to(base)
             except ValueError:
                 rel = Path(src_resolved.name)
-            dst = files_root / rel
+            dst = (files_root / rel).resolve()
+            if not dst.is_relative_to(files_root):
+                dst = files_root / src_resolved.name
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_resolved, dst)
             saved.append(str(dst))
             if self._http is not None:
-                try:
-                    digest, _ = blake3_file(dst)
-                    self._http.upload_blob(self.project, dst.read_bytes(), blake3_hex=digest)
-                except Exception:
-                    pass
+                dst_copy = dst
+
+                def _upload_saved(p: Path = dst_copy) -> None:
+                    assert self._http is not None
+                    self._ensure_remote_run()
+                    try:
+                        digest, _ = blake3_file(p)
+                        self._http.upload_blob(self.project, p.read_bytes(), blake3_hex=digest)
+                    except Exception:
+                        pass
+
+                self._enqueue_aux(_upload_saved)
         return saved
 
     def watch(
@@ -1096,19 +1472,25 @@ class Run:
         _ = (criterion, log_graph)
         if self.disabled:
             return
-        watcher = _ModelWatcher(self, models, log=log, log_freq=log_freq, idx=idx)
-        self._watchers.append(watcher)
+        with self._lock:
+            start_idx = idx if idx is not None else self._watched_model_count
+            watcher = _ModelWatcher(self, models, log=log, log_freq=log_freq, idx=start_idx)
+            self._watched_model_count = max(self._watched_model_count, start_idx + watcher.model_count)
+            self._watchers.append(watcher)
 
     def unwatch(self, models: Any = None) -> None:
         _ = models
-        for w in self._watchers:
-            w.close()
-        self._watchers.clear()
+        with self._lock:
+            for w in self._watchers:
+                w.close()
+            self._watchers.clear()
 
     # ------------------------------------------------------------------ flush, stats, finish
 
-    def _sync_metadata_remote(self, *, state: str | None = None) -> None:
+    def _sync_metadata_remote(self, *, state: str | None = None, timeout: float | None = None) -> None:
         if self._http is None:
+            return
+        if timeout is not None and timeout <= 0.0:
             return
         config_payload = self.config.as_dict() if self._config_dirty else None
         summary_payload = self.summary.to_trk_summary() if self._summary_dirty else None
@@ -1121,11 +1503,12 @@ class Run:
                 state=state,
                 config=config_payload,
                 summary=summary_payload,
+                timeout=timeout,
             )
             self._config_dirty = False
             self._summary_dirty = False
         except ServerError as exc:
-            if getattr(exc, "status", 0) == 404 and self._ensure_remote_run():
+            if getattr(exc, "status", 0) == 404 and self._ensure_remote_run(timeout=timeout):
                 try:
                     self._http.patch_run(
                         self.project,
@@ -1133,6 +1516,7 @@ class Run:
                         state=state,
                         config=config_payload,
                         summary=summary_payload,
+                        timeout=timeout,
                     )
                     self._config_dirty = False
                     self._summary_dirty = False
@@ -1143,16 +1527,22 @@ class Run:
 
     def flush(self, timeout: float = 10.0) -> SyncStats | None:
         """Flushes any buffered partial step and waits up to `timeout` seconds for server ACK."""
-        if self._pending_scalars or self._pending_media:
-            prev_step = self._pending_step if self._pending_step is not None else self._step
-            self._commit_pending()
-            self._last_committed_step = max(self._last_committed_step, prev_step)
-            self._step = max(self._step, prev_step + 1)
+        budget = _validate_timeout(timeout, "timeout")
+        deadline = time.monotonic() + budget
+        with self._lock:
+            if self._pending_scalars or self._pending_media:
+                prev_step = self._pending_step if self._pending_step is not None else self._step
+                self._commit_pending()
+                self._last_committed_step = max(self._last_committed_step, prev_step)
+                self._step = max(self._step, prev_step + 1)
 
         if self._handle is None:
             return None
-        stats = self._handle.flush(timeout)
-        self._sync_metadata_remote()
+        stats = self._handle.flush(budget)
+        self._drain_aux(deadline, stop=False)
+        rem = max(0.0, deadline - time.monotonic())
+        if os.getpid() == self._owner_pid:
+            self._sync_metadata_remote(timeout=min(rem, 5.0) if rem > 0 else 0.0)
         return stats
 
     def stats(self) -> SyncStats | None:
@@ -1182,56 +1572,73 @@ class Run:
         exit_code: int,
         mark_finished: bool,
     ) -> SyncStats | None:
-        if self._finished:
-            return self._final_stats
+        # Validate timeout BEFORE mutating _finished so invalid args never wedge the handle open.
+        budget = self._finish_timeout if timeout is None else _validate_timeout(timeout, "timeout")
+        is_owner = os.getpid() == self._owner_pid
+        if not is_owner:
+            # Forked children must never finish or overwrite parent run metadata.
+            mark_finished = False
 
-        # Commit any buffered partial step before draining
-        if self._pending_scalars or self._pending_media:
-            prev_step = self._pending_step if self._pending_step is not None else self._step
-            self._commit_pending()
-            self._last_committed_step = max(self._last_committed_step, prev_step)
-            self._step = max(self._step, prev_step + 1)
+        with self._lock:
+            if self._finished:
+                return self._final_stats
+            if self._pending_scalars or self._pending_media:
+                prev_step = self._pending_step if self._pending_step is not None else self._step
+                self._commit_pending()
+                self._last_committed_step = max(self._last_committed_step, prev_step)
+                self._step = max(self._step, prev_step + 1)
+            self.unwatch()
+            self._finished = True
 
-        self.unwatch()
-        self._finished = True
-        budget = self._finish_timeout if timeout is None else float(timeout)
-
-        # Persist local snapshot of config & summary in spool directory
-        if not self.disabled:
+        # Persist local snapshot of summary & step state in spool directory
+        if not self.disabled and is_owner:
             try:
                 self.spool_dir.mkdir(parents=True, exist_ok=True)
-                (self.spool_dir / "summary.json").write_text(
-                    json.dumps(self.summary.as_dict(), indent=2, allow_nan=False), encoding="utf-8"
+                _atomic_write_text(
+                    self.spool_dir / "summary.json",
+                    json.dumps(self.summary.as_dict(), indent=2, allow_nan=False),
+                )
+                _atomic_write_text(
+                    self.spool_dir / "step.json",
+                    json.dumps({"last_committed_step": self._last_committed_step, "step": self._step}),
                 )
             except Exception:
                 pass
 
         stats: SyncStats | None = None
-        if self._handle is not None:
-            deadline = time.monotonic() + budget
-            if self.mode == "online":
-                # Flush first so the run exists on the server before patching summary/config.
-                stats = self._handle.flush(budget)
-                if exit_code != 0:
-                    self._sync_metadata_remote(state="failed")
-                    remaining = max(0.0, deadline - time.monotonic())
-                    stats = self._handle.close(remaining)
+        deadline = time.monotonic() + budget
+        try:
+            if self._handle is not None:
+                if self.mode == "online" and is_owner:
+                    # Reserve a small slice of budget for metadata PATCH & final finish/close.
+                    flush_budget = max(0.0, budget * 0.7) if budget > 0.2 else budget
+                    stats = self._handle.flush(flush_budget)
+                    self._drain_aux(deadline, stop=True)
+                    rem = max(0.0, deadline - time.monotonic())
+                    patch_timeout = min(rem * 0.5, 5.0) if rem > 0 else 0.0
+                    if exit_code != 0:
+                        self._sync_metadata_remote(state="failed", timeout=patch_timeout)
+                        remaining = max(0.0, deadline - time.monotonic())
+                        stats = self._handle.close(remaining)
+                    else:
+                        self._sync_metadata_remote(timeout=patch_timeout)
+                        remaining = max(0.0, deadline - time.monotonic())
+                        stats = self._handle.finish(remaining) if mark_finished else self._handle.close(remaining)
                 else:
-                    self._sync_metadata_remote()
+                    self._drain_aux(deadline, stop=True)
                     remaining = max(0.0, deadline - time.monotonic())
                     stats = self._handle.finish(remaining) if mark_finished else self._handle.close(remaining)
-            else:
-                stats = self._handle.finish(budget) if mark_finished else self._handle.close(budget)
-
-        self._final_stats = stats
-        with _OPEN_RUNS_LOCK:
-            if self in _OPEN_RUNS:
-                _OPEN_RUNS.remove(self)
-        if self._on_finish is not None:
-            try:
-                self._on_finish(self)
-            except Exception:
-                pass
+        finally:
+            if self._handle is not None and not self._handle.is_closed:
+                with contextlib.suppress(Exception):
+                    self._handle.close(0.1)
+            self._final_stats = stats
+            with _OPEN_RUNS_LOCK:
+                if self in _OPEN_RUNS:
+                    _OPEN_RUNS.remove(self)
+            if self._on_finish is not None and is_owner:
+                with contextlib.suppress(Exception):
+                    self._on_finish(self)
         return stats
 
     def __enter__(self) -> Run:
@@ -1239,7 +1646,10 @@ class Run:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
         _ = (exc_val, exc_tb)
-        self.finish(exit_code=1 if exc_type is not None else 0)
+        if not self._leader or os.getpid() != self._owner_pid:
+            self.close()
+        else:
+            self.finish(exit_code=1 if exc_type is not None else 0)
         return False
 
     def __repr__(self) -> str:
@@ -1258,11 +1668,12 @@ def init(
     config: Mapping[str, Any] | Any = None,
     group: str | None = None,
     job_type: str | None = None,
-    tags: Sequence[str] | None = None,
+    tags: str | Sequence[str] | None = None,
     notes: str | None = None,
     dir: str | os.PathLike[str] | None = None,
     spool_dir: str | os.PathLike[str] | None = None,
     mode: str | None = None,
+    resume: bool | str | None = None,
     server: str | None = None,
     token: str | None = None,
     flush_interval: float = 1.0,
@@ -1270,6 +1681,7 @@ def init(
     max_batch_points: int = 8192,
     writer_label: str = "rank-0",
     client_attempt_token: str | None = None,
+    leader: bool = True,
 ) -> Run:
     """Opens a new native `trk.Run` backed by `trk-client`'s WAL spool & background uploader."""
     return Run(
@@ -1285,6 +1697,7 @@ def init(
         dir=dir,
         spool_dir=spool_dir,
         mode=mode,
+        resume=resume,
         server=server,
         token=token,
         flush_interval=flush_interval,
@@ -1292,6 +1705,7 @@ def init(
         max_batch_points=max_batch_points,
         writer_label=writer_label,
         client_attempt_token=client_attempt_token,
+        leader=leader,
     )
 
 
@@ -1305,13 +1719,25 @@ def sync(
     max_retries: int = 3,
 ) -> SyncStats:
     """Replays all unacknowledged records from a local spool directory to a `trk` server."""
-    resolved_server = server
+    spool_path = Path(spool_dir)
+    # Resolve target server from meta.json before picking a server-scoped token so we never send
+    # credentials meant for another server.
+    effective_server = server
+    if effective_server is None:
+        meta_file = spool_path / "meta.json"
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and isinstance(meta.get("server"), str):
+                    effective_server = meta["server"]
+            except Exception:
+                pass
     resolved_token = token
-    if resolved_token is None:
-        _, resolved_token = resolve_server_and_token(server=server, token=None)
+    if resolved_token is None and effective_server is not None:
+        _, resolved_token = resolve_server_and_token(server=effective_server, token=None)
     return sync_spool(
-        spool_dir,
-        resolved_server,
+        spool_path,
+        server,
         resolved_token,
         max_retries=max_retries,
         mark_finished=finish,

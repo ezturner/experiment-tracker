@@ -8,17 +8,55 @@ import json
 import math
 import mimetypes
 import os
+import re
 import shutil
 import struct
 import tempfile
+import warnings
 import zlib
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from trk._flatten import coerce_scalar, encode_trk_float, to_json_safe
-from trk._native import blake3_bytes, blake3_file
+from trk._native import blake3_bytes, blake3_file, check_slug
+
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def safe_logical_path(name: str) -> str:
+    """Validates and normalizes an artifact-relative logical POSIX path, rejecting traversal."""
+    if not isinstance(name, str) or "\0" in name or "\\" in name:
+        raise ValueError(f"Unsafe artifact path: {name!r}")
+    if name.startswith("/") or PureWindowsPath(name).drive:
+        raise ValueError(f"Artifact path must be relative: {name!r}")
+    p = PurePosixPath(name)
+    if not p.parts or any(part in ("", ".", "..") for part in p.parts):
+        raise ValueError(f"Unsafe artifact path: {name!r}")
+    return p.as_posix()
+
+
+def validate_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        raise ValueError(f"Invalid BLAKE3 digest: {digest!r}")
+    return digest
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    """Array-safe equality check that never raises ValueError on multi-element numpy/torch arrays."""
+    if a is b:
+        return True
+    try:
+        eq = a == b
+        if isinstance(eq, bool):
+            return eq
+        all_fn = getattr(eq, "all", None)
+        if callable(all_fn):
+            return bool(all_fn())
+        return bool(eq)
+    except Exception:
+        return to_json_safe(a) == to_json_safe(b)
 
 
 class AlertLevel(str, enum.Enum):
@@ -82,6 +120,7 @@ class Config(MutableMapping[str, Any]):
     def __delitem__(self, key: str) -> None:
         data: dict[str, Any] = object.__getattribute__(self, "_data")
         del data[key]
+        self._notify({key: None})
 
     def __iter__(self) -> Iterator[str]:
         return iter(object.__getattribute__(self, "_data"))
@@ -126,7 +165,6 @@ class Config(MutableMapping[str, Any]):
         if isinstance(d, Mapping):
             items.update({str(k): v for k, v in d.items()})
         elif hasattr(d, "__dict__") and not isinstance(d, (list, tuple, set)):
-            # Supports argparse.Namespace and simple config objects just like wandb!
             items.update({str(k): v for k, v in vars(d).items() if not k.startswith("_")})
         else:
             for k, v in d:
@@ -135,14 +173,16 @@ class Config(MutableMapping[str, Any]):
 
         data: dict[str, Any] = object.__getattribute__(self, "_data")
         locked: set[str] = object.__getattribute__(self, "_locked")
-        changed: dict[str, Any] = {}
+        # Validate all keys atomically BEFORE mutating `data`.
         for k, v in items.items():
-            if k in data and data[k] != v:
+            if k in data and not _values_equal(data[k], v):
                 if allow_val_change is False or (allow_val_change is None and k in locked):
                     raise ValueError(
                         f"Attempted to change config key {k!r} from {data[k]!r} to {v!r}; "
                         "pass allow_val_change=True to override."
                     )
+        changed: dict[str, Any] = {}
+        for k, v in items.items():
             data[k] = v
             changed[k] = v
         self._notify(changed)
@@ -233,22 +273,34 @@ class Summary(MutableMapping[str, Any]):
             return
 
         data: dict[str, Any] = object.__getattribute__(self, "_data")
-        rule = (summary_rule or "last").lower()
-        if rule == "none":
+        raw_rules = [r.strip().lower() for r in (summary_rule or "last").split(",") if r.strip()]
+        if not raw_rules or "none" in raw_rules:
             return
-        if rule == "min":
+        primary = raw_rules[0]
+        if primary == "min":
             data[key] = st.minimum if st.minimum is not None else value
-        elif rule == "max":
+        elif primary == "max":
             data[key] = st.maximum if st.maximum is not None else value
-        elif rule == "mean":
+        elif primary == "mean":
             data[key] = st.mean if st.mean is not None else value
-        elif rule == "best":
+        elif primary == "best":
             if goal == "maximize":
                 data[key] = st.maximum if st.maximum is not None else value
             else:
                 data[key] = st.minimum if st.minimum is not None else value
         else:
             data[key] = value
+        # For comma-separated multi-rules like "min,max", also expose companion keys.
+        if len(raw_rules) > 1:
+            for extra_rule in raw_rules:
+                if extra_rule == "min" and st.minimum is not None:
+                    data[f"{key}.min"] = st.minimum
+                elif extra_rule == "max" and st.maximum is not None:
+                    data[f"{key}.max"] = st.maximum
+                elif extra_rule == "mean" and st.mean is not None:
+                    data[f"{key}.mean"] = st.mean
+                elif extra_rule == "last":
+                    data[f"{key}.last"] = value
 
     def _set_auto(self, key: str, value: Any) -> None:
         explicit_keys: set[str] = object.__getattribute__(self, "_explicit_keys")
@@ -265,9 +317,14 @@ class Summary(MutableMapping[str, Any]):
         data[key] = value
         explicit_keys.add(key)
         num = coerce_scalar(value)
+        st = stats_map.get(key)
         if num is not None:
-            st = stats_map.setdefault(key, _MetricSummaryStats())
+            if st is None:
+                st = _MetricSummaryStats()
+                stats_map[key] = st
             st.explicit = num
+        elif st is not None:
+            st.explicit = None
         cb = object.__getattribute__(self, "_on_change")
         if cb is not None:
             cb()
@@ -275,6 +332,13 @@ class Summary(MutableMapping[str, Any]):
     def __delitem__(self, key: str) -> None:
         del object.__getattribute__(self, "_data")[key]
         object.__getattribute__(self, "_explicit_keys").discard(key)
+        stats_map: dict[str, _MetricSummaryStats] = object.__getattribute__(self, "_stats")
+        st = stats_map.get(key)
+        if st is not None:
+            st.explicit = None
+        cb = object.__getattribute__(self, "_on_change")
+        if cb is not None:
+            cb()
 
     def __iter__(self) -> Iterator[str]:
         return iter(object.__getattribute__(self, "_data"))
@@ -319,9 +383,14 @@ class Summary(MutableMapping[str, Any]):
             data[key] = v
             explicit_keys.add(key)
             num = coerce_scalar(v)
+            st = stats_map.get(key)
             if num is not None:
-                st = stats_map.setdefault(key, _MetricSummaryStats())
+                if st is None:
+                    st = _MetricSummaryStats()
+                    stats_map[key] = st
                 st.explicit = num
+            elif st is not None:
+                st.explicit = None
         cb = object.__getattribute__(self, "_on_change")
         if cb is not None and items:
             cb()
@@ -330,11 +399,25 @@ class Summary(MutableMapping[str, Any]):
         return to_json_safe(dict(object.__getattribute__(self, "_data")))
 
     def to_trk_summary(self) -> dict[str, dict[str, float | str]]:
-        """Serializes numeric summary fields into `trk_core::Summary` wire format."""
+        """Serializes numeric summary fields (including flattened nested dicts) into `trk_core::Summary`."""
         stats_map: dict[str, _MetricSummaryStats] = object.__getattribute__(self, "_stats")
         data: dict[str, Any] = object.__getattribute__(self, "_data")
+
+        # Flatten nested mapping entries in `data` so nested summary dicts persist numerically.
+        flat_data: dict[str, Any] = {}
+
+        def _flatten(prefix: str, val: Any) -> None:
+            if isinstance(val, Mapping) and "_type" not in val:
+                for k, v in val.items():
+                    _flatten(f"{prefix}.{k}" if prefix else str(k), v)
+            else:
+                flat_data[prefix] = val
+
+        for k, v in data.items():
+            _flatten(str(k), v)
+
         out: dict[str, dict[str, float | str]] = {}
-        all_keys = set(stats_map.keys()) | set(data.keys())
+        all_keys = set(stats_map.keys()) | set(flat_data.keys())
         for key in sorted(all_keys):
             entry: dict[str, float | str] = {}
             st = stats_map.get(key)
@@ -347,9 +430,9 @@ class Summary(MutableMapping[str, Any]):
                     entry["max"] = encode_trk_float(st.maximum)
                 if st.explicit is not None:
                     entry["sum"] = encode_trk_float(st.explicit)
-            if "sum" not in entry and key in data:
-                num = coerce_scalar(data[key])
-                if num is not None and ("lst" not in entry or data[key] != (st.last if st else None)):
+            if "sum" not in entry and key in flat_data:
+                num = coerce_scalar(flat_data[key])
+                if num is not None and ("lst" not in entry or not _values_equal(flat_data[key], st.last if st else None)):
                     entry["sum"] = encode_trk_float(num)
             if entry:
                 out[key] = entry
@@ -357,6 +440,15 @@ class Summary(MutableMapping[str, Any]):
 
     def __repr__(self) -> str:
         return repr(object.__getattribute__(self, "_data"))
+
+
+def _is_dataframe(obj: Any) -> bool:
+    return (
+        obj is not None
+        and hasattr(obj, "columns")
+        and (hasattr(obj, "itertuples") or hasattr(obj, "values"))
+        and not isinstance(obj, (Mapping, Sequence))
+    )
 
 
 class Table:
@@ -367,24 +459,34 @@ class Table:
     def __init__(
         self,
         columns: Sequence[str] | None = None,
-        data: Sequence[Sequence[Any]] | None = None,
+        data: Any = None,
         rows: Sequence[Sequence[Any]] | None = None,
         dataframe: Any = None,
+        dtype: Any = None,
         optional: bool = True,
         allow_mixed_types: bool = False,
+        log_mode: str = "IMMUTABLE",
     ) -> None:
+        self.dtype = dtype
         self.optional = optional
         self.allow_mixed_types = allow_mixed_types
+        self.log_mode = log_mode
         self.columns: list[str] = []
         self.data: list[list[Any]] = []
 
-        if dataframe is not None:
-            cols = getattr(dataframe, "columns", None)
+        # Support DataFrame passed either as `dataframe=df` or `data=df`.
+        df = dataframe if dataframe is not None else (data if _is_dataframe(data) else None)
+        if df is not None:
+            cols = getattr(df, "columns", None)
             if cols is None:
                 raise TypeError("dataframe must expose a .columns attribute")
             self.columns = [str(c) for c in list(cols)]
-            values = getattr(dataframe, "values", None)
-            raw_rows = values.tolist() if hasattr(values, "tolist") else list(dataframe.itertuples(index=False, name=None))
+            itertuples = getattr(df, "itertuples", None)
+            if callable(itertuples):
+                raw_rows = list(itertuples(index=False, name=None))
+            else:
+                values = getattr(df, "values", None)
+                raw_rows = values.tolist() if hasattr(values, "tolist") else list(values)
             for row in raw_rows:
                 self.add_data(*row)
             return
@@ -409,6 +511,10 @@ class Table:
         values = list(data)
         if self.data and len(values) != len(self.data):
             raise ValueError(f"Column {name!r} has length {len(values)}, expected {len(self.data)}")
+        if self.columns and not self.data and values:
+            raise ValueError(
+                f"Cannot add non-empty column {name!r} (length {len(values)}) to an empty table that already has columns {self.columns}"
+            )
         self.columns.append(str(name))
         if not self.data:
             self.data = [[v] for v in values]
@@ -485,52 +591,111 @@ def _encode_png(width: int, height: int, channels: int, pixels: bytes) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
+def _pixel_to_u8(val: Any, *, is_unit_float: bool, is_bool: bool) -> int:
+    if is_bool or isinstance(val, bool):
+        return 255 if val else 0
+    f = float(val)
+    if not math.isfinite(f):
+        return 0
+    scaled = f * 255.0 if is_unit_float else f
+    return max(0, min(255, int(round(scaled))))
+
+
 def _array_to_png(arr: Any) -> tuple[bytes, int, int]:
-    """Converts a 2D/3D nested sequence or numpy/torch array into PNG bytes without external deps."""
+    """Converts a 2D, 3D (HWC or CHW), or 4D batch array/tensor into PNG bytes without external deps."""
     if hasattr(arr, "detach"):
         arr = arr.detach()
     if hasattr(arr, "cpu"):
         arr = arr.cpu()
     nested = arr.tolist() if hasattr(arr, "tolist") else arr
-    if not isinstance(nested, Sequence) or not nested:
-        raise ValueError("Image array must be a non-empty 2D or 3D sequence")
-    height = len(nested)
+    if not isinstance(nested, Sequence) or isinstance(nested, (str, bytes)) or not nested:
+        raise ValueError("Image array must be a non-empty 2D, 3D, or 4D sequence")
+
+    # Handle 4D batch [B, ...] by taking the first element cleanly
+    if (
+        isinstance(nested[0], Sequence)
+        and nested[0]
+        and isinstance(nested[0][0], Sequence)
+        and nested[0][0]
+        and isinstance(nested[0][0][0], Sequence)
+    ):
+        nested = nested[0]
+
+    d0 = len(nested)
     first_row = nested[0]
-    if not isinstance(first_row, Sequence) or not first_row:
+    if not isinstance(first_row, Sequence) or isinstance(first_row, (str, bytes)) or not first_row:
         raise ValueError("Image array must have at least 2 dimensions")
-    width = len(first_row)
+    d1 = len(first_row)
     first_px = first_row[0]
+
     if isinstance(first_px, Sequence) and not isinstance(first_px, (str, bytes)):
-        channels = len(first_px)
-        if channels not in (1, 3, 4):
-            raise ValueError(f"Expected 1, 3, or 4 channels per pixel, got {channels}")
-        # Detect float [0, 1] range vs uint8 [0, 255]
-        sample_vals = [float(c) for row in nested for px in row for c in px]
-        is_unit_float = any(isinstance(c, float) for px in first_row for c in px) and max(sample_vals, default=0.0) <= 1.0
+        d2 = len(first_px)
+        # Detect CHW layout (e.g. PyTorch [C, H, W] where C in {1, 3, 4} and last dim is not a channel count)
+        if d0 in (1, 3, 4) and d2 not in (1, 3, 4):
+            # Validate rectangular CHW before transposing to HWC
+            for c_plane in nested:
+                if not isinstance(c_plane, Sequence) or len(c_plane) != d1:
+                    raise ValueError("Image array has ragged rows")
+                for row in c_plane:
+                    if not isinstance(row, Sequence) or len(row) != d2:
+                        raise ValueError("Image array has ragged columns")
+            nested = [[[nested[c][y][x] for c in range(d0)] for x in range(d2)] for y in range(d1)]
+            height, width, channels = d1, d2, d0
+        else:
+            height, width, channels = d0, d1, d2
+            if channels not in (1, 3, 4):
+                raise ValueError(f"Expected 1, 3, or 4 channels per pixel, got {channels}")
+            for row in nested:
+                if not isinstance(row, Sequence) or len(row) != width:
+                    raise ValueError("Image array has ragged rows")
+                for px in row:
+                    if not isinstance(px, Sequence) or len(px) != channels:
+                        raise ValueError("Image array has ragged pixel channels")
+
+        flat_vals = [c for row in nested for px in row for c in px]
+        is_bool = all(isinstance(v, bool) for v in flat_vals)
+        finite_floats = [float(v) for v in flat_vals if not isinstance(v, bool) and math.isfinite(float(v))]
+        is_unit_float = (
+            not is_bool
+            and any(isinstance(v, float) for v in flat_vals)
+            and bool(finite_floats)
+            and min(finite_floats) >= 0.0
+            and max(finite_floats) <= 1.0
+        )
         buf = bytearray(height * width * channels)
         idx = 0
         for row in nested:
             for px in row:
                 for c in px:
-                    val = float(c) * 255.0 if is_unit_float else float(c)
-                    buf[idx] = max(0, min(255, int(round(val))))
+                    buf[idx] = _pixel_to_u8(c, is_unit_float=is_unit_float, is_bool=is_bool)
                     idx += 1
         return _encode_png(width, height, channels, bytes(buf)), width, height
 
-    sample_vals = [float(v) for row in nested for v in row]
-    is_unit_float = any(isinstance(v, float) for v in first_row) and max(sample_vals, default=0.0) <= 1.0
+    height, width = d0, d1
+    for row in nested:
+        if not isinstance(row, Sequence) or len(row) != width:
+            raise ValueError("Image array has ragged rows")
+    flat_vals = [v for row in nested for v in row]
+    is_bool = all(isinstance(v, bool) for v in flat_vals)
+    finite_floats = [float(v) for v in flat_vals if not isinstance(v, bool) and math.isfinite(float(v))]
+    is_unit_float = (
+        not is_bool
+        and any(isinstance(v, float) for v in flat_vals)
+        and bool(finite_floats)
+        and min(finite_floats) >= 0.0
+        and max(finite_floats) <= 1.0
+    )
     buf = bytearray(height * width)
     idx = 0
     for row in nested:
         for v in row:
-            val = float(v) * 255.0 if is_unit_float else float(v)
-            buf[idx] = max(0, min(255, int(round(val))))
+            buf[idx] = _pixel_to_u8(v, is_unit_float=is_unit_float, is_bool=is_bool)
             idx += 1
     return _encode_png(width, height, 1, bytes(buf)), width, height
 
 
 class Image:
-    """Drop-in `wandb.Image` supporting file paths, bytes, PIL images, and 2D/3D arrays."""
+    """Drop-in `wandb.Image` supporting file paths, bytes, PIL images, matplotlib figures, and arrays."""
 
     _trk_media_type = "image"
 
@@ -567,6 +732,13 @@ class Image:
                 self.format = path.suffix.lower().lstrip(".")
         elif isinstance(data_or_path, (bytes, bytearray)):
             self._bytes = bytes(data_or_path)
+        elif hasattr(data_or_path, "savefig") and callable(data_or_path.savefig):
+            # Duck-typed matplotlib Figure
+            buf = io.BytesIO()
+            fmt = (file_type or "png").lower().lstrip(".")
+            self.format = fmt
+            data_or_path.savefig(buf, format=fmt)
+            self._bytes = buf.getvalue()
         elif hasattr(data_or_path, "save") and callable(data_or_path.save):
             # Duck-typed PIL.Image.Image
             buf = io.BytesIO()
@@ -603,7 +775,7 @@ class Image:
         return guessed or "application/octet-stream"
 
     def to_json_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "_type": "image-file",
             "format": self.format,
             "size": self.size,
@@ -612,29 +784,41 @@ class Image:
             "height": self.height,
             "caption": self.caption,
         }
+        if self.grouping is not None:
+            out["grouping"] = self.grouping
+        if self.classes is not None:
+            out["classes"] = to_json_safe(self.classes)
+        if self.boxes is not None:
+            out["boxes"] = to_json_safe(self.boxes)
+        if self.masks is not None:
+            out["masks"] = to_json_safe(self.masks)
+        return out
 
     def __repr__(self) -> str:
         return f"Image(format={self.format!r}, size={self.size}, caption={self.caption!r})"
 
 
 def _flatten_numeric_sequence(seq: Any) -> list[float]:
-    if hasattr(seq, "detach"):
-        seq = seq.detach()
-    if hasattr(seq, "cpu"):
-        seq = seq.cpu()
-    if hasattr(seq, "tolist"):
-        seq = seq.tolist()
-
     out: list[float] = []
 
     def walk(item: Any) -> None:
-        if isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
-            for x in item:
-                walk(x)
+        if item is None or isinstance(item, (str, bytes, bytearray)):
             return
         num = coerce_scalar(item)
-        if num is not None and math.isfinite(num):
-            out.append(num)
+        if num is not None:
+            if math.isfinite(num):
+                out.append(num)
+            return
+        if hasattr(item, "detach"):
+            item = item.detach()
+        if hasattr(item, "cpu"):
+            item = item.cpu()
+        if hasattr(item, "tolist") and callable(item.tolist):
+            walk(item.tolist())
+            return
+        if isinstance(item, Iterable):
+            for x in item:
+                walk(x)
 
     walk(seq)
     return out
@@ -659,12 +843,30 @@ class Histogram:
             raw_counts, raw_bins = np_histogram
             counts_seq = raw_counts.tolist() if hasattr(raw_counts, "tolist") else list(raw_counts)
             bins_seq = raw_bins.tolist() if hasattr(raw_bins, "tolist") else list(raw_bins)
-            if len(bins_seq) != len(counts_seq) + 1:
+            if len(counts_seq) < 1 or len(bins_seq) != len(counts_seq) + 1:
                 raise ValueError(
-                    f"np_histogram requires len(bins) == len(counts) + 1, got {len(bins_seq)} and {len(counts_seq)}"
+                    f"np_histogram requires non-empty counts and len(bins) == len(counts) + 1, "
+                    f"got {len(bins_seq)} and {len(counts_seq)}"
                 )
-            self.histogram: list[int] = [max(0, int(c)) for c in counts_seq]
-            self.bins: list[float] = [float(b) for b in bins_seq]
+            edges: list[float] = []
+            for b in bins_seq:
+                bf = float(b)
+                if not math.isfinite(bf):
+                    raise ValueError(f"Histogram bin edges must be finite, got {b!r}")
+                edges.append(bf)
+            for i in range(len(edges) - 1):
+                if not (edges[i] < edges[i + 1]):
+                    raise ValueError("Histogram bin edges must be strictly increasing")
+            counts: list[int] = []
+            for c in counts_seq:
+                cf = float(c)
+                if not math.isfinite(cf) or cf < 0 or not cf.is_integer():
+                    raise ValueError(
+                        f"Histogram counts must be non-negative integers (density histograms are not supported), got {c!r}"
+                    )
+                counts.append(int(cf))
+            self.histogram: list[int] = counts
+            self.bins: list[float] = edges
             return
 
         if sequence is None:
@@ -678,14 +880,22 @@ class Histogram:
 
         lo = min(values)
         hi = max(values)
-        if lo == hi:
+        width = (hi - lo) / num_bins
+        if lo == hi or width == 0.0 or not math.isfinite(width):
+            delta = max(abs(lo) * 1e-6, 0.5)
             self.histogram = [len(values)]
-            self.bins = [lo - 0.5, hi + 0.5]
+            self.bins = [lo - delta, hi + delta]
             return
 
-        width = (hi - lo) / num_bins
         edges = [lo + i * width for i in range(num_bins)]
         edges.append(hi)
+        # Guard against floating-point underflow producing duplicate adjacent edges
+        if any(not (edges[i] < edges[i + 1]) for i in range(num_bins)):
+            delta = max(abs(lo) * 1e-6, 0.5)
+            self.histogram = [len(values)]
+            self.bins = [lo - delta, hi + delta]
+            return
+
         counts = [0] * num_bins
         for v in values:
             idx = int((v - lo) / width)
@@ -755,10 +965,18 @@ class Artifact:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("Artifact name cannot be empty")
+        check_slug("artifact", self.name)
         if not self.type or not self.type.strip():
             raise ValueError("Artifact type cannot be empty")
+        if self.version is not None:
+            check_slug("artifact version", self.version)
         if self.metadata is None:
             self.metadata = {}
+
+    def _ensure_staging_dir(self) -> Path:
+        if self._tmp_dir is None:
+            self._tmp_dir = tempfile.TemporaryDirectory(prefix="trk-artifact-")
+        return Path(self._tmp_dir.name)
 
     @property
     def state(self) -> str:
@@ -802,18 +1020,29 @@ class Artifact:
         skip_cache: bool = False,
         policy: str = "mutable",
     ) -> ArtifactEntry:
-        _ = (is_tmp, skip_cache, policy)
-        src = Path(local_path).resolve()
-        if not src.is_file():
-            raise FileNotFoundError(f"Artifact file does not exist: {src}")
-        logical = (name or src.name).lstrip("/")
-        digest, size = blake3_file(src)
-        ct, _ = mimetypes.guess_type(src.name)
+        _ = skip_cache
+        raw_path = Path(local_path)
+        if not raw_path.is_file():
+            raise FileNotFoundError(f"Artifact file does not exist: {raw_path}")
+        # Preserve symlink/caller basename rather than resolved target name (e.g. HF cache hashes).
+        logical = safe_logical_path(name if name is not None else raw_path.name)
+        ct, _ = mimetypes.guess_type(raw_path.name)
+
+        if policy == "mutable" and not is_tmp:
+            stage_root = self._ensure_staging_dir()
+            staged = stage_root / "staged" / logical
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(raw_path, staged)
+            file_to_hash = staged
+        else:
+            file_to_hash = raw_path.resolve()
+
+        digest, size = blake3_file(file_to_hash)
         entry = ArtifactEntry(
             path=logical,
             digest=digest,
             size=size,
-            local_path=str(src),
+            local_path=str(file_to_hash),
             content_type=ct or "application/octet-stream",
         )
         self._entries[logical] = entry
@@ -829,7 +1058,7 @@ class Artifact:
         root = Path(local_path).resolve()
         if not root.is_dir():
             raise NotADirectoryError(f"Artifact directory does not exist: {root}")
-        prefix = name.strip("/") if name else ""
+        prefix = safe_logical_path(name.strip("/")) if name and name.strip("/") else ""
         added: list[ArtifactEntry] = []
         for path in sorted(root.rglob("*")):
             if path.is_file():
@@ -846,7 +1075,8 @@ class Artifact:
         max_objects: int | None = None,
     ) -> ArtifactEntry:
         _ = (checksum, max_objects)
-        logical = (name or Path(uri).name or "reference").lstrip("/")
+        default_name = Path(uri.split("?")[0]).name or "reference"
+        logical = safe_logical_path(name if name is not None else default_name)
         digest = blake3_bytes(uri.encode("utf-8"))
         entry = ArtifactEntry(path=logical, digest=digest, size=0, ref=uri)
         self._entries[logical] = entry
@@ -859,74 +1089,135 @@ class Artifact:
         mode: str = "w",
         encoding: str | None = None,
     ) -> Iterator[Any]:
-        if self._tmp_dir is None:
-            self._tmp_dir = tempfile.TemporaryDirectory(prefix="trk-artifact-")
-        target = Path(self._tmp_dir.name) / name.lstrip("/")
+        logical = safe_logical_path(name)
+        stage_root = self._ensure_staging_dir().resolve()
+        target = (stage_root / "new" / logical).resolve()
+        if not target.is_relative_to(stage_root):
+            raise ValueError(f"Artifact path escapes staging directory: {name!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
         kwargs: dict[str, Any] = {}
         if "b" not in mode and encoding is not None:
             kwargs["encoding"] = encoding
         with open(target, mode, **kwargs) as fh:
             yield fh
-        self.add_file(target, name=name, is_tmp=True)
+        self.add_file(target, name=logical, is_tmp=True)
 
     def add(self, obj: Any, name: str) -> ArtifactEntry:
-        """Adds a `Table`, `Image`, or JSON-serializable object as a file inside the artifact."""
+        """Adds a `Table`, `Image`, `Histogram`, or JSON-serializable object into the artifact."""
+        safe_name = safe_logical_path(name)
         if isinstance(obj, Table):
-            logical = name if name.endswith(".table.json") else f"{name}.table.json"
+            logical = safe_name if safe_name.endswith(".table.json") else f"{safe_name}.table.json"
             with self.new_file(logical, mode="w", encoding="utf-8") as fh:
                 json.dump(obj.to_json_dict(), fh, allow_nan=False)
-            return self._entries[logical.lstrip("/")]
+            return self._entries[logical]
         if isinstance(obj, Image):
-            logical = name if "." in Path(name).name else f"{name}.{obj.format}"
+            logical = safe_name if "." in PurePosixPath(safe_name).name else f"{safe_name}.{obj.format}"
             with self.new_file(logical, mode="wb") as fh:
                 fh.write(obj.data)
-            return self._entries[logical.lstrip("/")]
-        logical = name if name.endswith(".json") else f"{name}.json"
+            return self._entries[logical]
+        if isinstance(obj, Histogram):
+            logical = safe_name if safe_name.endswith(".json") else f"{safe_name}.json"
+            with self.new_file(logical, mode="w", encoding="utf-8") as fh:
+                json.dump(obj.to_json_dict(), fh, allow_nan=False)
+            return self._entries[logical]
+        logical = safe_name if safe_name.endswith(".json") else f"{safe_name}.json"
         with self.new_file(logical, mode="w", encoding="utf-8") as fh:
             json.dump(to_json_safe(obj), fh, allow_nan=False)
-        return self._entries[logical.lstrip("/")]
+        return self._entries[logical]
 
     def files(self) -> list[ArtifactEntry]:
         return [self._entries[k] for k in sorted(self._entries)]
 
     def get_entry(self, name: str) -> ArtifactEntry:
-        return self._entries[name.lstrip("/")]
+        return self._entries[safe_logical_path(name)]
 
     def wait(self, timeout: float | None = None) -> Artifact:
         _ = timeout
         return self
 
     def download(self, root: str | os.PathLike[str] | None = None) -> str:
-        """Materializes artifact files into `root` (or `./artifacts/<name>`)."""
-        dest_root = Path(root) if root is not None else Path.cwd() / "artifacts" / f"{self.name}-{self.version or 'local'}"
+        """Materializes artifact files into `root`, validating every path and verifying BLAKE3 digests."""
+        check_slug("artifact", self.name)
+        ver_label = self.version or "local"
+        check_slug("artifact version", ver_label)
+        dest_root = Path(root) if root is not None else Path.cwd() / "artifacts" / f"{self.name}-{ver_label}"
         dest_root.mkdir(parents=True, exist_ok=True)
+        root_resolved = dest_root.resolve()
+
+        # Pre-validate EVERY entry path and digest before writing any file.
+        validated: list[tuple[ArtifactEntry, Path]] = []
         for entry in self.files():
+            logical = safe_logical_path(entry.path)
+            validate_digest(entry.digest)
             if entry.ref is not None:
+                warnings.warn(
+                    f"Skipping external reference entry {entry.path!r} ({entry.ref}) during artifact download.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 continue
-            target = dest_root / entry.path
+            target = (root_resolved / logical).resolve()
+            if not target.is_relative_to(root_resolved):
+                raise ValueError(f"Artifact entry path escapes destination root: {entry.path!r}")
+            validated.append((entry, target))
+
+        for entry, target in validated:
             target.parent.mkdir(parents=True, exist_ok=True)
+            src_file: Path | None = None
+            raw_bytes: bytes | None = None
+
             if entry.local_path and Path(entry.local_path).is_file():
-                shutil.copy2(entry.local_path, target)
-                continue
-            if self._local_store_dir is not None:
+                src_file = Path(entry.local_path)
+            elif self._local_store_dir is not None:
                 blob_path = self._local_store_dir / "blobs" / entry.digest
                 if blob_path.is_file():
-                    shutil.copy2(blob_path, target)
-                    continue
-            if self._client is not None and self._project is not None:
-                raw = self._client.download_blob(self._project, entry.digest)
-                if raw is not None:
-                    target.write_bytes(raw)
-                    continue
-            raise FileNotFoundError(
-                f"Cannot materialize artifact entry {entry.path!r} (blake3={entry.digest})"
-            )
+                    src_file = blob_path
+            if src_file is None and self._client is not None and self._project is not None:
+                raw_bytes = self._client.download_blob(self._project, entry.digest)
+
+            if src_file is None and raw_bytes is None:
+                raise FileNotFoundError(
+                    f"Cannot materialize artifact entry {entry.path!r} (blake3={entry.digest})"
+                )
+
+            if src_file is not None and target.exists():
+                try:
+                    if os.path.samefile(src_file, target):
+                        actual_digest, _ = blake3_file(target)
+                        if actual_digest != entry.digest:
+                            raise ValueError(
+                                f"Digest mismatch for {entry.path!r}: expected {entry.digest}, got {actual_digest}"
+                            )
+                        continue
+                except OSError:
+                    pass
+
+            # Write to sibling temp file, verify BLAKE3 digest, then atomically replace target.
+            fd, tmp_name = tempfile.mkstemp(prefix=".trk-dl-", dir=str(target.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                os.close(fd)
+                if src_file is not None:
+                    shutil.copy2(src_file, tmp_path)
+                else:
+                    assert raw_bytes is not None
+                    tmp_path.write_bytes(raw_bytes)
+                actual_digest, _ = blake3_file(tmp_path)
+                if actual_digest != entry.digest:
+                    raise ValueError(
+                        f"Digest mismatch for {entry.path!r}: expected {entry.digest}, got {actual_digest}"
+                    )
+                os.replace(tmp_path, target)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                raise
+
         return str(dest_root)
 
     def save(self) -> Artifact:
         from trk import wandb as trk_wandb
 
-        if trk_wandb.run is not None:
-            return trk_wandb.run.log_artifact(self)
-        return self
+        if trk_wandb.run is None:
+            raise RuntimeError("No active run; call wandb.init() before Artifact.save()")
+        return trk_wandb.run.log_artifact(self)
