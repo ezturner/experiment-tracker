@@ -213,9 +213,7 @@ pub async fn check(State(app): State<Shared>, mut request: Request, next: Next) 
             let Some(principal) = resolve_principal(&app, request.headers()).await else {
                 return ApiError::Unauthorized.into_response();
             };
-            if metrics_guarded
-                && let Err(err) = principal.require_system_admin()
-            {
+            if metrics_guarded && let Err(err) = principal.require_system_admin() {
                 return ApiError::from(err).into_response();
             }
             if principal.transport == AuthTransport::Cookie

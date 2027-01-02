@@ -1443,7 +1443,8 @@ mod tests {
     #[tokio::test]
     async fn sqlite_v1_to_v2_upgrade_and_readonly_compat() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("catalog.sqlite");
+        let db_path = dir.path().join("catalog.db");
+        std::fs::write(dir.path().join("store_id"), "legacy-v1-store\n").unwrap();
 
         // Create a pure schema v1 SQLite database (no `trk_users` / auth tables yet) with one project.
         let pool = connect_pool(&db_path, false, false).await.unwrap();
@@ -1461,7 +1462,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO trk_projects (project_id, org, slug, created_at) VALUES (1, 'local', 'legacy-proj', 1000)",
+            "INSERT INTO trk_projects (project_id, org_id, slug, created_at) VALUES (1, 'local', 'legacy-proj', 1000)",
         )
         .execute(&mut *tx)
         .await

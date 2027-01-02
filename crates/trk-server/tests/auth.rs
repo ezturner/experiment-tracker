@@ -701,6 +701,13 @@ async fn rbac_project_memberships_scoped_api_keys_sql_mcp_and_compat() {
     assert!(arr[0].get("result").is_some(), "authorized call succeeded: {batch}");
     assert_eq!(arr[1]["id"], 11);
     assert_eq!(arr[1]["error"]["code"], -32003, "unauthorized call returned per-item JSON-RPC error: {batch}");
+    // Non-string `arguments.project` is rejected as Invalid rather than silently falling back to default project.
+    api.send(bearer(Method::POST, "/v1/mcp", &carol_key).json(&json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": { "name": "list_runs", "arguments": { "project": 123 } }
+    })))
+    .await
+    .error(400, "Invalid");
 
     // Project-scoped Admin grant for Alice on `alpha`:
     // 1) Using her `viewer`-capped API key (`alice_key`), she STILL cannot mint a `writer` key (no escalation!).
@@ -910,5 +917,106 @@ async fn last_admin_safeguard_and_startup_validation() {
     )
     .await
     .error(409, "Conflict");
+    api.server.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_on_main_requires_admin_while_dedicated_listener_is_internal() {
+    let env = common::Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let admin_tok = "metrics-static-admin-secret";
+    let api = env
+        .serve(Options {
+            token: Some(admin_tok.into()),
+            expose_metrics_on_main: true,
+            metrics_listen: Some("127.0.0.1:0".parse().unwrap()),
+            ..Options::default()
+        })
+        .await;
+
+    // Create a viewer user and a system admin user with API keys.
+    let viewer_id = api
+        .send(
+            api.request(Method::POST, "/v1/auth/users")
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .json(&json!({ "email": "m-viewer@lab.ai", "role": "viewer" })),
+        )
+        .await
+        .ok()
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let viewer_key = api
+        .send(
+            api.request(Method::POST, "/v1/auth/api-keys")
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .json(&json!({ "user_id": viewer_id, "name": "vk", "role": "viewer", "projects": [] })),
+        )
+        .await
+        .ok()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sys_admin_id = api
+        .send(
+            api.request(Method::POST, "/v1/auth/users")
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .json(&json!({ "email": "m-admin@lab.ai", "role": "admin" })),
+        )
+        .await
+        .ok()
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let sys_admin_key = api
+        .send(
+            api.request(Method::POST, "/v1/auth/api-keys")
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .json(&json!({ "user_id": sys_admin_id, "name": "ak", "role": "admin", "projects": [] })),
+        )
+        .await
+        .ok()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scoped_admin_key = api
+        .send(
+            api.request(Method::POST, "/v1/auth/api-keys")
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .json(&json!({ "user_id": sys_admin_id, "name": "sak", "role": "admin", "projects": ["p1"] })),
+        )
+        .await
+        .ok()
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Main listener `/metrics`: 401 unauthenticated, 403 viewer or project-scoped admin, 200 system admin / static token.
+    api.send(api.request(Method::GET, "/metrics")).await.error(401, "Unauthorized");
+    api.send(api.request(Method::GET, "/metrics").header("authorization", format!("Bearer {viewer_key}")))
+        .await
+        .error(403, "Forbidden");
+    api.send(api.request(Method::GET, "/metrics").header("authorization", format!("Bearer {scoped_admin_key}")))
+        .await
+        .error(403, "Forbidden");
+    let resp_static = api
+        .send(api.request(Method::GET, "/metrics").header("authorization", format!("Bearer {admin_tok}")))
+        .await
+        .ok();
+    assert!(std::str::from_utf8(&resp_static.body).unwrap().contains("trk_http_requests_total"));
+    let resp_admin = api
+        .send(api.request(Method::GET, "/metrics").header("authorization", format!("Bearer {sys_admin_key}")))
+        .await
+        .ok();
+    assert!(std::str::from_utf8(&resp_admin.body).unwrap().contains("trk_http_requests_total"));
+
+    // Dedicated internal `--metrics-listen` serves `/metrics` without auth.
+    let m_addr = api.server.metrics_addr().expect("dedicated metrics listener bound");
+    let resp = api.http.get(format!("http://{m_addr}/metrics")).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.text().await.unwrap().contains("trk_http_requests_total"));
+
     api.server.stop().await.unwrap();
 }

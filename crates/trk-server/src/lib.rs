@@ -283,8 +283,8 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         return Err(Error::invalid("the token must have at least 16 characters"));
     }
     options.auth.validate()?;
-    let is_cluster = cfg.mode == trk_store::Mode::Cluster
-        || cfg.backends.catalog == trk_store::CatalogBackend::PostgresCluster;
+    let is_cluster =
+        cfg.mode == trk_store::Mode::Cluster || cfg.backends.catalog == trk_store::CatalogBackend::PostgresCluster;
     if is_cluster
         && options.auth.is_enabled(&options.token)
         && options.auth.secret.is_none()
@@ -293,16 +293,6 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
     {
         return Err(Error::invalid(
             "cluster mode with --auth-required needs --auth-secret (TRK_AUTH_SECRET), --token, or Google OAuth so replicas share a signing key",
-        ));
-    }
-    if cfg.mode == trk_store::Mode::Cluster
-        && options.auth.is_enabled(&options.token)
-        && options.auth.secret.is_none()
-        && options.token.is_none()
-        && options.auth.google.is_none()
-    {
-        return Err(Error::invalid(
-            "cluster mode with --auth-required needs --auth-secret (TRK_AUTH_SECRET), --token, or Google OAuth",
         ));
     }
     if !routes::is_origin(&options.perfetto) {

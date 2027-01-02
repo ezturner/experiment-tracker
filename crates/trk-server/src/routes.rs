@@ -1184,7 +1184,7 @@ async fn authorize_mcp_item(
     let requested = match raw_project {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(Error::Invalid("'project' argument must be a string").into()),
+        Some(_) => return Err(Error::invalid("'project' argument must be a string").into()),
     };
     let resolved = if let Some(slug) = requested.as_deref().filter(|s| !s.is_empty()) {
         principal.require_project(slug, ProjectAction::Read)?;
