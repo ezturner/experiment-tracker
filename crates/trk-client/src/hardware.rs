@@ -71,15 +71,17 @@ pub fn detect_cgroup_v2_dir(proc_self_cgroup: &Path, cgroup_root: &Path) -> Path
     cgroup_root.to_path_buf()
 }
 
-/// Walks `cgroup_dir` up through ancestor cgroup directories (stopping once `cpu.max`/`memory.max`
-/// disappears or after 16 levels) and returns the tightest finite CPU core limit.
+/// Walks `cgroup_dir` up through ancestor cgroup directories (up to 16 levels, skipping leaves
+/// where the cpu controller is not enabled and `cpu.max` is absent) and returns the tightest
+/// finite CPU core limit.
 fn effective_cgroup_cpu_max(cgroup_dir: &Path) -> Option<f64> {
     let mut best: Option<f64> = None;
     let mut cur = Some(cgroup_dir);
     for _ in 0..16 {
         let Some(dir) = cur else { break };
-        let Ok(text) = std::fs::read_to_string(dir.join("cpu.max")) else { break };
-        if let Some(cores) = parse_cgroup_v2_cpu_max(&text) {
+        if let Ok(text) = std::fs::read_to_string(dir.join("cpu.max"))
+            && let Some(cores) = parse_cgroup_v2_cpu_max(&text)
+        {
             best = Some(best.map_or(cores, |b| b.min(cores)));
         }
         cur = dir.parent();
@@ -93,12 +95,13 @@ fn effective_cgroup_mem_max(cgroup_dir: &Path) -> Option<u64> {
     let mut cur = Some(cgroup_dir);
     for _ in 0..16 {
         let Some(dir) = cur else { break };
-        let Ok(text) = std::fs::read_to_string(dir.join("memory.max")) else { break };
-        let t = text.trim();
-        if t != "max"
-            && let Ok(bytes) = t.parse::<u64>()
-        {
-            best = Some(best.map_or(bytes, |b| b.min(bytes)));
+        if let Ok(text) = std::fs::read_to_string(dir.join("memory.max")) {
+            let t = text.trim();
+            if t != "max"
+                && let Ok(bytes) = t.parse::<u64>()
+            {
+                best = Some(best.map_or(bytes, |b| b.min(bytes)));
+            }
         }
         cur = dir.parent();
     }
@@ -887,5 +890,25 @@ mod tests {
         assert!(is_nvml_throttled(NVML_THROTTLE_HW_THERMAL_SLOWDOWN));
         assert!(is_nvml_throttled(NVML_THROTTLE_SW_THERMAL_SLOWDOWN));
         assert!(is_nvml_throttled(NVML_THROTTLE_HW_POWER_BRAKE_SLOWDOWN));
+    }
+
+    #[test]
+    fn cgroup_walk_finds_parent_cpu_quota_when_leaf_lacks_cpu_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("user.slice");
+        let leaf = parent.join("session-1.scope");
+        let proc = dir.path().join("proc");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::create_dir_all(&proc).unwrap();
+        // Parent sets a 4-core CPU quota; leaf only has cpu.stat (no cpu.max).
+        std::fs::write(parent.join("cpu.max"), "400000 100000\n").unwrap();
+        std::fs::write(leaf.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        let mut probe = HostProbe::new(&leaf, &proc);
+        let _ = probe.sample_with_elapsed(None);
+        // 2.0 CPU-seconds over 1.0s on a 4-core parent quota => 50% util.
+        std::fs::write(leaf.join("cpu.stat"), "usage_usec 3000000\n").unwrap();
+        let s = probe.sample_with_elapsed(Some(1.0));
+        let cpu = s.iter().find(|(k, _)| k == "sys/cpu_util_pct").unwrap().1;
+        assert!((cpu - 50.0).abs() < 1e-6, "got {cpu}");
     }
 }

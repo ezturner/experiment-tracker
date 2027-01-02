@@ -303,12 +303,12 @@ impl Adapter {
         let byte_budget = MAX_CONSOLE_CHUNK_BYTES / 2;
 
         // Keep 1 stored line per client line so `chunk_seq` offsets stay aligned with the client's
-        // line counter, and cap individual line lengths so one huge line never drops the rest.
+        // line counter; redact BEFORE truncating so secrets straddling the line cap cannot leak.
         let max_line = trk_core::console::MAX_CONSOLE_LINE_BYTES;
         let flat: Vec<String> = lines
             .into_iter()
             .map(|l| {
-                let single = l.replace(['\r', '\n'], " ");
+                let single = trk_core::redact::text(&l.replace(['\r', '\n'], " "));
                 if single.len() <= max_line {
                     single
                 } else {
