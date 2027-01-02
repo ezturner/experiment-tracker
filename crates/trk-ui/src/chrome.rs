@@ -457,7 +457,7 @@ fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
     };
     let snap = cx.session.snapshot(cx.scene).unwrap_or(d.snapshot);
     let label = match cx.scene.snap {
-        Some(_) => mono(format!("snap={snap} [pinned · Resume Live]"), t.spike_amber),
+        Some(_) => mono(format!("snap={snap} · pinned · Resume Live"), t.spike_amber),
         None => mono("snap=".into(), t.ink_muted).then(snap.to_string(), font::footer(), t.ink_primary),
     };
     let tip = if cx.scene.snap.is_some() {
@@ -923,6 +923,8 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
     let on_run = |cx: &mut Cx<'_>| {
         if !matches!(cx.scene.screen, Screen::Run | Screen::Routing) {
             cx.scene.go(Screen::Run);
+        } else {
+            cx.scene.close_settings();
         }
     };
     match c {
@@ -947,14 +949,21 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.go(Screen::Run);
             cx.scene.tree = !cx.scene.tree;
         }
-        Command::ResetZoom => cx.scene.reset_zoom(),
+        Command::ResetZoom => {
+            cx.scene.close_settings();
+            cx.scene.reset_zoom();
+        }
         Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
         Command::Settings => cx.scene.toggle_settings(),
         Command::Telemetry => cx.scene.show_telemetry = !cx.scene.show_telemetry,
         Command::Profiler => {
-            cx.scene.close_settings();
-            cx.scene.profiler = !cx.scene.profiler;
+            if cx.scene.settings {
+                cx.scene.close_settings();
+                cx.scene.profiler = true;
+            } else {
+                cx.scene.profiler = !cx.scene.profiler;
+            }
         }
         Command::Pin => {
             cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
@@ -966,8 +975,16 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.ledger = !on;
         }
         Command::Sql(None) => {
-            cx.scene.close_settings();
-            crate::sql::toggle(cx.scene, cx.local);
+            if cx.scene.settings {
+                cx.scene.close_settings();
+                if !cx.scene.sql.open {
+                    crate::sql::toggle(cx.scene, cx.local);
+                } else {
+                    cx.local.focus_sql = true;
+                }
+            } else {
+                crate::sql::toggle(cx.scene, cx.local);
+            }
         }
         Command::Sql(Some(i)) => {
             cx.scene.close_settings();
@@ -982,15 +999,28 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             ctx.copy_text(link);
             cx.local.toast = Some(("link copied".into(), cx.time + 1.5));
         }
-        Command::Perfetto => crate::traces::perfetto(cx),
-        Command::SaveTrace => crate::traces::save(cx),
-        Command::ExportRollouts => crate::rollouts::export(cx),
-        Command::CopyEpisode => crate::rollouts::copy_json(cx, ctx),
+        Command::Perfetto => {
+            cx.scene.close_settings();
+            crate::traces::perfetto(cx);
+        }
+        Command::SaveTrace => {
+            cx.scene.close_settings();
+            crate::traces::save(cx);
+        }
+        Command::ExportRollouts => {
+            cx.scene.close_settings();
+            crate::rollouts::export(cx);
+        }
+        Command::CopyEpisode => {
+            cx.scene.close_settings();
+            crate::rollouts::copy_json(cx, ctx);
+        }
         Command::Run(name) => {
             if matches!(cx.scene.screen, Screen::Routing | Screen::Traces | Screen::Rollouts) {
-                cx.scene.select_run(&name)
+                cx.scene.select_run(&name);
+                cx.scene.close_settings();
             } else {
-                cx.scene.open_run(&name)
+                cx.scene.open_run(&name);
             }
         }
         Command::Metric(id) => {
@@ -1420,5 +1450,70 @@ mod tests {
         let rows = [pair(q(3.24, 45.17), 1), pair(q(580.0, 12_345.6), 1), pair(q(1.88, 4.06), 2), pair(None, 1)];
         assert_eq!(rows, ["   3.2 /   45.2", " 580.0 /  12346", "  1.88 /   4.06", "     — /      —"]);
         assert!(rows.iter().all(|r| r.chars().count() == 15 && r.chars().nth(7) == Some('/')));
+    }
+
+    #[test]
+    fn command_palette_closes_settings_and_never_toggles_open_drawers_off() {
+        use crate::{app::Local, gpu::Gpu};
+        use std::sync::Arc;
+        use trk_viz_data::Client;
+        use trk_viz_scene::{Link, Scene, Session};
+
+        let ctx = egui::Context::default();
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let mut local = Local::for_test();
+
+        let run_cmd = |scene: &mut Scene, local: &mut Local, session: &mut Session, cmd: Command| {
+            let mut cx = Cx {
+                t: WireframeTheme::of(scene.theme),
+                scene,
+                session,
+                gpu: &gpu,
+                local,
+                keys: Default::default(),
+                frame: 1,
+                repeat: None,
+                now_ms: 0,
+                time: 0.1,
+            };
+            execute(&mut cx, &ctx, cmd);
+        };
+
+        // View change from Settings over Routing closes Settings.
+        let mut scene = Scene::open(Link::parse("screen=routing&run=hero"));
+        scene.open_settings();
+        scene.settings_search = "foo".into();
+        run_cmd(&mut scene, &mut local, &mut session, Command::View(ViewName::Execution));
+        assert!(!scene.settings && scene.settings_search.is_empty());
+        assert_eq!(scene.view, ViewName::Execution);
+
+        // Selecting a run from Settings over Routing closes Settings.
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Run("other".into()));
+        assert!(!scene.settings);
+        assert_eq!(scene.run.as_deref(), Some("other"));
+
+        // ResetZoom closes Settings.
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::ResetZoom);
+        assert!(!scene.settings);
+
+        // SQL and Profiler from Settings keep already-open drawers open instead of toggling them off.
+        scene.sql.open = true;
+        scene.profiler = true;
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Sql(None));
+        assert!(!scene.settings && scene.sql.open, "SQL stays open when invoked from Settings");
+
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Profiler);
+        assert!(!scene.settings && scene.profiler, "Profiler stays open when invoked from Settings");
     }
 }

@@ -153,6 +153,30 @@ pub fn gear(painter: &Painter, center: Pos2, r: f32, color: Color32) {
     }
 }
 
+/// Crisp vector counter-clockwise reset arrow (bundled fonts omit `↺` U+21BA).
+pub fn reset_arrow(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    const SEGMENTS: usize = 12;
+    let start = 0.65 * std::f32::consts::PI;
+    let end = -0.85 * std::f32::consts::PI;
+    let mut pts = Vec::with_capacity(SEGMENTS + 1);
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let a = start + (end - start) * t;
+        pts.push(center + r * vec2(a.cos(), a.sin()));
+    }
+    painter.add(Shape::line(pts, Stroke::new(1.25, color)));
+    // Counter-clockwise tangent at `end` (decreasing angle in Y-down screen coordinates).
+    let rad = vec2(end.cos(), end.sin());
+    let fwd = vec2(end.sin(), -end.cos());
+    let tip = center + rad * r;
+    let head = vec![
+        tip + fwd * (r * 0.50),
+        tip - fwd * (r * 0.30) + rad * (r * 0.52),
+        tip - fwd * (r * 0.30) - rad * (r * 0.48),
+    ];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+}
+
 /// Inline gradient swatch showing the exact shader LUT for `map`.
 pub fn colormap_swatch(painter: &Painter, rect: Rect, map: Colormap, hairline: Color32) {
     const N: usize = 12;

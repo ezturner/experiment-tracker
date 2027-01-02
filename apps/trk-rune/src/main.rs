@@ -935,7 +935,7 @@ mod tests {
             assert_eq!(rt.state.scene.tree, before_tree, "[ must not toggle hidden Tree");
             assert!(!rt.state.scene.is_zoomed(), "+ must not zoom hidden Curves");
 
-            // Modify settings and verify Reset Modified restores defaults.
+            // Modify settings (including snapshot pin) and verify Reset Modified restores defaults.
             click(&mut rt, "set-cmap-LogRatio");
             rt.frame(0.3);
             assert_eq!(rt.state.scene.colormap, trk_viz_scene::link::Colormap::LogRatio);
@@ -943,6 +943,22 @@ mod tests {
             click(&mut rt, "btn-settings-reset");
             rt.frame(0.3);
             assert_eq!(rt.state.scene.colormap, trk_viz_scene::link::Colormap::Inferno);
+
+            // Pinning a snapshot counts as modified and Reset Modified unpins it.
+            click(&mut rt, "nav-sub-workspace");
+            rt.frame(0.3);
+            let (_, snap_y) = rt.find("setting-row-Snapshot Pinning").expect("Snapshot row present");
+            assert!(snap_y < h, "clicking Workspace & Snapshot scrolls row into view at {w}x{h} (y={snap_y})");
+            click(&mut rt, "set-snap-toggle");
+            rt.frame(0.3);
+            assert!(rt.state.scene.snap.is_some());
+            assert!(rt.state.scene.has_modified_settings());
+            click(&mut rt, "nav-sub-appearance");
+            rt.frame(0.3);
+            click(&mut rt, "btn-settings-reset");
+            rt.frame(0.3);
+            assert!(rt.state.scene.snap.is_none(), "Reset Modified clears pinned snapshot");
+            assert!(!rt.state.scene.has_modified_settings());
 
             // Switch panes via left rail.
             click(&mut rt, "nav-settings-shortcuts");
@@ -952,21 +968,44 @@ mod tests {
             rt.frame(0.3);
             assert_eq!(rt.state.scene.settings_pane, trk_viz_scene::scene::SettingsPane::Environment);
             assert!(rt.find("btn-env-copy-cli").is_some());
+            assert!(rt.find("btn-env-copy-mcp").is_some());
 
-            // Live search + staged Escape (blur -> clear search -> exit Settings).
-            click(&mut rt, "settings-search-input");
+            // `/` focuses search bar; searching "mcp" surfaces copyable MCP snippet; 2-press Escape clears then exits.
+            press_key(&mut rt, Key::Text("/".into()), Mods::default());
+            for ch in "mcp".chars() {
+                press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+            }
+            assert_eq!(rt.state.scene.settings_search, "mcp");
+            assert!(rt.find("settings-search-results").is_some());
+            assert!(rt.find("btn-env-copy-mcp").is_some(), "search covers MCP snippets");
+            press_key(&mut rt, Key::Escape, Mods::default()); // clears search + blurs in one press
+            assert!(rt.state.scene.settings);
+            assert!(rt.state.scene.settings_search.is_empty());
+            assert!(rt.state.settings_search_edit.text.is_empty());
+
+            // Closing via Back button clears both scene.settings_search and settings_search_edit (no desync on reopen).
+            press_key(&mut rt, Key::Text("/".into()), Mods::default());
             for ch in "heatmap".chars() {
                 press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
             }
-            assert_eq!(rt.state.scene.settings_search, "heatmap");
-            assert!(rt.find("settings-search-results").is_some());
-            press_key(&mut rt, Key::Escape, Mods::default()); // blur
-            assert!(rt.state.scene.settings);
-            press_key(&mut rt, Key::Escape, Mods::default()); // clear search
-            assert!(rt.state.scene.settings);
-            assert!(rt.state.scene.settings_search.is_empty());
-            press_key(&mut rt, Key::Escape, Mods::default()); // exit Settings
+            assert_eq!(rt.state.settings_search_edit.text, "heatmap");
+            click(&mut rt, "btn-settings-back");
+            rt.frame(0.3);
             assert!(!rt.state.scene.settings);
+            assert!(rt.state.scene.settings_search.is_empty());
+            assert!(rt.state.settings_search_edit.text.is_empty(), "Back button syncs settings_search_edit");
+
+            // Reopen, focus search, type, and close with Ctrl+, directly while search has focus.
+            click(&mut rt, "btn-settings");
+            rt.frame(0.3);
+            assert!(rt.state.settings_search_edit.text.is_empty());
+            press_key(&mut rt, Key::Text("/".into()), Mods::default());
+            for ch in "theme".chars() {
+                press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+            }
+            press_key(&mut rt, Key::Text(",".into()), Mods { ctrl: true, ..Mods::default() });
+            assert!(!rt.state.scene.settings, "Ctrl+, closes Settings even when search input is focused");
+            assert!(rt.state.settings_search_edit.text.is_empty(), "Ctrl+, syncs settings_search_edit");
             assert_eq!(rt.state.scene.screen, Screen::Run);
         }
     }

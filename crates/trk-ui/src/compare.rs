@@ -138,9 +138,9 @@ fn controls(cx: &mut Cx<'_>, ui: &mut Ui, versus: Option<&Versus>, r: Rect) {
         let response = bar.ui.interact(face, bar.ui.scope_id().with(("run", i)), Sense::click());
         let p = bar.ui.painter();
         if response.hovered() && i > 0 {
-            p.rect_filled(face, 2.0, t.bg_hover);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.bg_hover);
         }
-        p.rect_stroke(face, 2.0, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
+        p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
         p.rect_filled(square(face.left() + 6.0, face.center().y), 0.0, t.series[i]);
         let inner = Rect::from_min_max(pos2(face.left() + 17.0, face.top()), face.max - vec2(5.0 + close, 0.0));
         place(p, inner, Align2::LEFT_CENTER, text);

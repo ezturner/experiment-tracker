@@ -313,4 +313,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bundled_fonts_contain_ui_symbols_and_secondary_ink_meets_aa_contrast() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let glyphs = ['←', '→', '—', '–', '×', '·', '▾', '●', '▲', '✓', 'µ', 'Δ', 'σ', '−', '…'];
+            ui.ctx().fonts_mut(|f| {
+                for ch in glyphs {
+                    assert!(f.has_glyph(&font::ui(), ch), "missing proportional glyph U+{:04X} ({ch})", ch as u32);
+                    assert!(f.has_glyph(&font::mono(), ch), "missing monospace glyph U+{:04X} ({ch})", ch as u32);
+                }
+            });
+        });
+        out.textures_delta.clear();
+
+        // Secondary ink used for Settings descriptions, subtitles, and rail navigation must pass WCAG AA (>= 4.5:1).
+        for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
+            for bg in [t.bg_canvas, t.bg_panel] {
+                let ratio = contrast(rgba(t.ink_secondary), rgba(bg));
+                assert!(ratio >= 4.5, "ink_secondary contrast {ratio:.2} < 4.5:1 over {bg:?}");
+            }
+        }
+    }
 }

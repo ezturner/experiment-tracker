@@ -93,11 +93,12 @@ fn column_bar(s: &AppState, c: &Colors) -> El {
             let dirty = if col_meta.dirty { " *" } else { "" };
             let mut chip = row()
                 .key(format!("eval-chip-{idx}"))
-                .h(20.0)
+                .h(22.0)
                 .px(6.0)
                 .gap(5.0)
                 .items_center()
-                .fill(if idx == 0 { c.bg_selected } else { c.bg_canvas })
+                .radius(crate::theme::radius::CONTROL)
+                .fill(if idx == 0 { c.accent_tint } else { c.bg_canvas })
                 .border(1.0, if idx == 0 { swatch } else { c.hairline })
                 .child(el().size(7.0, 7.0).fill(swatch))
                 .child(
@@ -597,26 +598,35 @@ fn progression_drawer(s: &AppState, m: &EvalMatrix, c: &Colors) -> El {
         None => "(?)",
     };
 
-    let mut align_seg = row().h(16.0).border(1.0, c.hairline).items_center();
+    let mut align_inner = row().items_center().clip_rounded((crate::theme::radius::CONTROL - 1.0).max(0.0));
     for (a, lbl) in [(Align::Fork, "Fork"), (Align::Step, "Step")] {
         let active = s.scene.evals.align == a;
-        align_seg = align_seg.child(
-            row()
-                .key(format!("eval-align-{}", a.word()))
-                .role("button")
-                .h_full()
-                .px(5.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.evals.align = a;
-                    s.scene.evals.reset_zoom();
-                    s.mark_dirty();
-                })
-                .child(text(lbl).font(font::TICK).color(if active { c.ink_primary } else { c.ink_secondary })),
-        );
+        let mut btn = row()
+            .key(format!("eval-align-{}", a.word()))
+            .role("button")
+            .h(16.0)
+            .px(6.0)
+            .items_center()
+            .fill(if active { c.accent_tint } else { c.bg_canvas })
+            .hover(c.bg_hover)
+            .on_press(move |s: &mut AppState| {
+                s.scene.evals.align = a;
+                s.scene.evals.reset_zoom();
+                s.mark_dirty();
+            })
+            .child(text(lbl).font(font::TICK).color(if active { c.ink_primary } else { c.ink_secondary }));
+        if active {
+            btn = btn.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+        }
+        align_inner = align_inner.child(btn);
     }
+    let align_seg = row()
+        .radius(crate::theme::radius::CONTROL)
+        .border(1.0, c.hairline_strong)
+        .padding(1.0)
+        .fill(c.bg_panel)
+        .items_center()
+        .child(align_inner);
 
     let head = row()
         .w_full()

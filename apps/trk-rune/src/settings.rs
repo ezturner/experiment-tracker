@@ -1,11 +1,12 @@
 //! Full-page Option A Settings (`Scene.settings == true`), modeled after Zed's flat cardless
 //! settings workspace while preserving `Scene.screen` underneath.
 
-use crate::chrome::{colormap_swatch, keycap, seg_btn_with_swatch};
+use crate::chrome::{colormap_swatch, keycap, seg_btn_with_swatch, seg_group};
 use crate::state::AppState;
 use crate::theme::{Colors, font, radius};
-use rune::{El, ScrollSpec, TextEdit, col, el, row, text, text_input};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use trk_viz_scene::{
+    ledger::{env_cli_command, env_mcp_call},
     link::{Colormap, Screen, Theme},
     scene::SettingsPane,
 };
@@ -25,6 +26,7 @@ const SHORTCUTS: &[ShortcutRow] = &[
     ShortcutRow { group: "GLOBAL", keys: &["Shift", "S"], desc: "Toggle read-only SQL drawer" },
     ShortcutRow { group: "GLOBAL", keys: &["Shift", "T"], desc: "Toggle Dark / Light theme" },
     ShortcutRow { group: "GLOBAL", keys: &["?"], desc: "Toggle Keyboard Hints Strip" },
+    ShortcutRow { group: "GLOBAL", keys: &["/"], desc: "Focus active filter or Settings search bar" },
     ShortcutRow { group: "GLOBAL", keys: &["Esc"], desc: "Clear search, close Settings or topmost overlay" },
     ShortcutRow { group: "RUNS & FLEET", keys: &["f"], desc: "Toggle Active Fleet triage filter" },
     ShortcutRow { group: "CURVES & ROUTING", keys: &["i"], desc: "Toggle Run Integrity Ledger" },
@@ -79,13 +81,12 @@ fn left_rail(s: &AppState, c: &Colors) -> El {
         .border(1.0, c.hairline_strong)
         .hover(c.bg_hover)
         .on_press(|s: &mut AppState| {
-            s.scene.close_settings();
-            s.mark_dirty();
+            s.close_settings();
         })
         .child(text(back_label).font(font::UI).color(c.ink_primary).truncate())
         .child(keycap("Esc", c));
 
-    let search_box = row()
+    let mut search_box = row()
         .w_full()
         .h(28.0)
         .px(8.0)
@@ -101,14 +102,42 @@ fn left_rail(s: &AppState, c: &Colors) -> El {
                 .placeholder("Search settings…", c.ink_muted)
                 .color(c.ink_primary)
                 .grow(1.0)
+                .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
+                    if matches!(&ev.key, rune::Key::Text(t) if t == ",") && (ev.mods.cmd || ev.mods.ctrl) {
+                        tx.blur();
+                        s.toggle_settings();
+                        return true;
+                    }
+                    if ev.key == rune::Key::Escape {
+                        tx.blur();
+                        if !s.scene.settings_search.is_empty() {
+                            s.scene.settings_search.clear();
+                            s.sync_all_edits();
+                            s.mark_dirty();
+                        } else {
+                            s.close_settings();
+                        }
+                        return true;
+                    }
+                    false
+                })
                 .on_edit(|s: &mut AppState| &mut s.settings_search_edit)
                 .on_input_change(|s: &mut AppState, _| {
                     s.scene.settings_search = s.settings_search_edit.text.clone();
                     s.mark_dirty();
                 }),
         );
+    if s.scene.settings_search.is_empty() {
+        search_box = search_box.child(keycap("/", c));
+    }
 
-    let nav_item = |key: &'static str, label: &'static str, active: bool, sub: bool, pane: SettingsPane| -> El {
+    let nav_item = |key: &'static str,
+                    label: &'static str,
+                    active: bool,
+                    sub: bool,
+                    pane: SettingsPane,
+                    scroll_target: Option<&'static str>|
+     -> El {
         let mut r = row()
             .key(key)
             .role("button")
@@ -119,16 +148,19 @@ fn left_rail(s: &AppState, c: &Colors) -> El {
             .items_center()
             .radius(radius::CONTROL)
             .hover(c.bg_hover)
-            .on_press(move |s: &mut AppState| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.scene.settings_pane = pane;
                 s.scene.settings_search.clear();
-                s.settings_search_edit = TextEdit::new("");
+                s.sync_all_edits();
                 s.mark_dirty();
+                if let Some(target) = scroll_target {
+                    tx.scroll_into_view_in("settings-body", target);
+                } else {
+                    tx.scroll_to_y("settings-body", 0.0);
+                }
             })
             .child(text(label).font(if sub { font::SMALL } else { font::UI }).color(if active {
                 c.ink_primary
-            } else if sub {
-                c.ink_muted
             } else {
                 c.ink_secondary
             }));
@@ -142,26 +174,49 @@ fn left_rail(s: &AppState, c: &Colors) -> El {
         .w_full()
         .grow(1.0)
         .gap(2.0)
-        .child(text("PREFERENCES").font(font::READOUT).color(c.ink_muted).px(4.0).py(4.0))
+        .child(text("PREFERENCES").font(font::READOUT).color(c.ink_secondary).px(4.0).py(4.0))
         .child(nav_item(
             "nav-settings-general",
             "General",
             !searching && s.scene.settings_pane == SettingsPane::General,
             false,
             SettingsPane::General,
+            None,
         ))
-        .child(nav_item("nav-sub-appearance", "Appearance", false, true, SettingsPane::General))
-        .child(nav_item("nav-sub-compute", "Compute & Performance", false, true, SettingsPane::General))
-        .child(nav_item("nav-sub-developer", "Developer & Diagnostics", false, true, SettingsPane::General))
-        .child(nav_item("nav-sub-workspace", "Workspace & Snapshot", false, true, SettingsPane::General))
+        .child(nav_item("nav-sub-appearance", "Appearance", false, true, SettingsPane::General, None))
+        .child(nav_item(
+            "nav-sub-compute",
+            "Compute & Performance",
+            false,
+            true,
+            SettingsPane::General,
+            Some("section-compute"),
+        ))
+        .child(nav_item(
+            "nav-sub-developer",
+            "Developer & Diagnostics",
+            false,
+            true,
+            SettingsPane::General,
+            Some("section-developer"),
+        ))
+        .child(nav_item(
+            "nav-sub-workspace",
+            "Workspace & Snapshot",
+            false,
+            true,
+            SettingsPane::General,
+            Some("section-workspace"),
+        ))
         .child(el().h(10.0))
-        .child(text("REFERENCE").font(font::READOUT).color(c.ink_muted).px(4.0).py(4.0))
+        .child(text("REFERENCE").font(font::READOUT).color(c.ink_secondary).px(4.0).py(4.0))
         .child(nav_item(
             "nav-settings-shortcuts",
             "Keyboard Shortcuts",
             !searching && s.scene.settings_pane == SettingsPane::Shortcuts,
             false,
             SettingsPane::Shortcuts,
+            None,
         ))
         .child(nav_item(
             "nav-settings-env",
@@ -169,6 +224,7 @@ fn left_rail(s: &AppState, c: &Colors) -> El {
             !searching && s.scene.settings_pane == SettingsPane::Environment,
             false,
             SettingsPane::Environment,
+            None,
         ));
 
     let mode = storage_label(s);
@@ -177,8 +233,8 @@ fn left_rail(s: &AppState, c: &Colors) -> El {
         .pt(10.0)
         .gap(2.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.hairline)
-        .child(text(format!("trk v{} · trk-rune", env!("CARGO_PKG_VERSION"))).font(font::TICK).color(c.ink_secondary))
-        .child(text(format!("{mode} · CPU kernels")).font(font::READOUT).color(c.ink_muted).truncate());
+        .child(text(format!("trk v{} · trk-rune", env!("CARGO_PKG_VERSION"))).font(font::TICK).color(c.ink_primary))
+        .child(text(format!("{mode} · CPU kernels")).font(font::READOUT).color(c.ink_secondary).truncate());
 
     col()
         .key("settings-rail")
@@ -200,7 +256,7 @@ fn page_header(title: &str, subtitle: &str, action: Option<El>, c: &Colors) -> E
             col()
                 .gap(3.0)
                 .child(text(title).font(font::BRAND).color(c.ink_primary))
-                .child(text(subtitle).font(font::SMALL).color(c.ink_muted)),
+                .child(text(subtitle).font(font::SMALL).color(c.ink_secondary)),
         );
     if let Some(btn) = action {
         top = top.child(btn);
@@ -216,7 +272,7 @@ fn section_heading(label: &str, c: &Colors) -> El {
         .pt(6.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
-        .child(text(label).font(font::READOUT).color(c.ink_muted))
+        .child(text(label).font(font::READOUT).color(c.ink_secondary))
 }
 
 fn toggle_switch(key: &'static str, on: bool, c: &Colors, on_press: impl Fn(&mut AppState) + 'static) -> El {
@@ -264,7 +320,7 @@ fn setting_row(
                     s.mark_dirty();
                 })
                 .child(text("↺").font(font::MONO).color(c.accent_active))
-                .child(text("— Modified").font(font::READOUT).color(c.ink_muted)),
+                .child(text("— Modified").font(font::READOUT).color(c.ink_secondary)),
         );
     }
 
@@ -281,7 +337,7 @@ fn setting_row(
                 .min_w(0.0)
                 .gap(3.0)
                 .child(title_line)
-                .child(text(desc).font(font::SMALL).color(c.ink_muted)),
+                .child(text(desc).font(font::SMALL).color(c.ink_secondary)),
         )
         .child(ctrl);
     if divider {
@@ -316,9 +372,7 @@ fn action_chip(
 fn general_pane(s: &AppState, c: &Colors) -> El {
     let reset_btn = s.scene.has_modified_settings().then(|| {
         action_chip("btn-settings-reset", "Reset Modified", None, c, |s| {
-            let had_snap = s.scene.snap.is_some();
-            s.scene.reset_settings_defaults();
-            if had_snap {
+            if s.scene.reset_settings_defaults() {
                 s.session.refresh_run();
             }
             s.mark_dirty();
@@ -336,46 +390,68 @@ fn general_pane(s: &AppState, c: &Colors) -> El {
             c,
         ))
         .child(el().h(8.0))
-        .child(section_heading("APPEARANCE", c))
-        .child(row_theme(s, c, true))
-        .child(row_colormap(s, c, false))
+        .child(
+            col()
+                .key("section-appearance")
+                .w_full()
+                .child(section_heading("APPEARANCE", c))
+                .child(row_theme(s, c, true))
+                .child(row_colormap(s, c, false)),
+        )
         .child(el().h(12.0))
-        .child(section_heading("COMPUTE & PERFORMANCE", c))
-        .child(row_compute(c, false))
+        .child(
+            col()
+                .key("section-compute")
+                .w_full()
+                .child(section_heading("COMPUTE & PERFORMANCE", c))
+                .child(row_compute(c, false)),
+        )
         .child(el().h(12.0))
-        .child(section_heading("DEVELOPER & DIAGNOSTICS", c))
-        .child(row_telemetry(s, c, true))
-        .child(row_hints(s, c, false))
+        .child(
+            col()
+                .key("section-developer")
+                .w_full()
+                .child(section_heading("DEVELOPER & DIAGNOSTICS", c))
+                .child(row_telemetry(s, c, true))
+                .child(row_hints(s, c, false)),
+        )
         .child(el().h(12.0))
-        .child(section_heading("WORKSPACE & SNAPSHOT", c))
-        .child(row_snapshot(s, c, false))
+        .child(
+            col()
+                .key("section-workspace")
+                .w_full()
+                .child(section_heading("WORKSPACE & SNAPSHOT", c))
+                .child(row_snapshot(s, c, false)),
+        )
 }
 
 fn row_theme(s: &AppState, c: &Colors, divider: bool) -> El {
-    let seg = row()
-        .radius(radius::CONTROL)
-        .border(1.0, c.hairline_strong)
-        .child(seg_btn_with_swatch("set-theme-dark", "Dark", s.scene.theme == Theme::Dark, None, c, |s| {
-            s.scene.theme = Theme::Dark;
-            s.mark_dirty();
-        }))
-        .child(el().w(1.0).h(26.0).fill(c.hairline))
-        .child(seg_btn_with_swatch("set-theme-light", "Light", s.scene.theme == Theme::Light, None, c, |s| {
-            s.scene.theme = Theme::Light;
-            s.mark_dirty();
-        }));
+    let seg = seg_group(
+        vec![
+            seg_btn_with_swatch("set-theme-dark", "Dark", s.scene.theme == Theme::Dark, None, c, |s| {
+                s.scene.theme = Theme::Dark;
+                s.mark_dirty();
+            }),
+            el().w(1.0).h(24.0).fill(c.hairline),
+            seg_btn_with_swatch("set-theme-light", "Light", s.scene.theme == Theme::Light, None, c, |s| {
+                s.scene.theme = Theme::Light;
+                s.mark_dirty();
+            }),
+        ],
+        c,
+    );
     let reset = (s.scene.theme != Theme::Dark)
         .then_some(("reset-theme", (|s: &mut AppState| s.scene.theme = Theme::Dark) as fn(&mut AppState)));
     setting_row("Theme", "Flat neutral wireframe palette across all screens. Shortcut: Shift+T", reset, seg, divider, c)
 }
 
 fn row_colormap(s: &AppState, c: &Colors, divider: bool) -> El {
-    let mut seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
+    let mut items = Vec::with_capacity(Colormap::ALL.len() * 2);
     for (i, map) in Colormap::ALL.into_iter().enumerate() {
         if i > 0 {
-            seg = seg.child(el().w(1.0).h(26.0).fill(c.hairline));
+            items.push(el().w(1.0).h(24.0).fill(c.hairline));
         }
-        seg = seg.child(seg_btn_with_swatch(
+        items.push(seg_btn_with_swatch(
             format!("set-cmap-{}", map.name()),
             map.name(),
             s.scene.colormap == map,
@@ -387,6 +463,7 @@ fn row_colormap(s: &AppState, c: &Colors, divider: bool) -> El {
             },
         ));
     }
+    let seg = seg_group(items, c);
     let reset = (s.scene.colormap != Colormap::Inferno)
         .then_some(("reset-cmap", (|s: &mut AppState| s.scene.colormap = Colormap::Inferno) as fn(&mut AppState)));
     setting_row(
@@ -407,7 +484,7 @@ fn row_compute(c: &Colors, divider: bool) -> El {
         .radius(radius::CONTROL)
         .fill(c.bg_panel)
         .border(1.0, c.hairline)
-        .child(text("CPU · software kernels").font(font::MONO).color(c.ink_muted));
+        .child(text("CPU · software kernels").font(font::MONO).color(c.ink_secondary));
     setting_row(
         "Compute Backend",
         "trk-rune executes decimation, delta, and heatmap quantization via CPU Rust kernels.",
@@ -459,7 +536,7 @@ fn row_snapshot(s: &AppState, c: &Colors, divider: bool) -> El {
     let live_snap = s.derived.status.snapshot;
 
     let ctrl = if per_column {
-        text("Per-column snapshots").font(font::MONO).color(c.ink_muted)
+        text("Per-column snapshots").font(font::MONO).color(c.ink_secondary)
     } else if let Some(sn) = pinned {
         row()
             .items_center()
@@ -481,7 +558,7 @@ fn row_snapshot(s: &AppState, c: &Colors, divider: bool) -> El {
                 s.mark_dirty();
             }))
     } else {
-        text("Live · head").font(font::MONO).color(c.ink_muted)
+        text("Live · head").font(font::MONO).color(c.ink_secondary)
     };
 
     let reset = (!per_column && pinned.is_some()).then_some((
@@ -552,9 +629,10 @@ fn environment_pane(s: &AppState, c: &Colors) -> El {
     }
 
     let snippets = env_snippets(s);
+    let snippet_len = snippets.len();
     let mut cmds = col().w_full().child(section_heading("AGENT & CLI COMMANDS", c));
     for (i, (key, title, cmd, btn_label)) in snippets.into_iter().enumerate() {
-        cmds = cmds.child(env_snippet_row(key, title, cmd, btn_label, i + 1 < 2, c));
+        cmds = cmds.child(env_snippet_row(key, title, cmd, btn_label, i + 1 < snippet_len, c));
     }
 
     col()
@@ -598,41 +676,47 @@ fn env_snippet_row(
     c: &Colors,
 ) -> El {
     let copy_cmd = cmd.clone();
-    let mut blk = col().w_full().py(10.0).gap(6.0).child(text(title).font(font::UI).color(c.ink_primary)).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(26.0)
-                    .px(8.0)
-                    .items_center()
-                    .radius(radius::CONTROL)
-                    .fill(c.bg_input)
-                    .border(1.0, c.hairline)
-                    .child(text(cmd).font(font::MONO).color(c.ink_secondary).truncate()),
-            )
-            .child(
-                row()
-                    .key(key)
-                    .role("button")
-                    .h(26.0)
-                    .px(10.0)
-                    .items_center()
-                    .radius(radius::CONTROL)
-                    .fill(c.bg_panel)
-                    .border(1.0, c.hairline_strong)
-                    .hover(c.bg_hover)
-                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                        tx.copy(copy_cmd.clone());
-                        s.set_toast(format!("Copied {btn_label}"));
-                    })
-                    .child(text(btn_label).font(font::SMALL).color(c.ink_primary)),
-            ),
-    );
+    let mut blk = col()
+        .key(format!("snippet-row-{key}"))
+        .w_full()
+        .py(10.0)
+        .gap(6.0)
+        .child(text(title).font(font::UI).color(c.ink_primary))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(26.0)
+                        .px(8.0)
+                        .items_center()
+                        .radius(radius::CONTROL)
+                        .fill(c.bg_input)
+                        .border(1.0, c.hairline)
+                        .child(text(cmd).font(font::MONO).color(c.ink_secondary).truncate()),
+                )
+                .child(
+                    row()
+                        .key(key)
+                        .role("button")
+                        .h(26.0)
+                        .px(10.0)
+                        .items_center()
+                        .radius(radius::CONTROL)
+                        .fill(c.bg_panel)
+                        .border(1.0, c.hairline_strong)
+                        .hover(c.bg_hover)
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                            tx.copy(copy_cmd.clone());
+                            s.set_toast(format!("Copied {btn_label}"));
+                        })
+                        .child(text(btn_label).font(font::SMALL).color(c.ink_primary)),
+                ),
+        );
     if divider {
         blk = blk.border_sides([0.0, 0.0, 1.0, 0.0], c.hairline);
     }
@@ -658,7 +742,13 @@ fn search_pane(s: &AppState, c: &Colors, query: &str) -> El {
     let fact_hits: Vec<&(String, String)> =
         facts.iter().filter(|(k, v)| hits(k) || hits(v) || hits("environment runtime")).collect();
 
-    let total = g_count + sc_hits.len() + fact_hits.len();
+    let snippets = env_snippets(s);
+    let snippet_hits: Vec<(&'static str, &'static str, String, &'static str)> = snippets
+        .into_iter()
+        .filter(|(_, title, cmd, btn)| hits(title) || hits(cmd) || hits(btn) || hits("agent cli mcp command copy"))
+        .collect();
+
+    let total = g_count + sc_hits.len() + fact_hits.len() + snippet_hits.len();
     let sub = format!("{total} {} for \"{query}\"", if total == 1 { "match" } else { "matches" });
     let clear_btn = action_chip("btn-settings-clear-search", "Clear Search", None, c, |s| {
         s.scene.settings_search.clear();
@@ -670,14 +760,15 @@ fn search_pane(s: &AppState, c: &Colors, query: &str) -> El {
         .key("settings-search-results")
         .w_full()
         .gap(4.0)
-        .child(page_header("Search Settings", &sub, Some(clear_btn), c))
-        .child(el().h(8.0));
+        .child(page_header("Search Settings", &sub, Some(clear_btn), c).key("search-hdr"))
+        .child(el().key("search-hdr-gap").h(8.0));
 
     if total == 0 {
         return out.child(
             text(format!("No settings, shortcuts, or environment entries match \"{query}\"."))
+                .key("search-empty")
                 .font(font::UI)
-                .color(c.ink_muted)
+                .color(c.ink_secondary)
                 .py(12.0),
         );
     }
@@ -711,7 +802,7 @@ fn search_pane(s: &AppState, c: &Colors, query: &str) -> El {
 
     if !sc_hits.is_empty() {
         if g_count > 0 {
-            out = out.child(el().h(12.0));
+            out = out.child(el().key("search-gap-shortcuts").h(12.0));
         }
         out = out.child(section_heading("KEYBOARD SHORTCUTS", c));
         for (i, row) in sc_hits.iter().enumerate() {
@@ -721,11 +812,22 @@ fn search_pane(s: &AppState, c: &Colors, query: &str) -> El {
 
     if !fact_hits.is_empty() {
         if g_count > 0 || !sc_hits.is_empty() {
-            out = out.child(el().h(12.0));
+            out = out.child(el().key("search-gap-env").h(12.0));
         }
         out = out.child(section_heading("ENVIRONMENT", c));
         for (i, (k, v)) in fact_hits.iter().enumerate() {
             out = out.child(env_fact_row(k, v, i + 1 < fact_hits.len(), c));
+        }
+    }
+
+    if !snippet_hits.is_empty() {
+        if g_count > 0 || !sc_hits.is_empty() || !fact_hits.is_empty() {
+            out = out.child(el().key("search-gap-cmds").h(12.0));
+        }
+        let hit_len = snippet_hits.len();
+        out = out.child(section_heading("AGENT & CLI COMMANDS", c));
+        for (i, (key, title, cmd, btn_label)) in snippet_hits.into_iter().enumerate() {
+            out = out.child(env_snippet_row(key, title, cmd, btn_label, i + 1 < hit_len, c));
         }
     }
 
@@ -756,13 +858,9 @@ fn env_facts(s: &AppState) -> Vec<(String, String)> {
 fn env_snippets(s: &AppState) -> Vec<(&'static str, &'static str, String, &'static str)> {
     let project = s.scene.project.as_deref().unwrap_or("default");
     let run = s.scene.run.as_deref();
-    let cli = match run {
-        Some(r) => format!("trk query --project {project} --run {r} \"SELECT * FROM runs LIMIT 20\""),
-        None => format!("trk query --project {project} \"SELECT name, state, step FROM runs LIMIT 20\""),
-    };
-    let mcp = match run {
-        Some(r) => format!("trk_get_run(project=\"{project}\", run=\"{r}\")"),
-        None => format!("trk_list_runs(project=\"{project}\", limit=20)"),
-    };
+    let mode = if s.derived.runs.mode.is_empty() { "file" } else { s.derived.runs.mode.as_str() };
+    let snap = s.scene.snap;
+    let cli = env_cli_command(mode, s.data_dir(), project, run, snap);
+    let mcp = env_mcp_call(project, run, snap);
     vec![("btn-env-copy-cli", "CLI Query", cli, "Copy CLI"), ("btn-env-copy-mcp", "MCP Tool Call", mcp, "Copy MCP")]
 }

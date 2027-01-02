@@ -390,8 +390,25 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Data directory path when reading a directory directly (`--dir`).
+    pub fn data_dir(&self) -> Option<&str> {
+        self.direct.then(|| self.source_label.strip_prefix("dir:").unwrap_or(&self.source_label))
+    }
+
+    pub fn close_settings(&mut self) {
+        self.scene.close_settings();
+        self.sync_all_edits();
+        self.mark_dirty();
+    }
+
+    pub fn toggle_settings(&mut self) {
+        self.scene.toggle_settings();
+        self.sync_all_edits();
+        self.mark_dirty();
+    }
+
     /// Keeps every `TextEdit` box aligned when `Scene` fields change programmatically (e.g. run/project switch).
-    fn sync_all_edits(&mut self) {
+    pub fn sync_all_edits(&mut self) {
         if self.filter_edit.text != self.scene.filter {
             self.filter_edit = TextEdit::new(&self.scene.filter);
         }
@@ -406,6 +423,9 @@ impl AppState {
         }
         if self.sql_edit.text != self.scene.sql.text {
             self.sql_edit = TextEdit::new(&self.scene.sql.text);
+        }
+        if self.settings_search_edit.text != self.scene.settings_search {
+            self.settings_search_edit = TextEdit::new(&self.scene.settings_search);
         }
     }
 
@@ -434,6 +454,7 @@ impl AppState {
     /// Switches screens, transferring checked runs into Compare when >= 2 are checked.
     pub fn go(&mut self, screen: Screen) {
         self.scene.go(screen);
+        self.sync_all_edits();
         self.project_menu_open = false;
         self.state_menu_open = false;
         if screen == Screen::Compare
@@ -1090,19 +1111,29 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if ev.key == Key::Escape {
-        if tx.text_focused() {
+    // Ctrl/Cmd+, toggles Settings even while a text input (such as Settings search) has focus.
+    if matches!(&ev.key, Key::Text(t) if t == ",") && (ev.mods.cmd || ev.mods.ctrl) {
+        s.toggle_settings();
+        if !s.scene.settings {
             tx.blur();
-            return true;
         }
+        return true;
+    }
+
+    if ev.key == Key::Escape {
         if s.scene.settings {
+            tx.blur();
             if !s.scene.settings_search.is_empty() {
                 s.scene.settings_search.clear();
-                s.settings_search_edit = TextEdit::new("");
+                s.sync_all_edits();
+                s.mark_dirty();
             } else {
-                s.scene.close_settings();
+                s.close_settings();
             }
-            s.mark_dirty();
+            return true;
+        }
+        if tx.text_focused() {
+            tx.blur();
             return true;
         }
         if s.scene.display_menu {
@@ -1151,16 +1182,38 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     match &ev.key {
-        Key::Text(t) if t == "," && (ev.mods.cmd || ev.mods.ctrl) => {
-            s.scene.toggle_settings();
-            s.mark_dirty();
-            true
-        }
         Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
             "," => {
-                s.scene.toggle_settings();
-                s.mark_dirty();
+                s.toggle_settings();
                 true
+            }
+            "/" => {
+                if s.scene.settings {
+                    tx.focus("settings-search-input", true);
+                    true
+                } else {
+                    match s.scene.screen {
+                        Screen::Runs => {
+                            tx.focus("runs-filter-input", true);
+                            true
+                        }
+                        Screen::Run => {
+                            s.scene.tree = true;
+                            s.mark_dirty();
+                            tx.focus_when_shown("tree-search", true);
+                            true
+                        }
+                        Screen::Routing => {
+                            tx.focus("anomaly-filter-input", true);
+                            true
+                        }
+                        Screen::Rollouts => {
+                            tx.focus("rollout-search-input", true);
+                            true
+                        }
+                        _ => false,
+                    }
+                }
             }
             "?" => {
                 s.scene.help = !s.scene.help;
@@ -1207,11 +1260,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "S" => {
                 if s.scene.settings {
-                    s.scene.close_settings();
+                    s.close_settings();
                     if !s.scene.sql.open {
                         s.toggle_sql();
-                    } else {
-                        s.mark_dirty();
                     }
                 } else {
                     s.toggle_sql();
@@ -1220,11 +1271,9 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "s" if ev.mods.shift => {
                 if s.scene.settings {
-                    s.scene.close_settings();
+                    s.close_settings();
                     if !s.scene.sql.open {
                         s.toggle_sql();
-                    } else {
-                        s.mark_dirty();
                     }
                 } else {
                     s.toggle_sql();

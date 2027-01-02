@@ -134,6 +134,8 @@ pub struct Local {
     pub frames: VecDeque<Cost>,
     /// Reading a data directory without a server.
     pub direct: bool,
+    /// Data directory path when reading directly without a server (`--dir`).
+    pub data_dir: Option<String>,
     /// Turns a link into something that can be pasted elsewhere.
     pub link: Box<dyn Fn(&Link) -> String>,
     /// Opens a page of the server in a browser. `false` where that cannot be done.
@@ -174,6 +176,7 @@ impl Local {
             fps: None,
             frames: VecDeque::new(),
             direct: false,
+            data_dir: None,
             link: Box::new(|_| String::new()),
             page: Box::new(|_| false),
             save: Box::new(|_| Ok(String::new())),
@@ -235,6 +238,7 @@ pub struct Launch {
     pub client: Box<dyn FnOnce(egui::Context) -> Client<Tag>>,
     pub link: Link,
     pub direct: bool,
+    pub data_dir: Option<String>,
     pub provenance: bool,
     pub copy: Box<dyn Fn(&Link) -> String>,
     /// Called with the link of each new view, for the browser's address bar.
@@ -310,6 +314,7 @@ impl App {
                 fps: None,
                 frames: VecDeque::new(),
                 direct: launch.direct,
+                data_dir: launch.data_dir,
                 link: launch.copy,
                 page: launch.page,
                 save: launch.save,
@@ -385,6 +390,17 @@ impl App {
             self.local.palette_text.clear();
             self.local.palette_row = 0;
         }
+        if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.scene.toggle_settings();
+            if !self.scene.settings {
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
+            return Keys::default();
+        }
         let mut keys = Keys {
             down: pressed(Modifiers::NONE, Key::ArrowDown),
             up: pressed(Modifiers::NONE, Key::ArrowUp),
@@ -393,6 +409,13 @@ impl App {
             free: false,
         };
         if pressed(Modifiers::NONE, Key::Escape) {
+            if self.scene.settings {
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
             self.escape();
         }
         if typing || palette || self.scene.palette {
@@ -411,8 +434,14 @@ impl App {
         if pressed(Modifiers::SHIFT, Key::S) {
             if self.scene.settings {
                 self.scene.close_settings();
+                if !self.scene.sql.open {
+                    sql::toggle(&mut self.scene, &mut self.local);
+                } else {
+                    self.local.focus_sql = true;
+                }
+            } else {
+                sql::toggle(&mut self.scene, &mut self.local);
             }
-            sql::toggle(&mut self.scene, &mut self.local);
         }
         if pressed(Modifiers::NONE, Key::Slash) {
             self.local.focus_filter = true;
@@ -420,7 +449,7 @@ impl App {
                 self.scene.tree = true;
             }
         }
-        if pressed(Modifiers::COMMAND, Key::Comma) || pressed(Modifiers::NONE, Key::Comma) {
+        if pressed(Modifiers::NONE, Key::Comma) {
             self.scene.toggle_settings();
         }
         if pressed(Modifiers::SHIFT, Key::T) {
@@ -656,13 +685,9 @@ impl eframe::App for App {
         // One new step a second: often enough for ages and stale marks.
         ctx.request_repaint_after(Duration::from_secs_f64(wake.clamp(0.001, 1.0)));
         let sweeping = self.scene.sweep_progress().is_some();
-        if sweeping
-            || self.waiting
-            || self.settled.is_some()
-            || self.local.start_sweep
-            || self.unmeasured.is_some()
-            || self.frame < 3
-        {
+        let active_plot_work = !self.scene.settings
+            && (sweeping || self.settled.is_some() || self.local.start_sweep || self.unmeasured.is_some());
+        if active_plot_work || self.waiting || self.frame < 3 {
             ctx.request_repaint();
         }
         let link = self.scene.link().write();
@@ -675,5 +700,102 @@ impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         let [r, g, b, a] = WireframeTheme::of(self.scene.theme).bg_canvas.to_array().map(|v| f32::from(v) / 255.0);
         [r, g, b, a]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_app(link: &str) -> App {
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut scene = Scene::open(Link::parse(link));
+        scene.gpu_available = true;
+        App {
+            scene,
+            session: Session::new(Client::http("http://127.0.0.1:1", None, || ())),
+            gpu,
+            local: Local::for_test(),
+            visit: Box::new(|_| ()),
+            visited: String::new(),
+            themed: None,
+            frame: 0,
+            start: Instant::now(),
+            last_frame: 0.0,
+            kernel_us: None,
+            unmeasured: None,
+            waiting: false,
+            settled: None,
+        }
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn settings_keyboard_guards_ctrl_comma_shift_s_and_escape() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("screen=run&run=hero");
+        app.scene.open_settings();
+        let before_heatmap = app.scene.heatmap;
+        let before_band = app.scene.band;
+        let before_tree = app.scene.tree;
+
+        // Hidden-screen shortcuts must be blocked while Settings is open.
+        for key in [Key::H, Key::B, Key::I, Key::OpenBracket, Key::V, Key::G] {
+            let input = egui::RawInput { events: vec![key_event(key, Modifiers::NONE)], ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let keys = app.keyboard(ui.ctx(), 0.1);
+                assert!(!keys.free);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.scene.heatmap, before_heatmap);
+        assert_eq!(app.scene.band, before_band);
+        assert!(!app.scene.ledger);
+        assert_eq!(app.scene.tree, before_tree);
+
+        // Shift+S from Settings when SQL is already open closes Settings and keeps SQL open.
+        app.scene.sql.open = true;
+        let input = egui::RawInput { events: vec![key_event(Key::S, Modifiers::SHIFT)], ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = app.keyboard(ui.ctx(), 0.2);
+        });
+        out.textures_delta.clear();
+        assert!(!app.scene.settings && app.scene.sql.open, "Shift+S from Settings must not toggle open SQL off");
+
+        // Escape clears search first, then closes Settings on the second press.
+        app.scene.open_settings();
+        app.scene.settings_search = "heatmap".into();
+        let esc = || egui::RawInput { events: vec![key_event(Key::Escape, Modifiers::NONE)], ..Default::default() };
+        let mut out = ctx.run_ui(esc(), |ui| {
+            let _ = app.keyboard(ui.ctx(), 0.3);
+        });
+        out.textures_delta.clear();
+        assert!(app.scene.settings && app.scene.settings_search.is_empty());
+        let mut out = ctx.run_ui(esc(), |ui| {
+            let _ = app.keyboard(ui.ctx(), 0.4);
+        });
+        out.textures_delta.clear();
+        assert!(!app.scene.settings);
+
+        // Ctrl+, closes Settings even while a text widget has focus.
+        app.scene.open_settings();
+        let focus_id = egui::Id::unique("fake_search_focus");
+        ctx.memory_mut(|m| m.request_focus(focus_id));
+        let input = egui::RawInput { events: vec![key_event(Key::Comma, Modifiers::COMMAND)], ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = app.keyboard(ui.ctx(), 0.5);
+        });
+        out.textures_delta.clear();
+        assert!(!app.scene.settings, "Ctrl+, must toggle Settings off even while search is focused");
     }
 }

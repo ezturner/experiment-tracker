@@ -185,9 +185,9 @@ fn column_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
         let resp = bar.ui.interact(face, bar.ui.scope_id().with(("eval_col", i)), Sense::click());
         let p = bar.ui.painter();
         if resp.hovered() && i > 0 {
-            p.rect_filled(face, 2.0, t.bg_hover);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.bg_hover);
         }
-        p.rect_stroke(face, 2.0, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
+        p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
         p.rect_filled(square(face.left() + 6.0, face.center().y), 0.0, t.series[i % 8]);
         let inner = Rect::from_min_max(pos2(face.left() + 17.0, face.top()), face.max - vec2(5.0 + close, 0.0));
         place(p, inner, Align2::LEFT_CENTER, text);
@@ -355,11 +355,19 @@ fn filter_bar(cx: &mut Cx<'_>, ui: &mut Ui, matrix: Option<&EvalMatrix>, r: Rect
             .on_hover_cursor(CursorIcon::PointingHand);
         let p = bar.ui.painter();
         if on {
-            p.rect_filled(face, 2.0, t.bg_selected);
-            p.rect_stroke(face, 2.0, Stroke::new(1.0, t.accent_active), StrokeKind::Inside);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
+            p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline_strong), StrokeKind::Inside);
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(face.left() + 1.0, face.bottom() - 2.0),
+                    pos2(face.right() - 1.0, face.bottom()),
+                ),
+                0.0,
+                t.accent_active,
+            );
         } else if resp.hovered() {
-            p.rect_filled(face, 2.0, t.bg_hover);
-            p.rect_stroke(face, 2.0, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
+            p.rect_filled(face, crate::theme::radius::CONTROL, t.bg_hover);
+            p.rect_stroke(face, crate::theme::radius::CONTROL, Stroke::new(1.0, t.hairline), StrokeKind::Inside);
         }
         let mut text_x = face.left() + 5.0;
         if g == EvalGroup::HeldOut {

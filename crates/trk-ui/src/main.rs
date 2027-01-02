@@ -117,8 +117,10 @@ mod native {
         let gl = args.gl || link.webgl;
         // A token must not end up in a browser's history, so a server that wants one gets no page opened.
         let site = (dir.is_none() && token.is_none()).then(|| server.clone());
+        let data_dir = dir.as_ref().map(|d| d.display().to_string());
         let launch = Launch {
             direct: dir.is_some(),
+            data_dir,
             client: Box::new(move |ctx| {
                 let wake = move || ctx.request_repaint();
                 match &dir {

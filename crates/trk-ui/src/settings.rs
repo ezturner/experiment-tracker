@@ -10,6 +10,7 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, Frame, Id, Panel, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use trk_viz_scene::{
+    ledger::{env_cli_command, env_mcp_call},
     link::{Colormap, ComputePolicy, Screen, Theme},
     scene::SettingsPane,
 };
@@ -48,15 +49,12 @@ impl GeneralSection {
             Self::Workspace => "WORKSPACE & SNAPSHOT",
         }
     }
+}
 
-    const fn scroll_hint(self) -> f32 {
-        match self {
-            Self::Appearance => 0.0,
-            Self::Compute => 180.0,
-            Self::Developer => 360.0,
-            Self::Workspace => 540.0,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollTarget {
+    Top,
+    Section(GeneralSection),
 }
 
 struct ShortcutRow {
@@ -105,7 +103,7 @@ const SHORTCUTS: &[ShortcutRow] = &[
 
 pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;
-    let mut jump_scroll: Option<f32> = None;
+    let mut jump: Option<ScrollTarget> = None;
 
     Panel::left("trk_settings_rail")
         .exact_size(RAIL_W)
@@ -114,14 +112,18 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         .show(ui, |ui| {
             let r = ui.max_rect();
             paint::vline(ui.painter(), r.right() - 1.0, r.top()..=r.bottom(), t.hairline);
-            jump_scroll = left_rail(cx, ui, r);
+            jump = left_rail(cx, ui, r);
         });
 
     egui::CentralPanel::default().frame(Frame::new().fill(t.bg_canvas)).show(ui, |ui| {
-        let mut area = ScrollArea::vertical().id_salt("trk_settings_body").auto_shrink(false);
-        if let Some(y) = jump_scroll {
-            area = area.vertical_scroll_offset(y);
+        let mut area = ScrollArea::vertical().id_salt("trk_settings_body").auto_shrink(false).animated(false);
+        if jump == Some(ScrollTarget::Top) {
+            area = area.vertical_scroll_offset(0.0);
         }
+        let scroll_section = match jump {
+            Some(ScrollTarget::Section(sec)) => Some(sec),
+            _ => None,
+        };
         area.show(ui, |ui| {
             let avail = ui.available_width();
             let col_w = (avail - 2.0 * CONTENT_PAD_X).clamp(320.0, CONTENT_MAX_W);
@@ -136,7 +138,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
                         search_pane(cx, ui, col_w, &query);
                     } else {
                         match cx.scene.settings_pane {
-                            SettingsPane::General => general_pane(cx, ui, col_w),
+                            SettingsPane::General => general_pane(cx, ui, col_w, scroll_section),
                             SettingsPane::Shortcuts => shortcuts_pane(t, ui, col_w),
                             SettingsPane::Environment => environment_pane(cx, ui, col_w),
                         }
@@ -148,7 +150,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     });
 }
 
-fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
+fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<ScrollTarget> {
     let t = cx.t;
     let mut jump = None;
     let pad = 12.0;
@@ -199,7 +201,7 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
 
     // PREFERENCES header
     let sec = Rect::from_min_size(pos2(r.left() + pad + 4.0, y), vec2(inner_w - 4.0, 18.0));
-    place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("PREFERENCES", font::tick(), t.ink_muted));
+    place(ui.painter(), sec, Align2::LEFT_CENTER, Spans::new("PREFERENCES", font::tick(), t.ink_secondary));
     y += 22.0;
 
     // General nav item
@@ -215,7 +217,7 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
     ) {
         cx.scene.settings_pane = SettingsPane::General;
         cx.scene.settings_search.clear();
-        jump = Some(0.0);
+        jump = Some(ScrollTarget::Top);
     }
     y += 28.0;
 
@@ -225,7 +227,10 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
         if rail_nav_item(ui, t, row_r, ("nav_sub", section.label()), section.label(), false, true) {
             cx.scene.settings_pane = SettingsPane::General;
             cx.scene.settings_search.clear();
-            jump = Some(section.scroll_hint());
+            jump = Some(match section {
+                GeneralSection::Appearance => ScrollTarget::Top,
+                other => ScrollTarget::Section(other),
+            });
         }
         y += 24.0;
     }
@@ -233,7 +238,7 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
     y += 14.0;
     // REFERENCE header
     let sec2 = Rect::from_min_size(pos2(r.left() + pad + 4.0, y), vec2(inner_w - 4.0, 18.0));
-    place(ui.painter(), sec2, Align2::LEFT_CENTER, Spans::new("REFERENCE", font::tick(), t.ink_muted));
+    place(ui.painter(), sec2, Align2::LEFT_CENTER, Spans::new("REFERENCE", font::tick(), t.ink_secondary));
     y += 22.0;
 
     let sc_active = !searching && cx.scene.settings_pane == SettingsPane::Shortcuts;
@@ -248,7 +253,7 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
     ) {
         cx.scene.settings_pane = SettingsPane::Shortcuts;
         cx.scene.settings_search.clear();
-        jump = Some(0.0);
+        jump = Some(ScrollTarget::Top);
     }
     y += 28.0;
 
@@ -264,7 +269,7 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
     ) {
         cx.scene.settings_pane = SettingsPane::Environment;
         cx.scene.settings_search.clear();
-        jump = Some(0.0);
+        jump = Some(ScrollTarget::Top);
     }
 
     // Quiet runtime footer anchored at rail bottom
@@ -278,11 +283,11 @@ fn left_rail(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> Option<f32> {
             ui.painter(),
             l1,
             Align2::LEFT_CENTER,
-            Spans::new(format!("trk v{} · trk-ui", env!("CARGO_PKG_VERSION")), font::tick(), t.ink_secondary),
+            Spans::new(format!("trk v{} · trk-ui", env!("CARGO_PKG_VERSION")), font::tick(), t.ink_primary),
         );
         let mode = storage_label(cx);
         let sub = format!("{mode} · {}", cx.gpu.backend);
-        place(ui.painter(), l2, Align2::LEFT_CENTER, Spans::new(sub, font::tick(), t.ink_muted));
+        place(ui.painter(), l2, Align2::LEFT_CENTER, Spans::new(sub, font::tick(), t.ink_secondary));
     }
 
     jump
@@ -306,15 +311,7 @@ fn rail_nav_item(
         ui.painter().rect_filled(rect, radius::CONTROL, t.bg_hover);
     }
     let indent = if sub { 20.0 } else { 10.0 };
-    let ink = if active {
-        t.ink_primary
-    } else if sub {
-        if resp.hovered() { t.ink_primary } else { t.ink_muted }
-    } else if resp.hovered() {
-        t.ink_primary
-    } else {
-        t.ink_secondary
-    };
+    let ink = if active || resp.hovered() { t.ink_primary } else { t.ink_secondary };
     let text_rect = Rect::from_min_max(pos2(rect.left() + indent, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
     place(
         ui.painter(),
@@ -346,7 +343,7 @@ fn page_header(
         ui.painter(),
         Rect::from_min_size(pos2(rect.left(), rect.top() + 22.0), vec2(col_w - right_pad, 18.0)),
         Align2::LEFT_CENTER,
-        Spans::new(subtitle, font::small(), t.ink_muted),
+        Spans::new(subtitle, font::small(), t.ink_secondary),
     );
     if let Some((label, enabled)) = action
         && enabled
@@ -371,10 +368,11 @@ fn page_header(
     clicked
 }
 
-fn section_heading(ui: &mut Ui, t: &WireframeTheme, col_w: f32, label: &str) {
+fn section_heading(ui: &mut Ui, t: &WireframeTheme, col_w: f32, label: &str) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(col_w, 22.0), Sense::hover());
-    place(ui.painter(), rect, Align2::LEFT_CENTER, Spans::new(label, font::tick(), t.ink_muted));
+    place(ui.painter(), rect, Align2::LEFT_CENTER, Spans::new(label, font::tick(), t.ink_secondary));
     paint::hline(ui.painter(), rect.left()..=rect.right(), rect.bottom() - 1.0, t.hairline);
+    rect
 }
 
 struct RowSpec<'a> {
@@ -392,19 +390,31 @@ fn setting_row(
     spec: RowSpec<'_>,
     control: impl FnOnce(&mut Ui, Rect),
 ) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(col_w, ROW_H), Sense::hover());
-    let mut reset_clicked = false;
     let ctrl_w = 264.0_f32.min(col_w * 0.44);
     let text_w = (col_w - ctrl_w - 16.0).max(160.0);
+
+    // Wrap descriptions cleanly up to 2 lines so shortcut hints are never truncated at 960x600 or 1440x900.
+    let mut desc_job = Spans::new(spec.description, font::small(), t.ink_secondary).job();
+    desc_job.wrap = egui::text::TextWrapping {
+        max_width: text_w,
+        max_rows: 2,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    let desc_galley = ui.painter().layout_job(desc_job);
+    let row_h = (32.0 + desc_galley.size().y + 12.0).max(ROW_H);
+
+    let (rect, _) = ui.allocate_exact_size(vec2(col_w, row_h), Sense::hover());
+    let mut reset_clicked = false;
 
     let title_rect = Rect::from_min_size(pos2(rect.left(), rect.top() + 10.0), vec2(text_w, 18.0));
     let drawn = place(ui.painter(), title_rect, Align2::LEFT_CENTER, Spans::new(spec.title, font::ui(), t.ink_primary));
 
     if spec.modified {
-        let badge = Spans::new("↺", font::mono(), t.accent_active).then(" — Modified", font::tick(), t.ink_muted);
-        let galley = badge.galley(ui.painter());
-        let badge_r =
-            Rect::from_min_size(pos2(drawn.right() + 10.0, title_rect.top()), vec2(galley.size().x + 8.0, 18.0));
+        let label_galley = Spans::new("— Modified", font::tick(), t.ink_secondary).galley(ui.painter());
+        let icon_w = 12.0;
+        let badge_w = 4.0 + icon_w + 4.0 + label_galley.size().x + 4.0;
+        let badge_r = Rect::from_min_size(pos2(drawn.right() + 10.0, title_rect.top()), vec2(badge_w, 18.0));
         if badge_r.right() <= title_rect.right() {
             let resp = ui
                 .interact(badge_r, ui.scope_id().with(("reset", spec.id)), Sense::click())
@@ -413,19 +423,31 @@ fn setting_row(
             if resp.hovered() {
                 ui.painter().rect_filled(badge_r, radius::CONTROL, t.bg_hover);
             }
+            paint::reset_arrow(
+                ui.painter(),
+                pos2(badge_r.left() + 4.0 + icon_w * 0.5, badge_r.center().y),
+                4.2,
+                t.accent_active,
+            );
             ui.painter().galley(
-                paint::snap(ui.painter(), pos2(badge_r.left() + 4.0, badge_r.center().y - galley.size().y * 0.5)),
-                galley,
+                paint::snap(
+                    ui.painter(),
+                    pos2(badge_r.left() + 4.0 + icon_w + 4.0, badge_r.center().y - label_galley.size().y * 0.5),
+                ),
+                label_galley,
                 Color32::PLACEHOLDER,
             );
             reset_clicked = resp.clicked();
         }
     }
 
-    let desc_rect = Rect::from_min_size(pos2(rect.left(), rect.top() + 30.0), vec2(text_w, 24.0));
-    place(ui.painter(), desc_rect, Align2::LEFT_CENTER, Spans::new(spec.description, font::small(), t.ink_muted));
+    ui.painter().galley(
+        paint::snap(ui.painter(), pos2(rect.left(), rect.top() + 30.0)),
+        desc_galley,
+        Color32::PLACEHOLDER,
+    );
 
-    let ctrl_rect = Rect::from_min_size(pos2(rect.right() - ctrl_w, rect.top() + 14.0), vec2(ctrl_w, 34.0));
+    let ctrl_rect = Rect::from_min_size(pos2(rect.right() - ctrl_w, rect.center().y - 17.0), vec2(ctrl_w, 34.0));
     control(ui, ctrl_rect);
 
     if spec.divider {
@@ -520,7 +542,7 @@ fn action_button(ui: &mut Ui, t: &WireframeTheme, rect: Rect, id: &str, label: &
     resp.clicked()
 }
 
-fn general_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32) {
+fn general_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, scroll_to: Option<GeneralSection>) {
     let t = cx.t;
     let modified = cx.scene.has_modified_settings();
     if page_header(
@@ -530,31 +552,41 @@ fn general_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32) {
         "General",
         "Appearance, compute routing, developer diagnostics, and snapshot defaults.",
         Some(("Reset Modified", modified)),
-    ) {
-        let had_snap = cx.scene.snap.is_some();
-        cx.scene.reset_settings_defaults();
-        if had_snap {
-            cx.session.refresh_run();
-        }
+    ) && cx.scene.reset_settings_defaults()
+    {
+        cx.session.refresh_run();
     }
 
-    section_heading(ui, t, col_w, GeneralSection::Appearance.heading());
+    let h_app = section_heading(ui, t, col_w, GeneralSection::Appearance.heading());
+    if scroll_to == Some(GeneralSection::Appearance) {
+        ui.scroll_to_rect(h_app, Some(egui::Align::TOP));
+    }
     row_theme(cx, ui, col_w, true);
     row_colormap(cx, ui, col_w, false);
 
     ui.add_space(18.0);
-    section_heading(ui, t, col_w, GeneralSection::Compute.heading());
+    let h_cmp = section_heading(ui, t, col_w, GeneralSection::Compute.heading());
+    if scroll_to == Some(GeneralSection::Compute) {
+        ui.scroll_to_rect(h_cmp, Some(egui::Align::TOP));
+    }
     row_compute(cx, ui, col_w, true);
     row_profiler(cx, ui, col_w, false);
 
     ui.add_space(18.0);
-    section_heading(ui, t, col_w, GeneralSection::Developer.heading());
+    let h_dev = section_heading(ui, t, col_w, GeneralSection::Developer.heading());
+    if scroll_to == Some(GeneralSection::Developer) {
+        ui.scroll_to_rect(h_dev, Some(egui::Align::TOP));
+    }
     row_telemetry(cx, ui, col_w, true);
     row_hints(cx, ui, col_w, false);
 
     ui.add_space(18.0);
-    section_heading(ui, t, col_w, GeneralSection::Workspace.heading());
+    let h_ws = section_heading(ui, t, col_w, GeneralSection::Workspace.heading());
     row_snapshot(cx, ui, col_w, false);
+    if scroll_to == Some(GeneralSection::Workspace) {
+        let bottom = ui.min_rect().bottom().max(h_ws.bottom());
+        ui.scroll_to_rect(Rect::from_min_max(h_ws.min, pos2(h_ws.right(), bottom)), Some(egui::Align::TOP));
+    }
 }
 
 fn row_theme(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
@@ -647,7 +679,7 @@ fn row_compute(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
                     ui.painter(),
                     rect,
                     Align2::RIGHT_CENTER,
-                    Spans::new(format!("CPU ({backend}) · no compute shaders"), font::mono(), t.ink_muted),
+                    Spans::new(format!("CPU ({backend}) · no compute shaders"), font::mono(), t.ink_secondary),
                 );
             }
         },
@@ -761,7 +793,7 @@ fn row_snapshot(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
                     ui.painter(),
                     rect,
                     Align2::RIGHT_CENTER,
-                    Spans::new("Per-column snapshots", font::mono(), t.ink_muted),
+                    Spans::new("Per-column snapshots", font::mono(), t.ink_secondary),
                 );
             } else if let Some(s) = pinned {
                 let btn_label = "Resume live";
@@ -788,7 +820,12 @@ fn row_snapshot(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
                 );
                 toggle = action_button(ui, t, rect, "btn_snap_pin", btn_label, None);
             } else {
-                place(ui.painter(), rect, Align2::RIGHT_CENTER, Spans::new("Live · head", font::mono(), t.ink_muted));
+                place(
+                    ui.painter(),
+                    rect,
+                    Align2::RIGHT_CENTER,
+                    Spans::new("Live · head", font::mono(), t.ink_secondary),
+                );
             }
         },
     );
@@ -964,7 +1001,15 @@ fn search_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, query: &str) {
     let fact_hits: Vec<&(String, String)> =
         facts.iter().filter(|(k, v)| matches(k) || matches(v) || matches("environment runtime")).collect();
 
-    let total = g_count + sc_hits.len() + fact_hits.len();
+    let snippets = env_snippets(cx);
+    let snippet_hits: Vec<&(String, String, String)> = snippets
+        .iter()
+        .filter(|(title, cmd, btn)| {
+            matches(title) || matches(cmd) || matches(btn) || matches("agent cli mcp command copy")
+        })
+        .collect();
+
+    let total = g_count + sc_hits.len() + fact_hits.len() + snippet_hits.len();
     let sub = format!("{total} {} for \"{query}\"", if total == 1 { "match" } else { "matches" });
     if page_header(ui, t, col_w, "Search Settings", &sub, Some(("Clear Search", true))) {
         cx.scene.settings_search.clear();
@@ -980,7 +1025,7 @@ fn search_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, query: &str) {
             Spans::new(
                 format!("No settings, shortcuts, or environment entries match \"{query}\"."),
                 font::ui(),
-                t.ink_muted,
+                t.ink_secondary,
             ),
         );
         return;
@@ -1035,6 +1080,19 @@ fn search_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, query: &str) {
             env_fact_row(t, ui, col_w, k, v, i + 1 < fact_hits.len());
         }
     }
+
+    if !snippet_hits.is_empty() {
+        if g_count > 0 || !sc_hits.is_empty() || !fact_hits.is_empty() {
+            ui.add_space(18.0);
+        }
+        section_heading(ui, t, col_w, "AGENT & CLI COMMANDS");
+        for (i, (title, cmd, btn_label)) in snippet_hits.iter().enumerate() {
+            if env_snippet_row(t, ui, col_w, title, cmd, btn_label, i + 1 < snippet_hits.len()) {
+                ui.ctx().copy_text(cmd.clone());
+                cx.toast(format!("Copied {btn_label}"));
+            }
+        }
+    }
 }
 
 fn storage_label(cx: &Cx<'_>) -> String {
@@ -1067,14 +1125,10 @@ fn env_facts(cx: &Cx<'_>) -> Vec<(String, String)> {
 fn env_snippets(cx: &Cx<'_>) -> Vec<(String, String, String)> {
     let project = cx.scene.project.as_deref().unwrap_or("default");
     let run = cx.scene.run.as_deref();
-    let cli = match run {
-        Some(r) => format!("trk query --project {project} --run {r} \"SELECT * FROM runs LIMIT 20\""),
-        None => format!("trk query --project {project} \"SELECT name, state, step FROM runs LIMIT 20\""),
-    };
-    let mcp = match run {
-        Some(r) => format!("trk_get_run(project=\"{project}\", run=\"{r}\")"),
-        None => format!("trk_list_runs(project=\"{project}\", limit=20)"),
-    };
+    let mode = cx.session.projects().map_or("file", |p| p.mode.as_str());
+    let snap = cx.scene.snap;
+    let cli = env_cli_command(mode, cx.local.data_dir.as_deref(), project, run, snap);
+    let mcp = env_mcp_call(project, run, snap);
     let link = (cx.local.link)(&cx.scene.link());
     let mut out = vec![("CLI Query".into(), cli, "Copy CLI".into()), ("MCP Tool Call".into(), mcp, "Copy MCP".into())];
     if !link.is_empty() {
@@ -1086,12 +1140,40 @@ fn env_snippets(cx: &Cx<'_>) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app::Local, gpu::Gpu};
+    use crate::{app::Local, gpu::Gpu, theme};
     use std::sync::Arc;
     use trk_viz_data::Client;
     use trk_viz_scene::{Link, Scene, Session};
 
-    fn render_once(ctx: &egui::Context, scene: &mut Scene, session: &mut Session, local: &mut Local, size: [f32; 2]) {
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, Rect)>) {
+        for clipped in shapes {
+            collect_shape(&clipped.shape, out);
+        }
+    }
+
+    fn collect_shape(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let r = t.galley.rect.translate(t.pos.to_vec2());
+                out.push((t.galley.text().to_owned(), r));
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_frame(
+        ctx: &egui::Context,
+        scene: &mut Scene,
+        session: &mut Session,
+        local: &mut Local,
+        size: [f32; 2],
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, Rect)> {
         let gpu = Gpu {
             backend: "Vulkan",
             adapter: "headless".into(),
@@ -1102,8 +1184,10 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]))),
             time: Some(0.1),
+            events,
             ..Default::default()
         };
+        let mut texts = Vec::new();
         let mut out = ctx.run_ui(input, |ui| {
             let mut cx = Cx {
                 t: WireframeTheme::of(scene.theme),
@@ -1119,45 +1203,117 @@ mod tests {
             };
             show(&mut cx, ui);
         });
+        collect_texts(&out.shapes, &mut texts);
         out.textures_delta.clear();
+        texts
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        scene: &mut Scene,
+        session: &mut Session,
+        local: &mut Local,
+        size: [f32; 2],
+        pos: egui::Pos2,
+    ) -> Vec<(String, Rect)> {
+        let down = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_frame(ctx, scene, session, local, size, down);
+        let up = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        render_frame(ctx, scene, session, local, size, up)
     }
 
     #[test]
-    fn full_page_settings_renders_all_panes_at_min_and_default_sizes() {
+    fn full_page_settings_renders_all_panes_without_truncating_descriptions() {
         let ctx = egui::Context::default();
-        let mut scene = Scene::open(Link::default());
+        theme::install_fonts(&ctx);
+        let mut scene = Scene::open(Link::parse("project=east&run=hero"));
         scene.open_settings();
         let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
         let mut local = Local::for_test();
+        local.data_dir = Some("/tmp/my store".into());
 
         for size in [[960.0, 600.0], [1440.0, 900.0]] {
-            for pane in [SettingsPane::General, SettingsPane::Shortcuts, SettingsPane::Environment] {
-                scene.settings_pane = pane;
-                scene.settings_search.clear();
-                render_once(&ctx, &mut scene, &mut session, &mut local, size);
+            scene.settings_pane = SettingsPane::General;
+            scene.settings_search.clear();
+            let texts = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
+            for want in ["Shortcut: Shift+T", "Shortcut: g", "Shortcut: Shift+P", "Shortcut: ?"] {
+                assert!(
+                    texts.iter().any(|(t, _)| t.contains(want)),
+                    "missing `{want}` at {size:?} (descriptions truncated)"
+                );
             }
-            scene.settings_search = "heatmap".into();
-            render_once(&ctx, &mut scene, &mut session, &mut local, size);
+            for pane in [SettingsPane::Shortcuts, SettingsPane::Environment] {
+                scene.settings_pane = pane;
+                let _ = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
+            }
+            scene.settings_search = "mcp".into();
+            let hits = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
+            assert!(
+                hits.iter().any(|(t, _)| t.contains("run_health(")),
+                "searching `mcp` must show registered `run_health` snippet"
+            );
+            assert!(
+                !hits.iter().any(|(t, _)| t.contains("trk_get_run") || t.contains("trk_list_runs")),
+                "must never emit unregistered trk_* MCP tool names"
+            );
             scene.settings_search = "no_such_setting_xyz".into();
-            render_once(&ctx, &mut scene, &mut session, &mut local, size);
+            let _ = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
         }
         assert!(scene.settings);
     }
 
     #[test]
-    fn reset_modified_restores_defaults_in_general_pane() {
-        let mut scene = Scene::open(Link::default());
+    fn clicking_controls_and_reset_modified_mutates_scene_and_scrolls_sections() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut scene = Scene::open(Link::parse("screen=run&project=east&run=hero"));
         scene.open_settings();
-        scene.theme = Theme::Light;
-        scene.colormap = Colormap::LogRatio;
-        scene.show_telemetry = true;
-        scene.help = true;
+        scene.snap = Some(17);
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let mut local = Local::for_test();
+        let size = [960.0, 600.0];
+
+        // Initial render: click Theme "Light" segment.
+        let texts = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
+        let light_pos = texts.iter().find(|(t, _)| t == "Light").expect("Light button").1.center();
+        let texts = click_at(&ctx, &mut scene, &mut session, &mut local, size, light_pos);
+        assert_eq!(scene.theme, Theme::Light);
         assert!(scene.has_modified_settings());
-        scene.reset_settings_defaults();
-        assert!(!scene.has_modified_settings());
+
+        // Click "Reset Modified" in the rendered header; clears theme AND pinned snapshot.
+        let reset_pos = texts.iter().find(|(t, _)| t == "Reset Modified").expect("Reset Modified button").1.center();
+        let texts = click_at(&ctx, &mut scene, &mut session, &mut local, size, reset_pos);
         assert_eq!(scene.theme, Theme::Dark);
-        assert_eq!(scene.colormap, Colormap::Inferno);
-        assert!(!scene.show_telemetry);
-        assert!(!scene.help);
+        assert_eq!(scene.snap, None, "Reset Modified must unpin snapshot");
+        assert!(!scene.has_modified_settings());
+
+        // Click "Workspace & Snapshot" in the left rail at 960x600 and verify the heading scrolls into view.
+        let ws_nav = texts.iter().find(|(t, _)| t == "Workspace & Snapshot").expect("Workspace nav").1.center();
+        let _ = click_at(&ctx, &mut scene, &mut session, &mut local, size, ws_nav);
+        let after = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
+        let ws_head = after.iter().find(|(t, _)| t == "WORKSPACE & SNAPSHOT").expect("Workspace heading").1;
+        assert!(ws_head.top() < 600.0, "Workspace heading should be visible at 960x600 (top={})", ws_head.top());
+
+        // Click "← Back to Curves" to exit Settings while preserving origin screen.
+        let back_pos = after.iter().find(|(t, _)| t == "← Back to Curves").expect("Back button").1.center();
+        let _ = click_at(&ctx, &mut scene, &mut session, &mut local, size, back_pos);
+        assert!(!scene.settings);
+        assert_eq!(scene.screen, Screen::Run);
     }
 }

@@ -249,6 +249,66 @@ pub fn build(d: &RunDetail, h: Option<&Health>, at: Place<'_>) -> Ledger {
     }
 }
 
+/// MCP tool names emitted by [`env_mcp_call`], kept in sync with `trk-mcp`.
+pub const ENV_MCP_TOOLS: [&str; 2] = ["run_health", "list_runs"];
+
+/// Minimal POSIX shell quoting: leaves safe tokens unquoted and wraps anything else in single quotes.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+'))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Builds a reproducible `trk query` command for the Settings → Environment pane.
+///
+/// Emits `--mode <mode>` whenever the active store is not `local` (the CLI default), emits
+/// `--mode file --data <dir>` when reading a directory directly, and shell-quotes path/project/run arguments.
+pub fn env_cli_command(
+    mode: &str,
+    data_dir: Option<&str>,
+    project: &str,
+    run: Option<&str>,
+    snap: Option<i64>,
+) -> String {
+    let mut parts = vec!["trk query".to_owned()];
+    if let Some(dir) = data_dir {
+        let effective_mode = if mode.is_empty() || mode == "local" { "file" } else { mode };
+        parts.push(format!("--mode {}", shell_quote(effective_mode)));
+        parts.push(format!("--data {}", shell_quote(dir)));
+    } else if !mode.is_empty() && mode != "local" {
+        parts.push(format!("--mode {}", shell_quote(mode)));
+    }
+    parts.push(format!("--project {}", shell_quote(project)));
+    if let Some(r) = run {
+        parts.push(format!("--run {}", shell_quote(r)));
+    }
+    if let Some(s) = snap {
+        parts.push(format!("--snap {s}"));
+    }
+    if run.is_some() {
+        parts.push("\"SELECT * FROM runs LIMIT 20\"".to_owned());
+    } else {
+        parts.push("\"SELECT name, state, step FROM runs LIMIT 20\"".to_owned());
+    }
+    parts.join(" ")
+}
+
+/// Builds a reproducible MCP tool call for the Settings → Environment pane using registered `trk-mcp` tool names.
+pub fn env_mcp_call(project: &str, run: Option<&str>, snap: Option<i64>) -> String {
+    let quoted = |s: &str| serde_json::Value::from(s).to_string();
+    match run {
+        Some(r) => match snap {
+            Some(s) => format!("run_health(project={}, run={}, snapshot={s})", quoted(project), quoted(r)),
+            None => format!("run_health(project={}, run={})", quoted(project), quoted(r)),
+        },
+        None => format!("list_runs(project={}, limit=20)", quoted(project)),
+    }
+}
+
 /// Summary for the Screen 2 context bar's clickable trust/ledger pill.
 ///
 /// Only reports `"● Healthy · Ledger"` when `/health` has returned [`Verdict::Verified`],
@@ -440,5 +500,31 @@ mod tests {
         };
         let p = trust_pill(&d, Ok(Some(&with_hits)), true, 3, 14, AT.now_ms);
         assert_eq!((p.label.as_str(), p.tone), ("× Ledger", Tone::Bad));
+    }
+
+    #[test]
+    fn env_cli_and_mcp_snippets_emit_valid_flags_and_quoting() {
+        // File store via direct --dir emits --mode file --data and quotes paths/names with spaces or quotes.
+        let cli = env_cli_command("file", Some("/tmp/my store"), "east's proj", Some("run 1"), Some(7));
+        assert_eq!(
+            cli,
+            "trk query --mode file --data '/tmp/my store' --project 'east'\\''s proj' --run 'run 1' --snap 7 \"SELECT * FROM runs LIMIT 20\""
+        );
+        // Cluster mode emits --mode cluster without --data.
+        assert_eq!(
+            env_cli_command("cluster", None, "east", None, None),
+            "trk query --mode cluster --project east \"SELECT name, state, step FROM runs LIMIT 20\""
+        );
+        // Local mode is the CLI default and omits --mode.
+        assert_eq!(
+            env_cli_command("local", None, "east", Some("hero"), None),
+            "trk query --project east --run hero \"SELECT * FROM runs LIMIT 20\""
+        );
+        // MCP snippets use registered tool names with JSON-escaped arguments.
+        assert_eq!(
+            env_mcp_call("east \"prod\"", Some("hero"), Some(12)),
+            "run_health(project=\"east \\\"prod\\\"\", run=\"hero\", snapshot=12)"
+        );
+        assert_eq!(env_mcp_call("east", None, None), "list_runs(project=\"east\", limit=20)");
     }
 }

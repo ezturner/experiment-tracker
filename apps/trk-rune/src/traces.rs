@@ -91,26 +91,16 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
     for t in &detail.traces {
         let step = t.step;
         let active = s.derived.traces.step == Some(step);
-        left = left.child(
-            row()
-                .key(format!("trace-step-{step}"))
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if active { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.traces.open(step);
-                    s.mark_dirty();
-                })
-                .child(text(format!("step {}", format::steps(step))).font(font::TICK).color(if active {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
+        left = left.child(chip_btn(
+            format!("trace-step-{step}"),
+            format!("step {}", format::steps(step)),
+            active,
+            c,
+            move |s: &mut AppState| {
+                s.scene.traces.open(step);
+                s.mark_dirty();
+            },
+        ));
     }
 
     if let Some(diag) = &s.derived.traces.diagnosis {

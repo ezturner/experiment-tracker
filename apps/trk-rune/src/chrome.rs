@@ -234,9 +234,10 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
             |s: &mut AppState| {
                 s.scene.display_menu = !s.scene.display_menu;
                 if s.scene.display_menu {
-                    s.scene.close_settings();
+                    s.close_settings();
+                } else {
+                    s.mark_dirty();
                 }
-                s.mark_dirty();
             },
         ));
     }
@@ -250,8 +251,7 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
         .items_center()
         .hover(c.bg_hover)
         .on_press(|s: &mut AppState| {
-            s.scene.toggle_settings();
-            s.mark_dirty();
+            s.toggle_settings();
         })
         .child(gear_icon(if in_settings { c.accent_active } else { c.ink_secondary }))
         .child(text("Settings").font(font::UI).color(if in_settings { c.ink_primary } else { c.ink_secondary }));
@@ -272,6 +272,16 @@ pub fn top_bar(s: &AppState, c: &Colors) -> El {
         .child(right)
 }
 
+/// Wraps segmented buttons inside a crisp `4 px` rounded bordered frame, clipping child fills to the inner radius
+/// so square segment backgrounds never overwrite the outer rounded border.
+pub fn seg_group(items: Vec<El>, c: &Colors) -> El {
+    let mut inner = row().items_center().clip_rounded((radius::CONTROL - 1.0).max(0.0));
+    for item in items {
+        inner = inner.child(item);
+    }
+    row().radius(radius::CONTROL).border(1.0, c.hairline_strong).padding(1.0).fill(c.bg_panel).child(inner)
+}
+
 pub fn seg_btn(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -282,7 +292,7 @@ pub fn seg_btn(
     let mut b = row()
         .key(key.into())
         .role("button")
-        .h(22.0)
+        .h(20.0)
         .px(8.0)
         .items_center()
         .fill(if active { c.accent_tint } else { c.bg_canvas })
@@ -306,7 +316,7 @@ pub fn seg_btn_with_swatch(
     let mut b = row()
         .key(key.into())
         .role("button")
-        .h(26.0)
+        .h(24.0)
         .px(9.0)
         .gap(6.0)
         .items_center()
@@ -330,55 +340,64 @@ pub fn display_panel(s: &AppState, c: &Colors) -> Option<El> {
     }
     let mut controls = row().items_center().gap(16.0).min_w(0.0).shrink();
     let labelled = |lbl: &'static str, ctrl: El| {
-        row().items_center().gap(6.0).child(text(lbl).font(font::SMALL).color(c.ink_muted)).child(ctrl)
+        row().items_center().gap(6.0).child(text(lbl).font(font::SMALL).color(c.ink_secondary)).child(ctrl)
     };
 
     match s.scene.screen {
         Screen::Run => {
-            let mut view_seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
-            for (v, lbl) in
+            let view_seg = seg_group(
                 [(ViewName::Lineage, "Lineage"), (ViewName::Execution, "Exec"), (ViewName::AllAttempts, "All")]
-            {
-                view_seg = view_seg.child(seg_btn(format!("disp-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
-                    s.scene.view = v;
-                    s.mark_dirty();
-                }));
-            }
-            let band_seg = row()
-                .radius(radius::CONTROL)
-                .border(1.0, c.hairline_strong)
-                .child(seg_btn("disp-band-bands", "Bands", s.scene.band == BandMode::Bands, c, |s| {
-                    s.scene.band = BandMode::Bands;
-                    s.scene.writer = None;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-band-ranks", "Ranks", s.scene.band == BandMode::Ranks, c, |s| {
-                    s.scene.band = BandMode::Ranks;
-                    s.scene.writer = None;
-                    s.mark_dirty();
-                }));
-            let heat_seg = row()
-                .radius(radius::CONTROL)
-                .border(1.0, c.hairline_strong)
-                .child(seg_btn("disp-heat-on", "On", s.scene.heatmap, c, |s| {
-                    s.scene.heatmap = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-heat-off", "Off", !s.scene.heatmap, c, |s| {
-                    s.scene.heatmap = false;
-                    s.mark_dirty();
-                }));
-            let tree_seg = row()
-                .radius(radius::CONTROL)
-                .border(1.0, c.hairline_strong)
-                .child(seg_btn("disp-tree-on", "On", s.scene.tree, c, |s| {
-                    s.scene.tree = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-tree-off", "Off", !s.scene.tree, c, |s| {
-                    s.scene.tree = false;
-                    s.mark_dirty();
-                }));
+                    .into_iter()
+                    .map(|(v, lbl)| {
+                        seg_btn(format!("disp-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
+                            s.scene.view = v;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let band_seg = seg_group(
+                vec![
+                    seg_btn("disp-band-bands", "Bands", s.scene.band == BandMode::Bands, c, |s| {
+                        s.scene.band = BandMode::Bands;
+                        s.scene.writer = None;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-band-ranks", "Ranks", s.scene.band == BandMode::Ranks, c, |s| {
+                        s.scene.band = BandMode::Ranks;
+                        s.scene.writer = None;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
+            let heat_seg = seg_group(
+                vec![
+                    seg_btn("disp-heat-on", "On", s.scene.heatmap, c, |s| {
+                        s.scene.heatmap = true;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-heat-off", "Off", !s.scene.heatmap, c, |s| {
+                        s.scene.heatmap = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
+            let tree_seg = seg_group(
+                vec![
+                    seg_btn("disp-tree-on", "On", s.scene.tree, c, |s| {
+                        s.scene.tree = true;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-tree-off", "Off", !s.scene.tree, c, |s| {
+                        s.scene.tree = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
             controls = controls
                 .child(labelled("Attempt", view_seg))
                 .child(labelled("Series", band_seg))
@@ -386,109 +405,126 @@ pub fn display_panel(s: &AppState, c: &Colors) -> Option<El> {
                 .child(labelled("Tree", tree_seg));
         }
         Screen::Routing => {
-            let mut view_seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
-            for (v, lbl) in
+            let view_seg = seg_group(
                 [(ViewName::Lineage, "Lineage"), (ViewName::Execution, "Exec"), (ViewName::AllAttempts, "All")]
-            {
-                view_seg = view_seg.child(seg_btn(format!("disp-r-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
-                    s.scene.view = v;
-                    s.mark_dirty();
-                }));
-            }
-            let mut cmap_seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
-            for map in Colormap::ALL {
-                cmap_seg = cmap_seg.child(seg_btn(
-                    format!("disp-r-cmap-{}", map.name()),
-                    map.name(),
-                    s.scene.colormap == map,
-                    c,
-                    move |s| {
-                        s.scene.colormap = map;
-                        s.mark_dirty();
-                    },
-                ));
-            }
+                    .into_iter()
+                    .map(|(v, lbl)| {
+                        seg_btn(format!("disp-r-view-{lbl}"), lbl, s.scene.view == v, c, move |s| {
+                            s.scene.view = v;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let cmap_seg = seg_group(
+                Colormap::ALL
+                    .into_iter()
+                    .map(|map| {
+                        seg_btn(
+                            format!("disp-r-cmap-{}", map.name()),
+                            map.name(),
+                            s.scene.colormap == map,
+                            c,
+                            move |s| {
+                                s.scene.colormap = map;
+                                s.mark_dirty();
+                            },
+                        )
+                    })
+                    .collect(),
+                c,
+            );
             controls = controls.child(labelled("Attempt", view_seg)).child(labelled("Palette", cmap_seg));
         }
         Screen::Compare => {
-            let mut align_seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
-            for (a, lbl) in [(Align::Step, "Step"), (Align::Fork, "Fork"), (Align::Tokens, "Tokens")] {
-                align_seg = align_seg.child(seg_btn(
-                    format!("disp-c-align-{lbl}"),
-                    lbl,
-                    s.scene.compare.align == a,
-                    c,
-                    move |s| {
-                        s.scene.compare.align = a;
+            let align_seg = seg_group(
+                [(Align::Step, "Step"), (Align::Fork, "Fork"), (Align::Tokens, "Tokens")]
+                    .into_iter()
+                    .map(|(a, lbl)| {
+                        seg_btn(format!("disp-c-align-{lbl}"), lbl, s.scene.compare.align == a, c, move |s| {
+                            s.scene.compare.align = a;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let cfg_seg = seg_group(
+                vec![
+                    seg_btn("disp-c-cfg-on", "On", s.scene.compare.config, c, |s| {
+                        s.scene.compare.config = true;
                         s.mark_dirty();
-                    },
-                ));
-            }
-            let cfg_seg = row()
-                .radius(radius::CONTROL)
-                .border(1.0, c.hairline_strong)
-                .child(seg_btn("disp-c-cfg-on", "On", s.scene.compare.config, c, |s| {
-                    s.scene.compare.config = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-c-cfg-off", "Off", !s.scene.compare.config, c, |s| {
-                    s.scene.compare.config = false;
-                    s.mark_dirty();
-                }));
-            let delta_seg = row()
-                .radius(radius::CONTROL)
-                .border(1.0, c.hairline_strong)
-                .child(seg_btn("disp-c-delta-on", "On", s.scene.compare.delta, c, |s| {
-                    s.scene.compare.delta = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-c-delta-off", "Off", !s.scene.compare.delta, c, |s| {
-                    s.scene.compare.delta = false;
-                    s.mark_dirty();
-                }));
+                    }),
+                    seg_btn("disp-c-cfg-off", "Off", !s.scene.compare.config, c, |s| {
+                        s.scene.compare.config = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
+            let delta_seg = seg_group(
+                vec![
+                    seg_btn("disp-c-delta-on", "On", s.scene.compare.delta, c, |s| {
+                        s.scene.compare.delta = true;
+                        s.mark_dirty();
+                    }),
+                    seg_btn("disp-c-delta-off", "Off", !s.scene.compare.delta, c, |s| {
+                        s.scene.compare.delta = false;
+                        s.mark_dirty();
+                    }),
+                ],
+                c,
+            );
             controls = controls
                 .child(labelled("Align", align_seg))
                 .child(labelled("Config Diff", cfg_seg))
                 .child(labelled("B − A", delta_seg));
         }
         Screen::Evals => {
-            let mut mode_seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
-            for m in EvalMode::ALL {
-                mode_seg = mode_seg.child(seg_btn(
-                    format!("disp-e-mode-{}", m.word()),
-                    m.label(),
-                    s.scene.evals.mode == m,
-                    c,
-                    move |s| {
-                        s.scene.evals.mode = m;
+            let mode_seg = seg_group(
+                EvalMode::ALL
+                    .into_iter()
+                    .map(|m| {
+                        seg_btn(format!("disp-e-mode-{}", m.word()), m.label(), s.scene.evals.mode == m, c, move |s| {
+                            s.scene.evals.mode = m;
+                            s.mark_dirty();
+                        })
+                    })
+                    .collect(),
+                c,
+            );
+            let sort_seg = seg_group(
+                EvalSort::ALL
+                    .into_iter()
+                    .map(|st| {
+                        seg_btn(
+                            format!("disp-e-sort-{}", st.word()),
+                            st.label(),
+                            s.scene.evals.sort == st,
+                            c,
+                            move |s| {
+                                s.scene.evals.sort = st;
+                                s.mark_dirty();
+                            },
+                        )
+                    })
+                    .collect(),
+                c,
+            );
+            let drawer_seg = seg_group(
+                vec![
+                    seg_btn("disp-e-drawer-on", "On", s.scene.evals.drawer, c, |s| {
+                        s.scene.evals.drawer = true;
                         s.mark_dirty();
-                    },
-                ));
-            }
-            let mut sort_seg = row().radius(radius::CONTROL).border(1.0, c.hairline_strong);
-            for st in EvalSort::ALL {
-                sort_seg = sort_seg.child(seg_btn(
-                    format!("disp-e-sort-{}", st.word()),
-                    st.label(),
-                    s.scene.evals.sort == st,
-                    c,
-                    move |s| {
-                        s.scene.evals.sort = st;
+                    }),
+                    seg_btn("disp-e-drawer-off", "Off", !s.scene.evals.drawer, c, |s| {
+                        s.scene.evals.drawer = false;
                         s.mark_dirty();
-                    },
-                ));
-            }
-            let drawer_seg = row()
-                .radius(radius::CONTROL)
-                .border(1.0, c.hairline_strong)
-                .child(seg_btn("disp-e-drawer-on", "On", s.scene.evals.drawer, c, |s| {
-                    s.scene.evals.drawer = true;
-                    s.mark_dirty();
-                }))
-                .child(seg_btn("disp-e-drawer-off", "Off", !s.scene.evals.drawer, c, |s| {
-                    s.scene.evals.drawer = false;
-                    s.mark_dirty();
-                }));
+                    }),
+                ],
+                c,
+            );
             controls = controls
                 .child(labelled("Values", mode_seg))
                 .child(labelled("Sort", sort_seg))
