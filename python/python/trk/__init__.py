@@ -23,7 +23,7 @@ from trk._native import (
     sync_spool,
 )
 from trk._run import Run, init, login, sync
-from trk._types import AlertLevel, Artifact, Config, Histogram, Image, Settings, Summary, Table
+from trk._types import AlertLevel, Artifact, Config, Histogram, Image, Routing, Settings, Summary, Table
 
 install_wandb_shim = wandb.install
 uninstall_wandb_shim = wandb.uninstall
@@ -37,6 +37,7 @@ __all__ = [
     "Histogram",
     "Image",
     "InvalidArgumentError",
+    "Routing",
     "Run",
     "RunHandle",
     "ServerError",

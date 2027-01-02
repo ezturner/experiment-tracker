@@ -11,8 +11,8 @@ use pyo3::{
 };
 use std::{fs::File, io::Read, path::PathBuf, time::Duration};
 use trk_client::{
-    ClientConfig, ClientError, DEFAULT_FINISH_TIMEOUT, DEFAULT_FLUSH_INTERVAL, DEFAULT_MAX_BATCH_POINTS, RunHandle,
-    SyncOptions, SyncStats, sync_spool_with_options,
+    ClientConfig, ClientError, DEFAULT_FINISH_TIMEOUT, DEFAULT_FLUSH_INTERVAL, DEFAULT_MAX_BATCH_POINTS, ForkSpec,
+    RunHandle, SchemaOrPlacementSpec, SyncOptions, SyncStats, WalFixedCounts, sync_spool_with_options,
 };
 
 create_exception!(trk._native, TrkError, PyException, "Base exception for trk SDK errors.");
@@ -187,6 +187,9 @@ impl PyRunHandle {
         notes = None,
         group = None,
         tags = None,
+        fork_from = None,
+        fork_step = None,
+        fork_pinned_snapshot = None,
         writer_label = None,
         client_attempt_token = None,
         offline = false,
@@ -207,6 +210,9 @@ impl PyRunHandle {
         notes: Option<String>,
         group: Option<String>,
         tags: Option<Vec<String>>,
+        fork_from: Option<String>,
+        fork_step: Option<i64>,
+        fork_pinned_snapshot: Option<i64>,
         writer_label: Option<String>,
         client_attempt_token: Option<String>,
         offline: bool,
@@ -232,6 +238,20 @@ impl PyRunHandle {
         if let Some(t) = tags {
             cfg.tags = t;
         }
+        cfg.fork_from = match (fork_from, fork_step, fork_pinned_snapshot) {
+            (Some(parent_run), Some(fork_step_inclusive), pinned_snapshot) => {
+                Some(ForkSpec { parent_run, fork_step_inclusive, pinned_snapshot })
+            }
+            (Some(_), None, _) => {
+                return Err(InvalidArgumentError::new_err("fork_step is required when fork_from is set"));
+            }
+            (None, Some(_), _) | (None, None, Some(_)) => {
+                return Err(InvalidArgumentError::new_err(
+                    "fork_from is required when fork_step or fork_pinned_snapshot is set",
+                ));
+            }
+            (None, None, None) => None,
+        };
         if let Some(label) = writer_label {
             cfg.writer_label = label;
         }
@@ -268,6 +288,89 @@ impl PyRunHandle {
         let owned = extract_metrics(metrics)?;
         let refs: Vec<(&str, f64)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         self.inner.log_wall_time(time_ms, &refs).map_err(to_py_err)
+    }
+
+    /// Appends a single histogram count vector at `step` to the local WAL.
+    #[pyo3(signature = (step, metric, edges, counts, *, time_ms = None))]
+    fn log_histogram(
+        &self,
+        step: i64,
+        metric: &str,
+        edges: Vec<f64>,
+        counts: Vec<u64>,
+        time_ms: Option<i64>,
+    ) -> PyResult<u64> {
+        let entry = WalFixedCounts {
+            metric: metric.to_owned(),
+            spec: SchemaOrPlacementSpec::Histogram { edges },
+            placement: None,
+            counts,
+        };
+        self.inner.log_fixed_counts(step, time_ms, &[entry]).map_err(to_py_err)
+    }
+
+    /// Appends a batch of histogram count vectors at `step` in one WAL frame.
+    #[pyo3(signature = (step, items, *, time_ms = None))]
+    fn log_histogram_batch(
+        &self,
+        step: i64,
+        items: Vec<(String, Vec<f64>, Vec<u64>)>,
+        time_ms: Option<i64>,
+    ) -> PyResult<u64> {
+        let entries: Vec<WalFixedCounts> = items
+            .into_iter()
+            .map(|(metric, edges, counts)| WalFixedCounts {
+                metric,
+                spec: SchemaOrPlacementSpec::Histogram { edges },
+                placement: None,
+                counts,
+            })
+            .collect();
+        self.inner.log_fixed_counts(step, time_ms, &entries).map_err(to_py_err)
+    }
+
+    /// Appends MoE expert routing counts (and optional physical-to-logical `placement`) at `step`
+    /// to the local WAL.
+    #[pyo3(signature = (step, metric, counts, *, placement = None, time_ms = None))]
+    fn log_routing(
+        &self,
+        step: i64,
+        metric: &str,
+        counts: Vec<u64>,
+        placement: Option<Vec<u32>>,
+        time_ms: Option<i64>,
+    ) -> PyResult<u64> {
+        let experts = u32::try_from(counts.len())
+            .map_err(|_| InvalidArgumentError::new_err("routing counts length exceeds u32::MAX"))?;
+        let entry = WalFixedCounts {
+            metric: metric.to_owned(),
+            spec: SchemaOrPlacementSpec::Routing { experts },
+            placement,
+            counts,
+        };
+        self.inner.log_fixed_counts(step, time_ms, &[entry]).map_err(to_py_err)
+    }
+
+    /// Appends a batch of MoE expert routing counts (e.g. all 48 layers) at `step` in one WAL frame.
+    #[pyo3(signature = (step, items, *, time_ms = None))]
+    fn log_routing_batch(
+        &self,
+        step: i64,
+        items: Vec<(String, Vec<u64>, Option<Vec<u32>>)>,
+        time_ms: Option<i64>,
+    ) -> PyResult<u64> {
+        let mut entries = Vec::with_capacity(items.len());
+        for (metric, counts, placement) in items {
+            let experts = u32::try_from(counts.len())
+                .map_err(|_| InvalidArgumentError::new_err("routing counts length exceeds u32::MAX"))?;
+            entries.push(WalFixedCounts {
+                metric,
+                spec: SchemaOrPlacementSpec::Routing { experts },
+                placement,
+                counts,
+            });
+        }
+        self.inner.log_fixed_counts(step, time_ms, &entries).map_err(to_py_err)
     }
 
     /// Waits up to `timeout_secs` for all currently logged records to be acknowledged.

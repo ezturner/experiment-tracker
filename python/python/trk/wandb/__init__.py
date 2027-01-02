@@ -20,7 +20,7 @@ from typing import Any
 from trk._errors import TrkError
 from trk._native import __version__
 from trk._run import Run, login
-from trk._types import AlertLevel, Artifact, Config, Histogram, Image, Settings, Summary, Table
+from trk._types import AlertLevel, Artifact, Config, Histogram, Image, Routing, Settings, Summary, Table
 
 Error = TrkError
 
@@ -32,6 +32,7 @@ __all__ = [
     "Error",
     "Histogram",
     "Image",
+    "Routing",
     "Run",
     "Settings",
     "Summary",
@@ -44,6 +45,7 @@ __all__ = [
     "install",
     "log",
     "log_artifact",
+    "log_routing",
     "login",
     "run",
     "save",
@@ -206,7 +208,6 @@ def init(
     _ = (magic, anonymous, allow_val_change, force, save_code)
 
     for opt_name, opt_val in (
-        ("fork_from", fork_from),
         ("resume_from", resume_from),
         ("tensorboard", tensorboard),
         ("sync_tensorboard", sync_tensorboard),
@@ -229,6 +230,9 @@ def init(
     trk_attempt_token = kwargs.pop("client_attempt_token", None)
     trk_spool_dir = kwargs.pop("spool_dir", None)
     trk_leader = kwargs.pop("leader", True)
+    trk_fork_step = kwargs.pop("fork_step", None)
+    trk_fork_pinned_snapshot = kwargs.pop("fork_pinned_snapshot", None)
+    trk_history_parent = kwargs.pop("history_parent", None)
     if kwargs:
         unknown = ", ".join(sorted(kwargs))
         raise TypeError(f"wandb.init() got unexpected keyword argument(s): {unknown}")
@@ -279,6 +283,10 @@ def init(
         client_attempt_token=trk_attempt_token,
         spool_dir=trk_spool_dir,
         leader=trk_leader,
+        fork_from=fork_from,
+        fork_step=trk_fork_step,
+        fork_pinned_snapshot=trk_fork_pinned_snapshot,
+        history_parent=trk_history_parent,
         on_finish=None if create_detached else _clear_active_run,
     )
     if not create_detached:
@@ -293,6 +301,19 @@ def log(
     sync: bool | None = None,
 ) -> None:
     _require_run("log").log(data, step=step, commit=commit, sync=sync)
+
+
+def log_routing(
+    step: int,
+    metric_or_counts: str | Mapping[str, Routing | Sequence[Any]],
+    counts: Sequence[Any] | Routing | None = None,
+    *,
+    placement: Sequence[int] | None = None,
+    time_ms: int | None = None,
+) -> int:
+    return _require_run("log_routing").log_routing(
+        step, metric_or_counts, counts, placement=placement, time_ms=time_ms
+    )
 
 
 def finish(exit_code: int = 0, quiet: bool | None = None, timeout: float | None = None) -> None:

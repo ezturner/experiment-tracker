@@ -928,6 +928,117 @@ class Histogram:
         return f"Histogram(bins={len(self.histogram)}, total={sum(self.histogram)})"
 
 
+_MAX_U64 = (1 << 64) - 1
+
+
+def _coerce_1d_sequence(obj: Any, name: str) -> list[Any]:
+    if obj is None or isinstance(obj, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{name} must be a non-empty 1-D sequence")
+    if hasattr(obj, "detach"):
+        obj = obj.detach()
+    if hasattr(obj, "cpu"):
+        obj = obj.cpu()
+    if hasattr(obj, "tolist") and callable(obj.tolist):
+        obj = obj.tolist()
+    if not isinstance(obj, Sequence) or isinstance(obj, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a non-empty 1-D sequence")
+    out = list(obj)
+    if not out:
+        raise ValueError(f"{name} cannot be empty")
+    return out
+
+
+class Routing:
+    """First-class MoE expert routing counts backed by `trk` `Routing` schemas and `fixed_counts`.
+
+    Accepts a 1-D sequence / NumPy array / PyTorch tensor of non-negative integer token counts
+    per expert, plus an optional physical-to-logical `placement` permutation (`logical[p]`).
+    """
+
+    _trk_media_type = "routing"
+
+    def __init__(
+        self,
+        counts: Sequence[Any] | Any,
+        *,
+        placement: Sequence[int] | Any | None = None,
+    ) -> None:
+        raw_counts = _coerce_1d_sequence(counts, "Routing counts")
+        parsed_counts: list[int] = []
+        for item in raw_counts:
+            if isinstance(item, bool):
+                raise ValueError(f"Routing counts must be non-negative integers, got bool {item!r}")
+            if isinstance(item, int):
+                val = item
+            else:
+                num = coerce_scalar(item)
+                if num is None or not math.isfinite(num) or not num.is_integer():
+                    raise ValueError(f"Routing counts must be non-negative integers, got {item!r}")
+                val = int(num)
+            if val < 0 or val > _MAX_U64:
+                raise ValueError(f"Routing count {val} out of uint64 range [0, 2^64 - 1]")
+            parsed_counts.append(val)
+
+        self.counts: list[int] = parsed_counts
+        self.experts: int = len(parsed_counts)
+
+        if placement is not None:
+            raw_plac = _coerce_1d_sequence(placement, "Routing placement")
+            if len(raw_plac) != self.experts:
+                raise ValueError(
+                    f"Routing placement length {len(raw_plac)} must match experts count {self.experts}"
+                )
+            parsed_plac: list[int] = []
+            seen: set[int] = set()
+            for item in raw_plac:
+                if isinstance(item, bool):
+                    raise ValueError(f"Routing placement entries must be integers, got bool {item!r}")
+                if isinstance(item, int):
+                    idx = item
+                else:
+                    num = coerce_scalar(item)
+                    if num is None or not math.isfinite(num) or not num.is_integer():
+                        raise ValueError(f"Routing placement entries must be integers, got {item!r}")
+                    idx = int(num)
+                if idx < 0 or idx >= self.experts or idx in seen:
+                    raise ValueError(
+                        f"Routing placement must be a permutation of 0..{self.experts - 1}, got {raw_plac!r}"
+                    )
+                seen.add(idx)
+                parsed_plac.append(idx)
+            self.placement: list[int] | None = parsed_plac
+        else:
+            self.placement = None
+
+    def to_schema_spec(self) -> dict[str, Any]:
+        """Returns a `trk-core::SchemaOrPlacementSpec::Routing` JSON payload."""
+        return {"type": "routing", "experts": self.experts}
+
+    def to_placement_spec(self) -> dict[str, Any] | None:
+        """Returns a `trk-core::SchemaOrPlacementSpec::Placement` JSON payload if set."""
+        if self.placement is None:
+            return None
+        return {"type": "placement", "logical": list(self.placement)}
+
+    def to_json_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "_type": "routing",
+            "experts": self.experts,
+            "counts": list(self.counts),
+        }
+        if self.placement is not None:
+            out["placement"] = list(self.placement)
+        return out
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Routing):
+            return NotImplemented
+        return self.counts == other.counts and self.placement == other.placement
+
+    def __repr__(self) -> str:
+        return f"Routing(experts={self.experts}, total={sum(self.counts)}, placement={self.placement is not None})"
+
+
 @dataclass
 class ArtifactEntry:
     path: str

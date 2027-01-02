@@ -396,6 +396,27 @@ class TrkHttpClient:
         q = f"?snapshot={int(snapshot)}" if snapshot is not None else ""
         return self.request_json("GET", f"/v1/projects/{project}/runs/{run}/health{q}")
 
+    def query(
+        self,
+        project: str,
+        run: str,
+        request: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, str], bytes]:
+        """Executes `POST /v1/projects/{project}/runs/{run}/query`, returning `(headers, arrow_ipc_bytes)`."""
+        check_slug("project", project)
+        check_slug("run", run)
+        body = json.dumps(to_json_safe(request), allow_nan=False).encode("utf-8")
+        _, hdrs, raw = self._request_raw(
+            "POST",
+            f"/v1/projects/{project}/runs/{run}/query",
+            body=body,
+            content_type="application/json",
+            timeout=timeout,
+        )
+        return hdrs, raw
+
     def query_sql(
         self,
         sql: str,

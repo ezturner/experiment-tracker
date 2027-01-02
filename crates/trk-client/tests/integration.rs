@@ -2755,3 +2755,54 @@ async fn wal_v2_counts_trace_rollouts_console_repro_fork_and_hw_telemetry() {
 
     server.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_counts_routing_histogram_and_fork_online_and_offline_sync() {
+    let (_d, server, url) = start_server(None).await;
+
+    // 1. Parent run: online scalars + histogram + MoE routing with placement.
+    let sp_parent = tempfile::tempdir().unwrap();
+    let mut cfg = ClientConfig::new(&url, "fc-proj", "parent", sp_parent.path());
+    cfg.flush_interval = Duration::from_millis(25);
+    let h = RunHandle::open(cfg).unwrap();
+    for step in 0..6i64 {
+        h.log_point(step, "train/loss", 2.0 - step as f64 * 0.1).unwrap();
+        h.log_histogram(step, "grad/hist", &[0.0, 0.5, 1.0], &[step as u64 + 1, step as u64 + 2]).unwrap();
+        let plac = (step >= 3).then_some(&[2u32, 0, 3, 1][..]);
+        h.log_routing(step, "moe/layer_0/expert_counts", &[10, 20, 30, 40], plac).unwrap();
+    }
+    let fin = h.finish(Duration::from_secs(10)).unwrap();
+    assert!(fin.is_drained() && fin.run_finished && fin.last_error.is_none(), "{fin:?}");
+
+    let d = http_get_json(&format!("{url}/v1/projects/fc-proj/runs/parent"), None).await;
+    assert_eq!(metric_samples(&d, "train/loss"), 6);
+    assert_eq!(metric_samples(&d, "grad/hist"), 6);
+    assert_eq!(metric_samples(&d, "moe/layer_0/expert_counts"), 6);
+    assert_eq!(d["schemas"].as_array().unwrap().len(), 3);
+
+    // 2. Offline forked child with routing + histogram -> synced via `sync_spool_with_options`.
+    let sp_child = tempfile::tempdir().unwrap();
+    let mut child_cfg = ClientConfig::new("", "fc-proj", "child-off", sp_child.path());
+    child_cfg.offline = true;
+    child_cfg.fork_from =
+        Some(trk_client::ForkSpec { parent_run: "parent".into(), fork_step_inclusive: 3, pinned_snapshot: None });
+    let ch = RunHandle::open(child_cfg).unwrap();
+    for step in 4..8i64 {
+        ch.log_point(step, "train/loss", 1.5 - step as f64 * 0.05).unwrap();
+        ch.log_routing(step, "moe/layer_0/expert_counts", &[1, 2, 3, 5_000_000_000], None).unwrap();
+    }
+    ch.close(Duration::from_secs(5)).unwrap();
+
+    let opts = SyncOptions { mark_finished: true, ..SyncOptions::default() };
+    let sy = sync_spool_with_options(sp_child.path(), Some(&url), None, opts).unwrap();
+    assert!(sy.is_drained() && sy.run_finished && sy.last_error.is_none(), "{sy:?}");
+
+    let cd = http_get_json(&format!("{url}/v1/projects/fc-proj/runs/child-off"), None).await;
+    assert_eq!(cd["parent"]["name"].as_str(), Some("parent"));
+    assert_eq!(cd["parent"]["fork_step"].as_i64(), Some(3));
+    assert_eq!(visible_lineage_samples(&url, "fc-proj", "child-off", "train/loss").await, 8);
+    // Fork inherits parent's routing counts (steps 0..=3) + child's (steps 4..=7) = 8 samples.
+    assert_eq!(metric_samples(&cd, "moe/layer_0/expert_counts"), 8);
+
+    server.stop().await.unwrap();
+}

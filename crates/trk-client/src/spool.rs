@@ -5,11 +5,13 @@ use crate::error::{ClientError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+use trk_core::SchemaOrPlacementSpec;
 
 pub const META_FILE: &str = "meta.json";
 pub const CURSOR_FILE: &str = "cursor.json";
@@ -22,13 +24,55 @@ pub const WAL_MAGIC: [u8; 4] = *b"TRKW";
 pub const WAL_FRAME_HEADER_LEN: usize = 4 + 4 + 32;
 pub const WAL_RECORD_VERSION: u8 = 1;
 pub const WAL_RECORD_VERSION_V2: u8 = 2;
+pub const WAL_RECORD_VERSION_V3: u8 = 3;
 pub const MAX_WAL_FRAME_LEN: usize = 32 << 20;
 const BATCH_PLAN_ENTRY_LEN: usize = 32;
 
 const FLAG_HAS_STEP: u8 = 1 << 0;
 const FLAG_HAS_TIME_MS: u8 = 1 << 1;
 
+const SCHEMA_TAG_HISTOGRAM: u8 = 0;
+const SCHEMA_TAG_ROUTING: u8 = 1;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One fixed-width count sample (`Histogram` or MoE `Routing`, with optional physical-to-logical
+/// `Placement`) stored durably in `spool.wal` and uploaded in binary `TRKB` batches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WalFixedCounts {
+    pub metric: String,
+    pub spec: SchemaOrPlacementSpec,
+    pub placement: Option<Vec<u32>>,
+    pub counts: Vec<u64>,
+}
+
+/// Deterministic cache key for a [`SchemaOrPlacementSpec`] persisted in `SpoolMeta::schema_ids`.
+pub fn schema_cache_key(spec: &SchemaOrPlacementSpec) -> String {
+    match spec {
+        SchemaOrPlacementSpec::Histogram { edges } => {
+            let mut s = String::from("H:");
+            for (i, &e) in edges.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let bits = if e == 0.0 { 0.0f64.to_bits() } else { e.to_bits() };
+                let _ = write!(&mut s, "{bits:016x}");
+            }
+            s
+        }
+        SchemaOrPlacementSpec::Routing { experts } => format!("R:{experts}"),
+        SchemaOrPlacementSpec::Placement { logical } => {
+            let mut s = String::from("P:");
+            for (i, &l) in logical.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(&mut s, "{l}");
+            }
+            s
+        }
+    }
+}
 
 /// Clock axis for a scalar metric (step-indexed vs wall-time-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +239,8 @@ pub struct StoreProgress {
     #[serde(default)]
     pub metric_ids: BTreeMap<String, i32>,
     #[serde(default)]
+    pub schema_ids: BTreeMap<String, u32>,
+    #[serde(default)]
     pub rejected_metrics: BTreeSet<String>,
     #[serde(default)]
     pub run_finished: bool,
@@ -248,7 +294,15 @@ pub struct WalRecord {
     pub step: Option<i64>,
     pub time_ms: Option<i64>,
     pub points: Vec<(String, f64)>,
-    pub extra: Option<WalExtra>,
+    pub fixed_counts: Vec<WalFixedCounts>,
+    pub extra: Option<Box<WalExtra>>,
+}
+
+impl WalRecord {
+    /// Total number of scalar points plus fixed-count samples in this record.
+    pub fn sample_count(&self) -> usize {
+        self.points.len() + self.fixed_counts.len()
+    }
 }
 
 /// Details of mid-file corruption when an intact frame follows damaged bytes.
@@ -689,7 +743,120 @@ pub fn encode_wal_extra_frame(seq: u64, extra: &WalExtra, out: &mut Vec<u8>) -> 
     Ok(())
 }
 
-/// Decodes a verified v1 or v2 payload slice into a [`WalRecord`]. Returns `None` on malformed bytes.
+/// Encodes a `TRKW` WAL v3 binary frame carrying optional scalar metrics and batched
+/// [`WalFixedCounts`] entries (e.g. all 48 MoE layers in one frame). Scalar-only records
+/// emit `WAL_RECORD_VERSION` (v1) for byte-level backwards compatibility.
+pub fn encode_wal_frame_v3(
+    seq: u64,
+    step: Option<i64>,
+    time_ms: Option<i64>,
+    metrics: &[(&str, f64)],
+    fixed_counts: &[WalFixedCounts],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if fixed_counts.is_empty() {
+        return encode_wal_frame(seq, step, time_ms, metrics, out);
+    }
+    let total_samples = metrics.len().saturating_add(fixed_counts.len());
+    if total_samples > trk_core::frame::MAX_POINTS {
+        return Err(ClientError::Invalid(format!(
+            "record has {total_samples} samples, exceeding max {}",
+            trk_core::frame::MAX_POINTS
+        )));
+    }
+    let mut approx_payload: usize = 1 + 1 + 8 + 8 + 8 + 4 + 4;
+    for &(name, _) in metrics {
+        approx_payload = approx_payload.saturating_add(4 + name.len() + 8);
+    }
+    for fc in fixed_counts {
+        approx_payload = approx_payload.saturating_add(4 + fc.metric.len() + 1);
+        match &fc.spec {
+            SchemaOrPlacementSpec::Histogram { edges } => {
+                approx_payload = approx_payload.saturating_add(4 + edges.len().saturating_mul(8));
+            }
+            SchemaOrPlacementSpec::Routing { .. } => {
+                approx_payload = approx_payload.saturating_add(4);
+            }
+            SchemaOrPlacementSpec::Placement { .. } => {
+                return Err(ClientError::Invalid(
+                    "fixed_counts spec must be Histogram or Routing (pass Placement via `placement`)".into(),
+                ));
+            }
+        }
+        let plac_len = fc.placement.as_ref().map_or(0, Vec::len);
+        approx_payload = approx_payload.saturating_add(4 + plac_len.saturating_mul(4));
+        approx_payload = approx_payload.saturating_add(4 + fc.counts.len().saturating_mul(8));
+    }
+    if approx_payload > MAX_WAL_FRAME_LEN {
+        return Err(ClientError::Invalid(format!(
+            "encoded WAL record ({approx_payload} bytes) exceeds max frame size ({MAX_WAL_FRAME_LEN} bytes)"
+        )));
+    }
+
+    out.clear();
+    out.reserve(WAL_FRAME_HEADER_LEN + approx_payload);
+    out.resize(WAL_FRAME_HEADER_LEN, 0);
+
+    let flags = if step.is_some() { FLAG_HAS_STEP } else { 0 } | if time_ms.is_some() { FLAG_HAS_TIME_MS } else { 0 };
+    out.push(WAL_RECORD_VERSION_V3);
+    out.push(flags);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&step.unwrap_or(trk_core::NULL).to_le_bytes());
+    out.extend_from_slice(&time_ms.unwrap_or(trk_core::NULL).to_le_bytes());
+    out.extend_from_slice(&(metrics.len() as u32).to_le_bytes());
+    for &(name, value) in metrics {
+        let nb = name.as_bytes();
+        out.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&(fixed_counts.len() as u32).to_le_bytes());
+    for fc in fixed_counts {
+        let nb = fc.metric.as_bytes();
+        out.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        out.extend_from_slice(nb);
+        match &fc.spec {
+            SchemaOrPlacementSpec::Histogram { edges } => {
+                out.push(SCHEMA_TAG_HISTOGRAM);
+                out.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+                for &e in edges {
+                    out.extend_from_slice(&e.to_le_bytes());
+                }
+            }
+            SchemaOrPlacementSpec::Routing { experts } => {
+                out.push(SCHEMA_TAG_ROUTING);
+                out.extend_from_slice(&experts.to_le_bytes());
+            }
+            SchemaOrPlacementSpec::Placement { .. } => unreachable!(),
+        }
+        match &fc.placement {
+            Some(logical) => {
+                out.extend_from_slice(&(logical.len() as u32).to_le_bytes());
+                for &l in logical {
+                    out.extend_from_slice(&l.to_le_bytes());
+                }
+            }
+            None => out.extend_from_slice(&0u32.to_le_bytes()),
+        }
+        out.extend_from_slice(&(fc.counts.len() as u32).to_le_bytes());
+        for &c in &fc.counts {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    let payload = &out[WAL_FRAME_HEADER_LEN..];
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| ClientError::Invalid("encoded WAL record exceeds u32::MAX".into()))?;
+    let digest = blake3::hash(payload);
+
+    out[0..4].copy_from_slice(&WAL_MAGIC);
+    out[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    out[8..40].copy_from_slice(digest.as_bytes());
+    Ok(())
+}
+
+/// Decodes a verified v1, v2 (`WalExtra`), or v3 (binary `WalFixedCounts`) payload slice into a
+/// [`WalRecord`]. Returns `None` on malformed bytes.
 fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
     let version = *payload.first()?;
     if version == WAL_RECORD_VERSION_V2 {
@@ -710,9 +877,16 @@ fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
             WalExtra::HardwareScalars { time_ms, .. } => (None, Some(*time_ms)),
             WalExtra::MetricDef(_) => (None, None),
         };
-        return Some(WalRecord { seq, step, time_ms, points: Vec::new(), extra: Some(extra) });
+        return Some(WalRecord {
+            seq,
+            step,
+            time_ms,
+            points: Vec::new(),
+            fixed_counts: Vec::new(),
+            extra: Some(Box::new(extra)),
+        });
     }
-    if payload.len() < 30 || version != WAL_RECORD_VERSION {
+    if payload.len() < 30 || (version != WAL_RECORD_VERSION && version != WAL_RECORD_VERSION_V3) {
         return None;
     }
     let flags = payload[1];
@@ -744,10 +918,92 @@ fn decode_wal_payload(payload: &[u8]) -> Option<WalRecord> {
         pos += 8;
         points.push((name, value));
     }
+
+    let mut fixed_counts = Vec::new();
+    if version == WAL_RECORD_VERSION_V3 {
+        let n_counts = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        // Each fixed_counts entry has at least 4(name_len)+1(tag)+4(spec)+4(plac_len)+4(counts_len) = 17 bytes.
+        if n_counts.checked_mul(17).is_none_or(|min| pos + min > payload.len()) {
+            return None;
+        }
+        fixed_counts.reserve(n_counts);
+        for _ in 0..n_counts {
+            let metric_len = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            pos += 4;
+            let metric_bytes = payload.get(pos..pos + metric_len)?;
+            let metric = std::str::from_utf8(metric_bytes).ok()?.to_owned();
+            pos += metric_len;
+
+            let schema_tag = *payload.get(pos)?;
+            pos += 1;
+            let (spec, expected_width) = match schema_tag {
+                SCHEMA_TAG_HISTOGRAM => {
+                    let n_edges = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?) as usize;
+                    pos += 4;
+                    if n_edges < 2 || n_edges.checked_mul(8).is_none_or(|bytes| pos + bytes > payload.len()) {
+                        return None;
+                    }
+                    let mut edges = Vec::with_capacity(n_edges);
+                    for _ in 0..n_edges {
+                        let e = f64::from_le_bytes(payload.get(pos..pos + 8)?.try_into().ok()?);
+                        pos += 8;
+                        edges.push(e);
+                    }
+                    let spec = SchemaOrPlacementSpec::Histogram { edges };
+                    spec.check().ok()?;
+                    let width = n_edges - 1;
+                    (spec, width)
+                }
+                SCHEMA_TAG_ROUTING => {
+                    let experts = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?);
+                    pos += 4;
+                    let spec = SchemaOrPlacementSpec::Routing { experts };
+                    spec.check().ok()?;
+                    (spec, experts as usize)
+                }
+                _ => return None,
+            };
+
+            let plac_len = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            pos += 4;
+            let placement = if plac_len == 0 {
+                None
+            } else {
+                if plac_len != expected_width || plac_len.checked_mul(4).is_none_or(|bytes| pos + bytes > payload.len())
+                {
+                    return None;
+                }
+                let mut logical = Vec::with_capacity(plac_len);
+                for _ in 0..plac_len {
+                    let l = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?);
+                    pos += 4;
+                    logical.push(l);
+                }
+                SchemaOrPlacementSpec::Placement { logical: logical.clone() }.check().ok()?;
+                Some(logical)
+            };
+
+            let counts_len = u32::from_le_bytes(payload.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            pos += 4;
+            if counts_len != expected_width || counts_len.checked_mul(8).is_none_or(|bytes| pos + bytes > payload.len())
+            {
+                return None;
+            }
+            let mut counts = Vec::with_capacity(counts_len);
+            for _ in 0..counts_len {
+                let c = u64::from_le_bytes(payload.get(pos..pos + 8)?.try_into().ok()?);
+                pos += 8;
+                counts.push(c);
+            }
+            fixed_counts.push(WalFixedCounts { metric, spec, placement, counts });
+        }
+    }
+
     if pos != payload.len() {
         return None;
     }
-    Some(WalRecord { seq, step, time_ms, points, extra: None })
+    Some(WalRecord { seq, step, time_ms, points, fixed_counts, extra: None })
 }
 
 enum FrameRead {
@@ -857,11 +1113,14 @@ pub fn scan_wal(path: &Path, start_offset: u64) -> Result<WalScan> {
             FrameRead::Ok(rec, next) => {
                 last_seq = last_seq.max(rec.seq);
                 records += 1;
-                points += rec.points.len() as u64;
+                points += rec.sample_count() as u64;
                 let clock =
                     if rec.step.is_none() && rec.time_ms.is_some() { MetricClock::WallTime } else { MetricClock::Step };
                 for (name, _) in rec.points {
                     metric_clocks.entry(name).or_insert(clock);
+                }
+                for fc in rec.fixed_counts {
+                    metric_clocks.entry(fc.metric).or_insert(MetricClock::Step);
                 }
                 pos = next;
             }
@@ -894,6 +1153,9 @@ pub fn scan_metric_clocks(path: &Path) -> Result<BTreeMap<String, MetricClock>> 
         for (name, _) in rec.points {
             clocks.entry(name).or_insert(clock);
         }
+        for fc in rec.fixed_counts {
+            clocks.entry(fc.metric).or_insert(MetricClock::Step);
+        }
         pos = next;
     }
     Ok(clocks)
@@ -922,7 +1184,7 @@ pub fn read_wal_exact_range(path: &Path, start_offset: u64, end_offset: u64) -> 
     while pos < end_offset {
         match read_one_frame(&mut reader, pos, end_offset)? {
             FrameRead::Ok(rec, next) => {
-                total_points += rec.points.len();
+                total_points += rec.sample_count();
                 records.push(rec);
                 pos = next;
             }
@@ -980,7 +1242,7 @@ pub fn read_wal_batch(
                 if max_seq.is_some_and(|cap| rec.seq > cap) {
                     break;
                 }
-                let rec_points = rec.points.len();
+                let rec_points = rec.sample_count();
                 let rec_bytes = (next - pos) as usize;
                 let is_extra = rec.extra.is_some();
                 // Keep v2 extended records isolated (1 per batch) so scalar TRKB batches stay pure.
@@ -1146,6 +1408,39 @@ impl SpoolWriter {
         Ok(seq)
     }
 
+    /// Appends a sequenced, BLAKE3-checksummed v3 binary frame containing one or more
+    /// [`WalFixedCounts`] entries (`Histogram` or MoE `Routing`, with optional `Placement`) to `spool.wal`.
+    pub fn append_fixed_counts(&mut self, step: i64, time_ms: Option<i64>, entries: &[WalFixedCounts]) -> Result<u64> {
+        for fc in entries {
+            if let Some(&prev) = self.metric_clocks.get(fc.metric.as_str())
+                && prev != MetricClock::Step
+            {
+                return Err(ClientError::Invalid(format!(
+                    "metric '{}' was already logged as wall-time and cannot also be logged as step-indexed fixed_counts",
+                    fc.metric
+                )));
+            }
+        }
+        let seq = self
+            .next_seq_floor
+            .checked_add(1)
+            .ok_or_else(|| ClientError::Invalid("sequence number overflow".into()))?;
+        encode_wal_frame_v3(seq, Some(step), time_ms, &[], entries, &mut self.buf)?;
+        if let Err(e) = self.file.write_all(&self.buf).and_then(|()| self.file.flush()) {
+            let _ = self.file.set_len(self.wal_len);
+            let _ = self.file.seek(SeekFrom::Start(self.wal_len));
+            return Err(e.into());
+        }
+        for fc in entries {
+            self.metric_clocks.entry(fc.metric.clone()).or_insert(MetricClock::Step);
+        }
+        self.wal_last_seq = seq;
+        self.next_seq_floor = seq;
+        self.wal_len += self.buf.len() as u64;
+        self.logged_points = self.logged_points.saturating_add(entries.len() as u64);
+        Ok(seq)
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.wal_last_seq
     }
@@ -1277,9 +1572,65 @@ mod tests {
         assert!(b1.records[0].extra.is_none());
         let b2 = read_wal_batch(&wal, b1.next_offset, 100, 1 << 20, None, None).unwrap();
         assert_eq!(b2.records.len(), 1);
-        assert!(matches!(b2.records[0].extra, Some(WalExtra::ConsoleLog(_))));
+        assert!(matches!(b2.records[0].extra.as_deref(), Some(WalExtra::ConsoleLog(_))));
         let b3 = read_wal_batch(&wal, b2.next_offset, 100, 1 << 20, None, None).unwrap();
         assert_eq!(b3.records.len(), 1);
         assert_eq!(b3.records[0].seq, 3);
+    }
+
+    #[test]
+    fn wal_v3_round_trips_histogram_and_routing_with_placement_and_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()).unwrap();
+        let s1 = w.append(Some(0), Some(1_700_000_000_000), &[("train/loss", 2.5)]).unwrap();
+        let s2 = w
+            .append_fixed_counts(
+                0,
+                Some(1_700_000_000_001),
+                &[
+                    WalFixedCounts {
+                        metric: "grad_hist".into(),
+                        spec: SchemaOrPlacementSpec::Histogram { edges: vec![0.0, 0.5, 1.0] },
+                        placement: None,
+                        counts: vec![12, 34],
+                    },
+                    WalFixedCounts {
+                        metric: "moe/layer_0/expert_counts".into(),
+                        spec: SchemaOrPlacementSpec::Routing { experts: 4 },
+                        placement: Some(vec![2, 0, 3, 1]),
+                        counts: vec![100, 200, 5_000_000_000, 400],
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!((s1, s2), (1, 2));
+        let valid_end = w.wal_len();
+        assert_eq!(w.logged_points(), 3);
+        drop(w);
+
+        // Append torn trailing bytes to simulate SIGKILL mid-write.
+        let wal = wal_path(dir.path());
+        let mut raw = OpenOptions::new().append(true).open(&wal).unwrap();
+        raw.write_all(b"TRKW\x40\x00\x00\x00partial").unwrap();
+        drop(raw);
+
+        let batch = read_wal_batch(&wal, 0, 1000, 1 << 20, None, None).unwrap();
+        assert_eq!(batch.records.len(), 2);
+        assert_eq!(batch.total_points, 3);
+        assert_eq!(batch.next_offset, valid_end);
+        assert!(batch.truncated_tail_bytes > 0);
+        assert!(batch.records[0].fixed_counts.is_empty());
+        assert_eq!(batch.records[1].fixed_counts.len(), 2);
+        assert_eq!(batch.records[1].fixed_counts[0].metric, "grad_hist");
+        assert_eq!(batch.records[1].fixed_counts[0].counts, vec![12, 34]);
+        assert_eq!(batch.records[1].fixed_counts[1].metric, "moe/layer_0/expert_counts");
+        assert_eq!(batch.records[1].fixed_counts[1].placement, Some(vec![2, 0, 3, 1]));
+        assert_eq!(batch.records[1].fixed_counts[1].counts, vec![100, 200, 5_000_000_000, 400]);
+
+        // Reopen truncates torn tail and keeps MetricClock::Step for fixed_counts metrics.
+        let w2 = SpoolWriter::open(dir.path(), &SpoolCursor::default(), BTreeMap::new()).unwrap();
+        assert_eq!(w2.wal_len(), valid_end);
+        assert_eq!(w2.last_seq(), 2);
+        assert_eq!(w2.logged_points(), 3);
     }
 }

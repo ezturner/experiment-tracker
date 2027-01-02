@@ -6,9 +6,9 @@ use crate::{
     error::{ClientError, Result},
     spool::{
         MetricClock, PlannedBatch, SpoolCursor, SpoolMeta, StoreProgress, WalBatch, WalExtra, WalRecord,
-        append_batch_plan, encode_wal_frame, is_child_spool_already_drained, list_fork_spools, load_batch_plan,
+        append_batch_plan, encode_wal_frame_v3, is_child_spool_already_drained, list_fork_spools, load_batch_plan,
         load_cursor_checked, load_meta, meta_path, quarantine_path, quarantine_wal_slice, read_wal_batch,
-        read_wal_exact_range, save_cursor, save_meta, scan_wal, sync_wal_file, wal_path,
+        read_wal_exact_range, save_cursor, save_meta, scan_wal, schema_cache_key, sync_wal_file, wal_path,
     },
 };
 use reqwest::{Method, StatusCode, header};
@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::sync::mpsc as async_mpsc;
 use trk_core::{
-    AttemptSpec, Counts, FixedCountsBatch, FixedCountsSeries, MetricSpec, Receipt, RunState, ScalarColumns,
+    AttemptSpec, Counts, FixedCountsBatch, FixedCountsSeries, MetricKind, MetricSpec, Receipt, RunState, ScalarColumns,
     SchemaOrPlacementSpec, WriterRole, WriterSpec,
     api::{
         AttemptCreated, CreateRun, CreatedRun, Heartbeat, HeartbeatResponse, InternRequest, InternResponse, PatchRun,
@@ -510,13 +510,76 @@ impl TrkHttp {
         Ok(())
     }
 
-    /// Interns one slice of `(name, is_wall)` metrics, bisecting on 413 (payload too large) and
+    /// Registers one [`SchemaOrPlacementSpec`] on the run and caches its server-assigned ID.
+    async fn register_schema(
+        &self,
+        meta: &mut SpoolMeta,
+        spec: &SchemaOrPlacementSpec,
+    ) -> std::result::Result<u32, ParsedServerError> {
+        let key = schema_cache_key(spec);
+        if let Some(&id) = meta.schema_ids.get(&key) {
+            return Ok(id);
+        }
+        let path = format!("/v1/projects/{}/runs/{}/schemas", meta.project, meta.run_name);
+        let (created, sid): (SchemaCreated, Option<String>) =
+            self.send_json(Method::POST, &path, meta.store_id.as_deref(), spec).await?;
+        let id = match spec {
+            SchemaOrPlacementSpec::Placement { .. } => created.placement_id,
+            _ => created.schema_id,
+        }
+        .ok_or_else(|| ParsedServerError {
+            err: ClientError::Uploader(format!("server returned no schema/placement id for {spec:?}")),
+            store_id: sid.clone(),
+            is_trk_json: false,
+        })?;
+        if let Some(sid) = sid {
+            meta.store_id = Some(sid);
+        }
+        meta.schema_ids.insert(key, id);
+        Ok(id)
+    }
+
+    /// Ensures every schema and placement referenced by `records` is registered on the server.
+    async fn ensure_schemas(
+        &self,
+        spool_dir: &Path,
+        meta: &mut SpoolMeta,
+        records: &[WalRecord],
+    ) -> std::result::Result<(), ParsedServerError> {
+        let mut pending: Vec<SchemaOrPlacementSpec> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for rec in records {
+            for fc in &rec.fixed_counts {
+                let k = schema_cache_key(&fc.spec);
+                if !meta.schema_ids.contains_key(&k) && seen.insert(k) {
+                    pending.push(fc.spec.clone());
+                }
+                if let Some(logical) = &fc.placement {
+                    let pspec = SchemaOrPlacementSpec::Placement { logical: logical.clone() };
+                    let pk = schema_cache_key(&pspec);
+                    if !meta.schema_ids.contains_key(&pk) && seen.insert(pk) {
+                        pending.push(pspec);
+                    }
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for spec in &pending {
+            self.register_schema(meta, spec).await?;
+        }
+        save_meta(spool_dir, meta).map_err(|e| ParsedServerError { err: e, store_id: None, is_trk_json: false })?;
+        Ok(())
+    }
+
+    /// Interns one slice of `(name, kind, is_wall)` metrics, bisecting on 413 (payload too large) and
     /// isolating individual permanently rejected metrics (only on genuine `trk-server` JSON
     /// `400`/`422 Invalid`, NEVER on HTML proxy errors) into `meta.rejected_metrics`.
     async fn intern_slice(
         &self,
         meta: &mut SpoolMeta,
-        items: &[(String, bool)],
+        items: &[(String, MetricKind, bool)],
         rejected_reasons: &mut Vec<String>,
     ) -> std::result::Result<(), ParsedServerError> {
         if items.is_empty() {
@@ -533,7 +596,11 @@ impl TrkHttp {
             let slice = &items[start..end];
             let metrics: Vec<MetricSpec> = slice
                 .iter()
-                .map(|(name, is_wall)| if *is_wall { MetricSpec::wall_time(name) } else { MetricSpec::scalar(name) })
+                .map(|(name, kind, is_wall)| match kind {
+                    MetricKind::FixedCounts => MetricSpec::fixed_counts(name),
+                    _ if *is_wall => MetricSpec::wall_time(name),
+                    _ => MetricSpec::scalar(name),
+                })
                 .collect();
             match self
                 .send_json::<InternRequest, InternResponse>(
@@ -559,7 +626,7 @@ impl TrkHttp {
                     if let Some(sid) = sid {
                         meta.store_id = Some(sid);
                     }
-                    for ((name, is_wall), id) in slice.iter().zip(resp.ids) {
+                    for ((name, _kind, is_wall), id) in slice.iter().zip(resp.ids) {
                         meta.metric_ids.insert(name.clone(), id);
                         let clock = if *is_wall { MetricClock::WallTime } else { MetricClock::Step };
                         meta.metric_clocks.entry(name.clone()).or_insert(clock);
@@ -595,19 +662,26 @@ impl TrkHttp {
         meta: &mut SpoolMeta,
         records: &[WalRecord],
     ) -> std::result::Result<Vec<String>, ParsedServerError> {
-        let mut missing: BTreeMap<String, bool> = BTreeMap::new();
+        let mut missing: BTreeMap<String, (MetricKind, bool)> = BTreeMap::new();
         for rec in records {
             let is_wall = rec.step.is_none() && rec.time_ms.is_some();
             for (name, _) in &rec.points {
                 if !meta.metric_ids.contains_key(name.as_str()) && !meta.rejected_metrics.contains(name.as_str()) {
-                    missing.entry(name.clone()).or_insert(is_wall);
+                    missing.entry(name.clone()).or_insert((MetricKind::Scalar, is_wall));
+                }
+            }
+            for fc in &rec.fixed_counts {
+                if !meta.metric_ids.contains_key(fc.metric.as_str())
+                    && !meta.rejected_metrics.contains(fc.metric.as_str())
+                {
+                    missing.entry(fc.metric.clone()).or_insert((MetricKind::FixedCounts, false));
                 }
             }
         }
         if missing.is_empty() {
             return Ok(Vec::new());
         }
-        let items: Vec<(String, bool)> = missing.into_iter().collect();
+        let items: Vec<(String, MetricKind, bool)> = missing.into_iter().map(|(k, (mk, w))| (k, mk, w)).collect();
         let mut rejected_reasons = Vec::new();
         self.intern_slice(meta, &items, &mut rejected_reasons).await?;
         save_meta(spool_dir, meta).map_err(|e| ParsedServerError { err: e, store_id: None, is_trk_json: false })?;
@@ -695,22 +769,11 @@ impl TrkHttp {
         meta: &mut SpoolMeta,
         spec: &SchemaOrPlacementSpec,
     ) -> std::result::Result<u32, ParsedServerError> {
-        let key = serde_json::to_string(spec).unwrap_or_default();
+        let key = schema_cache_key(spec);
         if let Some(&id) = meta.schema_ids.get(&key) {
             return Ok(id);
         }
-        let path = format!("/v1/projects/{}/runs/{}/schemas", meta.project, meta.run_name);
-        let (created, sid): (SchemaCreated, Option<String>) =
-            self.send_json(Method::POST, &path, meta.store_id.as_deref(), spec).await?;
-        let id = created.schema_id.or(created.placement_id).ok_or_else(|| ParsedServerError {
-            err: ClientError::Invalid("server returned neither schema_id nor placement_id".into()),
-            store_id: sid.clone(),
-            is_trk_json: false,
-        })?;
-        meta.schema_ids.insert(key, id);
-        if let Some(sid) = sid {
-            meta.store_id = Some(sid);
-        }
+        let id = self.register_schema(meta, spec).await?;
         save_meta(spool_dir, meta).map_err(|e| ParsedServerError { err: e, store_id: None, is_trk_json: false })?;
         Ok(id)
     }
@@ -978,6 +1041,11 @@ impl UploadEngine {
                 } else {
                     prev.as_ref().map(|p| p.metric_ids.clone()).unwrap_or_default()
                 },
+                schema_ids: if same_meta {
+                    self.meta.schema_ids.clone()
+                } else {
+                    prev.as_ref().map(|p| p.schema_ids.clone()).unwrap_or_default()
+                },
                 rejected_metrics: if same_meta {
                     self.meta.rejected_metrics.clone()
                 } else {
@@ -1040,6 +1108,7 @@ impl UploadEngine {
             self.meta.hw_writer_id = None;
             self.meta.schema_ids.clear();
             self.meta.metric_ids = prev.metric_ids;
+            self.meta.schema_ids = prev.schema_ids;
             self.meta.rejected_metrics = prev.rejected_metrics;
             save_meta(&self.spool_dir, &self.meta)?;
             self.run_finished = false;
@@ -1398,7 +1467,7 @@ impl UploadEngine {
                         append_batch_plan(&self.spool_dir, None, planned)?;
                         self.batch_plan.insert(start_offset, planned);
                     }
-                    match self.upload_extra_record(rec_seq, extra).await {
+                    match self.upload_extra_record(rec_seq, *extra).await {
                         Ok(snap) => {
                             if let Some(s) = snap {
                                 self.last_snapshot = Some(s);
@@ -1500,6 +1569,17 @@ impl UploadEngine {
                     }
                 }
 
+                if let Err(pe) = self.http.ensure_schemas(&self.spool_dir, &mut self.meta, &batch.records).await {
+                    if let Some(new_sid) = confirmed_store_mismatch(&pe, self.meta.store_id.as_deref())
+                        && !store_reset_once
+                    {
+                        store_reset_once = true;
+                        self.switch_to_store(Some(new_sid))?;
+                        continue;
+                    }
+                    return Err(pe.into_client_error());
+                }
+
                 match self.http.intern_missing(&self.spool_dir, &mut self.meta, &batch.records).await {
                     Ok(reasons) => {
                         if let Some(first) = reasons.first() {
@@ -1522,13 +1602,26 @@ impl UploadEngine {
                 let attempt = self.meta.attempt_id.expect("attempt_id set by handshake");
                 let writer = self.meta.writer_id.expect("writer_id set by handshake");
                 let mut columns = ScalarColumns::with_capacity(batch.total_points);
+                // Coalesce fixed_counts samples sharing `(metric_id, schema_id, placement_id, width)`
+                // in deterministic first-seen order.
+                type CountsKey = (i32, u32, u32, u32);
+                struct AccSeries {
+                    key: CountsKey,
+                    steps: Vec<i64>,
+                    times_ms: Vec<i64>,
+                    counts: Vec<u64>,
+                }
+                let mut fc_index: BTreeMap<CountsKey, usize> = BTreeMap::new();
+                let mut fc_acc: Vec<AccSeries> = Vec::new();
+                let mut fc_sample_count = 0usize;
                 let mut dropped_points = 0u64;
                 let mut uploaded_records = 0u64;
                 let mut quarantined_records = 0u64;
                 let mut dropped_wal_bytes = Vec::new();
                 let mut enc_buf = Vec::new();
                 for rec in &batch.records {
-                    let before = columns.len();
+                    let before_scalars = columns.len();
+                    let before_fc = fc_sample_count;
                     for (name, value) in &rec.points {
                         if let Some(&metric_id) = self.meta.metric_ids.get(name) {
                             columns.push(metric_id, rec.step, rec.time_ms, None, *value);
@@ -1536,18 +1629,73 @@ impl UploadEngine {
                             dropped_points += 1;
                         }
                     }
-                    if columns.len() > before {
+                    for fc in &rec.fixed_counts {
+                        let metric_id = self.meta.metric_ids.get(&fc.metric).copied();
+                        let schema_id = self.meta.schema_ids.get(&schema_cache_key(&fc.spec)).copied();
+                        let placement_id = match &fc.placement {
+                            None => Some(0u32),
+                            Some(logical) => self
+                                .meta
+                                .schema_ids
+                                .get(&schema_cache_key(&SchemaOrPlacementSpec::Placement { logical: logical.clone() }))
+                                .copied(),
+                        };
+                        if let (Some(metric_id), Some(schema_id), Some(placement_id), Some(step)) =
+                            (metric_id, schema_id, placement_id, rec.step)
+                        {
+                            let key = (metric_id, schema_id, placement_id, fc.counts.len() as u32);
+                            let slot = *fc_index.entry(key).or_insert_with(|| {
+                                let idx = fc_acc.len();
+                                fc_acc.push(AccSeries {
+                                    key,
+                                    steps: Vec::new(),
+                                    times_ms: Vec::new(),
+                                    counts: Vec::new(),
+                                });
+                                idx
+                            });
+                            let acc = &mut fc_acc[slot];
+                            acc.steps.push(step);
+                            acc.times_ms.push(rec.time_ms.unwrap_or(trk_core::NULL));
+                            acc.counts.extend_from_slice(&fc.counts);
+                            fc_sample_count += 1;
+                        } else {
+                            dropped_points += 1;
+                        }
+                    }
+                    if columns.len() > before_scalars || fc_sample_count > before_fc {
                         uploaded_records += 1;
                     } else {
                         quarantined_records += 1;
                         let pts: Vec<(&str, f64)> = rec.points.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-                        if encode_wal_frame(rec.seq, rec.step, rec.time_ms, &pts, &mut enc_buf).is_ok() {
+                        if encode_wal_frame_v3(rec.seq, rec.step, rec.time_ms, &pts, &rec.fixed_counts, &mut enc_buf)
+                            .is_ok()
+                        {
                             dropped_wal_bytes.extend_from_slice(&enc_buf);
                         }
                     }
                 }
 
-                if columns.is_empty() {
+                let fixed_counts = FixedCountsBatch {
+                    series: fc_acc
+                        .into_iter()
+                        .map(|acc| {
+                            let (metric, schema_id, placement_id, width) = acc.key;
+                            let narrow: Option<Vec<u32>> = acc.counts.iter().map(|v| u32::try_from(*v).ok()).collect();
+                            FixedCountsSeries {
+                                metric,
+                                schema_id,
+                                placement_id,
+                                width,
+                                steps: acc.steps,
+                                times_ms: acc.times_ms,
+                                counts: narrow.map_or(Counts::U64(acc.counts), Counts::U32),
+                            }
+                        })
+                        .collect(),
+                };
+
+                if columns.is_empty() && fixed_counts.series.is_empty() {
                     let reason = self
                         .rejected_error
                         .clone()
@@ -1571,9 +1719,9 @@ impl UploadEngine {
                     dst.flush()?;
                 }
 
-                let uploaded_points = columns.len() as u64;
+                let uploaded_points = (columns.len() + fc_sample_count) as u64;
                 let key = Key { attempt, writer, seq: last_seq as i64 };
-                let (frame_bytes, _digest) = frame::encode(key, &columns, &FixedCountsBatch::default());
+                let (frame_bytes, _digest) = frame::encode(key, &columns, &fixed_counts);
 
                 sync_wal_file(&self.spool_dir)?;
                 let planned = PlannedBatch { start_offset, end_offset, last_seq };
@@ -1719,10 +1867,11 @@ impl UploadEngine {
                     self.batch_record_cap = Some((rec_count / 2).max(1));
                 }
                 Err(pe) if is_uninterned_metric_error(&pe) && !reintern_once => {
-                    tracing::warn!(error = %pe.err, "cached metric id missing on server; re-interning metrics");
+                    tracing::warn!(error = %pe.err, "cached metric/schema id missing on server; re-registering");
                     reintern_once = true;
                     self.in_flight = None;
                     self.meta.metric_ids.clear();
+                    self.meta.schema_ids.clear();
                     save_meta(&self.spool_dir, &self.meta)?;
                 }
                 Err(pe) if is_trk_server_invalid(&pe) => {
@@ -1861,7 +2010,7 @@ impl UploadEngine {
             return Ok(None);
         }
         let hw_writer = self.http.ensure_hw_writer(&self.spool_dir, &mut self.meta).await?;
-        let missing: Vec<(String, bool)> = points
+        let missing: Vec<(String, MetricKind, bool)> = points
             .iter()
             .map(|(n, _)| n)
             .filter(|n| {
@@ -1869,7 +2018,7 @@ impl UploadEngine {
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|n| (n.clone(), true))
+            .map(|n| (n.clone(), MetricKind::Scalar, true))
             .collect();
         if !missing.is_empty() {
             let mut rejected = Vec::new();

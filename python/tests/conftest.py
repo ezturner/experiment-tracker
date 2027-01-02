@@ -128,6 +128,7 @@ def reset_global_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
         "TRK_DIR",
         "TRK_PROJECT",
         "TRK_SDK_MODE",
+        "TRK_ATTEMPT_TOKEN",
         "WANDB_BASE_URL",
         "WANDB_API_KEY",
         "WANDB_MODE",
