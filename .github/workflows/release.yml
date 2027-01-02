@@ -90,6 +90,14 @@ jobs:
 
           semver_re = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$")
 
+          if event_name == "workflow_dispatch" and not dry_run:
+              print(
+                  "::error::workflow_dispatch runs are strictly read-only dry-runs (dry_run must be true); "
+                  "push a vX.Y.Z tag to publish releases to GHCR.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
           if git_ref.startswith("refs/tags/v"):
               tag_name = git_ref[len("refs/tags/"):]
               semver = tag_name[1:]
@@ -98,8 +106,8 @@ jobs:
                   print(f"::error::Tag {tag_name!r} is not valid vX.Y.Z SemVer", file=sys.stderr)
                   sys.exit(1)
               is_prerelease = match.group(4) is not None
-              # Only real tag pushes (or explicit non-dry-run recovery dispatches on a vX.Y.Z tag) publish.
-              publish = (event_name == "push") or (event_name == "workflow_dispatch" and not dry_run)
+              # Only real tag push events can ever publish; workflow_dispatch is always dry-run.
+              publish = event_name == "push"
 
               if semver != chart_version:
                   print(
@@ -117,9 +125,9 @@ jobs:
                       f"({cargo_version})."
                   )
           else:
-              if not dry_run:
+              if event_name == "push":
                   print(
-                      f"::error::Non-dry-run release requires a refs/tags/vX.Y.Z ref (got {git_ref!r}).",
+                      f"::error::Release push event requires a refs/tags/vX.Y.Z ref (got {git_ref!r}).",
                       file=sys.stderr,
                   )
                   sys.exit(1)
@@ -260,7 +268,7 @@ jobs:
   docker-publish:
     name: Container image publish (${{ matrix.target }})
     needs: verify
-    if: needs.verify.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && needs.verify.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Elevated GHCR/OIDC permissions strictly isolated to real vX.Y.Z tag publish runs.
@@ -435,7 +443,7 @@ jobs:
   helm-publish:
     name: OCI Helm chart publish
     needs: verify
-    if: needs.verify.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && needs.verify.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Elevated GHCR/OIDC permissions strictly isolated to real vX.Y.Z tag publish runs.

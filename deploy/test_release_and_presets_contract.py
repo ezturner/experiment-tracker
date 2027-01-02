@@ -222,9 +222,10 @@ class WorkflowSecurityContractTest(unittest.TestCase):
                 f"{dry_job} must run only when `needs.verify.outputs.publish != 'true'`",
             )
 
-        # Publish jobs must require both `publish == 'true'` AND `refs/tags/v` ref guard.
+        # Publish jobs must require `github.event_name == 'push'`, `publish == 'true'`, AND `refs/tags/v` ref guard.
         for pub_job in ("docker-publish", "helm-publish"):
             cond = str(jobs[pub_job].get("if", ""))
+            self.assertIn("github.event_name == 'push'", cond)
             self.assertIn("needs.verify.outputs.publish == 'true'", cond)
             self.assertIn("startsWith(github.ref, 'refs/tags/v')", cond)
             perms = jobs[pub_job].get("permissions", {})
@@ -238,6 +239,12 @@ class WorkflowSecurityContractTest(unittest.TestCase):
                 },
             )
 
+        # Verify `verify` never permits `workflow_dispatch` to set `publish = True`.
+        verify_scripts = "\n".join(
+            script for _, script in self._iter_key_strings(jobs["verify"], "run")
+        )
+        self.assertIn('publish = event_name == "push"', verify_scripts)
+
         # Both docker jobs must build `runtime` and `runtime-api` and scan BOTH amd64 and arm64.
         for docker_job in ("docker-dry-run", "docker-publish"):
             targets = {
@@ -250,11 +257,48 @@ class WorkflowSecurityContractTest(unittest.TestCase):
             self.assertIn("trivy image", job_scripts)
             self.assertIn("for arch in amd64 arm64", job_scripts)
 
-        # Publish Trivy scan must target the pushed `@${IMAGE_DIGEST}` manifest without rebuilding.
+        # `docker-dry-run` must export per-platform OCI tarballs (`-amd64.tar` & `-arm64.tar`) and scan them via `--input`.
+        dry_outputs = {
+            step.get("with", {}).get("outputs")
+            for step in jobs["docker-dry-run"]["steps"]
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("docker/build-push-action@")
+        }
+        self.assertEqual(
+            dry_outputs,
+            {
+                "type=oci,dest=/tmp/image-${{ matrix.target }}-amd64.tar",
+                "type=oci,dest=/tmp/image-${{ matrix.target }}-arm64.tar",
+            },
+        )
+        dry_scripts = "\n".join(
+            script for _, script in self._iter_key_strings(jobs["docker-dry-run"], "run")
+        )
+        self.assertIn('--input "/tmp/image-${TARGET_NAME}-${arch}.tar"', dry_scripts)
+
+        # Publish Trivy scan must bind `IMAGE_DIGEST` to `steps.build.outputs.digest` and scan both platforms by digest.
         publish_scripts = "\n".join(
             script for _, script in self._iter_key_strings(jobs["docker-publish"], "run")
         )
         self.assertIn("${IMAGE_NAME}@${IMAGE_DIGEST}", publish_scripts)
+        self.assertIn('--platform "linux/${arch}"', publish_scripts)
+
+        trivy_publish_steps = [
+            step
+            for step in jobs["docker-publish"]["steps"]
+            if isinstance(step, dict) and "trivy image" in str(step.get("run", ""))
+        ]
+        self.assertEqual(len(trivy_publish_steps), 1)
+        trivy_publish_env = trivy_publish_steps[0].get("env", {})
+        self.assertEqual(
+            trivy_publish_env.get("IMAGE_DIGEST"),
+            "${{ steps.build.outputs.digest }}",
+        )
+        self.assertEqual(
+            trivy_publish_env.get("IMAGE_NAME"),
+            "${{ steps.meta.outputs.image_name }}",
+        )
+
         publish_build_uses = [
             ref
             for _, ref in self._iter_key_strings(jobs["docker-publish"], "uses")
