@@ -1,0 +1,13 @@
+project_id        = "my-gcp-project-id"
+region            = "us-central1"
+name_prefix       = "trk-prod"
+private_network   = "projects/my-gcp-project-id/global/networks/gke-vpc"
+availability_type = "REGIONAL"
+db_tier           = "db-custom-2-8192"
+
+kubeconfig_path  = "~/.kube/config"
+namespace        = "experiments"
+image_repository = "us-central1-docker.pkg.dev/my-gcp-project-id/containers/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2

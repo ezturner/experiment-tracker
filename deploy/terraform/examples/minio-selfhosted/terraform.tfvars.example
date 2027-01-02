@@ -1,0 +1,23 @@
+minio_endpoint = "https://minio.storage.svc.cluster.local:9000"
+minio_bucket   = "trk-objects"
+minio_region   = "us-east-1"
+allow_http     = false
+
+# Optional custom PEM Root CA for internal PKI / cert-manager TLS certificates:
+# ca_bundle_pem = <<-EOT
+# -----BEGIN CERTIFICATE-----
+# ...
+# -----END CERTIFICATE-----
+# EOT
+
+# Supply secrets via environment variables:
+# export TF_VAR_minio_access_key="..."
+# export TF_VAR_minio_secret_key="..."
+# export TF_VAR_database_url="postgresql://trk:PASSWORD@postgres.storage.svc.cluster.local:5432/trk?sslmode=verify-full"
+
+kubeconfig_path  = "~/.kube/config"
+namespace        = "experiments"
+image_repository = "ghcr.io/example-org/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2

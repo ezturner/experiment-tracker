@@ -1,0 +1,14 @@
+b2_endpoint = "https://s3.us-west-004.backblazeb2.com"
+b2_bucket   = "org-trk-prod-objects"
+
+# Supply secrets via environment variables:
+# export TF_VAR_b2_key_id="..."
+# export TF_VAR_b2_application_key="..."
+# export TF_VAR_database_url="postgresql://trk:PASSWORD@pg.example.internal:5432/trk?sslmode=verify-full"
+
+kubeconfig_path  = "~/.kube/config"
+namespace        = "experiments"
+image_repository = "ghcr.io/example-org/experiment-tracker"
+image_tag        = "0.1.0"
+replica_count    = 3
+router_replicas  = 2

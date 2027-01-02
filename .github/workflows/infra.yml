@@ -1,0 +1,85 @@
+name: Infrastructure (OpenTofu)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/terraform/**"
+      - ".github/workflows/infra.yml"
+  pull_request:
+    paths:
+      - "deploy/terraform/**"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  opentofu:
+    name: OpenTofu format & validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_PLUGIN_CACHE_DIR: /tmp/trk-tf-plugin-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: "1.13.14"
+          tofu_wrapper: "false"
+          cache: "true"
+
+      - name: Check HCL formatting
+        run: tofu fmt -check -recursive deploy/terraform
+
+      - name: Restore OpenTofu provider plugin cache
+        id: tf-plugin-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/trk-tf-plugin-cache
+          key: opentofu-plugins-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('deploy/terraform/**/versions.tf') }}
+          restore-keys: |
+            opentofu-plugins-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Prepare plugin cache directory
+        run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+      - name: Validate all OpenTofu modules and examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          targets=(
+            deploy/terraform/modules/*
+            deploy/terraform/examples/*
+          )
+
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::No OpenTofu modules or examples found under deploy/terraform/"
+            exit 1
+          fi
+
+          for dir in "${targets[@]}"; do
+            [ -d "$dir" ] || continue
+            echo "::group::Validate ${dir}"
+            tofu -chdir="$dir" init -backend=false -input=false
+            tofu -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - name: Save OpenTofu provider plugin cache
+        if: steps.tf-plugin-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/trk-tf-plugin-cache
+          key: opentofu-plugins-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('deploy/terraform/**/versions.tf') }}
