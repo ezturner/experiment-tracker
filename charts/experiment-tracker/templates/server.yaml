@@ -1,15 +1,11 @@
 {{- $cluster := eq .Values.mode "cluster" -}}
-{{- $catalog := "" -}}
-{{- if .Values.backends -}}
-  {{- $catalog = default "" .Values.backends.catalog -}}
-{{- end -}}
-{{- $needsPg := or (eq $catalog "postgres") (eq $catalog "postgres-cluster") (and (eq $catalog "") (or (eq .Values.mode "local") $cluster)) -}}
-{{- $keys := list "TRK_TOKEN" -}}
-{{- if $needsPg -}}
-  {{- $keys = append $keys "TRK_DATABASE_URL" -}}
-{{- end -}}
-{{- if $cluster -}}
-  {{- $keys = concat $keys (list "TRK_S3_ENDPOINT" "TRK_S3_BUCKET" "TRK_S3_REGION" "TRK_S3_ACCESS_KEY" "TRK_S3_SECRET_KEY") -}}
+{{- $needsPg := eq (include "trk.needsPg" .) "true" -}}
+{{- $hasS3Cm := eq (include "trk.hasS3ConfigMap" .) "true" -}}
+{{- $hasCa := eq (include "trk.hasCaBundle" .) "true" -}}
+{{- $hasInlineCa := ne (default "" .Values.tls.caBundle.pem) "" -}}
+{{- $preStop := .Values.gracefulShutdown.preStopSeconds -}}
+{{- if kindIs "invalid" $preStop -}}
+  {{- $preStop = ternary 5 0 $cluster -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -21,6 +17,10 @@ metadata:
 spec:
   serviceName: {{ .Release.Name }}-peers
   replicas: {{ .Values.replicaCount }}
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "trk.labels" . | nindent 6 }}
@@ -30,21 +30,70 @@ spec:
       labels:
         {{- include "trk.labels" . | nindent 8 }}
         app.kubernetes.io/component: server
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or $hasS3Cm $hasInlineCa .Values.podAnnotations }}
+      annotations:
+        {{- if or $hasS3Cm $hasInlineCa }}
+        checksum/s3-config: {{ include (print $.Template.BasePath "/configmap-s3.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
     spec:
-      {{- include "trk.pod" . | nindent 6 }}
-      {{- if $cluster }}
+      {{- if or .Values.serviceAccount.create (ne (default "" .Values.serviceAccount.name) "") }}
+      serviceAccountName: {{ include "trk.serviceAccountName" . }}
+      {{- end }}
+      automountServiceAccountToken: {{ include "trk.serverAutomountToken" . }}
+      securityContext:
+        {{- include "trk.podSecurityContext" .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+      {{- else if $cluster }}
       {{- include "trk.spread" (dict "root" . "component" "server") | nindent 6 }}
       {{- end }}
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: {{ default 60 .Values.gracefulShutdown.terminationGracePeriodSeconds }}
       containers:
         - name: server
           image: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            {{- include "trk.security" . | nindent 12 }}
+            {{- include "trk.containerSecurityContext" .Values.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ int .Values.metrics.port }}
+            {{- end }}
+          {{- if gt (int $preStop) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", {{ printf "sleep %d" (int $preStop) | quote }}]
+          {{- end }}
           env:
             - name: TRK_MODE
               value: {{ .Values.mode | quote }}
@@ -56,6 +105,14 @@ spec:
               value: {{ .Values.liveRingMiB | quote }}
             - name: TRK_CACHE_MIB
               value: {{ .Values.cacheMiB | quote }}
+            {{- if .Values.metrics.enabled }}
+            - name: TRK_METRICS_LISTEN
+              value: {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}
+            {{- end }}
+            {{- if $hasCa }}
+            - name: SSL_CERT_FILE
+              value: /etc/trk/certs/ca.crt
+            {{- end }}
             {{- if and $needsPg .Values.databaseSchema }}
             - name: TRK_DATABASE_SCHEMA
               value: {{ .Values.databaseSchema | quote }}
@@ -76,24 +133,40 @@ spec:
               value: {{ .nvmeCacheMiB | quote }}
             {{- end }}
             {{- end }}
-            {{- range $keys }}
-            - name: {{ . }}
+            - name: TRK_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ $.Values.existingSecret | quote }}
-                  key: {{ . }}
+                  name: {{ .Values.existingSecret | quote }}
+                  key: TRK_TOKEN
+            {{- if $needsPg }}
+            - name: TRK_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | quote }}
+                  key: TRK_DATABASE_URL
             {{- end }}
+            {{- with (trim (include "trk.s3Env" .)) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.probes.startup }}
           startupProbe:
-            httpGet: {path: /livez, port: http}
-            periodSeconds: 5
-            failureThreshold: 60
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.probes.readiness }}
           readinessProbe:
-            httpGet: {path: /readyz, port: http}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.probes.liveness }}
           livenessProbe:
-            httpGet: {path: /livez, port: http}
-            timeoutSeconds: 3
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -101,17 +174,43 @@ spec:
               mountPath: /var/lib/trk
             - name: tmp
               mountPath: /tmp
+            {{- if $hasCa }}
+            {{- include "trk.caBundleVolumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp
+          {{- if .Values.emptyDir.tmpSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.emptyDir.tmpSizeLimit | quote }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         {{- if $cluster }}
         - name: data
+          {{- if .Values.emptyDir.sizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.emptyDir.sizeLimit | quote }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- if $hasCa }}
+        {{- include "trk.caBundleVolume" . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
   {{- if not $cluster }}
   volumeClaimTemplates:
     - metadata:
         name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
       spec:
         accessModes: ["ReadWriteOnce"]
         {{- with .Values.persistence.storageClass }}

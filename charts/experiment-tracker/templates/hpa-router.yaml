@@ -1,0 +1,42 @@
+{{- if and (eq .Values.mode "cluster") .Values.router.enabled .Values.router.autoscaling.enabled }}
+{{- if lt (int .Values.router.autoscaling.maxReplicas) (int .Values.router.autoscaling.minReplicas) -}}
+  {{- fail "router.autoscaling.maxReplicas must be >= router.autoscaling.minReplicas" -}}
+{{- end -}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}-router
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}-router
+  minReplicas: {{ int .Values.router.autoscaling.minReplicas }}
+  maxReplicas: {{ int .Values.router.autoscaling.maxReplicas }}
+  {{- if or (not (kindIs "invalid" .Values.router.autoscaling.targetCPUUtilizationPercentage)) (not (kindIs "invalid" .Values.router.autoscaling.targetMemoryUtilizationPercentage)) }}
+  metrics:
+    {{- if not (kindIs "invalid" .Values.router.autoscaling.targetCPUUtilizationPercentage) }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ int .Values.router.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if not (kindIs "invalid" .Values.router.autoscaling.targetMemoryUtilizationPercentage) }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ int .Values.router.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+  {{- end }}
+  {{- with .Values.router.autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

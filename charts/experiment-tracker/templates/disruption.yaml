@@ -1,5 +1,10 @@
-{{- if eq .Values.mode "cluster" }}
-{{- range $role, $count := dict "server" .Values.replicaCount "router" .Values.router.replicaCount }}
+{{- if and (eq .Values.mode "cluster") .Values.disruption.enabled }}
+{{- $roles := dict "server" .Values.replicaCount -}}
+{{- if .Values.router.enabled -}}
+  {{- $routerCount := ternary .Values.router.autoscaling.minReplicas .Values.router.replicaCount .Values.router.autoscaling.enabled -}}
+  {{- $_ := set $roles "router" $routerCount -}}
+{{- end -}}
+{{- range $role, $count := $roles }}
 {{- if gt (int $count) 1 }}
 ---
 apiVersion: policy/v1
@@ -10,7 +15,13 @@ metadata:
     {{- include "trk.labels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ $role }}
 spec:
+  {{- if not (kindIs "invalid" $.Values.disruption.minAvailable) }}
+  minAvailable: {{ if kindIs "string" $.Values.disruption.minAvailable }}{{ $.Values.disruption.minAvailable | quote }}{{ else }}{{ int $.Values.disruption.minAvailable }}{{ end }}
+  {{- else if not (kindIs "invalid" $.Values.disruption.maxUnavailable) }}
+  maxUnavailable: {{ if kindIs "string" $.Values.disruption.maxUnavailable }}{{ $.Values.disruption.maxUnavailable | quote }}{{ else }}{{ int $.Values.disruption.maxUnavailable }}{{ end }}
+  {{- else }}
   maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "trk.labels" $ | nindent 6 }}

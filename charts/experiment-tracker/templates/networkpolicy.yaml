@@ -1,0 +1,196 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $cluster := eq .Values.mode "cluster" -}}
+{{- $routerActive := and $cluster .Values.router.enabled -}}
+{{- $needsPg := eq (include "trk.needsPg" .) "true" -}}
+{{- $usesS3 := eq (include "trk.usesS3" .) "true" -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-server
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "trk.labels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      {{- if $routerActive }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "trk.labels" . | nindent 14 }}
+              app.kubernetes.io/component: router
+        - podSelector:
+            matchLabels:
+              {{- include "trk.labels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      {{- else if .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+      {{- end }}
+    {{- if or .Values.metrics.enabled .Values.serviceMonitor.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ int .Values.metrics.port }}
+      {{- with .Values.networkPolicy.metricsFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      {{- with .Values.networkPolicy.dnsTo }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $cluster }}
+    - ports:
+        - protocol: TCP
+          port: 8080
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "trk.labels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+    {{- end }}
+    {{- if $needsPg }}
+    - ports:
+        - protocol: TCP
+          port: {{ int .Values.networkPolicy.postgres.port }}
+      {{- with .Values.networkPolicy.postgres.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if or $usesS3 $cluster }}
+    - ports:
+        {{- range .Values.networkPolicy.s3.ports }}
+        - protocol: TCP
+          port: {{ int . }}
+        {{- end }}
+      {{- with .Values.networkPolicy.s3.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if $routerActive }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-router
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "trk.labels" . | nindent 6 }}
+      app.kubernetes.io/component: router
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if .Values.router.metrics.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ int .Values.router.metrics.port }}
+      {{- with .Values.networkPolicy.metricsFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      {{- with .Values.networkPolicy.dnsTo }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    - ports:
+        - protocol: TCP
+          port: 8080
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "trk.labels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+{{- end }}
+{{- if .Values.backup.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-backup
+  labels:
+    {{- include "trk.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "trk.labels" . | nindent 6 }}
+      app.kubernetes.io/component: backup
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      {{- with .Values.networkPolicy.dnsTo }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $needsPg }}
+    - ports:
+        - protocol: TCP
+          port: {{ int .Values.networkPolicy.postgres.port }}
+      {{- with .Values.networkPolicy.postgres.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if or $usesS3 $cluster }}
+    - ports:
+        {{- range .Values.networkPolicy.s3.ports }}
+        - protocol: TCP
+          port: {{ int . }}
+        {{- end }}
+      {{- with .Values.networkPolicy.s3.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

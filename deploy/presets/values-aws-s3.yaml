@@ -1,0 +1,51 @@
+# Production preset: Amazon S3 with static IAM access keys in a Kubernetes Secret.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL      (e.g. postgres://trk:...@rds.internal:5432/trk?sslmode=verify-full)
+#   - TRK_S3_ACCESS_KEY
+#   - TRK_S3_SECRET_KEY
+#
+# For keyless IAM Roles for Service Accounts (IRSA / EKS Pod Identity), use values-aws-irsa.yaml.
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+s3:
+  authMode: secret
+  endpoint: https://s3.us-east-1.amazonaws.com
+  bucket: my-org-trk-objects
+  region: us-east-1
+  prefix: ""
+  virtualHostedStyle: true
+  allowHttp: false
+  # Keep false in production so least-privilege IAM policies do not need s3:CreateBucket.
+  createBucket: false
+  sse: AES256
+  # For customer-managed KMS encryption, set sse: "aws:kms" and supply the KMS key ARN:
+  # sse: aws:kms
+  # sseKmsKeyId: arn:aws:kms:us-east-1:123456789012:key/00000000-0000-0000-0000-000000000000
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi

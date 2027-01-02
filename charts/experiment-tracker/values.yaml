@@ -12,9 +12,49 @@ imagePullSecrets: []
 existingSecret: trk-credentials
 databaseSchema: ""
 
+serviceAccount:
+  create: true
+  name: ""  # Defaults to the release name when empty.
+  annotations: {}
+  labels: {}
+  # null = automatic (true when s3.authMode uses IAM/workload identity, false otherwise).
+  automountServiceAccountToken: null
+
+# Non-secret S3-compatible object storage configuration (cluster mode or backends.blobs=s3).
+# When endpoint/bucket/region are left empty, server pods fall back to existingSecret for 100%
+# backwards compatibility with single-Secret installs.
+s3:
+  # secret | irsa | podIdentity | workloadIdentity | anonymous
+  authMode: secret
+  existingSecret: ""  # Optional override Secret for TRK_S3_* keys (defaults to existingSecret).
+  endpoint: ""
+  bucket: ""
+  region: ""
+  prefix: ""
+  virtualHostedStyle: null
+  allowHttp: null
+  createBucket: null
+  sse: ""             # "" | "AES256" | "aws:kms"
+  sseKmsKeyId: ""
+
+# Custom PEM CA bundle mounted read-only at /etc/trk/certs/ca.crt with SSL_CERT_FILE=/etc/trk/certs/ca.crt.
+# Configure at most one of configMapName, secretName, or pem.
+tls:
+  caBundle:
+    configMapName: ""
+    secretName: ""
+    key: ca.crt
+    pem: ""
+
 persistence:
   storageClass: ""  # Use the default StorageClass.
   size: 10Gi
+  annotations: {}
+
+# Ephemeral local staging volume limits in cluster mode.
+emptyDir:
+  sizeLimit: 20Gi
+  tmpSizeLimit: ""
 
 liveRingMiB: 128
 cacheMiB: 64
@@ -23,6 +63,53 @@ backends:
   catalog: ""
   blobs: ""
   nvmeCacheMiB: 0
+
+# Internal Prometheus metrics listener on server pods (TRK_METRICS_LISTEN).
+metrics:
+  enabled: false
+  port: 9090
+
+gracefulShutdown:
+  # null = 5s in cluster mode (lets Endpoints/HAProxy drain before SIGTERM), 0s in single-node modes.
+  preStopSeconds: null
+  terminationGracePeriodSeconds: 60
+
+probes:
+  startup:
+    httpGet:
+      path: /livez
+      port: http
+    periodSeconds: 5
+    failureThreshold: 60
+  readiness:
+    httpGet:
+      path: /readyz
+      port: http
+    periodSeconds: 5
+    timeoutSeconds: 3
+  liveness:
+    httpGet:
+      path: /livez
+      port: http
+    timeoutSeconds: 3
+
+updateStrategy: {}
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+topologySpreadConstraints: []
+
+podSecurityContext: {}
+securityContext: {}
+
+extraEnv: []
+extraEnvFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+
 resources:
   requests:
     cpu: 250m
@@ -30,14 +117,175 @@ resources:
   limits:
     memory: 2Gi
 
+service:
+  type: ClusterIP
+  port: 8080
+  nodePort: null
+  annotations: {}
+  labels: {}
+  # Keep headless peer DNS entries resolvable during StatefulSet startup and rolling restarts.
+  publishNotReadyAddresses: true
+
 # Cluster mode only. Every router hashes the same set of stable pod names.
 router:
+  enabled: true
   image: haproxy:3.2-alpine
+  imagePullPolicy: IfNotPresent
   replicaCount: 2
   clusterDomain: cluster.local
+  maxconn: 4096
+  serverMaxconn: 1024
+  watchMaxconn: 512
+  timeouts:
+    connect: 3s
+    client: 120s
+    server: 120s
+    tunnel: 3600s
+    check: 3s
+  # Trusted L7 proxy/Ingress CIDRs whose X-Forwarded-For / X-Real-IP headers are preserved.
+  # When empty, HAProxy strips client-supplied forwarding headers unconditionally.
+  trustedProxyCidrs: []
+  # Built-in HAProxy 3.2 Prometheus exporter bound on an isolated internal port (never on :8080).
+  metrics:
+    enabled: false
+    port: 8404
+  gracefulShutdown:
+    preStopSeconds: 5
+    terminationGracePeriodSeconds: 30
+  # HorizontalPodAutoscaler for stateless router pods ONLY (never on the stateful tracker ring).
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  topologySpreadConstraints: []
+  podSecurityContext: {}
+  securityContext: {}
   resources:
     requests:
       cpu: 50m
       memory: 64Mi
     limits:
       memory: 256Mi
+
+# PodDisruptionBudgets in cluster mode (set at most one of minAvailable or maxUnavailable;
+# defaults to maxUnavailable: 1 when both are null).
+disruption:
+  enabled: true
+  minAvailable: null
+  maxUnavailable: null
+
+# Opt-in Kubernetes Ingress targeting the public Service (disable proxy buffering for SSE /v1/watch).
+ingress:
+  enabled: false
+  className: ""
+  # Recommended NGINX annotations for SSE streams:
+  #   nginx.ingress.kubernetes.io/proxy-buffering: "off"
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  annotations: {}
+  labels: {}
+  hosts: []
+  tls: []
+
+# Opt-in Gateway API HTTPRoute (gateway.networking.k8s.io/v1) targeting the public Service.
+gateway:
+  enabled: false
+  annotations: {}
+  labels: {}
+  parentRefs: []
+  hostnames: []
+  timeouts:
+    request: 3600s
+  rules: []
+
+# Opt-in Kubernetes NetworkPolicies scoping L3/L4 ingress and egress.
+networkPolicy:
+  enabled: false
+  # Restrict public :8080 ingress to matching peers (empty allows all in-cluster/ingress callers on :8080).
+  ingressFrom: []
+  # Restrict Prometheus scrape ports (server :9090, router :8404) to monitoring namespace/pods.
+  metricsFrom: []
+  # Optional explicit DNS egress peers (empty allows UDP/TCP 53 to cluster DNS).
+  dnsTo: []
+  postgres:
+    port: 5432
+    to: []
+  s3:
+    ports:
+      - 443
+    to: []
+  extraEgress: []
+
+# Opt-in Prometheus Operator ServiceMonitor CRDs (monitoring.coreos.com/v1).
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  labels: {}
+  annotations: {}
+  interval: 30s
+  scrapeTimeout: 10s
+  honorLabels: false
+  relabelings: []
+  metricRelabelings: []
+
+# Opt-in Prometheus Operator PrometheusRule CRD (monitoring.coreos.com/v1).
+prometheusRule:
+  enabled: false
+  namespace: ""
+  labels: {}
+  annotations: {}
+  defaultRules:
+    enabled: true
+  additionalRules: []
+
+# Opt-in scheduled point-in-time backup CronJob (batch/v1).
+backup:
+  enabled: false
+  schedule: ""
+  timeZone: ""
+  suspend: false
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: null
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 3600
+  backoffLimit: 2
+  restartPolicy: OnFailure
+  serviceAccountName: ""
+  image:
+    repository: ""  # Defaults to image.repository (use runtime-ops tag for pg_dump support).
+    tag: ""
+    pullPolicy: ""
+  command: []
+  args:
+    - store
+    - backup
+  persistence:
+    existingClaim: ""
+    mountPath: /backup
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi

@@ -1,0 +1,48 @@
+# Production preset: Self-hosted RustFS object storage.
+#
+# Required keys in `existingSecret` (default `trk-credentials`):
+#   - TRK_TOKEN
+#   - TRK_DATABASE_URL
+#   - TRK_S3_ACCESS_KEY
+#   - TRK_S3_SECRET_KEY
+#
+# Lab / disposable dev override note:
+#   For an unencrypted in-cluster lab pod (like deploy/k3s/rustfs.yaml), override:
+#     --set s3.endpoint=http://rustfs:9000,s3.allowHttp=true,s3.createBucket=true
+#   Keep HTTPS (`allowHttp: false`) and pre-created buckets (`createBucket: false`) in production.
+
+mode: cluster
+replicaCount: 3
+
+existingSecret: trk-credentials
+
+s3:
+  authMode: secret
+  endpoint: https://rustfs.storage.svc.cluster.local:9000
+  bucket: trk
+  region: us-east-1
+  virtualHostedStyle: false
+  allowHttp: false
+  createBucket: false
+
+emptyDir:
+  sizeLimit: 20Gi
+
+liveRingMiB: 1024
+cacheMiB: 512
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 2Gi
+  limits:
+    memory: 6Gi
+
+router:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi

@@ -1,4 +1,5 @@
-{{- if eq .Values.mode "cluster" }}
+{{- if and (eq .Values.mode "cluster") .Values.router.enabled }}
+{{- $preStop := default 0 .Values.router.gracefulShutdown.preStopSeconds -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,7 +8,9 @@ metadata:
     {{- include "trk.labels" . | nindent 4 }}
     app.kubernetes.io/component: router
 spec:
+  {{- if not .Values.router.autoscaling.enabled }}
   replicas: {{ .Values.router.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "trk.labels" . | nindent 6 }}
@@ -17,19 +20,63 @@ spec:
       labels:
         {{- include "trk.labels" . | nindent 8 }}
         app.kubernetes.io/component: router
+        {{- with .Values.router.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/haproxy.yaml") . | sha256sum }}
+        {{- with .Values.router.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
-      {{- include "trk.pod" . | nindent 6 }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "trk.podSecurityContext" .Values.router.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.router.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.router.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.router.topologySpreadConstraints | nindent 8 }}
+      {{- else }}
       {{- include "trk.spread" (dict "root" . "component" "router") | nindent 6 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ default 30 .Values.router.gracefulShutdown.terminationGracePeriodSeconds }}
       containers:
         - name: router
           image: {{ .Values.router.image | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" .Values.router.imagePullPolicy }}
           securityContext:
-            {{- include "trk.security" . | nindent 12 }}
+            {{- include "trk.containerSecurityContext" .Values.router.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
+            {{- if .Values.router.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ int .Values.router.metrics.port }}
+            {{- end }}
+          {{- if gt (int $preStop) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", {{ printf "sleep %d" (int $preStop) | quote }}]
+          {{- end }}
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 3
