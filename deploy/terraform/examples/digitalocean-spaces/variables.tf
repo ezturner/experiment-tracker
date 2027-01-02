@@ -41,10 +41,10 @@ variable "database_url" {
   validation {
     condition = (
       can(regex("^postgres(?:ql)?://", var.database_url)) &&
-      can(regex("[?&]sslmode=(?:require|verify-ca|verify-full)(?:&|$)", var.database_url)) &&
-      !can(regex("[?&]sslmode=(?:disable|allow|prefer)(?:&|$)", lower(var.database_url)))
+      length(regexall("[?&](?:sslmode|ssl-mode|ssl)=", lower(var.database_url))) == 1 &&
+      can(regex("[?&]sslmode=(?:require|verify-ca|verify-full)(?:&|$)", lower(var.database_url)))
     )
-    error_message = "database_url must be a PostgreSQL URL enforcing TLS via sslmode=require, sslmode=verify-ca, or sslmode=verify-full (sslmode=disable, allow, and prefer are forbidden)."
+    error_message = "database_url must be a PostgreSQL URL with a single TLS parameter enforcing sslmode=require, sslmode=verify-ca, or sslmode=verify-full (conflicting ssl/ssl-mode/sslmode parameters and disable/allow/prefer are forbidden)."
   }
 }
 

@@ -91,3 +91,15 @@ run "reject_database_url_sslmode_prefer" {
     var.database_url,
   ]
 }
+
+run "reject_database_url_conflicting_ssl_params" {
+  command = plan
+
+  variables {
+    database_url = "postgresql://trk:secret@private-db.db.ondigitalocean.com:25060/trk?sslmode=require&ssl-mode=disable"
+  }
+
+  expect_failures = [
+    var.database_url,
+  ]
+}

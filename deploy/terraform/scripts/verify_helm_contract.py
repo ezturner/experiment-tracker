@@ -474,6 +474,31 @@ def verify_parsed_values(name: str, parsed: dict[str, Any]) -> None:
         )
 
 
+def _assert_ca_bundle_mount(pod_spec: dict[str, Any], expected_cm: str, expected_key: str, ctx: str) -> None:
+    container = pod_spec["containers"][0]
+    env = _env_map(container.get("env", []))
+    _assert(
+        env.get("SSL_CERT_FILE", {}).get("value") == "/etc/trk/certs/ca.crt",
+        f"{ctx}: expected SSL_CERT_FILE=/etc/trk/certs/ca.crt",
+    )
+    mounts = [m for m in container.get("volumeMounts", []) if m.get("name") == "ca-bundle"]
+    _assert(len(mounts) == 1, f"{ctx}: expected single ca-bundle volumeMount, got {mounts}")
+    _assert(
+        mounts[0].get("mountPath") == "/etc/trk/certs"
+        and mounts[0].get("readOnly") is True
+        and "subPath" not in mounts[0],
+        f"{ctx}: unexpected ca-bundle volumeMount {mounts[0]}",
+    )
+    vols = [v for v in pod_spec.get("volumes", []) if v.get("name") == "ca-bundle"]
+    _assert(len(vols) == 1, f"{ctx}: expected single ca-bundle volume, got {vols}")
+    cm = vols[0].get("configMap", {})
+    _assert(
+        cm.get("name") == expected_cm
+        and cm.get("items") == [{"key": expected_key, "path": "ca.crt"}],
+        f"{ctx}: unexpected ca-bundle volume configMap {cm}",
+    )
+
+
 def verify_rendered_manifests(name: str, docs: list[dict[str, Any]]) -> None:
     """Field-level contract verification on Helm-rendered Kubernetes manifests."""
     sts = _find_doc(docs, "StatefulSet", "tracker")
@@ -522,12 +547,11 @@ def verify_rendered_manifests(name: str, docs: list[dict[str, Any]]) -> None:
         _assert("TRK_S3_ACCESS_KEY" not in server_env, "aws_eks_irsa_full: keyless IRSA must omit TRK_S3_ACCESS_KEY")
         _assert("TRK_S3_SECRET_KEY" not in server_env, "aws_eks_irsa_full: keyless IRSA must omit TRK_S3_SECRET_KEY")
         _assert(s3_cm["data"]["TRK_S3_SSE"] == "aws:kms", "aws_eks_irsa_full: expected TRK_S3_SSE=aws:kms")
+        _assert_ca_bundle_mount(sts_pod_spec, "trk-rds-ca-bundle", "ca.crt", "aws_eks_irsa_full (StatefulSet)")
+        cron_pod_spec = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        _assert_ca_bundle_mount(cron_pod_spec, "trk-rds-ca-bundle", "ca.crt", "aws_eks_irsa_full (CronJob)")
         _assert(
-            server_env["SSL_CERT_FILE"]["value"] == "/etc/trk/certs/ca.crt",
-            "aws_eks_irsa_full: expected SSL_CERT_FILE mounted from RDS CA bundle",
-        )
-        _assert(
-            cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["automountServiceAccountToken"] is True,
+            cron_pod_spec["automountServiceAccountToken"] is True,
             "aws_eks_irsa_full: backup CronJob must mount projected IRSA token",
         )
 
@@ -577,7 +601,7 @@ def verify_rendered_manifests(name: str, docs: list[dict[str, Any]]) -> None:
         pdb = _find_doc(docs, "PodDisruptionBudget", "tracker-server")
         tcp_ports = _netpol_egress_tcp_ports(netpol)
         _assert({443, 9000}.issubset(tcp_ports), f"minio_custom_ca_netpol: expected 443 & 9000 in {tcp_ports}")
-        _assert(server_env["SSL_CERT_FILE"]["value"] == "/etc/trk/certs/ca.crt", "minio: expected SSL_CERT_FILE")
+        _assert_ca_bundle_mount(sts_pod_spec, "trk-ca-bundle", "ca.crt", "minio_custom_ca_netpol (StatefulSet)")
         _assert(pdb["spec"]["maxUnavailable"] == 1, "minio: expected integer PDB maxUnavailable=1")
 
     elif name == "digitalocean_spaces":
