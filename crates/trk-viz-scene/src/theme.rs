@@ -55,7 +55,64 @@ pub struct Palette {
     pub flame_hot_border: bool,
 }
 
-/// Bar heights and gutters, in points.
+/// Root typographic unit (`1.0 rem`) in logical points (`egui` and the host OS handle physical DPI).
+pub const REM: f32 = 12.5;
+
+/// Responsive, `rem`-derived layout dimensions for `trk-ui` chrome.
+///
+/// Breakpoints classify viewport width in logical points (`width / REM`, where `84 rem = 1050 pt`
+/// and `132 rem = 1650 pt`) so chrome density adapts to narrow, standard, and wide windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    /// Active root `rem` unit for this viewport class.
+    pub rem: f32,
+    pub pad_xs: f32,
+    pub pad_sm: f32,
+    pub pad_md: f32,
+    pub gap_sm: f32,
+    pub gap_md: f32,
+    pub rail_compact: f32,
+    pub rail_expanded: f32,
+    pub rail_btn: f32,
+    pub icon: f32,
+    pub icon_sm: f32,
+    pub top_bar: f32,
+    pub footer: f32,
+    pub narrow: bool,
+}
+
+impl Metrics {
+    pub fn for_viewport(viewport_width_pt: f32) -> Self {
+        let width = if viewport_width_pt.is_finite() { viewport_width_pt.max(0.0) } else { 0.0 };
+        let vw_rem = width / REM;
+        let narrow = vw_rem < 84.0;
+        let rem = if narrow {
+            12.0
+        } else if vw_rem >= 132.0 {
+            13.0
+        } else {
+            REM
+        };
+        Self {
+            rem,
+            pad_xs: (rem * 0.35).round(),
+            pad_sm: (rem * 0.55).round(),
+            pad_md: (rem * 0.80).round(),
+            gap_sm: (rem * 0.40).round(),
+            gap_md: (rem * 0.65).round(),
+            rail_compact: (rem * 3.84).round(),
+            rail_expanded: (rem * 13.0).round(),
+            rail_btn: (rem * 2.56).round(),
+            icon: (rem * 1.36).round(),
+            icon_sm: (rem * 1.12).round(),
+            top_bar: (rem * 2.56).round(),
+            footer: (rem * 2.00).round(),
+            narrow,
+        }
+    }
+}
+
+/// Shared bar heights and gutters, in logical points (consumed by `apps/trk-rune`).
 pub mod size {
     pub const TOP_BAR: f32 = 32.0;
     pub const FOOTER: f32 = 22.0;
@@ -199,9 +256,15 @@ mod tests {
     #[test]
     fn text_and_marks_stay_readable_in_both_themes() {
         for t in [&Palette::DARK, &Palette::LIGHT] {
-            for bg in [t.bg_canvas, t.bg_panel, t.bg_row_alt, t.bg_hover, t.bg_selected, t.accent_tint] {
-                assert!(contrast(t.ink_primary, bg) >= 4.5);
-                assert!(contrast(t.ink_secondary, bg) >= 4.5);
+            for bg in [t.bg_canvas, t.bg_panel, t.bg_row_alt, t.bg_hover, t.bg_selected, t.bg_input, t.accent_tint] {
+                assert!(contrast(t.ink_primary, bg) >= 4.5, "ink_primary over {bg:?}");
+                assert!(contrast(t.ink_secondary, bg) >= 4.5, "ink_secondary over {bg:?}");
+            }
+            // Non-text UI state indicators (active accent & underlying screen marker) must meet WCAG 1.4.11 (>= 3:1).
+            for indicator in [t.accent_active, t.ink_secondary] {
+                for bg in [t.bg_panel, t.bg_hover, t.accent_tint] {
+                    assert!(contrast(indicator, bg) >= 3.0, "indicator {indicator:?} over {bg:?}");
+                }
             }
             for mark in [t.spike_amber, t.nan_vermilion, t.annotation_cyan, t.series[0], t.series[1], t.series[2]] {
                 assert!(contrast(mark, t.bg_canvas) >= 3.0, "{mark:?}");
@@ -213,6 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn shared_size_tokens_stay_pinned_and_whole() {
+        assert_eq!(size::TOP_BAR, 32.0);
+        assert_eq!(size::FOOTER, 22.0);
+        assert_eq!(size::TOOLBAR, 26.0);
+        assert_eq!(size::SCRUBBER, 28.0);
+        assert_eq!(size::FLEET_STRIP, 20.0);
+        assert_eq!(size::TABLE_HEADER, 24.0);
+        assert_eq!(size::TABLE_ROW, 22.0);
+        assert_eq!(size::TREE_ROW, 20.0);
+        assert_eq!(size::PLOT_HEADER, 18.0);
+        assert_eq!(size::GUTTER_LEFT, 52.0);
+        assert_eq!(size::GUTTER_BOTTOM, 16.0);
+        assert_eq!(size::GUTTER_RIGHT, 6.0);
+        assert_eq!(size::COLOR_BAR, 14.0);
+        assert_eq!(size::PAD, 6.0);
+    }
+
+    #[test]
     fn guides_are_faint_and_the_ghost_is_see_through() {
         for t in [&Palette::DARK, &Palette::LIGHT] {
             assert!(t.grid_subtle[3] <= 0x0F, "at most 6 %");
@@ -220,5 +301,45 @@ mod tests {
             assert_eq!(t.ghost_attempt[3], 0xBF);
             assert!(t.band_wide_alpha < t.band_fill_alpha);
         }
+    }
+
+    #[test]
+    fn responsive_metrics_scale_monotonically_across_rem_breakpoints() {
+        // Exact breakpoint boundaries: 84 rem = 1050 pt, 132 rem = 1650 pt.
+        let narrow_edge = Metrics::for_viewport(1049.9);
+        let std_edge = Metrics::for_viewport(1050.0);
+        let wide_before = Metrics::for_viewport(1649.9);
+        let wide_edge = Metrics::for_viewport(1650.0);
+
+        assert!(narrow_edge.narrow && !std_edge.narrow && !wide_before.narrow && !wide_edge.narrow);
+        assert_eq!(narrow_edge.rem, 12.0);
+        assert_eq!(std_edge.rem, REM);
+        assert_eq!(wide_before.rem, REM);
+        assert_eq!(wide_edge.rem, 13.0);
+
+        for m in [narrow_edge, std_edge, wide_edge] {
+            for val in [
+                m.pad_xs,
+                m.pad_sm,
+                m.pad_md,
+                m.gap_sm,
+                m.gap_md,
+                m.rail_compact,
+                m.rail_expanded,
+                m.rail_btn,
+                m.icon,
+                m.icon_sm,
+                m.top_bar,
+                m.footer,
+            ] {
+                assert_eq!(val.fract(), 0.0, "non-integer metric {val} in {m:?}");
+            }
+        }
+        assert!(narrow_edge.rail_compact <= std_edge.rail_compact && std_edge.rail_compact <= wide_edge.rail_compact);
+        assert!(narrow_edge.icon <= std_edge.icon && std_edge.icon <= wide_edge.icon);
+        assert!(std_edge.rail_expanded > std_edge.rail_compact);
+        assert!(std_edge.rail_btn > std_edge.icon);
+        assert_eq!(Metrics::for_viewport(f32::NAN), Metrics::for_viewport(0.0));
+        assert_eq!(Metrics::for_viewport(-100.0), Metrics::for_viewport(0.0));
     }
 }

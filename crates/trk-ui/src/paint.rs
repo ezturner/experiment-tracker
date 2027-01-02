@@ -144,20 +144,6 @@ pub fn diamond(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-/// Crisp vector gear icon for the top-bar Settings button (bundled fonts omit `⚙`).
-pub fn gear(painter: &Painter, center: Pos2, r: f32, color: Color32) {
-    let inner = r * 0.36;
-    let mid = r * 0.72;
-    let outer = r;
-    painter.circle_stroke(center, mid, Stroke::new(1.25, color));
-    painter.circle_stroke(center, inner, Stroke::new(1.1, color));
-    for i in 0..8 {
-        let a = std::f32::consts::TAU * (i as f32 / 8.0);
-        let dir = vec2(a.cos(), a.sin());
-        painter.line_segment([center + dir * (mid - 0.3), center + dir * outer], Stroke::new(1.4, color));
-    }
-}
-
 /// Crisp vector counter-clockwise reset arrow (bundled fonts omit `↺` U+21BA).
 pub fn reset_arrow(painter: &Painter, center: Pos2, r: f32, color: Color32) {
     const SEGMENTS: usize = 12;

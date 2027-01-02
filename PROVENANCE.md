@@ -38,3 +38,11 @@ Font License 1.1, with the corresponding notices in [the font directory](crates/
 | `JetBrainsMono-Regular.ttf` and `JetBrainsMono-Bold.ttf` | [JetBrains Mono Project Authors](crates/trk-ui/fonts/JetBrainsMono-OFL.txt) |
 | `Symbols.ttf` | [Noto Emoji](crates/trk-ui/fonts/NotoEmoji-OFL.txt), copyright 2013 Google Inc. All Rights Reserved. |
 | `Dingbats.ttf` | [Noto Sans Symbols 2](crates/trk-ui/fonts/NotoSansSymbols2-OFL.txt) |
+
+The SVG icon sets bundled in [the icon directory](crates/trk-ui/icons/) are licensed separately (and embedded in Settings → Environment):
+
+| Directory | Upstream & Version | License |
+| --- | --- | --- |
+| `crates/trk-ui/icons/lucide/` | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) (`lucide-static` v1.98.0; portions derived from [Feather](https://feathericons.com/) © Cole Bemis, MIT) | [ISC License](crates/trk-ui/icons/lucide/LICENSE-ISC.txt) |
+| `crates/trk-ui/icons/tabler/` | [tabler/tabler-icons](https://github.com/tabler/tabler-icons) (v3.x outline set) | [MIT License](crates/trk-ui/icons/tabler/LICENSE-MIT.txt) |
+| `crates/trk-ui/icons/phosphor/` | [phosphor-icons/core](https://github.com/phosphor-icons/core) (v2.x regular set) | [MIT License](crates/trk-ui/icons/phosphor/LICENSE-MIT.txt) |

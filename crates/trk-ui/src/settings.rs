@@ -64,8 +64,8 @@ struct ShortcutRow {
 }
 
 const SHORTCUTS: &[ShortcutRow] = &[
-    ShortcutRow { group: "GLOBAL", keys: &["Ctrl", "K"], desc: "Open command palette (runs, metrics, commands)" },
-    ShortcutRow { group: "GLOBAL", keys: &["Ctrl", ","], desc: "Toggle Settings page" },
+    ShortcutRow { group: "GLOBAL", keys: &["Mod", "K"], desc: "Open command palette (runs, metrics, commands)" },
+    ShortcutRow { group: "GLOBAL", keys: &["Mod", ","], desc: "Toggle Settings page" },
     ShortcutRow { group: "GLOBAL", keys: &["1", "–", "7"], desc: "Switch directly between screens" },
     ShortcutRow { group: "GLOBAL", keys: &["Shift", "S"], desc: "Toggle read-only SQL drawer" },
     ShortcutRow { group: "GLOBAL", keys: &["Shift", "T"], desc: "Toggle Dark / Light theme" },
@@ -875,6 +875,8 @@ fn shortcuts_pane(t: &WireframeTheme, ui: &mut Ui, col_w: f32) {
 }
 
 fn draw_shortcut_row(t: &WireframeTheme, ui: &mut Ui, col_w: f32, row: &ShortcutRow, divider: bool) {
+    let mod_key = crate::chrome::cmd_mod(ui.ctx());
+    let resolve = |k: &'static str| if k == "Mod" { mod_key } else { k };
     let (rect, _) = ui.allocate_exact_size(vec2(col_w, 34.0), Sense::hover());
     place(
         ui.painter(),
@@ -884,10 +886,11 @@ fn draw_shortcut_row(t: &WireframeTheme, ui: &mut Ui, col_w: f32, row: &Shortcut
     );
     let mut total_w = 0.0;
     for (i, k) in row.keys.iter().enumerate() {
-        if *k == "–" {
+        let label = resolve(k);
+        if label == "–" {
             total_w += 14.0;
         } else {
-            let gw = Spans::new(*k, font::tick(), t.ink_secondary).galley(ui.painter()).size().x;
+            let gw = Spans::new(label, font::tick(), t.ink_secondary).galley(ui.painter()).size().x;
             total_w += (gw + 10.0).max(20.0).ceil();
         }
         if i + 1 < row.keys.len() {
@@ -896,7 +899,8 @@ fn draw_shortcut_row(t: &WireframeTheme, ui: &mut Ui, col_w: f32, row: &Shortcut
     }
     let mut x = rect.right() - total_w;
     for k in row.keys {
-        if *k == "–" {
+        let label = resolve(k);
+        if label == "–" {
             place(
                 ui.painter(),
                 Rect::from_min_size(pos2(x, rect.top()), vec2(14.0, rect.height())),
@@ -905,7 +909,7 @@ fn draw_shortcut_row(t: &WireframeTheme, ui: &mut Ui, col_w: f32, row: &Shortcut
             );
             x += 18.0;
         } else {
-            let w = paint::keycap(ui.painter(), pos2(x, rect.center().y), k, t);
+            let w = paint::keycap(ui.painter(), pos2(x, rect.center().y), label, t);
             x += w + 4.0;
         }
     }
@@ -924,7 +928,7 @@ fn environment_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32) {
         "Active runtime details, graphics capabilities, and reproducible CLI / MCP commands.",
         None,
     );
-    let rows = env_facts(cx);
+    let rows = env_facts(cx, ui.ctx().pixels_per_point());
     section_heading(ui, t, col_w, "ACTIVE RUNTIME");
     for (i, (label, val)) in rows.iter().enumerate() {
         env_fact_row(t, ui, col_w, label, val, i + 1 < rows.len());
@@ -937,6 +941,15 @@ fn environment_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32) {
         if env_snippet_row(t, ui, col_w, title, cmd, btn_label, i + 1 < snippets.len()) {
             ui.ctx().copy_text(cmd.clone());
             cx.toast(format!("Copied {btn_label}"));
+        }
+    }
+
+    ui.add_space(18.0);
+    section_heading(ui, t, col_w, "THIRD-PARTY ICON LICENSES");
+    for (i, (name, summary, notice)) in ICON_LICENSES.iter().enumerate() {
+        if env_snippet_row(t, ui, col_w, name, summary, "Copy License", i + 1 < ICON_LICENSES.len()) {
+            ui.ctx().copy_text((*notice).to_owned());
+            cx.toast(format!("Copied {name} notice"));
         }
     }
 }
@@ -1007,10 +1020,15 @@ fn search_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, query: &str) {
     let g_snap = matches("snapshot pinning workspace live head reproducible");
     let g_count = [g_theme, g_cmap, g_compute, g_prof, g_tele, g_hints, g_snap].into_iter().filter(|b| *b).count();
 
-    let sc_hits: Vec<&ShortcutRow> =
-        SHORTCUTS.iter().filter(|r| matches(r.desc) || matches(r.group) || r.keys.iter().any(|k| matches(k))).collect();
+    let mod_key = crate::chrome::cmd_mod(ui.ctx());
+    let sc_hits: Vec<&ShortcutRow> = SHORTCUTS
+        .iter()
+        .filter(|r| {
+            matches(r.desc) || matches(r.group) || r.keys.iter().any(|k| matches(if *k == "Mod" { mod_key } else { k }))
+        })
+        .collect();
 
-    let facts = env_facts(cx);
+    let facts = env_facts(cx, ui.ctx().pixels_per_point());
     let fact_hits: Vec<&(String, String)> =
         facts.iter().filter(|(k, v)| matches(k) || matches(v) || matches("environment runtime")).collect();
 
@@ -1022,7 +1040,14 @@ fn search_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, query: &str) {
         })
         .collect();
 
-    let total = g_count + sc_hits.len() + fact_hits.len() + snippet_hits.len();
+    let license_hits: Vec<&(&str, &str, &str)> = ICON_LICENSES
+        .iter()
+        .filter(|(name, summary, notice)| {
+            matches(name) || matches(summary) || matches(notice) || matches("third party icon license notice")
+        })
+        .collect();
+
+    let total = g_count + sc_hits.len() + fact_hits.len() + snippet_hits.len() + license_hits.len();
     let sub = format!("{total} {} for \"{query}\"", if total == 1 { "match" } else { "matches" });
     if page_header(ui, t, col_w, "Search Settings", &sub, Some(("Clear Search", true))) {
         cx.scene.settings_search.clear();
@@ -1106,7 +1131,38 @@ fn search_pane(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, query: &str) {
             }
         }
     }
+
+    if !license_hits.is_empty() {
+        if g_count > 0 || !sc_hits.is_empty() || !fact_hits.is_empty() || !snippet_hits.is_empty() {
+            ui.add_space(18.0);
+        }
+        section_heading(ui, t, col_w, "THIRD-PARTY ICON LICENSES");
+        for (i, (name, summary, notice)) in license_hits.iter().enumerate() {
+            if env_snippet_row(t, ui, col_w, name, summary, "Copy License", i + 1 < license_hits.len()) {
+                ui.ctx().copy_text((*notice).to_owned());
+                cx.toast(format!("Copied {name} notice"));
+            }
+        }
+    }
 }
+
+const ICON_LICENSES: &[(&str, &str, &str)] = &[
+    (
+        "Lucide Icons (ISC + Feather MIT)",
+        "lucide-static v1.98.0 · ISC License (portions © Cole Bemis, MIT)",
+        include_str!("../icons/lucide/LICENSE-ISC.txt"),
+    ),
+    (
+        "Tabler Icons (MIT)",
+        "tabler-icons v3.x · MIT License · Copyright (c) 2020-2026 Paweł Kuna",
+        include_str!("../icons/tabler/LICENSE-MIT.txt"),
+    ),
+    (
+        "Phosphor Icons (MIT)",
+        "phosphor-icons v2.x · MIT License · Copyright (c) 2023 Phosphor Icons",
+        include_str!("../icons/phosphor/LICENSE-MIT.txt"),
+    ),
+];
 
 fn storage_label(cx: &Cx<'_>) -> String {
     let mode = cx.session.projects().map_or("File", |p| match p.mode.as_str() {
@@ -1117,7 +1173,7 @@ fn storage_label(cx: &Cx<'_>) -> String {
     if cx.local.direct { format!("{mode} · direct") } else { mode.into() }
 }
 
-fn env_facts(cx: &Cx<'_>) -> Vec<(String, String)> {
+fn env_facts(cx: &Cx<'_>, ppp: f32) -> Vec<(String, String)> {
     let host = if cfg!(target_arch = "wasm32") { "WASM" } else { "Native" };
     let compute = if cx.gpu.compute {
         format!("{} ({}) · compute shaders ready", cx.gpu.backend, cx.gpu.adapter)
@@ -1127,10 +1183,12 @@ fn env_facts(cx: &Cx<'_>) -> Vec<(String, String)> {
     let project = cx.scene.project.as_deref().unwrap_or("—");
     let run = cx.scene.run.as_deref().unwrap_or("—");
     let snap = cx.scene.snap.or_else(|| cx.session.snapshot(cx.scene)).map_or("head".into(), |s| s.to_string());
+    let scale_source = if cfg!(target_arch = "wasm32") { "OS/browser" } else { "OS" };
     vec![
         ("Frontend & Version".into(), format!("trk-ui v{} ({host})", env!("CARGO_PKG_VERSION"))),
         ("Graphics & Compute".into(), compute),
         ("Storage Mode & Source".into(), storage_label(cx)),
+        ("Display Scale".into(), format!("{ppp:.2}× ({scale_source})")),
         ("Active Context".into(), format!("{project} / {run} · {} · snap={snap}", cx.scene.screen.name())),
     ]
 }
@@ -1204,6 +1262,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             let mut cx = Cx {
                 t: WireframeTheme::of(scene.theme),
+                m: crate::theme::Metrics::for_viewport(size[0]),
                 scene,
                 session,
                 gpu: &gpu,
@@ -1335,5 +1394,58 @@ mod tests {
         let _ = click_at(&ctx, &mut scene, &mut session, &mut local, size, back_pos);
         assert!(!scene.settings);
         assert_eq!(scene.screen, Screen::Run);
+    }
+
+    #[test]
+    fn settings_beside_left_sidebar_never_truncates_and_exposes_icon_licenses() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let mut scene = Scene::open(Link::parse("project=east&run=hero"));
+        scene.open_settings();
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let mut local = Local::for_test();
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0))),
+            time: Some(0.1),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut cx = Cx {
+                t: WireframeTheme::of(scene.theme),
+                m: crate::theme::Metrics::for_viewport(960.0),
+                scene: &mut scene,
+                session: &mut session,
+                gpu: &gpu,
+                local: &mut local,
+                keys: Default::default(),
+                frame: 1,
+                repeat: None,
+                now_ms: 0,
+                time: 0.1,
+            };
+            crate::chrome::sidebar(&mut cx, ui);
+            crate::chrome::top_bar(&mut cx, ui);
+            show(&mut cx, ui);
+        });
+        collect_texts(&out.shapes, &mut texts);
+        out.textures_delta.clear();
+        for want in ["Shortcut:\u{00A0}Shift+T", "Shortcut:\u{00A0}g", "Shortcut:\u{00A0}Shift+P", "stay reproducible."]
+        {
+            let (text, _, elided) =
+                texts.iter().find(|(t, _, _)| t.contains(want)).unwrap_or_else(|| panic!("missing `{want}`"));
+            assert!(!elided, "description truncated next to sidebar at 960x600: `{text}`");
+        }
+        scene.settings_search = "lucide".into();
+        let hits = render_frame(&ctx, &mut scene, &mut session, &mut local, [960.0, 600.0], vec![]);
+        assert!(hits.iter().any(|(t, _, _)| t.contains("Lucide Icons")), "searching lucide must surface icon license");
     }
 }

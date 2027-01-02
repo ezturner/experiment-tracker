@@ -638,7 +638,7 @@ impl Scene {
         self.settings = false;
         self.settings_search.clear();
     }
-    /// Toggles full-page Settings mode (`Ctrl+,`, `,`, or top-bar Settings button).
+    /// Toggles full-page Settings mode (`Cmd/Ctrl+,`, `,`, left-rail Settings button in `trk-ui`, or top-bar button in `trk-rune`).
     pub fn toggle_settings(&mut self) {
         if self.settings {
             self.close_settings();

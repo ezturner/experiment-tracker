@@ -13,6 +13,7 @@ mod files;
 mod gpu;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod headless;
+mod icons;
 mod ledger;
 mod paint;
 mod plot;

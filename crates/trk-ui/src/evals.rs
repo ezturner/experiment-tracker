@@ -27,20 +27,20 @@ use trk_viz_scene::{
     panels::{Strip, YRange, center},
 };
 
-const CONTROL_TOP: f32 = size::TOOLBAR; // 26 px
-const CONTROL_SUB: f32 = 22.0; // 22 px -> total 48 px control strip
-const HEADER_H: f32 = size::TABLE_HEADER; // 24 px
-const SCORECARD_H: f32 = size::TABLE_ROW; // 22 px
-const GROUP_H: f32 = size::TREE_ROW; // 20 px
-const ROW_H: f32 = size::TABLE_ROW; // 22 px
+const CONTROL_TOP: f32 = size::TOOLBAR;
+const CONTROL_SUB: f32 = size::TREE_ROW;
+const HEADER_H: f32 = size::TABLE_HEADER;
+const SCORECARD_H: f32 = size::TABLE_ROW;
+const GROUP_H: f32 = size::TREE_ROW;
+const ROW_H: f32 = size::TABLE_ROW;
 const DRAWER_RATIO: f32 = 0.28;
-const DRAWER_MIN: f32 = 132.0;
-const DRAWER_HEADER: f32 = 20.0;
+const DRAWER_MIN: f32 = 138.0;
+const DRAWER_HEADER: f32 = size::PLOT_HEADER;
 
-const COL_BENCH: f32 = 240.0;
-const COL_HASH: f32 = 76.0;
-const COL_BASE: f32 = 140.0;
-const COL_RUN: f32 = 164.0;
+const COL_BENCH: f32 = 244.0;
+const COL_HASH: f32 = 80.0;
+const COL_BASE: f32 = 144.0;
+const COL_RUN: f32 = 169.0;
 
 pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;

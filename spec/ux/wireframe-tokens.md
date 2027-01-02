@@ -146,6 +146,8 @@ impl WireframeTheme {
 
 ## 2. Exact Typography & Density Tokens
 
+> **Current implementation note:** Shared `trk-rune` layout constants live in [`crates/trk-viz-scene/src/theme.rs`](../../crates/trk-viz-scene/src/theme.rs) (`size::*`), while `trk-ui` derives its typography (`REM = 12.5 pt`), chrome `Metrics` (narrow `< 84 rem`, standard `84..132 rem`, wide `>= 132 rem`), and `size::*` tokens in [`crates/trk-ui/src/theme.rs`](../../crates/trk-ui/src/theme.rs).
+
 | Token | Value | Exact Application |
 | --- | --- | --- |
 | `font.ui` | `12.0 px` Proportional (Inter / system sans) | Tab names, button labels, section headers, filter placeholders |

@@ -1,11 +1,15 @@
-//! What every screen shares: top bar, footer, error strip, command palette and the profiler.
+//! What every screen shares: left navigation rail, context top bar, footer, error strip, command palette, display popover, and profiler.
 
 use crate::{
     app::{Cost, Cx, Menu},
+    icons::{self, Icon},
     paint::{self, Bar, Side, Spans, place},
-    theme::{WireframeTheme, font, size},
+    theme::{Metrics, WireframeTheme, font, radius, size},
 };
-use eframe::egui::{self, Align2, Area, CursorIcon, Frame, Id, Order, Panel, Pos2, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Area, CursorIcon, Frame, Id, Order, Panel, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
+};
 use trk_core::{
     RunState,
     api::{SQL_PRESETS, ViewName},
@@ -19,44 +23,392 @@ use trk_viz_scene::{
     timing::{Quantiles, SweepResult, ratio},
 };
 
+/// Width currently occupied by the left navigation rail.
+pub fn rail_width(cx: &Cx<'_>) -> f32 {
+    if cx.local.sidebar_expanded && !cx.m.narrow { cx.m.rail_expanded } else { cx.m.rail_compact }
+}
+
+/// Total height currently occupied by visible bottom bars (telemetry footer + keyboard hints strip).
+pub fn footer_height(cx: &Cx<'_>) -> f32 {
+    let mut h = 0.0;
+    if cx.scene.show_telemetry {
+        h += cx.m.footer;
+    }
+    if cx.scene.help {
+        h += cx.m.footer;
+    }
+    h
+}
+
+/// Platform-aware command modifier name (`Cmd` on macOS, `Ctrl` elsewhere).
+pub(crate) fn cmd_mod(ctx: &egui::Context) -> &'static str {
+    if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" }
+}
+
+/// Platform-aware command shortcut label using space separator to match `Shift S` / `Shift T`.
+pub(crate) fn cmd_key(ctx: &egui::Context, key: &str) -> String {
+    format!("{} {key}", cmd_mod(ctx))
+}
+
+/// Activates a focusable chrome control via pointer click or keyboard Enter (consuming Enter
+/// before the underlying screen can act on it, since `App::keyboard` consumes `Key::Enter`
+/// before panels render).
+fn activate(cx: &mut Cx<'_>, r: &egui::Response) -> bool {
+    r.clicked() || (r.has_focus() && std::mem::take(&mut cx.keys.enter))
+}
+
+struct SidebarLayout {
+    head: Rect,
+    x_pad: f32,
+    item_w: f32,
+    div_inset: f32,
+    nav_clip: Rect,
+    nav_content_h: f32,
+    needs_scroll: bool,
+    bottom_div_y: f32,
+    toggle_rect: Option<Rect>,
+    settings_rect: Rect,
+}
+
+impl SidebarLayout {
+    fn compute(m: Metrics, r: Rect, expanded: bool) -> Self {
+        let head = Rect::from_min_size(r.min, vec2(r.width() - 1.0, m.top_bar));
+        let x_pad = if expanded { m.pad_sm } else { ((r.width() - 1.0 - m.rail_btn) * 0.5).floor().max(m.pad_xs) };
+        let item_w = if expanded { (r.width() - 1.0 - 2.0 * x_pad).max(m.rail_btn) } else { m.rail_btn };
+        let div_inset = if expanded { m.pad_md } else { m.pad_sm };
+
+        // Bottom dock always reserves room for Settings (and the expand toggle when not narrow).
+        let settings_y = (r.bottom() - m.pad_sm - m.rail_btn).max(head.bottom() + m.pad_sm);
+        let settings_rect = Rect::from_min_size(pos2(r.left() + x_pad, settings_y), vec2(item_w, m.rail_btn));
+        let toggle_rect = (!m.narrow).then(|| {
+            let toggle_y = settings_y - m.rail_btn - m.gap_sm;
+            Rect::from_min_size(pos2(r.left() + x_pad, toggle_y), vec2(item_w, m.rail_btn))
+        });
+        let bottom_top = toggle_rect.map_or(settings_rect.top(), |tr| tr.top());
+        let bottom_div_y = bottom_top - m.pad_sm;
+
+        let nav_top = head.bottom() + m.pad_sm;
+        let nav_bottom = (bottom_div_y - m.pad_sm).max(nav_top);
+        let nav_clip = Rect::from_min_max(pos2(r.left(), nav_top), pos2(r.right() - 1.0, nav_bottom));
+        let nav_content_h =
+            Screen::ALL.len() as f32 * (m.rail_btn + m.gap_sm) + m.pad_xs + m.pad_sm + 1.0 + m.rail_btn + m.pad_xs;
+        let needs_scroll = nav_content_h > nav_clip.height();
+
+        Self {
+            head,
+            x_pad,
+            item_w,
+            div_inset,
+            nav_clip,
+            nav_content_h,
+            needs_scroll,
+            bottom_div_y,
+            toggle_rect,
+            settings_rect,
+        }
+    }
+
+    fn screen_rect(&self, m: Metrics, origin_y: f32, index: usize) -> Rect {
+        let y = origin_y + index as f32 * (m.rail_btn + m.gap_sm);
+        Rect::from_min_size(pos2(self.nav_clip.left() + self.x_pad, y), vec2(self.item_w, m.rail_btn))
+    }
+
+    fn divider_y(&self, m: Metrics, origin_y: f32) -> f32 {
+        origin_y + Screen::ALL.len() as f32 * (m.rail_btn + m.gap_sm) + m.pad_xs
+    }
+
+    fn sql_rect(&self, m: Metrics, origin_y: f32) -> Rect {
+        let y = self.divider_y(m, origin_y) + m.pad_sm + 1.0;
+        Rect::from_min_size(pos2(self.nav_clip.left() + self.x_pad, y), vec2(self.item_w, m.rail_btn))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rail_button_center(viewport: egui::Vec2, expanded: bool, id: &str) -> Pos2 {
+    let m = Metrics::for_viewport(viewport.x);
+    let expanded = expanded && !m.narrow;
+    let width = if expanded { m.rail_expanded } else { m.rail_compact };
+    let r = Rect::from_min_size(Pos2::ZERO, vec2(width, viewport.y));
+    let lay = SidebarLayout::compute(m, r, expanded);
+    match id {
+        "nav_sql" => lay.sql_rect(m, lay.nav_clip.top()).center(),
+        "nav_settings" => lay.settings_rect.center(),
+        other => panic!("unknown sidebar test target: {other}"),
+    }
+}
+
+/// Full-height left navigation rail (compact icon rail with tooltips + expand toggle, Settings at bottom).
+pub fn sidebar(cx: &mut Cx<'_>, ui: &mut Ui) {
+    let t = cx.t;
+    let m = cx.m;
+    let in_settings = cx.scene.settings;
+    let expanded = cx.local.sidebar_expanded && !m.narrow;
+    let width = rail_width(cx);
+    let settings_key = cmd_key(ui.ctx(), ",");
+    let frame = Frame::new().fill(t.bg_panel);
+    Panel::left("trk_sidebar").exact_size(width).resizable(false).frame(frame).show_separator_line(false).show(
+        ui,
+        |ui| {
+            let r = ui.max_rect();
+            paint::vline(ui.painter(), r.right() - 1.0, r.y_range().into(), t.hairline);
+            let lay = SidebarLayout::compute(m, r, expanded);
+
+            // Top brand cell aligned cleanly with the context top bar.
+            paint::hline(ui.painter(), r.left()..=(r.right() - 1.0), lay.head.bottom() - 1.0, t.hairline);
+            if expanded {
+                let inner = lay.head.shrink2(vec2(m.pad_md, 0.0));
+                place(ui.painter(), inner, Align2::LEFT_CENTER, Spans::new("trk", font::brand(), t.ink_primary));
+            } else {
+                place(ui.painter(), lay.head, Align2::CENTER_CENTER, Spans::new("trk", font::brand(), t.ink_primary));
+            }
+
+            // Primary navigation destinations (Screens 1..7) + SQL tool.
+            // On short windows, scroll the nav list so bottom-docked Settings/Expand stay pinned and visible.
+            let draw_nav = |cx: &mut Cx<'_>, ui: &mut Ui, origin_y: f32| {
+                for (idx, screen) in Screen::ALL.into_iter().enumerate() {
+                    let is_screen = cx.scene.screen == screen;
+                    let state = if is_screen && !in_settings {
+                        NavState::Active
+                    } else if is_screen {
+                        NavState::Underlying
+                    } else {
+                        NavState::Inactive
+                    };
+                    let btn_rect = lay.screen_rect(m, origin_y, idx);
+                    let resp = sidebar_item(
+                        ui,
+                        t,
+                        m,
+                        btn_rect,
+                        ("nav", screen.digit()),
+                        Icon::for_screen(screen),
+                        screen.name(),
+                        &screen.digit().to_string(),
+                        state,
+                        expanded,
+                    );
+                    if activate(cx, &resp) {
+                        cx.go(screen);
+                    }
+                }
+
+                // Subtle divider between screen routes and global SQL drawer.
+                paint::hline(
+                    ui.painter(),
+                    (r.left() + lay.div_inset)..=(r.right() - 1.0 - lay.div_inset),
+                    lay.divider_y(m, origin_y),
+                    t.hairline,
+                );
+
+                let sql_state = if !in_settings && cx.scene.sql.open { NavState::Active } else { NavState::Inactive };
+                let sql_rect = lay.sql_rect(m, origin_y);
+                let sql_resp =
+                    sidebar_item(ui, t, m, sql_rect, "nav_sql", Icon::Sql, "SQL", "Shift S", sql_state, expanded);
+                if activate(cx, &sql_resp) {
+                    crate::sql::open_or_toggle(cx.scene, cx.local);
+                }
+            };
+
+            if lay.needs_scroll && lay.nav_clip.height() > 0.0 {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lay.nav_clip));
+                ScrollArea::vertical().id_salt("trk_sidebar_nav").auto_shrink(false).show(&mut child, |ui| {
+                    let (scroll_rect, _) =
+                        ui.allocate_exact_size(vec2(lay.nav_clip.width(), lay.nav_content_h), Sense::hover());
+                    draw_nav(cx, ui, scroll_rect.top());
+                });
+            } else {
+                draw_nav(cx, ui, lay.nav_clip.top());
+            }
+
+            // Bottom-docked divider + expand/collapse toggle + full-page Settings.
+            if lay.bottom_div_y > lay.head.bottom() + m.pad_xs {
+                paint::hline(
+                    ui.painter(),
+                    (r.left() + lay.div_inset)..=(r.right() - 1.0 - lay.div_inset),
+                    lay.bottom_div_y,
+                    t.hairline,
+                );
+            }
+            if let Some(toggle_rect) = lay.toggle_rect {
+                let (icon, label) = if expanded {
+                    (Icon::SidebarCollapse, "Collapse sidebar")
+                } else {
+                    (Icon::SidebarExpand, "Expand sidebar")
+                };
+                let toggle_resp =
+                    sidebar_item(ui, t, m, toggle_rect, "nav_expand", icon, label, "", NavState::Inactive, expanded);
+                if activate(cx, &toggle_resp) {
+                    cx.local.sidebar_expanded = !cx.local.sidebar_expanded;
+                }
+            }
+            let settings_resp = sidebar_item(
+                ui,
+                t,
+                m,
+                lay.settings_rect,
+                "nav_settings",
+                Icon::Settings,
+                "Settings",
+                &settings_key,
+                if in_settings { NavState::Active } else { NavState::Inactive },
+                expanded,
+            );
+            if activate(cx, &settings_resp) {
+                cx.scene.toggle_settings();
+            }
+        },
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavState {
+    Inactive,
+    /// Underlying screen while full-page Settings is open.
+    Underlying,
+    Active,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_item(
+    ui: &mut Ui,
+    t: &'static WireframeTheme,
+    m: Metrics,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    icon: Icon,
+    label: &str,
+    hotkey: &str,
+    state: NavState,
+    expanded: bool,
+) -> egui::Response {
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, state == NavState::Active, label));
+    let fill = match state {
+        NavState::Active => Some(t.accent_tint),
+        NavState::Underlying | NavState::Inactive if response.hovered() => Some(t.bg_hover),
+        _ => None,
+    };
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, radius::CONTROL, fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, radius::CONTROL, Stroke::new(1.0, t.accent_active), StrokeKind::Inside);
+    }
+    if state != NavState::Inactive {
+        let bar = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + m.pad_xs),
+            pos2(rect.left() + 2.0, rect.bottom() - m.pad_xs),
+        );
+        let bar_color = if state == NavState::Active { t.accent_active } else { t.ink_secondary };
+        ui.painter().rect_filled(bar, 1.0, bar_color);
+    }
+    let tint = if state == NavState::Active {
+        t.accent_active
+    } else if response.hovered() || response.has_focus() {
+        t.ink_primary
+    } else {
+        t.ink_secondary
+    };
+    if expanded {
+        let icon_slot = Rect::from_min_size(pos2(rect.left() + m.pad_sm, rect.top()), vec2(m.icon, rect.height()));
+        icons::paint(ui, icon_slot, icon, m.icon, tint);
+        let text_ink = if state == NavState::Active || response.hovered() || response.has_focus() {
+            t.ink_primary
+        } else {
+            t.ink_secondary
+        };
+        let hotkey_w = if hotkey.is_empty() {
+            0.0
+        } else {
+            Spans::new(hotkey, font::tick(), t.ink_secondary).galley(ui.painter()).size().x.ceil() + m.gap_sm
+        };
+        let label_rect = Rect::from_min_max(
+            pos2(icon_slot.right() + m.gap_md, rect.top()),
+            pos2((rect.right() - m.pad_sm - hotkey_w).max(icon_slot.right() + m.gap_md), rect.bottom()),
+        );
+        place(ui.painter(), label_rect, Align2::LEFT_CENTER, Spans::new(label, font::ui(), text_ink));
+        if !hotkey.is_empty() {
+            let key_rect =
+                Rect::from_min_max(pos2(label_rect.right(), rect.top()), pos2(rect.right() - m.pad_sm, rect.bottom()));
+            place(ui.painter(), key_rect, Align2::RIGHT_CENTER, Spans::new(hotkey, font::tick(), t.ink_secondary));
+        }
+        response
+    } else {
+        icons::paint(ui, rect, icon, m.icon, tint);
+        let tip = if hotkey.is_empty() { label.to_owned() } else { format!("{label}  ({hotkey})") };
+        if response.has_focus() && !response.hovered() {
+            egui::Tooltip::for_widget(&response).show(|ui| {
+                ui.label(&tip);
+            });
+        }
+        response.on_hover_text(tip)
+    }
+}
+
 pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;
+    let m = cx.m;
+    let in_settings = cx.scene.settings;
+    let k_hint = cmd_key(ui.ctx(), "K");
+    cx.local.display_btn = None;
     let frame = Frame::new().fill(t.bg_panel);
-    Panel::top("trk_top").exact_size(size::TOP_BAR).frame(frame).show_separator_line(false).show(ui, |ui| {
+    Panel::top("trk_top").exact_size(m.top_bar).frame(frame).show_separator_line(false).show(ui, |ui| {
         let r = ui.max_rect();
         paint::hline(ui.painter(), r.left()..=r.right(), r.bottom() - 1.0, t.hairline);
         let mut bar = Bar::new(ui, t, r);
-        bar.text(Side::Left, Spans::new("trk", font::brand(), t.ink_primary));
 
-        // Right actions (Zed / Linear quiet header): Settings | Display ▾ | SQL | (pinned snap)
-        let in_settings = cx.scene.settings;
-        let settings_ink = if in_settings { t.ink_primary } else { t.ink_secondary };
-        let settings_galley = Spans::new("Settings", font::ui(), settings_ink).galley(bar.ui.painter());
-        if let Some(btn_r) = bar.take(Side::Right, settings_galley.size().x.ceil() + 24.0) {
+        // Left: active page title (+ project/run selector when viewing a workspace screen).
+        let title = if in_settings { "Settings" } else { cx.scene.screen.name() };
+        bar.text(Side::Left, Spans::new(title, font::brand(), t.ink_primary));
+
+        // Right: Command Palette pill | Display ▾ | (pinned snap)
+        let search_w = (if m.narrow { m.rem * 10.5 } else { m.rem * 15.0 }).round();
+        if let Some(sr) = bar.take(Side::Right, search_w) {
+            let box_r = sr.shrink2(vec2(0.0, m.pad_xs));
+            let tip = format!("Jump to a run, metric, or command ({k_hint})");
             let resp = bar
-                .click(btn_r, "settings")
-                .on_hover_text("Appearance, compute, workspace & developer settings (Ctrl ,)");
-            if in_settings {
-                let face = btn_r.shrink2(vec2(0.0, 3.0));
-                bar.ui.painter().rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
-                let line = Rect::from_min_max(
-                    pos2(btn_r.left() + 4.0, btn_r.bottom() - 2.0),
-                    pos2(btn_r.right() - 4.0, btn_r.bottom()),
-                );
-                bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
+                .ui
+                .interact(box_r, bar.ui.scope_id().with("cmd_btn"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Search or jump"));
+            let fill = if resp.hovered() { t.bg_hover } else { t.bg_input };
+            let stroke = if resp.has_focus() {
+                t.accent_active
+            } else if resp.hovered() {
+                t.hairline_strong
+            } else {
+                t.hairline
+            };
+            bar.ui.painter().rect(box_r, radius::CONTROL, fill, (1.0, stroke), StrokeKind::Inside);
+            let icon_r =
+                Rect::from_min_size(pos2(box_r.left() + m.pad_sm, box_r.top()), vec2(m.icon_sm, box_r.height()));
+            icons::paint(bar.ui, icon_r, Icon::Search, m.icon_sm, t.ink_secondary);
+            let key_w =
+                Spans::new(&k_hint, font::tick(), t.ink_secondary).galley(bar.ui.painter()).size().x.ceil() + m.gap_sm;
+            let hint_r = Rect::from_min_max(
+                pos2(icon_r.right() + m.gap_sm, box_r.top()),
+                pos2((box_r.right() - m.pad_sm - key_w).max(icon_r.right() + m.gap_sm), box_r.bottom()),
+            );
+            let key_r =
+                Rect::from_min_max(pos2(hint_r.right(), box_r.top()), pos2(box_r.right() - m.pad_sm, box_r.bottom()));
+            let hint = if m.narrow { "Go to…" } else { "Search or jump…" };
+            place(bar.ui.painter(), hint_r, Align2::LEFT_CENTER, Spans::new(hint, font::small(), t.ink_secondary));
+            place(bar.ui.painter(), key_r, Align2::RIGHT_CENTER, Spans::new(&k_hint, font::tick(), t.ink_secondary));
+            if resp.has_focus() && !resp.hovered() {
+                egui::Tooltip::for_widget(&resp).show(|ui| {
+                    ui.label(&tip);
+                });
             }
-            let gear_center = pos2(btn_r.left() + 11.0, btn_r.center().y);
-            paint::gear(bar.ui.painter(), gear_center, 5.2, if in_settings { t.accent_active } else { settings_ink });
-            let at = pos2(btn_r.left() + 20.0, btn_r.center().y - settings_galley.size().y * 0.5);
-            bar.ui.painter().galley(paint::snap(bar.ui.painter(), at), settings_galley, egui::Color32::PLACEHOLDER);
-            if resp.clicked() {
-                cx.scene.toggle_settings();
+            let resp = resp.on_hover_text(tip);
+            if activate(cx, &resp) {
+                cx.open_palette();
             }
         }
         if !in_settings && cx.scene.screen.has_display_options() {
             bar.separator(Side::Right);
             let disp_ink = if cx.scene.display_menu { t.ink_primary } else { t.ink_secondary };
             if let Some(r) = bar.button(Side::Right, "display", Spans::new("Display ▾", font::ui(), disp_ink)) {
+                cx.local.display_btn = Some(r.rect);
                 if cx.scene.display_menu {
                     let line = Rect::from_min_max(
                         pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
@@ -64,33 +416,9 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                     );
                     bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
                 }
-                if r.on_hover_text("View and overlay options for this screen").clicked() {
+                let r = r.on_hover_text("View and overlay options for this screen");
+                if activate(cx, &r) {
                     cx.scene.display_menu = !cx.scene.display_menu;
-                    if cx.scene.display_menu {
-                        cx.scene.close_settings();
-                    }
-                }
-            }
-        }
-        bar.separator(Side::Right);
-        let sql_on = !in_settings && cx.scene.sql.open;
-        let sql_ink = if sql_on { t.ink_primary } else { t.ink_secondary };
-        if let Some(r) = bar.button(Side::Right, "sql", Spans::new("SQL", font::ui(), sql_ink)) {
-            if sql_on {
-                let line = Rect::from_min_max(
-                    pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
-                    pos2(r.rect.right() - 4.0, r.rect.bottom()),
-                );
-                bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
-            }
-            if r.on_hover_text("Ask with SQL, read-only (Shift S)").clicked() {
-                if in_settings {
-                    cx.scene.close_settings();
-                    if !cx.scene.sql.open {
-                        crate::sql::toggle(cx.scene, cx.local);
-                    }
-                } else {
-                    crate::sql::toggle(cx.scene, cx.local);
                 }
             }
         }
@@ -99,64 +427,30 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
             let snap = cx.scene.snap.filter(|_| cx.scene.screen != Screen::Evals);
             let label = snap.map_or("pinned ×".into(), |s| format!("snap={s} ×"));
             let label = Spans::new(label, font::mono(), t.spike_amber);
-            if bar
-                .button(Side::Right, "unpin_snap", label)
-                .is_some_and(|r| r.on_hover_text("Pinned snapshot — click to resume live updates").clicked())
+            if let Some(r) = bar.button(Side::Right, "unpin_snap", label) {
+                let r = r.on_hover_text("Pinned snapshot — click to resume live updates");
+                if activate(cx, &r) {
+                    cx.session.toggle_pin(cx.scene);
+                }
+            }
+        }
+
+        if !in_settings {
+            bar.separator(Side::Left);
+            let on_run = cx.scene.screen.has_run();
+            if let Some(name) = selector(cx, bar.ui, on_run, (bar.room() - m.pad_sm).max(0.0))
+                && let Some(r) = bar.button(Side::Left, "selector", name)
             {
-                cx.session.toggle_pin(cx.scene);
-            }
-        }
-        bar.separator(Side::Left);
-
-        // Clean screen tabs without `1:`..`7:` numeric prefixes (1-7 hotkeys remain active).
-        let on_run = cx.scene.screen.has_run();
-        let compact = r.width() < 1100.0;
-        let tabs = Screen::ALL.map(|s| {
-            let label = if compact { s.short_name() } else { s.name() };
-            (s, label)
-        });
-        let width = |ui: &Ui, s: &str| Spans::new(s, font::ui(), t.ink_primary).galley(ui.painter()).size().x;
-        let need: f32 = tabs.iter().map(|(_, name)| width(bar.ui, name) + TAB).sum::<f32>() + 18.0;
-        if let Some(name) = selector(cx, bar.ui, on_run, bar.room() - need)
-            && let Some(r) = bar.button(Side::Left, "selector", name)
-        {
-            let (project, run) = (cx.scene.project.as_deref().unwrap_or("…"), cx.scene.run.as_deref());
-            let full = run.filter(|_| on_run).map_or(project.into(), |r| format!("{project} / {r}"));
-            if r.on_hover_text(format!("{full}\nGo to a run (Ctrl K)")).clicked() {
-                cx.open_palette();
-            }
-        }
-        bar.separator(Side::Left);
-
-        for (i, (screen, name)) in tabs.iter().enumerate() {
-            let on = cx.scene.screen == *screen;
-            let ink = if on && !in_settings { t.ink_primary } else { t.ink_secondary };
-            let galley = Spans::new(*name, font::ui(), ink).galley(bar.ui.painter());
-            let Some(tab) = bar.take(Side::Left, galley.size().x + TAB) else { continue };
-            let response = bar.click(tab, ("tab", i)).on_hover_text(format!("{} ({})", screen.name(), screen.digit()));
-            if on && !in_settings {
-                let face = tab.shrink2(vec2(1.0, 3.0));
-                bar.ui.painter().rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
-            }
-            let at = tab.center() - galley.size() / 2.0;
-            bar.ui.painter().galley(paint::snap(bar.ui.painter(), at), galley, t.ink_primary);
-            if on {
-                let line = Rect::from_min_max(
-                    pos2(tab.left() + 4.0, tab.bottom() - 2.0),
-                    pos2(tab.right() - 4.0, tab.bottom()),
-                );
-                let bar_color = if in_settings { t.hairline_strong } else { t.accent_active };
-                bar.ui.painter().rect_filled(line, 0.0, bar_color);
-            }
-            if response.clicked() {
-                cx.go(*screen);
+                let (project, run) = (cx.scene.project.as_deref().unwrap_or("…"), cx.scene.run.as_deref());
+                let full = run.filter(|_| on_run).map_or(project.into(), |r| format!("{project} / {r}"));
+                let r = r.on_hover_text(format!("{full}\nGo to a run ({k_hint})"));
+                if activate(cx, &r) {
+                    cx.open_palette();
+                }
             }
         }
     });
 }
-
-/// Space around the name of a tab.
-const TAB: f32 = 14.0;
 
 /// `project / run ▾` in at most `room`: without the project first, then with the end of the run cut off.
 fn selector(cx: &Cx<'_>, ui: &Ui, on_run: bool, room: f32) -> Option<Spans> {
@@ -213,7 +507,7 @@ pub fn problem(cx: &mut Cx<'_>, ui: &mut Ui) {
         return;
     }
     let frame = Frame::new().fill(t.bg_panel);
-    Panel::top("trk_problem").exact_size(24.0).frame(frame).show_separator_line(false).show(ui, |ui| {
+    Panel::top("trk_problem").exact_size(size::TABLE_ROW).frame(frame).show_separator_line(false).show(ui, |ui| {
         let r = ui.max_rect();
         paint::hline(ui.painter(), r.left()..=r.right(), r.bottom() - 1.0, t.hairline);
         let mut bar = Bar::new(ui, t, r);
@@ -290,7 +584,7 @@ pub fn stand_in(cx: &mut Cx<'_>, ui: &mut Ui, what: &str) {
     let runs: Vec<(String, usize)> =
         cx.session.runs_with(cx.scene.screen).iter().map(|r| (r.run.clone(), r.steps.len())).collect();
     let frame = Frame::new().fill(t.bg_canvas);
-    Panel::top("trk_stand_in").exact_size(22.0).frame(frame).show_separator_line(false).show(ui, |ui| {
+    Panel::top("trk_stand_in").exact_size(size::TREE_ROW).frame(frame).show_separator_line(false).show(ui, |ui| {
         let r = ui.max_rect();
         paint::hline(ui.painter(), r.left()..=r.right(), r.bottom() - 1.0, t.hairline);
         let mut bar = Bar::new(ui, t, r);
@@ -360,7 +654,7 @@ pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;
     let frame = Frame::new().fill(t.bg_panel);
     if cx.scene.show_telemetry {
-        Panel::bottom("trk_footer").exact_size(size::FOOTER).frame(frame).show_separator_line(false).show(ui, |ui| {
+        Panel::bottom("trk_footer").exact_size(cx.m.footer).frame(frame).show_separator_line(false).show(ui, |ui| {
             let r = ui.max_rect();
             paint::hline(ui.painter(), r.left()..=r.right(), r.top(), t.hairline);
             let r = Rect::from_min_max(r.min + vec2(0.0, 1.0), r.max);
@@ -369,11 +663,12 @@ pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
         });
     }
     if cx.scene.help {
-        Panel::bottom("trk_help").exact_size(size::FOOTER).frame(frame).show_separator_line(false).show(ui, |ui| {
+        Panel::bottom("trk_help").exact_size(cx.m.footer).frame(frame).show_separator_line(false).show(ui, |ui| {
             let r = ui.max_rect();
             paint::hline(ui.painter(), r.left()..=r.right(), r.top(), t.hairline);
+            let hints = help(ui.ctx(), cx.scene.screen);
             let mut bar = Bar::new(ui, t, r);
-            for (key, what) in help(cx.scene.screen) {
+            for (key, what) in hints {
                 let s =
                     Spans::new(key, font::footer(), t.ink_primary).then(format!(" {what}"), font::small(), t.ink_muted);
                 bar.text(Side::Left, s);
@@ -384,11 +679,15 @@ pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
 }
 
 /// The keys that do something on a screen.
-fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
+fn help(ctx: &egui::Context, screen: Screen) -> Vec<(String, &'static str)> {
     // On the sixth screen the first digits filter.
     let digits = if screen == Screen::Rollouts { "4-7" } else { "1-7" };
-    let screens = std::iter::once((digits, "screens"));
-    let all: &[_] = &[("Ctrl K", "go to"), ("Ctrl ,", "settings"), ("Shift S", "SQL")];
+    let mut out = vec![
+        (digits.to_owned(), "screens"),
+        (cmd_key(ctx, "K"), "go to"),
+        (cmd_key(ctx, ","), "settings"),
+        ("Shift S".to_owned(), "SQL"),
+    ];
     let own: &[_] = match screen {
         Screen::Runs => &[("/", "filter"), ("j k", "rows"), ("Enter", "open"), ("Space", "check")],
         Screen::Run => &[
@@ -433,7 +732,8 @@ fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
         _ => &[],
     };
     let rest: &[_] = &[("g", "Auto/GPU/CPU"), ("Shift P", "profiler"), ("Shift T", "theme")];
-    screens.chain([all, own, plots, rest].into_iter().flatten().copied())
+    out.extend([own, plots, rest].into_iter().flatten().map(|(k, w)| ((*k).to_owned(), *w)));
+    out
 }
 
 fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
@@ -497,9 +797,9 @@ fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
 /// Returns where it begins.
 fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     let t = cx.t;
-    let mut bar = Bar::new(ui, t, r);
     let mono = |s: String, c| Spans::new(s, font::footer(), c);
-    const DIGIT: f32 = 6.6;
+    let digit = Spans::new("0", font::footer(), t.ink_primary).galley(ui.painter()).size().x.ceil();
+    let mut bar = Bar::new(ui, t, r);
     if bar.chip(Side::Right, "help", mono("?".into(), t.ink_secondary), cx.scene.help).is_some_and(|r| r.clicked()) {
         cx.scene.help = !cx.scene.help;
     }
@@ -516,7 +816,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     let fps = cx.local.fps.map_or("—".into(), |f| format!("{f:.0}"));
     bar.fixed(
         Side::Right,
-        DIGIT * 15.0,
+        digit * 15.0,
         Align2::RIGHT_CENTER,
         mono(ms, t.ink_primary).then(format!(" ({fps}fps)"), font::footer(), t.ink_muted),
     );
@@ -530,7 +830,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     if let Some((name, us)) = own {
         let text = us.map_or("—".into(), format::micros);
         let s = mono(name.into(), t.ink_muted).then(text, font::footer(), t.ink_primary);
-        bar.fixed(Side::Right, DIGIT * 13.0, Align2::RIGHT_CENTER, s);
+        bar.fixed(Side::Right, digit * 13.0, Align2::RIGHT_CENTER, s);
     }
     let us = |v: Option<f64>| v.map_or("—".into(), format::micros);
     // Uploads and draws as of late. Kernels run only when something changed, so theirs is the last known.
@@ -538,7 +838,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     let kernels = [("drw ", recent(|c| c.draw_us)), ("cmp ", compute), ("up ", recent(|c| c.upload_us))];
     for (label, q) in kernels.into_iter().filter(|_| own.is_none()) {
         let s = mono(label.into(), t.ink_muted).then(us(q), font::footer(), t.ink_primary);
-        bar.fixed(Side::Right, DIGIT * (label.len() as f32 + 7.0), Align2::RIGHT_CENTER, s);
+        bar.fixed(Side::Right, digit * (label.len() as f32 + 7.0), Align2::RIGHT_CENTER, s);
         if label != "up " {
             bar.text(Side::Right, mono(" ·".into(), t.ink_muted));
         }
@@ -552,7 +852,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
         font::footer(),
         t.ink_primary,
     );
-    bar.fixed(Side::Right, DIGIT * 13.0, Align2::RIGHT_CENTER, s);
+    bar.fixed(Side::Right, digit * 13.0, Align2::RIGHT_CENTER, s);
     bar.separator(Side::Right);
     let (glyph, name, ink) = route_label(cx);
     let dot = if on_gpu { t.accent_active } else { t.ink_secondary };
@@ -592,7 +892,7 @@ const PROFILER: egui::Vec2 = vec2(380.0, 222.0);
 pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
     let t = cx.t;
     let screen = ctx.content_rect();
-    let at = pos2(screen.right() - PROFILER.x - 4.0, screen.bottom() - size::FOOTER - 4.0 - PROFILER.y);
+    let at = pos2(screen.right() - PROFILER.x - 4.0, screen.bottom() - footer_height(cx) - 4.0 - PROFILER.y);
     let r = Rect::from_min_size(at, PROFILER);
     Area::new(Id::unique("profiler")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         ui.allocate_rect(r, Sense::click());
@@ -736,24 +1036,41 @@ pub fn menu(
     width: f32,
     items: &[(String, String)],
 ) -> (Option<usize>, bool) {
-    let r = Rect::from_min_size(at.round(), vec2(width, items.len() as f32 * 20.0 + 4.0));
+    let row_h = size::TREE_ROW;
+    let screen = ui.ctx().content_rect();
+    let max_h = (screen.bottom() - at.round().y - 8.0).max(row_h + 4.0);
+    let content_h = items.len() as f32 * row_h + 4.0;
+    let box_h = content_h.min(max_h);
+    let r = Rect::from_min_size(at.round(), vec2(width, box_h));
     let mut picked = None;
     Area::new(Id::unique(id)).order(Order::Foreground).fixed_pos(r.min).show(ui.ctx(), |ui| {
         ui.allocate_rect(r, Sense::click());
         paint::box_(ui.painter(), t, r);
-        for (i, (name, note)) in items.iter().enumerate() {
-            let line = Rect::from_min_size(r.min + vec2(1.0, 2.0 + 20.0 * i as f32), vec2(width - 2.0, 20.0));
-            let response =
-                ui.interact(line, ui.scope_id().with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            if response.hovered() {
-                ui.painter().rect_filled(line, 0.0, t.bg_hover);
+        let mut draw_rows = |ui: &mut Ui, origin: Pos2| {
+            for (i, (name, note)) in items.iter().enumerate() {
+                let line = Rect::from_min_size(origin + vec2(0.0, row_h * i as f32), vec2(width - 2.0, row_h));
+                let response =
+                    ui.interact(line, ui.scope_id().with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                if response.hovered() {
+                    ui.painter().rect_filled(line, 0.0, t.bg_hover);
+                }
+                let text = line.shrink2(vec2(6.0, 0.0));
+                place(ui.painter(), text, Align2::LEFT_CENTER, Spans::new(name, font::mono(), t.ink_primary));
+                place(ui.painter(), text, Align2::RIGHT_CENTER, Spans::new(note, font::tick(), t.ink_muted));
+                if response.clicked() {
+                    picked = Some(i);
+                }
             }
-            let text = line.shrink2(vec2(6.0, 0.0));
-            place(ui.painter(), text, Align2::LEFT_CENTER, Spans::new(name, font::mono(), t.ink_primary));
-            place(ui.painter(), text, Align2::RIGHT_CENTER, Spans::new(note, font::tick(), t.ink_muted));
-            if response.clicked() {
-                picked = Some(i);
-            }
+        };
+        if content_h > box_h {
+            let clip = Rect::from_min_max(r.min + vec2(1.0, 2.0), r.max - vec2(1.0, 2.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+            ScrollArea::vertical().id_salt((id, "scroll")).auto_shrink(false).show(&mut child, |ui| {
+                let (inner, _) = ui.allocate_exact_size(vec2(width - 2.0, items.len() as f32 * row_h), Sense::hover());
+                draw_rows(ui, inner.min);
+            });
+        } else {
+            draw_rows(ui, r.min + vec2(1.0, 2.0));
         }
     });
     let outside = ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p)));
@@ -773,6 +1090,7 @@ enum Command {
     ResetZoom,
     Compute(ComputePolicy),
     Theme,
+    Sidebar,
     Settings,
     Telemetry,
     Profiler,
@@ -792,7 +1110,7 @@ enum Command {
 
 const SHOWN: usize = 24;
 
-fn commands(screen: Screen, checked: usize) -> Vec<(Command, String, String)> {
+fn commands(ctx: &egui::Context, screen: Screen, checked: usize, narrow: bool) -> Vec<(Command, String, String)> {
     let mut out: Vec<(Command, String, String)> = vec![];
     let mut add = |c: Command, name: &str, key: &str| out.push((c, name.to_owned(), key.to_owned()));
     for s in Screen::ALL {
@@ -827,7 +1145,11 @@ fn commands(screen: Screen, checked: usize) -> Vec<(Command, String, String)> {
         add(Command::Compute(c), &format!("compute: {name}"), "g");
     }
     add(Command::Theme, "toggle: dark / light", "Shift T");
-    add(Command::Settings, "open: settings", "Ctrl ,");
+    if !narrow {
+        add(Command::Sidebar, "toggle: expand left sidebar", "");
+    }
+    let settings_key = cmd_key(ctx, ",");
+    add(Command::Settings, "open: settings", &settings_key);
     add(Command::Telemetry, "toggle: render telemetry footer", "");
     add(Command::Profiler, "toggle: profiler", "Shift P");
     add(Command::Pin, "toggle: pin snapshot", "");
@@ -856,7 +1178,9 @@ pub fn palette(cx: &mut Cx<'_>, ctx: &egui::Context) {
             items.push((Command::Run(table.name(r).into()), table.name(r).into(), "run".into()));
         }
     }
-    items.extend(commands(cx.scene.screen, cx.scene.checked.len()).into_iter().filter(|c| matches(&c.1)));
+    items.extend(
+        commands(ctx, cx.scene.screen, cx.scene.checked.len(), cx.m.narrow).into_iter().filter(|c| matches(&c.1)),
+    );
     if let (Some(d), false) = (cx.session.detail(), words.is_empty()) {
         let groups = d.groups.iter().filter(|g| g.metrics.len() > 1 && matches(&g.key));
         items.extend(
@@ -865,7 +1189,11 @@ pub fn palette(cx: &mut Cx<'_>, ctx: &egui::Context) {
         let metrics = d.metrics.iter().filter(|m| matches(&m.name));
         items.extend(metrics.take(8).map(|m| (Command::Metric(m.id.0), m.name.clone(), "metric".into())));
     }
-    items.truncate(SHOWN);
+    let screen = ctx.content_rect();
+    let row_h = size::TREE_ROW;
+    let head_h = size::TOP_BAR + 4.0;
+    let fit = ((screen.bottom() - 64.0 - head_h - 4.0 - cx.m.pad_sm) / row_h).floor().max(1.0) as usize;
+    items.truncate(SHOWN.min(fit));
     let last = items.len().saturating_sub(1);
     if cx.keys.down {
         cx.local.palette_row = (cx.local.palette_row + 1).min(last);
@@ -876,22 +1204,22 @@ pub fn palette(cx: &mut Cx<'_>, ctx: &egui::Context) {
     cx.local.palette_row = cx.local.palette_row.min(last);
     let mut run = cx.keys.enter.then_some(cx.local.palette_row);
 
-    let screen = ctx.content_rect();
+    let content_left = screen.left() + rail_width(cx);
     let r = Rect::from_min_size(
-        pos2((screen.center().x - 240.0).round(), 64.0),
-        vec2(480.0, 32.0 + 20.0 * items.len().max(1) as f32 + 4.0),
+        pos2(((content_left + screen.right()) * 0.5 - 240.0).max(content_left + cx.m.pad_sm).round(), 64.0),
+        vec2(480.0, head_h + row_h * items.len().max(1) as f32 + 4.0),
     );
     Area::new(Id::unique("palette")).order(Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
         ui.allocate_rect(r, Sense::click());
         paint::box_(ui.painter(), t, r);
-        let field = Rect::from_min_size(r.min + vec2(5.0, 5.0), vec2(r.width() - 10.0, 22.0));
+        let field = Rect::from_min_size(r.min + vec2(5.0, 5.0), vec2(r.width() - 10.0, size::TREE_ROW));
         let id = Id::unique("palette input");
         let response = paint::input(ui, t, field, id, &mut cx.local.palette_text, "run, metric or command…", true);
         if response.changed() {
             cx.local.palette_row = 0;
         }
         for (i, (_, name, note)) in items.iter().enumerate() {
-            let line = Rect::from_min_size(r.min + vec2(1.0, 32.0 + 20.0 * i as f32), vec2(r.width() - 2.0, 20.0));
+            let line = Rect::from_min_size(r.min + vec2(1.0, head_h + row_h * i as f32), vec2(r.width() - 2.0, row_h));
             let response =
                 ui.interact(line, ui.scope_id().with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if cx.local.palette_row == i {
@@ -902,13 +1230,13 @@ pub fn palette(cx: &mut Cx<'_>, ctx: &egui::Context) {
             let text = line.shrink2(vec2(10.0, 0.0));
             let short = Rect::from_min_max(text.min, text.max - vec2(60.0, 0.0));
             place(ui.painter(), short, Align2::LEFT_CENTER, Spans::new(name, font::mono(), t.ink_primary));
-            place(ui.painter(), text, Align2::RIGHT_CENTER, Spans::new(note, font::tick(), t.ink_muted));
+            place(ui.painter(), text, Align2::RIGHT_CENTER, Spans::new(note, font::tick(), t.ink_secondary));
             if response.clicked() {
                 run = Some(i);
             }
         }
         if items.is_empty() {
-            let line = Rect::from_min_size(r.min + vec2(11.0, 32.0), vec2(300.0, 20.0));
+            let line = Rect::from_min_size(r.min + vec2(11.0, head_h), vec2(300.0, row_h));
             place(ui.painter(), line, Align2::LEFT_CENTER, Spans::new("nothing matches", font::mono(), t.ink_muted));
         }
     });
@@ -958,6 +1286,13 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
         }
         Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
+        Command::Sidebar => {
+            if cx.m.narrow {
+                cx.toast("Sidebar stays compact on narrow windows");
+            } else {
+                cx.local.sidebar_expanded = !cx.local.sidebar_expanded;
+            }
+        }
         Command::Settings => cx.scene.toggle_settings(),
         Command::Telemetry => cx.scene.show_telemetry = !cx.scene.show_telemetry,
         Command::Profiler => {
@@ -975,18 +1310,7 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.go(Screen::Run);
             cx.scene.ledger = if from_settings { true } else { !on };
         }
-        Command::Sql(None) => {
-            if cx.scene.settings {
-                cx.scene.close_settings();
-                if !cx.scene.sql.open {
-                    crate::sql::toggle(cx.scene, cx.local);
-                } else {
-                    cx.local.focus_sql = true;
-                }
-            } else {
-                crate::sql::toggle(cx.scene, cx.local);
-            }
-        }
+        Command::Sql(None) => crate::sql::open_or_toggle(cx.scene, cx.local),
         Command::Sql(Some(i)) => {
             cx.scene.close_settings();
             cx.scene.sql.choose(i);
@@ -1038,10 +1362,22 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
 }
 
 const DISPLAY_W: f32 = 288.0;
-const DISPLAY_HEAD: f32 = 30.0;
+const DISPLAY_HEAD: f32 = size::TOOLBAR;
 const DISPLAY_TOP_GAP: f32 = 6.0;
-const DISPLAY_ROW: f32 = 28.0;
+const DISPLAY_ROW: f32 = size::TABLE_HEADER;
 const DISPLAY_PAD_BOTTOM: f32 = 8.0;
+
+fn display_popover_rect(screen: Rect, rail_w: f32, m: Metrics, btn: Option<Rect>, screen_kind: Screen) -> Rect {
+    let size_box = vec2(DISPLAY_W, display_popover_height(screen_kind));
+    let content_left = screen.left() + rail_w;
+    let min_x = content_left + m.pad_sm;
+    let max_x = (screen.right() - size_box.x - m.pad_sm).max(min_x);
+    let (x, y) = match btn {
+        Some(b) => ((b.right() - size_box.x).clamp(min_x, max_x), b.bottom() + 4.0),
+        None => (max_x, m.top_bar + 4.0),
+    };
+    Rect::from_min_size(pos2(x.round(), y.round()), size_box)
+}
 
 const fn display_popover_rows(screen: Screen) -> usize {
     match screen {
@@ -1065,9 +1401,8 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
     }
     let t = cx.t;
     let screen = ctx.content_rect();
-    let size_box = vec2(DISPLAY_W, display_popover_height(cx.scene.screen));
-    let at = pos2((screen.right() - size_box.x - 64.0).max(12.0), size::TOP_BAR + 8.0);
-    let r = Rect::from_min_size(at, size_box);
+    let r = display_popover_rect(screen, rail_width(cx), cx.m, cx.local.display_btn, cx.scene.screen);
+    let at = r.min;
     let mut close = false;
 
     Area::new(Id::unique("display_popover")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
@@ -1400,7 +1735,7 @@ pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
         debug_assert!(y <= r.bottom(), "display_popover rows ({y}) overflowed box ({})", r.bottom());
     });
     let outside = ctx.input(|i| {
-        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && p.y > size::TOP_BAR)
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && p.y > cx.m.top_bar)
     });
     if close || outside {
         cx.scene.display_menu = false;
@@ -1418,7 +1753,9 @@ pub fn toast(cx: &mut Cx<'_>, ctx: &egui::Context) {
     let text = Spans::new(text, font::small(), cx.t.ink_primary);
     let width = ctx.fonts_mut(|f| f.layout_job(text.clone().job()).size().x);
     let size = vec2((width + 20.0).max(120.0).ceil(), 20.0);
-    let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - size::FOOTER - 18.0), size);
+    let content_left = screen.left() + rail_width(cx);
+    let center_x = ((content_left + screen.right()) * 0.5).round();
+    let r = Rect::from_center_size(pos2(center_x, screen.bottom() - footer_height(cx) - 18.0), size);
     Area::new(Id::unique("toast")).order(Order::Tooltip).fixed_pos(r.min).interactable(false).show(ctx, |ui| {
         ui.allocate_rect(r, Sense::hover());
         paint::box_(ui.painter(), cx.t, r);
@@ -1475,6 +1812,7 @@ mod tests {
         let run_cmd = |scene: &mut Scene, local: &mut Local, session: &mut Session, cmd: Command| {
             let mut cx = Cx {
                 t: WireframeTheme::of(scene.theme),
+                m: Metrics::for_viewport(1280.0),
                 scene,
                 session,
                 gpu: &gpu,
@@ -1523,5 +1861,279 @@ mod tests {
         scene.open_settings();
         run_cmd(&mut scene, &mut local, &mut session, Command::Ledger);
         assert!(!scene.settings && scene.ledger, "Ledger stays open when invoked from Settings");
+    }
+
+    #[test]
+    fn sidebar_routes_screens_sql_expand_short_windows_keyboard_and_display_popover() {
+        use crate::{app::Local, gpu::Gpu, theme};
+        use std::sync::Arc;
+        use trk_viz_data::Client;
+        use trk_viz_scene::{Link, Scene, Session};
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut scene = Scene::open(Link::parse("screen=run&project=east&run=hero"));
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let mut local = Local::for_test();
+
+        let run_frame = |viewport: egui::Vec2,
+                         scene: &mut Scene,
+                         session: &mut Session,
+                         local: &mut Local,
+                         events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), viewport)),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut cx = Cx {
+                    t: WireframeTheme::of(scene.theme),
+                    m: Metrics::for_viewport(ui.ctx().content_rect().width()),
+                    scene,
+                    session,
+                    gpu: &gpu,
+                    local,
+                    keys: Default::default(),
+                    frame: 1,
+                    repeat: None,
+                    now_ms: 0,
+                    time: 0.1,
+                };
+                sidebar(&mut cx, ui);
+                top_bar(&mut cx, ui);
+                egui::CentralPanel::default().show(ui, |_| {});
+                if !cx.scene.settings && cx.scene.display_menu {
+                    display_popover(&mut cx, ui.ctx());
+                }
+                if cx.scene.palette {
+                    palette(&mut cx, ui.ctx());
+                }
+            });
+            out.textures_delta.clear();
+        };
+
+        let click = |viewport: egui::Vec2, scene: &mut Scene, session: &mut Session, local: &mut Local, pos: Pos2| {
+            run_frame(
+                viewport,
+                scene,
+                session,
+                local,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                viewport,
+                scene,
+                session,
+                local,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+
+        // 1. Standard 1280x800: Settings toggle, expand toggle, Underlying screen navigation, SQL invariant.
+        let std_vp = vec2(1280.0, 800.0);
+        let std_m = Metrics::for_viewport(std_vp.x);
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        let compact_lay = SidebarLayout::compute(
+            std_m,
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(std_m.rail_compact, std_vp.y)),
+            false,
+        );
+        assert!(!compact_lay.needs_scroll);
+        assert_eq!(compact_lay.x_pad.fract(), 0.0, "compact x_pad must be integer");
+
+        // Display popover anchors horizontally over the Display button and strictly right of the rail.
+        let disp_btn = local.display_btn.expect("Display button rect recorded on Curves screen");
+        let pop_r = display_popover_rect(
+            Rect::from_min_size(pos2(0.0, 0.0), std_vp),
+            std_m.rail_compact,
+            std_m,
+            Some(disp_btn),
+            Screen::Run,
+        );
+        assert!(pop_r.left() >= std_m.rail_compact, "popover must stay right of rail");
+        assert!(
+            pop_r.right() >= disp_btn.left() && pop_r.left() <= disp_btn.right(),
+            "popover {pop_r:?} must horizontally overlap Display button {disp_btn:?}"
+        );
+
+        // Open Display popover, then click search pill -> closes Display popover AND opens palette.
+        scene.display_menu = true;
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(std_vp, &mut scene, &mut session, &mut local, pos2(std_vp.x - 24.0, std_m.top_bar * 0.5));
+        assert!(scene.palette && !scene.display_menu, "search pill must open palette and close Display popover");
+        scene.palette = false;
+
+        // Click bottom-docked Settings icon -> opens full-page Settings (preserving underlying screen).
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(std_vp, &mut scene, &mut session, &mut local, compact_lay.settings_rect.center());
+        assert!(scene.settings && scene.screen == Screen::Run);
+
+        // Click expand toggle -> expands left sidebar.
+        click(std_vp, &mut scene, &mut session, &mut local, compact_lay.toggle_rect.unwrap().center());
+        assert!(local.sidebar_expanded);
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        let exp_lay = SidebarLayout::compute(
+            std_m,
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(std_m.rail_expanded, std_vp.y)),
+            true,
+        );
+
+        // Click underlying screen (Run, index 1) -> returns to Run and closes Settings.
+        click(
+            std_vp,
+            &mut scene,
+            &mut session,
+            &mut local,
+            exp_lay.screen_rect(std_m, exp_lay.nav_clip.top(), 1).center(),
+        );
+        assert!(!scene.settings && scene.screen == Screen::Run);
+
+        // Open Settings, then click Compare (index 3) -> switches screen and closes Settings.
+        scene.open_settings();
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(
+            std_vp,
+            &mut scene,
+            &mut session,
+            &mut local,
+            exp_lay.screen_rect(std_m, exp_lay.nav_clip.top(), 3).center(),
+        );
+        assert!(!scene.settings && scene.screen == Screen::Compare);
+
+        // Open SQL, open Settings, click SQL in rail -> closes Settings and keeps SQL open.
+        scene.sql.open = true;
+        scene.open_settings();
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(std_vp, &mut scene, &mut session, &mut local, exp_lay.sql_rect(std_m, exp_lay.nav_clip.top()).center());
+        assert!(!scene.settings && scene.sql.open);
+
+        // 2. Short 1280x360 viewport: nav scrolls while bottom Settings stays inside viewport and clickable.
+        let short_vp = vec2(1280.0, 360.0);
+        let short_lay = SidebarLayout::compute(
+            std_m,
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(std_m.rail_expanded, short_vp.y)),
+            true,
+        );
+        assert!(short_lay.needs_scroll, "short 360pt window should enable nav scrolling");
+        assert!(short_lay.settings_rect.bottom() <= short_vp.y, "Settings must remain inside 360pt viewport");
+        run_frame(short_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(short_vp, &mut scene, &mut session, &mut local, short_lay.settings_rect.center());
+        assert!(scene.settings, "Settings must remain clickable on 1280x360 window");
+        scene.close_settings();
+
+        // 3. Narrow 960x800 and Wide 1920x800: narrow keeps rail compact even when sidebar_expanded is true.
+        let narrow_vp = vec2(960.0, 800.0);
+        let narrow_m = Metrics::for_viewport(narrow_vp.x);
+        assert!(narrow_m.narrow && local.sidebar_expanded);
+        let narrow_cmds = commands(&ctx, Screen::Runs, 0, true);
+        assert!(!narrow_cmds.iter().any(|(c, _, _)| matches!(c, Command::Sidebar)));
+        let narrow_lay = SidebarLayout::compute(
+            narrow_m,
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(narrow_m.rail_compact, narrow_vp.y)),
+            false,
+        );
+        assert!(narrow_lay.toggle_rect.is_none(), "narrow rail must hide expand toggle");
+        run_frame(narrow_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(narrow_vp, &mut scene, &mut session, &mut local, narrow_lay.settings_rect.center());
+        assert!(scene.settings, "narrow rail stays compact and Settings works at compact position");
+        scene.close_settings();
+        run_frame(narrow_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(
+            narrow_vp,
+            &mut scene,
+            &mut session,
+            &mut local,
+            pos2(narrow_m.rail_compact + 16.0, narrow_lay.settings_rect.center().y),
+        );
+        assert!(!scene.settings, "960 rail must stay compact and not draw an expanded Settings button");
+
+        // Palette fits inside a 960x600 viewport without extending below the bottom edge.
+        let small_vp = vec2(960.0, 600.0);
+        scene.palette = true;
+        let mut pal_bottom = 0.0_f32;
+        let input =
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), small_vp)), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut cx = Cx {
+                t: WireframeTheme::of(scene.theme),
+                m: Metrics::for_viewport(small_vp.x),
+                scene: &mut scene,
+                session: &mut session,
+                gpu: &gpu,
+                local: &mut local,
+                keys: Default::default(),
+                frame: 1,
+                repeat: None,
+                now_ms: 0,
+                time: 0.1,
+            };
+            palette(&mut cx, ui.ctx());
+            if let Some(area) = ui.ctx().memory(|mem| mem.area_rect(Id::unique("palette"))) {
+                pal_bottom = area.bottom();
+            }
+        });
+        out.textures_delta.clear();
+        assert!(pal_bottom > 0.0 && pal_bottom <= small_vp.y, "palette overflowed 960x600 (bottom={pal_bottom})");
+        scene.palette = false;
+
+        // Wide 1920x800 uses expanded width when sidebar_expanded is true.
+        let wide_vp = vec2(1920.0, 800.0);
+        let wide_m = Metrics::for_viewport(wide_vp.x);
+        assert!(!wide_m.narrow && wide_m.rem == 13.0);
+        let wide_lay = SidebarLayout::compute(
+            wide_m,
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(wide_m.rail_expanded, wide_vp.y)),
+            true,
+        );
+        run_frame(wide_vp, &mut scene, &mut session, &mut local, vec![]);
+        click(wide_vp, &mut scene, &mut session, &mut local, wide_lay.settings_rect.center());
+        assert!(scene.settings, "wide expanded rail must place Settings across expanded width");
+        scene.close_settings();
+
+        // 4. Keyboard focus + Enter activation on sidebar item.
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![]);
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![tab]);
+        assert!(ctx.memory(|mem| mem.focused().is_some()), "Tab must move keyboard focus onto rail item");
+        run_frame(std_vp, &mut scene, &mut session, &mut local, vec![enter]);
+        assert_eq!(scene.screen, Screen::Runs, "Enter on focused first rail item must navigate to Runs");
     }
 }

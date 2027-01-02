@@ -88,7 +88,7 @@ fn text(c: &Cell<'_>, d: Digits) -> String {
     }
 }
 
-fn look(b: &RecordBatch) -> Vec<Look> {
+fn look(b: &RecordBatch, char_w: f32) -> Vec<Look> {
     /// Enough to know how wide the rest is.
     const SEEN: usize = 200;
     let schema = b.schema();
@@ -100,7 +100,7 @@ fn look(b: &RecordBatch) -> Vec<Look> {
         let largest = rows().max_by(|a, b| size(a).total_cmp(&size(b)));
         let longest = rows().take(SEEN).chain(largest).map(|c| text(&c, digits).chars().count()).max().unwrap_or(0);
         let chars = longest.max(f.name().chars().count()) as f32;
-        let width = (chars * 6.95 + 2.0 * size::PAD + 6.0).clamp(64.0, 420.0).ceil();
+        let width = (chars * char_w + 2.0 * size::PAD + 6.0).clamp(64.0, 420.0).ceil();
         Look { name: f.name().clone(), number: table::is_number(f.data_type()), digits, width }
     };
     schema.fields().iter().zip(b.columns()).map(of).collect()
@@ -120,6 +120,21 @@ pub fn toggle(scene: &mut Scene, local: &mut Local) {
         if d.text.trim().is_empty() {
             d.choose(0);
         }
+    }
+}
+
+/// From Settings: close Settings and ensure SQL is open (never toggling an already-open drawer off).
+/// From any other screen: toggle SQL normally.
+pub fn open_or_toggle(scene: &mut Scene, local: &mut Local) {
+    if scene.settings {
+        scene.close_settings();
+        if !scene.sql.open {
+            toggle(scene, local);
+        } else {
+            local.focus_sql = true;
+        }
+    } else {
+        toggle(scene, local);
     }
 }
 
@@ -161,13 +176,14 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
 
         let answer = cx.session.sql().map(|a| a.map(|(r, m)| (r.clone(), m.clone())).map_err(complaint));
         let running = cx.session.sql_running() || cx.scene.sql.ask;
+        let run_label = format!("Run ({})", crate::chrome::cmd_key(ui.ctx(), "Enter"));
         let mut bar = Bar::new(ui, t, row(ROW));
         let ink = if cx.scene.sql.text.trim().is_empty() { t.ink_muted } else { t.ink_primary };
         run |= bar
             .chip(
                 Side::Left,
                 "run sql",
-                Spans::new("Run (Ctrl+Enter)", font::small(), ink),
+                Spans::new(run_label, font::small(), ink),
                 !cx.scene.sql.text.trim().is_empty(),
             )
             .is_some_and(|r| r.clicked());
@@ -261,7 +277,8 @@ fn results(cx: &mut Cx<'_>, ui: &mut Ui, rows: &Rows, body: Rect) {
     let t = cx.t;
     let b = &rows.batch;
     if cx.local.sql.version != cx.session.sql_version() {
-        cx.local.sql = View { version: cx.session.sql_version(), columns: look(b) };
+        let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(&font::mono(), '0')).max(1.0);
+        cx.local.sql = View { version: cx.session.sql_version(), columns: look(b, char_w) };
     }
     let columns = &cx.local.sql.columns;
     if columns.is_empty() {
@@ -363,7 +380,7 @@ mod tests {
         let step: ArrayRef = Arc::new(Int64Array::from(vec![Some(390_450), None]));
         let loss: ArrayRef = Arc::new(Float64Array::from(vec![1.8394, f64::NAN]));
         let b = RecordBatch::try_from_iter([("run_id", name), ("step", step), ("loss", loss)]).unwrap();
-        let l = look(&b);
+        let l = look(&b, 7.2);
         assert_eq!([l[0].number, l[1].number, l[2].number], [false, true, true]);
         assert!(l[0].width > l[1].width && l[1].width >= 64.0);
     }
