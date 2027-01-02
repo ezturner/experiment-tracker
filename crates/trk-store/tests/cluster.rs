@@ -918,3 +918,31 @@ async fn direct_lease_reacquisition_invalidates_stale_hot_for_recount_and_refres
     drop((a, b));
     c.close().await;
 }
+
+/// A stale node that still believes it holds an expired lease cannot overwrite `trk_live` via
+/// `refresh_live` -> `Node::exchange` after another node has taken over the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_exchange_cannot_overwrite_trk_live_after_takeover() {
+    let Some(c) = Cluster::new("stale_exchange").await else { return };
+    let (a, b) = (c.frail_node().await, c.node().await);
+    let t = target(&a, "live-fenced").await;
+    // Node A logs under epoch 1 (leaving `Hot(lease_epoch=1)` dirty and `node.held` at epoch 1).
+    log(&a, t, 1, 1.0).await.unwrap();
+    tokio::time::sleep(EXPIRED).await;
+    // Node B takes over (epoch 2), logs a newer value, and publishes it to `trk_live`.
+    log(&b, t, 2, 99.0).await.unwrap();
+    b.engine().refresh_live().await.unwrap();
+    // Node A still believes it holds epoch 1, so `refresh_live` reaches `Node::exchange` SQL with
+    // `(run, epoch=1, loss=1.0)`. PostgreSQL's `FOR SHARE` epoch join must drop the stale upsert.
+    a.engine().refresh_live().await.unwrap();
+    // A fresh reader node fetches `trk_live` and must observe B's 99.0, never A's stale 1.0.
+    let reader = c.node().await;
+    reader.engine().refresh_live().await.unwrap();
+    let seen = reader.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(seen.summary["loss"].lst, Some(99.0));
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    reader.close().await.unwrap();
+    drop((a, b, reader));
+    c.close().await;
+}

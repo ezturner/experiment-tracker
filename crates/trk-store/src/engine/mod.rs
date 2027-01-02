@@ -1175,11 +1175,7 @@ impl Engine {
             }
         }
         if let Some(node) = &self.node {
-            let told: Vec<_> = told
-                .into_iter()
-                .filter(|(run, epoch, _)| node.epoch(*run) == Some(*epoch))
-                .map(|(run, _, live)| (run, live))
-                .collect();
+            told.retain(|(run, epoch, _)| node.epoch(*run) == Some(*epoch));
             for (run, live) in node.exchange(told).await? {
                 // Runs this node has not heard of yet come with the next change of the catalog.
                 let _ = self.runs.update_live(run, &live).await;

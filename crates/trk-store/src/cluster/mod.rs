@@ -313,23 +313,29 @@ impl Node {
         Ok(tail)
     }
 
-    /// Tells the other nodes the newest values of these runs and returns what they told, at most
-    /// every two seconds.
-    pub(crate) async fn exchange(&self, told: Vec<(RunId, LiveSummary)>) -> Result<Vec<(RunId, LiveSummary)>> {
+    /// Tells the other nodes the newest values of these runs (fenced atomically in SQL by each
+    /// run's originating `lease_epoch`) and returns what they told, at most every two seconds.
+    pub(crate) async fn exchange(&self, told: Vec<(RunId, i64, LiveSummary)>) -> Result<Vec<(RunId, LiveSummary)>> {
         if !told.is_empty() {
-            let (runs, live): (Vec<i64>, Vec<String>) = told
-                .into_iter()
-                .map(|(run, l)| {
-                    let latest = l.latest.into_iter().map(|(name, v)| (name, Float(v))).collect();
-                    let live = Live { step: l.last_step, ms: l.last_visible_ms, latest, gone: l.gone };
-                    (run.0, serde_json::to_string(&live).unwrap_or_default())
-                })
-                .unzip();
+            let (mut runs, mut epochs, mut live) =
+                (Vec::with_capacity(told.len()), Vec::with_capacity(told.len()), Vec::with_capacity(told.len()));
+            for (run, epoch, l) in told {
+                let latest = l.latest.into_iter().map(|(name, v)| (name, Float(v))).collect();
+                let entry = Live { step: l.last_step, ms: l.last_visible_ms, latest, gone: l.gone };
+                runs.push(run.0);
+                epochs.push(epoch);
+                live.push(serde_json::to_string(&entry).unwrap_or_default());
+            }
             let sql = format!(
-                "INSERT INTO trk_live SELECT run_id, live::jsonb, {NOW} FROM unnest($1::bigint[], $2::text[]) AS t(run_id, live) \
+                "WITH mine AS (SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) \
+                               ORDER BY run_id FOR SHARE) \
+                 INSERT INTO trk_live (run_id, live, updated_ms) \
+                 SELECT t.run_id, t.live::jsonb, {NOW} \
+                 FROM unnest($1::bigint[], $2::bigint[], $3::text[]) AS t(run_id, epoch, live) \
+                 JOIN mine ON mine.run_id = t.run_id AND mine.lease_epoch = t.epoch \
                  ON CONFLICT (run_id) DO UPDATE SET live = EXCLUDED.live, updated_ms = EXCLUDED.updated_ms"
             );
-            sqlx::query(&sql).bind(runs).bind(live).execute(&self.pool).await.map_err(db)?;
+            sqlx::query(&sql).bind(runs).bind(epochs).bind(live).execute(&self.pool).await.map_err(db)?;
         }
         let now = now_ms();
         if now - self.exchanged_ms.load(Relaxed) < 2_000 {
