@@ -320,6 +320,7 @@ mv "$STAGE" "$DEST"
    ```bash
    # Clean target database (non-public custom schema created automatically by pg_restore):
    pg_restore \
+     --dbname="$PGDATABASE" \
      --single-transaction \
      --exit-on-error \
      --no-owner \
@@ -327,7 +328,7 @@ mv "$STAGE" "$DEST"
      "$DEST/catalog.pgdump"
 
    # Or when restoring into a database where the target schema (such as `public`) already exists:
-   # pg_restore --clean --if-exists --single-transaction --exit-on-error --no-owner --no-privileges "$DEST/catalog.pgdump"
+   # pg_restore --dbname="$PGDATABASE" --clean --if-exists --single-transaction --exit-on-error --no-owner --no-privileges "$DEST/catalog.pgdump"
    ```
 4. Confirm `trk_instance.store_id` matches `$RESTORE_DIR/store.json` and run `trk store check`:
    ```bash
@@ -376,6 +377,7 @@ When maintaining an air-gapped DR copy or replicating across heterogeneous provi
    - *Logical dump restore:* Configure `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE=verify-full`, and `PGPASSFILE` (`chmod 0600`) pointing at a clean target database. Do **not** pre-run `CREATE SCHEMA trk_cluster` (`pg_restore` executes `CREATE SCHEMA trk_cluster` from the archive; pass `--clean --if-exists` only if replacing an existing schema in a staging database):
      ```bash
      pg_restore \
+       --dbname="$PGDATABASE" \
        --single-transaction \
        --exit-on-error \
        --no-owner \
@@ -512,11 +514,13 @@ backup:
 ### 4.3 Single-Node Modes (`file` / `sqlite` / `local`) with `sourcePvcName`
 
 In single-node modes, `backup-cronjob.yaml` mounts `sourcePvcName` (defaulting to `data-<release-fullname>-0`) **read-only** at `/var/lib/trk`:
-- **Consistency requirement:** Schedule single-node `CronJob` runs either against a PVC cloned from an atomic CSI `VolumeSnapshot` (`sourcePvcName: data-tracker-0-snap-clone`) or during a planned maintenance window with `StatefulSet/tracker` scaled to `0` so local `wal/` files and `catalog` / PostgreSQL state are quiesced together.
-- **RWO node affinity:** If mounting the primary `ReadWriteOnce` (`RWO`) PVC directly while `tracker-0` is present on the node, add `podAffinity` co-locating the backup pod onto the same `kubernetes.io/hostname`:
+- **Consistency requirement:**
+  - For **`file`** and **`sqlite`** (disk-only single-node modes), schedule single-node `CronJob` runs either against a PVC cloned from an atomic CSI `VolumeSnapshot` (`sourcePvcName: data-tracker-0-snap-clone`) or during a planned maintenance window with `StatefulSet/tracker` scaled to `0`.
+  - For **`local`** (local PVC + external PostgreSQL), **coordinated writer quiescence across both captures is mandatory**: scale `StatefulSet/tracker` to `0` (so `trk` flushes/seals and stops writing to both PostgreSQL and `/var/lib/trk`) *before* running `pg_dump` and copying the PVC. Taking a CSI `VolumeSnapshot` of `/var/lib/trk` at time $T_1$ and running a live `pg_dump` at time $T_2 \ne T_1$ without stopping the writer produces two unsynchronized recovery points.
+- **RWO node affinity:** If mounting the primary `ReadWriteOnce` (`RWO`) PVC directly while `tracker-0` is present on the node (e.g. during a quiesced window or single-disk snapshot workflow), add `podAffinity` co-locating the backup pod onto the same `kubernetes.io/hostname`:
 
 ```yaml
-# values-dr-backup-single-node.yaml (run during maintenance quiesce or against a VolumeSnapshot PVC)
+# values-dr-backup-single-node.yaml (Mode `local`: run ONLY during a coordinated quiesced window with tracker scaled to 0)
 mode: local
 replicaCount: 1
 existingSecret: trk-credentials
@@ -528,8 +532,8 @@ backup:
   enabled: true
   schedule: "30 3 * * *"
   concurrencyPolicy: Forbid
-  # Point at an atomic CSI VolumeSnapshot-backed PVC (or `data-tracker-0` during a quiesced window):
-  sourcePvcName: data-tracker-0-snap-clone
+  # Mount the primary PVC during a quiesced maintenance window (tracker-0 scaled to 0) so pg_dump and disk files match identically:
+  sourcePvcName: data-tracker-0
   image:
     repository: ghcr.io/my-org/experiment-tracker
     tag: "0.1.0-ops"
@@ -609,7 +613,7 @@ Untested backups are not a disaster recovery plan. Execute and log this drill **
     ```
 - [ ] **4. Execute transactional restore:** Into the clean drill database (without pre-creating `trk_cluster`, so `pg_restore` creates it cleanly), run:
   ```bash
-  pg_restore --single-transaction --exit-on-error --no-owner --no-privileges catalog.pgdump
+  pg_restore --dbname="$PGDATABASE" --single-transaction --exit-on-error --no-owner --no-privileges catalog.pgdump
   ```
   and record wall-clock duration.
 - [ ] **5. Verify `store_id` binding:** Query `psql -XAt -c "SELECT store_id, catalog_seq, bound FROM trk_cluster.trk_instance WHERE id = 1;"` and confirm `store_id` matches `store.json` in the DR/replicated bucket (or restored data directory).

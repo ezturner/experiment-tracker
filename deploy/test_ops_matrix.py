@@ -634,6 +634,16 @@ class BackupAndRestoreRunbookTest(unittest.TestCase):
                         tok.startswith(("--dbname=postgres", "-dpostgres")),
                         f"PostgreSQL CLI token leaks connection URI on argv: {tok!r}",
                     )
+                # Every `pg_restore` invocation must explicitly specify `-d` / `--dbname=` (PGDATABASE alone prints SQL to stdout).
+                if tokens and tokens[0] == "pg_restore":
+                    has_dbname = any(
+                        tok == "-d" or tok.startswith(("--dbname=", "-d")) and len(tok) > 2
+                        for tok in tokens[1:]
+                    )
+                    self.assertTrue(
+                        has_dbname,
+                        f"pg_restore example omits --dbname/-d (would dump SQL to stdout instead of restoring): {cmd_line!r}",
+                    )
 
 
 if __name__ == "__main__":
