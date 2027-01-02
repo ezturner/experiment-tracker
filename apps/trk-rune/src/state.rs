@@ -1121,6 +1121,12 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Escape {
+        if s.project_menu_open || s.state_menu_open {
+            s.project_menu_open = false;
+            s.state_menu_open = false;
+            s.mark_dirty();
+            return true;
+        }
         if s.scene.settings {
             tx.blur();
             if !s.scene.settings_search.is_empty() {
@@ -1138,12 +1144,6 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.scene.display_menu {
             s.scene.display_menu = false;
-            s.mark_dirty();
-            return true;
-        }
-        if s.project_menu_open || s.state_menu_open {
-            s.project_menu_open = false;
-            s.state_menu_open = false;
             s.mark_dirty();
             return true;
         }

@@ -265,8 +265,10 @@ pub fn shell_quote(s: &str) -> String {
 
 /// Builds a reproducible `trk query` command for the Settings → Environment pane.
 ///
-/// Emits `--mode <mode>` whenever the active store is not `local` (the CLI default), emits
-/// `--mode file --data <dir>` when reading a directory directly, and shell-quotes path/project/run arguments.
+/// Preserves the active store's real mode (falling back to `file` only when mode is empty), emits
+/// `--data=<dir>` when reading a directory directly, omits `--mode` only for non-direct `local`
+/// stores (the CLI default), and uses `--flag=<quoted>` so values starting with `-` or containing
+/// whitespace/quotes parse safely.
 pub fn env_cli_command(
     mode: &str,
     data_dir: Option<&str>,
@@ -276,18 +278,18 @@ pub fn env_cli_command(
 ) -> String {
     let mut parts = vec!["trk query".to_owned()];
     if let Some(dir) = data_dir {
-        let effective_mode = if mode.is_empty() || mode == "local" { "file" } else { mode };
-        parts.push(format!("--mode {}", shell_quote(effective_mode)));
-        parts.push(format!("--data {}", shell_quote(dir)));
+        let effective_mode = if mode.is_empty() { "file" } else { mode };
+        parts.push(format!("--mode={}", shell_quote(effective_mode)));
+        parts.push(format!("--data={}", shell_quote(dir)));
     } else if !mode.is_empty() && mode != "local" {
-        parts.push(format!("--mode {}", shell_quote(mode)));
+        parts.push(format!("--mode={}", shell_quote(mode)));
     }
-    parts.push(format!("--project {}", shell_quote(project)));
+    parts.push(format!("--project={}", shell_quote(project)));
     if let Some(r) = run {
-        parts.push(format!("--run {}", shell_quote(r)));
+        parts.push(format!("--run={}", shell_quote(r)));
     }
     if let Some(s) = snap {
-        parts.push(format!("--snap {s}"));
+        parts.push(format!("--snap={s}"));
     }
     if run.is_some() {
         parts.push("\"SELECT * FROM runs LIMIT 20\"".to_owned());
@@ -504,21 +506,31 @@ mod tests {
 
     #[test]
     fn env_cli_and_mcp_snippets_emit_valid_flags_and_quoting() {
-        // File store via direct --dir emits --mode file --data and quotes paths/names with spaces or quotes.
+        // File store via direct --dir emits --mode=file --data=... and quotes paths/names with spaces or quotes.
         let cli = env_cli_command("file", Some("/tmp/my store"), "east's proj", Some("run 1"), Some(7));
         assert_eq!(
             cli,
-            "trk query --mode file --data '/tmp/my store' --project 'east'\\''s proj' --run 'run 1' --snap 7 \"SELECT * FROM runs LIMIT 20\""
+            "trk query --mode=file --data='/tmp/my store' --project='east'\\''s proj' --run='run 1' --snap=7 \"SELECT * FROM runs LIMIT 20\""
         );
-        // Cluster mode emits --mode cluster without --data.
+        // Local store opened directly with --dir must keep --mode=local (never rewrite to file).
+        assert_eq!(
+            env_cli_command("local", Some("/tmp/local-store"), "east", Some("-dash-run"), None),
+            "trk query --mode=local --data=/tmp/local-store --project=east --run=-dash-run \"SELECT * FROM runs LIMIT 20\""
+        );
+        // Empty mode with --dir falls back to --mode=file.
+        assert_eq!(
+            env_cli_command("", Some("/tmp/store"), "east", None, None),
+            "trk query --mode=file --data=/tmp/store --project=east \"SELECT name, state, step FROM runs LIMIT 20\""
+        );
+        // Cluster mode emits --mode=cluster without --data.
         assert_eq!(
             env_cli_command("cluster", None, "east", None, None),
-            "trk query --mode cluster --project east \"SELECT name, state, step FROM runs LIMIT 20\""
+            "trk query --mode=cluster --project=east \"SELECT name, state, step FROM runs LIMIT 20\""
         );
-        // Local mode is the CLI default and omits --mode.
+        // Local mode without --dir is the CLI default and omits --mode.
         assert_eq!(
             env_cli_command("local", None, "east", Some("hero"), None),
-            "trk query --project east --run hero \"SELECT * FROM runs LIMIT 20\""
+            "trk query --project=east --run=hero \"SELECT * FROM runs LIMIT 20\""
         );
         // MCP snippets use registered tool names with JSON-escaped arguments.
         assert_eq!(

@@ -1,5 +1,6 @@
 //! Screen 3: MoE Routing Matrix heatmap, KPI strip, colormap toggle, and Spike/NaN anomaly jump table.
 
+use crate::chrome::seg_group;
 use crate::state::AppState;
 use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ImageFilter, ScrollSpec, col, el, row, text, text_input};
@@ -165,33 +166,38 @@ fn anomaly_toolbar(s: &AppState, c: &Colors) -> El {
         (Kinds::Nans, format!("⚠ NaNs ({nn_n})")),
     ];
 
-    let mut seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
-    for (k, lbl) in kinds {
-        let active = s.scene.kinds == k;
-        let ink = match k {
-            Kinds::Spikes if active => c.spike_amber,
-            Kinds::Nans if active => c.nan_vermilion,
-            _ if active => c.ink_primary,
-            _ => c.ink_secondary,
-        };
-        let mut cell = row()
-            .key(format!("anom-kind-{k:?}"))
-            .role("button")
-            .h_full()
-            .px(8.0)
-            .items_center()
-            .fill(if active { c.accent_tint } else { c.bg_canvas })
-            .hover(c.bg_hover)
-            .on_press(move |s: &mut AppState| {
-                s.scene.kinds = k;
-                s.mark_dirty();
+    let seg = seg_group(
+        kinds
+            .into_iter()
+            .map(|(k, lbl)| {
+                let active = s.scene.kinds == k;
+                let ink = match k {
+                    Kinds::Spikes if active => c.spike_amber,
+                    Kinds::Nans if active => c.nan_vermilion,
+                    _ if active => c.ink_primary,
+                    _ => c.ink_secondary,
+                };
+                let mut cell = row()
+                    .key(format!("anom-kind-{k:?}"))
+                    .role("button")
+                    .h(18.0)
+                    .px(8.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.scene.kinds = k;
+                        s.mark_dirty();
+                    })
+                    .child(text(lbl).font(font::SMALL).color(ink));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
             })
-            .child(text(lbl).font(font::SMALL).color(ink));
-        if active {
-            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
-        }
-        seg = seg.child(cell);
-    }
+            .collect(),
+        c,
+    );
 
     row()
         .key("anomaly-toolbar")

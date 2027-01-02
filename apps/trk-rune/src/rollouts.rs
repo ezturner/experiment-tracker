@@ -1,7 +1,7 @@
 //! Screen 6: RL Rollouts inspector — episode list with outcome filter (`All`/`Pass`/`Fail`/`Trunc`),
 //! prompt/completion/verifier viewer, and healthy counterpart diff toggle.
 
-use crate::chrome::chip_btn;
+use crate::chrome::{chip_btn, seg_group};
 use crate::state::AppState;
 use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ScrollSpec, col, row, text, text_input};
@@ -76,35 +76,40 @@ fn toolbar(s: &AppState, detail: &trk_core::api::RunDetail, c: &Colors) -> El {
         (Some(Status::Trunc), "✂ Trunc"),
     ];
 
-    let mut seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
-    for (st, lbl) in outcomes {
-        let active = s.scene.rollouts.status == st;
-        let ink = match st {
-            Some(Status::Pass) if active => c.healthy_green,
-            Some(Status::Fail) if active => c.nan_vermilion,
-            Some(Status::Trunc) if active => c.spike_amber,
-            _ if active => c.ink_primary,
-            _ => c.ink_secondary,
-        };
-        let mut cell = row()
-            .key(format!("rollout-filter-{lbl}"))
-            .role("button")
-            .h_full()
-            .px(8.0)
-            .items_center()
-            .fill(if active { c.accent_tint } else { c.bg_canvas })
-            .hover(c.bg_hover)
-            .on_press(move |s: &mut AppState| {
-                s.scene.rollouts.filter_by(st);
-                s.scene.rollouts.episode = None;
-                s.mark_dirty();
+    let seg = seg_group(
+        outcomes
+            .into_iter()
+            .map(|(st, lbl)| {
+                let active = s.scene.rollouts.status == st;
+                let ink = match st {
+                    Some(Status::Pass) if active => c.healthy_green,
+                    Some(Status::Fail) if active => c.nan_vermilion,
+                    Some(Status::Trunc) if active => c.spike_amber,
+                    _ if active => c.ink_primary,
+                    _ => c.ink_secondary,
+                };
+                let mut cell = row()
+                    .key(format!("rollout-filter-{lbl}"))
+                    .role("button")
+                    .h(18.0)
+                    .px(8.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.scene.rollouts.filter_by(st);
+                        s.scene.rollouts.episode = None;
+                        s.mark_dirty();
+                    })
+                    .child(text(lbl).font(font::SMALL).color(ink));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
             })
-            .child(text(lbl).font(font::SMALL).color(ink));
-        if active {
-            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
-        }
-        seg = seg.child(cell);
-    }
+            .collect(),
+        c,
+    );
 
     let step_lbl = s.derived.rollouts.step.map_or("step —".to_owned(), |st| format!("step {}", format::steps(st)));
     let agg_lbl = s.derived.rollouts.page.as_deref().map(rollouts::aggregates).unwrap_or_default();

@@ -970,9 +970,10 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.session.refresh_run();
         }
         Command::Ledger => {
+            let from_settings = cx.scene.settings;
             let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
             cx.go(Screen::Run);
-            cx.scene.ledger = !on;
+            cx.scene.ledger = if from_settings { true } else { !on };
         }
         Command::Sql(None) => {
             if cx.scene.settings {
@@ -1515,5 +1516,11 @@ mod tests {
         scene.open_settings();
         run_cmd(&mut scene, &mut local, &mut session, Command::Profiler);
         assert!(!scene.settings && scene.profiler, "Profiler stays open when invoked from Settings");
+
+        scene.go(Screen::Run);
+        scene.ledger = true;
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Ledger);
+        assert!(!scene.settings && scene.ledger, "Ledger stays open when invoked from Settings");
     }
 }

@@ -1,7 +1,7 @@
 //! Screen 7 (`7:Evals`): Anti-cherry-picking Checkpoint Eval Matrix and docked progression drawer.
 
 use crate::chart;
-use crate::chrome::chip_btn;
+use crate::chrome::{chip_btn, seg_group};
 use crate::state::AppState;
 use crate::theme::{Colors, font, radius, size};
 use rune::{Align as TextAlign, El, ScrollSpec, canvas, col, el, row, text};
@@ -198,50 +198,68 @@ fn filter_bar(s: &AppState, c: &Colors) -> El {
     }
 
     // Mode segmented toggle: Δ vs Base | z-σ | Raw
-    let mut mode_seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
-    for mode in EvalMode::ALL {
-        let active = s.scene.evals.mode == mode;
-        let mut cell = row()
-            .key(format!("eval-mode-{}", mode.word()))
-            .role("button")
-            .h_full()
-            .px(7.0)
-            .items_center()
-            .fill(if active { c.accent_tint } else { c.bg_canvas })
-            .hover(c.bg_hover)
-            .on_press(move |s: &mut AppState| {
-                s.scene.evals.mode = mode;
-                s.mark_dirty();
+    let mode_seg = seg_group(
+        EvalMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let active = s.scene.evals.mode == mode;
+                let mut cell = row()
+                    .key(format!("eval-mode-{}", mode.word()))
+                    .role("button")
+                    .h(18.0)
+                    .px(7.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.scene.evals.mode = mode;
+                        s.mark_dirty();
+                    })
+                    .child(text(mode.label()).font(font::SMALL).color(if active {
+                        c.ink_primary
+                    } else {
+                        c.ink_secondary
+                    }));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
             })
-            .child(text(mode.label()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
-        if active {
-            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
-        }
-        mode_seg = mode_seg.child(cell);
-    }
+            .collect(),
+        c,
+    );
 
     // Sort segmented toggle: Worst ↓ | Best ↑ | Grouped
-    let mut sort_seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
-    for sort in EvalSort::ALL {
-        let active = s.scene.evals.sort == sort;
-        let mut cell = row()
-            .key(format!("eval-sort-{}", sort.word()))
-            .role("button")
-            .h_full()
-            .px(7.0)
-            .items_center()
-            .fill(if active { c.accent_tint } else { c.bg_canvas })
-            .hover(c.bg_hover)
-            .on_press(move |s: &mut AppState| {
-                s.scene.evals.sort = sort;
-                s.mark_dirty();
+    let sort_seg = seg_group(
+        EvalSort::ALL
+            .into_iter()
+            .map(|sort| {
+                let active = s.scene.evals.sort == sort;
+                let mut cell = row()
+                    .key(format!("eval-sort-{}", sort.word()))
+                    .role("button")
+                    .h(18.0)
+                    .px(7.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.scene.evals.sort = sort;
+                        s.mark_dirty();
+                    })
+                    .child(text(sort.label()).font(font::SMALL).color(if active {
+                        c.ink_primary
+                    } else {
+                        c.ink_secondary
+                    }));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
             })
-            .child(text(sort.label()).font(font::SMALL).color(if active { c.ink_primary } else { c.ink_secondary }));
-        if active {
-            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
-        }
-        sort_seg = sort_seg.child(cell);
-    }
+            .collect(),
+        c,
+    );
 
     let drawer_btn = chip_btn(
         "btn-evals-drawer",

@@ -2,7 +2,7 @@
 //! and overlaid metric curves with `B - A` delta strips and readouts.
 
 use crate::chart;
-use crate::chrome::chip_btn;
+use crate::chrome::{chip_btn, seg_group};
 use crate::state::{AppState, ComparePanelSnapshot};
 use crate::theme::{Colors, font, radius, size};
 use rune::{Align as TextAlign, El, ScrollSpec, canvas, col, el, row, text};
@@ -89,43 +89,48 @@ fn toolbar(s: &AppState, versus: &Versus, axis: &Axis, c: &Colors) -> El {
     }
 
     // Alignment toggle: Step | Fork | Tokens
-    let mut align_seg = row().h(20.0).radius(radius::CONTROL).border(1.0, c.hairline_strong).items_center();
-    for a in Align::ALL {
-        let allowed = compare::allows(a, &versus.runs);
-        let active = axis.align == a;
-        let lbl = match a {
-            Align::Step => "Step",
-            Align::Fork => "Fork",
-            Align::Tokens => "Tokens",
-        };
-        let ink = if active {
-            c.ink_primary
-        } else if allowed {
-            c.ink_secondary
-        } else {
-            c.ink_muted
-        };
-        let mut cell = row()
-            .key(format!("cmp-align-{}", a.word()))
-            .role("button")
-            .h_full()
-            .px(7.0)
-            .items_center()
-            .fill(if active { c.accent_tint } else { c.bg_canvas })
-            .hover(c.bg_hover)
-            .on_press(move |s: &mut AppState| {
-                if allowed {
-                    s.scene.compare.align = a;
-                    s.scene.compare.reset_zoom();
-                    s.mark_dirty();
+    let align_seg = seg_group(
+        Align::ALL
+            .into_iter()
+            .map(|a| {
+                let allowed = compare::allows(a, &versus.runs);
+                let active = axis.align == a;
+                let lbl = match a {
+                    Align::Step => "Step",
+                    Align::Fork => "Fork",
+                    Align::Tokens => "Tokens",
+                };
+                let ink = if active {
+                    c.ink_primary
+                } else if allowed {
+                    c.ink_secondary
+                } else {
+                    c.ink_muted
+                };
+                let mut cell = row()
+                    .key(format!("cmp-align-{}", a.word()))
+                    .role("button")
+                    .h(18.0)
+                    .px(7.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        if allowed {
+                            s.scene.compare.align = a;
+                            s.scene.compare.reset_zoom();
+                            s.mark_dirty();
+                        }
+                    })
+                    .child(text(lbl).font(font::SMALL).color(ink));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
                 }
+                cell
             })
-            .child(text(lbl).font(font::SMALL).color(ink));
-        if active {
-            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
-        }
-        align_seg = align_seg.child(cell);
-    }
+            .collect(),
+        c,
+    );
 
     let right = row()
         .items_center()

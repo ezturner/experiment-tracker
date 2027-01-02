@@ -600,7 +600,7 @@ fn row_theme(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
         RowSpec {
             id: "theme",
             title: "Theme",
-            description: "Flat neutral wireframe palette across all screens. Shortcut: Shift+T",
+            description: "Flat neutral wireframe palette across all screens. Shortcut:\u{00A0}Shift+T",
             modified: now != Theme::Dark,
             divider,
         },
@@ -662,7 +662,7 @@ fn row_compute(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
         RowSpec {
             id: "compute",
             title: "Compute Backend",
-            description: "Route downsampling and heatmap quantization to GPU rust-gpu or CPU Rust/WASM. Shortcut: g",
+            description: "Route downsampling and heatmap quantization to GPU rust-gpu or CPU Rust/WASM. Shortcut:\u{00A0}g",
             modified: gpu_ok && now != ComputePolicy::Auto,
             divider,
         },
@@ -702,7 +702,7 @@ fn row_profiler(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
         RowSpec {
             id: "profiler",
             title: "Performance Profiler",
-            description: "Inspect upload/compute/draw latency and run a 100-frame GPU vs CPU A/B sweep. Shortcut: Shift+P",
+            description: "Inspect upload/compute/draw latency and run a 100-frame GPU vs CPU A/B sweep. Shortcut:\u{00A0}Shift+P",
             modified: false,
             divider,
         },
@@ -754,7 +754,7 @@ fn row_hints(cx: &mut Cx<'_>, ui: &mut Ui, col_w: f32, divider: bool) {
         RowSpec {
             id: "hints",
             title: "Keyboard Hints Strip",
-            description: "Display context-sensitive keyboard shortcuts at the bottom of the workspace. Shortcut: ?",
+            description: "Display context-sensitive keyboard shortcuts at the bottom of the workspace. Shortcut:\u{00A0}?",
             modified: on,
             divider,
         },
@@ -1145,17 +1145,17 @@ mod tests {
     use trk_viz_data::Client;
     use trk_viz_scene::{Link, Scene, Session};
 
-    fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, Rect)>) {
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, Rect, bool)>) {
         for clipped in shapes {
             collect_shape(&clipped.shape, out);
         }
     }
 
-    fn collect_shape(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+    fn collect_shape(shape: &egui::Shape, out: &mut Vec<(String, Rect, bool)>) {
         match shape {
             egui::Shape::Text(t) => {
                 let r = t.galley.rect.translate(t.pos.to_vec2());
-                out.push((t.galley.text().to_owned(), r));
+                out.push((t.galley.text().to_owned(), r, t.galley.elided));
             }
             egui::Shape::Vec(v) => {
                 for s in v {
@@ -1173,7 +1173,7 @@ mod tests {
         local: &mut Local,
         size: [f32; 2],
         events: Vec<egui::Event>,
-    ) -> Vec<(String, Rect)> {
+    ) -> Vec<(String, Rect, bool)> {
         let gpu = Gpu {
             backend: "Vulkan",
             adapter: "headless".into(),
@@ -1215,7 +1215,7 @@ mod tests {
         local: &mut Local,
         size: [f32; 2],
         pos: egui::Pos2,
-    ) -> Vec<(String, Rect)> {
+    ) -> Vec<(String, Rect, bool)> {
         let down = vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
@@ -1252,11 +1252,18 @@ mod tests {
             scene.settings_pane = SettingsPane::General;
             scene.settings_search.clear();
             let texts = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
-            for want in ["Shortcut: Shift+T", "Shortcut: g", "Shortcut: Shift+P", "Shortcut: ?"] {
-                assert!(
-                    texts.iter().any(|(t, _)| t.contains(want)),
-                    "missing `{want}` at {size:?} (descriptions truncated)"
-                );
+            for want in [
+                "Shortcut:\u{00A0}Shift+T",
+                "Shortcut:\u{00A0}g",
+                "Shortcut:\u{00A0}Shift+P",
+                "Shortcut:\u{00A0}?",
+                "LogRatio centers on 1.0×",
+                "along the bottom bar.",
+                "stay reproducible.",
+            ] {
+                let found = texts.iter().find(|(t, _, _)| t.contains(want));
+                let (text, _, elided) = found.unwrap_or_else(|| panic!("missing `{want}` at {size:?}"));
+                assert!(!elided, "description truncated at {size:?}: `{text}`");
             }
             for pane in [SettingsPane::Shortcuts, SettingsPane::Environment] {
                 scene.settings_pane = pane;
@@ -1265,11 +1272,11 @@ mod tests {
             scene.settings_search = "mcp".into();
             let hits = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
             assert!(
-                hits.iter().any(|(t, _)| t.contains("run_health(")),
+                hits.iter().any(|(t, _, _)| t.contains("run_health(")),
                 "searching `mcp` must show registered `run_health` snippet"
             );
             assert!(
-                !hits.iter().any(|(t, _)| t.contains("trk_get_run") || t.contains("trk_list_runs")),
+                !hits.iter().any(|(t, _, _)| t.contains("trk_get_run") || t.contains("trk_list_runs")),
                 "must never emit unregistered trk_* MCP tool names"
             );
             scene.settings_search = "no_such_setting_xyz".into();
@@ -1291,27 +1298,27 @@ mod tests {
 
         // Initial render: click Theme "Light" segment.
         let texts = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
-        let light_pos = texts.iter().find(|(t, _)| t == "Light").expect("Light button").1.center();
+        let light_pos = texts.iter().find(|(t, _, _)| t == "Light").expect("Light button").1.center();
         let texts = click_at(&ctx, &mut scene, &mut session, &mut local, size, light_pos);
         assert_eq!(scene.theme, Theme::Light);
         assert!(scene.has_modified_settings());
 
         // Click "Reset Modified" in the rendered header; clears theme AND pinned snapshot.
-        let reset_pos = texts.iter().find(|(t, _)| t == "Reset Modified").expect("Reset Modified button").1.center();
+        let reset_pos = texts.iter().find(|(t, _, _)| t == "Reset Modified").expect("Reset Modified button").1.center();
         let texts = click_at(&ctx, &mut scene, &mut session, &mut local, size, reset_pos);
         assert_eq!(scene.theme, Theme::Dark);
         assert_eq!(scene.snap, None, "Reset Modified must unpin snapshot");
         assert!(!scene.has_modified_settings());
 
         // Click "Workspace & Snapshot" in the left rail at 960x600 and verify the heading scrolls into view.
-        let ws_nav = texts.iter().find(|(t, _)| t == "Workspace & Snapshot").expect("Workspace nav").1.center();
+        let ws_nav = texts.iter().find(|(t, _, _)| t == "Workspace & Snapshot").expect("Workspace nav").1.center();
         let _ = click_at(&ctx, &mut scene, &mut session, &mut local, size, ws_nav);
         let after = render_frame(&ctx, &mut scene, &mut session, &mut local, size, vec![]);
-        let ws_head = after.iter().find(|(t, _)| t == "WORKSPACE & SNAPSHOT").expect("Workspace heading").1;
+        let ws_head = after.iter().find(|(t, _, _)| t == "WORKSPACE & SNAPSHOT").expect("Workspace heading").1;
         assert!(ws_head.top() < 600.0, "Workspace heading should be visible at 960x600 (top={})", ws_head.top());
 
         // Click "← Back to Curves" to exit Settings while preserving origin screen.
-        let back_pos = after.iter().find(|(t, _)| t == "← Back to Curves").expect("Back button").1.center();
+        let back_pos = after.iter().find(|(t, _, _)| t == "← Back to Curves").expect("Back button").1.center();
         let _ = click_at(&ctx, &mut scene, &mut session, &mut local, size, back_pos);
         assert!(!scene.settings);
         assert_eq!(scene.screen, Screen::Run);
