@@ -464,6 +464,8 @@ impl TrkHttp {
         if meta.run_id.is_none() {
             let create_run = CreateRun {
                 name: meta.run_name.clone(),
+                display_name: meta.display_name.clone(),
+                notes: meta.notes.clone(),
                 group: meta.group.clone(),
                 tags: meta.tags.clone(),
                 config: meta.config.clone(),

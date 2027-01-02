@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -56,10 +56,15 @@ pub struct ClientConfig {
     pub finish_timeout: Duration,
     pub max_batch_points: usize,
     pub config: serde_json::Value,
+    pub display_name: Option<String>,
+    pub notes: Option<String>,
     pub group: Option<String>,
     pub tags: Vec<String>,
     pub writer_label: String,
     pub client_attempt_token: String,
+    /// When `true`, records are appended to the local WAL spool only without spawning a
+    /// background network uploader. The spool can still be uploaded later via `trk sync`.
+    pub offline: bool,
 }
 
 impl ClientConfig {
@@ -81,10 +86,13 @@ impl ClientConfig {
             finish_timeout: DEFAULT_FINISH_TIMEOUT,
             max_batch_points: DEFAULT_MAX_BATCH_POINTS,
             config: json!({}),
+            display_name: None,
+            notes: None,
             group: None,
             tags: Vec::new(),
             writer_label: "rank-0".into(),
             client_attempt_token: fresh_attempt_token(),
+            offline: false,
         }
     }
 }
@@ -139,14 +147,19 @@ struct HandleInner {
     writer: Mutex<SpoolWriter>,
     worker: Mutex<Option<WorkerHandle>>,
     progress: Arc<SharedProgress>,
-    _lock: SpoolLock,
+    closed: AtomicBool,
+    lock: Mutex<Option<SpoolLock>>,
 }
 
 impl HandleInner {
     fn open(cfg: ClientConfig, force_attempt_token: bool) -> Result<Self> {
         validate_config(&cfg)?;
         let lock = SpoolLock::acquire(&cfg.spool_dir)?;
-        let normalized_server = validate_server_url(&cfg.server)?;
+        let normalized_server = if cfg.offline && cfg.server.trim().is_empty() {
+            "http://127.0.0.1:8080".to_owned()
+        } else {
+            validate_server_url(&cfg.server)?
+        };
         let cursor = load_cursor_checked(&cfg.spool_dir)?;
         let mut needs_store_check = false;
 
@@ -228,6 +241,8 @@ impl HandleInner {
                 project: cfg.project.clone(),
                 run_name: cfg.run_name.clone(),
                 config: cfg.config.clone(),
+                display_name: cfg.display_name.clone(),
+                notes: cfg.notes.clone(),
                 group: cfg.group.clone(),
                 tags: cfg.tags.clone(),
                 writer_label: cfg.writer_label.clone(),
@@ -255,26 +270,32 @@ impl HandleInner {
 
         let progress =
             Arc::new(SharedProgress::new(writer.last_seq(), writer.wal_len(), writer.logged_points(), &cursor));
-        let server_override = if needs_store_check { Some(normalized_server) } else { None };
-        let worker = spawn_worker(
-            cfg.spool_dir.clone(),
-            server_override,
-            cfg.token.clone(),
-            cfg.flush_interval,
-            needs_store_check,
-            Arc::clone(&progress),
-        )?;
-        if writer.last_seq() > cursor.acked_seq {
-            let _ = worker.tx.send(WorkerCommand::Wake);
-        }
+        let worker = if cfg.offline {
+            None
+        } else {
+            let server_override = if needs_store_check { Some(normalized_server) } else { None };
+            let worker = spawn_worker(
+                cfg.spool_dir.clone(),
+                server_override,
+                cfg.token.clone(),
+                cfg.flush_interval,
+                needs_store_check,
+                Arc::clone(&progress),
+            )?;
+            if writer.last_seq() > cursor.acked_seq {
+                let _ = worker.tx.send(WorkerCommand::Wake);
+            }
+            Some(worker)
+        };
 
         Ok(Self {
             config: cfg,
             active_attempt_token,
             writer: Mutex::new(writer),
-            worker: Mutex::new(Some(worker)),
+            worker: Mutex::new(worker),
             progress,
-            _lock: lock,
+            closed: AtomicBool::new(false),
+            lock: Mutex::new(Some(lock)),
         })
     }
 }
@@ -311,7 +332,7 @@ impl RunHandle {
         let lock_fd = {
             #[cfg(unix)]
             {
-                inner._lock.raw_fd()
+                inner.lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(-1, SpoolLock::raw_fd)
             }
             #[cfg(not(unix))]
             {
@@ -378,7 +399,7 @@ impl RunHandle {
         let new_lock_fd = {
             #[cfg(unix)]
             {
-                child_inner._lock.raw_fd()
+                child_inner.lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(-1, SpoolLock::raw_fd)
             }
             #[cfg(not(unix))]
             {
@@ -414,6 +435,16 @@ impl RunHandle {
         self.append_record(Some(step), Some(now_ms()), metrics)
     }
 
+    /// Appends a sequenced record at `step` with an explicit `time_ms` timestamp to `spool.wal`.
+    ///
+    /// Never blocks on the network. Returns the 1-based sequence number assigned to this record.
+    pub fn log_with_time(&self, step: i64, time_ms: i64, metrics: &[(&str, f64)]) -> Result<u64> {
+        trk_core::check_step(step)?;
+        validate_time_ms(time_ms)?;
+        validate_metrics(metrics)?;
+        self.append_record(Some(step), Some(time_ms), metrics)
+    }
+
     /// Convenience wrapper around [`Self::log`] for a single scalar metric.
     pub fn log_point(&self, step: i64, metric: &str, value: f64) -> Result<u64> {
         self.log(step, &[(metric, value)])
@@ -430,6 +461,9 @@ impl RunHandle {
 
     fn append_record(&self, step: Option<i64>, time_ms: Option<i64>, metrics: &[(&str, f64)]) -> Result<u64> {
         let inner = self.current_inner()?;
+        if inner.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+        }
         let (seq, wal_len, logged_points) = {
             let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
             let seq = w.append(step, time_ms, metrics)?;
@@ -447,6 +481,9 @@ impl RunHandle {
     pub fn flush(&self, timeout: Duration) -> Result<SyncStats> {
         let inner = self.current_inner()?;
         let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+        if inner.config.offline || inner.closed.load(Ordering::Acquire) {
+            return Ok(inner.progress.snapshot(target_seq, None));
+        }
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 
@@ -475,43 +512,69 @@ impl RunHandle {
     /// Drains pending records (including any pending `fork-*` child spools) up to `timeout`,
     /// marks the run `finished` if fully drained and all child spools succeeded, and shuts down.
     pub fn finish(self, timeout: Duration) -> Result<SyncStats> {
-        self.shutdown_inner(timeout, true)
+        self.shutdown_ref(timeout, true)
     }
 
     /// Drains pending records up to `timeout` and shuts down the background uploader WITHOUT
     /// marking the run `finished` (useful for non-leader ranks in a multi-rank job).
     pub fn close(self, timeout: Duration) -> Result<SyncStats> {
-        self.shutdown_inner(timeout, false)
+        self.shutdown_ref(timeout, false)
     }
 
-    fn shutdown_inner(self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
+    /// Like [`Self::finish`], taking `&self` so foreign-language bindings (e.g. PyO3) can hold
+    /// `RunHandle` directly without wrapping it in an outer mutex that would impair fork-safety.
+    /// Calling this method more than once is idempotent and returns the latest [`SyncStats`].
+    pub fn finish_in_place(&self, timeout: Duration) -> Result<SyncStats> {
+        self.shutdown_ref(timeout, true)
+    }
+
+    /// Like [`Self::close`], taking `&self` for lock-free foreign-language bindings.
+    pub fn close_in_place(&self, timeout: Duration) -> Result<SyncStats> {
+        self.shutdown_ref(timeout, false)
+    }
+
+    /// True if [`Self::finish_in_place`] or [`Self::close_in_place`] has already been called in
+    /// the current process.
+    pub fn is_closed(&self) -> bool {
+        self.current_inner().map_or(true, |inner| inner.closed.load(Ordering::Acquire))
+    }
+
+    fn shutdown_ref(&self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
         let inner = self.current_inner()?;
+        inner.closed.store(true, Ordering::Release);
         let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 
         let worker = inner.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(mut worker) = worker else {
-            return Ok(inner.progress.snapshot(target_seq, None));
-        };
+        let stats = if let Some(mut worker) = worker {
+            let send_ok =
+                worker.tx.send(WorkerCommand::Finish { target_seq, deadline, mark_finished, reply: reply_tx }).is_ok();
 
-        let send_ok =
-            worker.tx.send(WorkerCommand::Finish { target_seq, deadline, mark_finished, reply: reply_tx }).is_ok();
-
-        let stats = if send_ok {
-            match reply_rx.recv_timeout(timeout + Duration::from_millis(250)) {
-                Ok(stats) => stats,
-                Err(_) => {
-                    let err = inner.progress.fatal_error().or_else(|| Some("finish timed out".into()));
-                    inner.progress.snapshot(target_seq, err)
+            let stats = if send_ok {
+                match reply_rx.recv_timeout(timeout + Duration::from_millis(250)) {
+                    Ok(stats) => stats,
+                    Err(_) => {
+                        let err = inner.progress.fatal_error().or_else(|| Some("finish timed out".into()));
+                        inner.progress.snapshot(target_seq, err)
+                    }
                 }
-            }
+            } else {
+                let err = inner.progress.fatal_error().unwrap_or_else(|| "uploader thread exited unexpectedly".into());
+                inner.progress.snapshot(target_seq, Some(err))
+            };
+
+            worker.stop_and_wait(Duration::from_millis(200));
+            stats
         } else {
-            let err = inner.progress.fatal_error().unwrap_or_else(|| "uploader thread exited unexpectedly".into());
-            inner.progress.snapshot(target_seq, Some(err))
+            inner.progress.snapshot(target_seq, None)
         };
 
-        worker.stop_and_wait(Duration::from_millis(200));
+        // Release the exclusive spool directory lock now that the writer and background uploader
+        // are permanently stopped, so immediate `sync_spool()` or reopening works before Drop/GC.
+        self.lock_fd.store(-1, Ordering::Release);
+        let _ = inner.lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+
         Ok(stats)
     }
 
@@ -535,6 +598,26 @@ impl RunHandle {
             Ok(inner) => &inner.config.spool_dir,
             Err(_) => &self.base_config.spool_dir,
         }
+    }
+
+    /// Project slug configured for this run.
+    pub fn project(&self) -> &str {
+        &self.base_config.project
+    }
+
+    /// Run name configured for this run.
+    pub fn run_name(&self) -> &str {
+        &self.base_config.run_name
+    }
+
+    /// Server URL configured for this run.
+    pub fn server(&self) -> &str {
+        &self.base_config.server
+    }
+
+    /// Active attempt token resolved for this run.
+    pub fn active_attempt_token(&self) -> &str {
+        &self.active_attempt_token
     }
 }
 
@@ -636,7 +719,9 @@ pub async fn upload_trace_async(
 }
 
 fn validate_config(cfg: &ClientConfig) -> Result<()> {
-    let _ = validate_server_url(&cfg.server)?;
+    if !cfg.offline || !cfg.server.trim().is_empty() {
+        let _ = validate_server_url(&cfg.server)?;
+    }
     trk_core::check_slug("project", &cfg.project)?;
     trk_core::check_slug("run", &cfg.run_name)?;
     if cfg.run_name == "columns" {
@@ -650,6 +735,12 @@ fn validate_config(cfg: &ClientConfig) -> Result<()> {
         return Err(ClientError::Invalid("client_attempt_token cannot be empty".into()));
     }
     trk_core::check_text("client_attempt_token", &cfg.client_attempt_token, 128)?;
+    if let Some(display_name) = &cfg.display_name {
+        trk_core::check_text("display_name", display_name, 256)?;
+    }
+    if let Some(notes) = &cfg.notes {
+        trk_core::check_text("notes", notes, 65_536)?;
+    }
     if let Some(group) = &cfg.group {
         trk_core::check_text("group", group, 128)?;
     }
@@ -762,5 +853,34 @@ mod tests {
 
         let stats = handle.finish(Duration::from_millis(50)).unwrap();
         assert_eq!(stats.latest_seq, 1);
+    }
+
+    #[test]
+    fn offline_and_in_place_finish_release_lock_and_reject_further_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ClientConfig::new("", "proj", "offline-in-place", dir.path());
+        cfg.offline = true;
+        cfg.display_name = Some("Offline Run".into());
+        cfg.notes = Some("offline note".into());
+        let handle = RunHandle::open(cfg).unwrap();
+        assert_eq!(handle.log_with_time(0, 1_700_000_000_123, &[("loss", 1.5)]).unwrap(), 1);
+        assert!(!handle.is_closed());
+
+        let fl = handle.flush(Duration::from_millis(50)).unwrap();
+        assert_eq!(fl.latest_seq, 1);
+        assert_eq!(fl.acked_seq, 0);
+
+        let fin = handle.finish_in_place(Duration::from_millis(50)).unwrap();
+        assert_eq!(fin.latest_seq, 1);
+        assert!(handle.is_closed());
+        assert!(handle.log_point(1, "loss", 1.0).is_err());
+
+        // Lock was released immediately by `finish_in_place`, even while `handle` is still alive.
+        let mut cfg2 = ClientConfig::new("", "proj", "offline-in-place", dir.path());
+        cfg2.offline = true;
+        let handle2 = RunHandle::open(cfg2).unwrap();
+        assert_eq!(handle2.log_point(1, "loss", 1.0).unwrap(), 2);
+        drop(handle2);
+        drop(handle);
     }
 }

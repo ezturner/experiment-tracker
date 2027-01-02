@@ -6,6 +6,10 @@
 **/target/
 **/__pycache__/
 **/.venv/
+**/.pytest_cache/
+**/*.egg-info/
+/python/python/trk/_native*.so
+/python/python/trk/_native*.pyd
 *.log
 .env
 /benchmarks/storage/rust-bench/Cargo.lock

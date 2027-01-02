@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "trk-py"
+description = "Native PyO3 Python bindings for trk-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[lib]
+name = "trk_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+blake3 = "1"
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+trk-client = { path = "../crates/trk-client" }
+trk-core = { path = "../crates/trk-core" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = 0
+
+[profile.dev]
+opt-level = 1
+debug = 0
