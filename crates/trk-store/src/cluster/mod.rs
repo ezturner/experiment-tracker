@@ -171,6 +171,14 @@ impl Node {
     pub(crate) fn forget(&self, run: RunId) {
         self.held.write().remove(&run);
     }
+    /// Forgets `run` only if this node still believes it holds `epoch`, avoiding clobbering a
+    /// newly acquired replacement lease when stale work finishes late.
+    pub(crate) fn forget_if(&self, run: RunId, epoch: i64) {
+        let mut held = self.held.write();
+        if held.get(&run).is_some_and(|h| h.epoch == epoch) {
+            held.remove(&run);
+        }
+    }
     /// Runs nobody has written since `before`.
     pub(crate) fn idle(&self, before: i64) -> Vec<RunId> {
         self.held.read().iter().filter(|(_, h)| h.wrote_ms < before).map(|(run, _)| *run).collect()
@@ -331,7 +339,9 @@ impl Node {
     }
 
     /// Fails unless every run these changes touch is this node's, or was never anybody's.
-    async fn check(&self, tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
+    /// When `fence` is `Some((run, expected))`, `run` must match that exact captured epoch in
+    /// PostgreSQL even if this node re-acquired the run under a newer epoch meanwhile.
+    async fn check(&self, tx: &mut PgConnection, ops: &[Op], fence: Option<(RunId, i64)>) -> Result<()> {
         let (mut strict, mut lenient, mut purged) = (FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
         for op in ops {
             match op {
@@ -344,6 +354,9 @@ impl Node {
                 _ => {}
             }
         }
+        if let Some((run, _)) = fence {
+            strict.insert(run);
+        }
         lenient.retain(|run| !strict.contains(run) && self.holds(*run));
         let runs: Vec<RunId> = strict.into_iter().chain(lenient).filter(|r| !purged.contains(r)).collect();
         if runs.is_empty() {
@@ -354,7 +367,11 @@ impl Node {
         let rows: Vec<(i64, i64)> =
             sqlx::query_as(sql).bind(ids(runs.iter().copied())).fetch_all(tx).await.map_err(db)?;
         let epochs: FxHashMap<i64, i64> = rows.into_iter().collect();
-        if runs.iter().all(|run| epochs.get(&run.0).copied() == self.epoch(*run)) { Ok(()) } else { Err(fenced()) }
+        let expected_for = |run: RunId| match fence {
+            Some((r, epoch)) if r == run => Some(epoch),
+            _ => self.epoch(run),
+        };
+        if runs.iter().all(|run| epochs.get(&run.0).copied() == expected_for(*run)) { Ok(()) } else { Err(fenced()) }
     }
 }
 
@@ -544,10 +561,14 @@ impl Journal for Shared {
     }
 
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
+        self.commit_fenced(turn, ops, None).await
+    }
+
+    async fn commit_fenced(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>, fence: Option<(RunId, i64)>) -> Result<()> {
         let Some(Turn { mut tx, .. }) = turn else {
             return Err(Error::Unavailable("a shared catalog commits in turns".into()));
         };
-        self.node.check(&mut tx, &ops).await?;
+        self.node.check(&mut tx, &ops, fence).await?;
         pg::write_ops(&mut tx, &ops).await?;
         let heads = ops.iter().filter_map(|op| match op {
             Op::Head { run, head: RunHead { covered_rev, .. } } => Some((run.0, *covered_rev)),

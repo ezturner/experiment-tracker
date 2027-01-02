@@ -41,6 +41,11 @@ pub trait Journal: Send + Sync {
         Ok(None)
     }
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()>;
+    /// Like [`Self::commit`], asserting that `fence` `(run, expected_epoch)` still owns the run
+    /// inside the same database transaction. Non-cluster journals ignore `fence`.
+    async fn commit_fenced(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>, _fence: Option<(RunId, i64)>) -> Result<()> {
+        self.commit(turn, ops).await
+    }
     /// Whether other nodes write to the same catalog.
     fn shared(&self) -> bool {
         false
@@ -222,6 +227,14 @@ impl Catalog {
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes
     /// away mid-commit, memory still ends up matching what the journal accepted.
     async fn write<T: Send + 'static>(&self, plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
+        self.write_fenced(None, plan).await
+    }
+
+    async fn write_fenced<T: Send + 'static>(
+        &self,
+        fence: Option<(RunId, i64)>,
+        plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>,
+    ) -> Result<T> {
         let guard = self.writer.clone().lock_owned().await;
         let mut turn = self.inner.journal.turn().await?;
         if let Some(t) = &mut turn {
@@ -242,7 +255,7 @@ impl Catalog {
         let task = tokio::spawn(async move {
             let _guard = guard;
             let ops = Arc::new(ops);
-            inner.journal.commit(turn, ops.clone()).await?;
+            inner.journal.commit_fenced(turn, ops.clone(), fence).await?;
             {
                 let mut state = inner.state.write();
                 Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
@@ -460,11 +473,13 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn commit_seal(&self, seal: &SealCommit) -> Result<()> {
-        self.write(|s| Ok(((), s.plan_seal(seal)?))).await
+        let fence = seal.expected_epoch.map(|e| (seal.run, e));
+        self.write_fenced(fence, |s| Ok(((), s.plan_seal(seal)?))).await
     }
 
     async fn commit_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<()> {
-        self.write(|s| Ok(((), s.plan_compaction(run, swap)?))).await
+        let fence = swap.expected_epoch.map(|e| (run, e));
+        self.write_fenced(fence, |s| Ok(((), s.plan_compaction(run, swap)?))).await
     }
 
     async fn update_live(&self, run: RunId, live: &LiveSummary) -> Result<()> {

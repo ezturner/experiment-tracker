@@ -358,6 +358,8 @@ pub struct SealCommit {
     /// Set if `live` has the counts and extremes of everything up to this revision. They are due
     /// after every commit of segments.
     pub counted_rev: Option<i64>,
+    /// Lease epoch captured before writing segments; enforced atomically inside cluster commits.
+    pub expected_epoch: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -367,6 +369,8 @@ pub struct CompactionSwap {
     pub retire: Vec<String>,
     /// Snapshots below this may have lost superseded rows.
     pub snapshot_floor: i64,
+    /// Lease epoch captured before merging segments; enforced atomically inside cluster commits.
+    pub expected_epoch: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]

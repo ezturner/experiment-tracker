@@ -1954,4 +1954,23 @@ async fn deterministic_l0_seal_paths_and_wal_queue_backpressure() {
     };
     lab.store.runs.commit_seal(&retry).await.unwrap();
     assert_eq!(lab.store.runs.list_parts(lab.run).await.unwrap().len(), 1);
+
+    // Regression: an in-memory `update_live` followed by a seal with matching live data must still
+    // journal `Op::Run` so the live summary survives reopen.
+    let live = trk_store::LiveSummary {
+        last_step: Some(99),
+        latest: vec![("loss".into(), 42.0)],
+        ..trk_store::LiveSummary::default()
+    };
+    lab.store.runs.update_live(lab.run, &live).await.unwrap();
+    let persist = trk_store::SealCommit { run: lab.run, covered_rev: r1, live, ..trk_store::SealCommit::default() };
+    lab.store.runs.commit_seal(&persist).await.unwrap();
+    let run = lab.run;
+    lab.store.close().await.unwrap();
+    drop((lab, store));
+    let reopened =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let r = reopened.runs.get_run_by_id(run).await.unwrap();
+    assert_eq!(r.last_step, Some(99));
+    assert_eq!(r.summary["loss"].lst, Some(42.0));
 }

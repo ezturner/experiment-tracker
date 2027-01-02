@@ -3,6 +3,7 @@
 use super::{
     Engine, Hot,
     counts::{self, CountRow, CountSource},
+    io::StagedFile,
     publish,
     rows::Rows,
     segment::{Columns, Opened, Segment},
@@ -149,9 +150,12 @@ impl Engine {
     }
 
     /// The caller holds the maintenance lock.
-    async fn merge(&self, hot: &Hot, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
+    async fn merge(&self, hot: &Arc<Hot>, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
         let run = hot.run;
         let epoch = self.node.as_ref().and_then(|n| n.epoch(run));
+        if self.node.is_some() && epoch.is_none() {
+            return self.lost_for(hot, None, Err(Error::Conflict(crate::cluster::FENCED.into())));
+        }
         let archive = min_parts < 3;
         let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
         let (segments, covered) = {
@@ -176,20 +180,21 @@ impl Engine {
             let (io, taken) = (self.io.clone(), inputs.clone());
             let part = blocking(move || {
                 let merge = Merge::new(&taken)?;
-                let staged = io.staging(&path)?;
+                let staged = StagedFile::new(io.staging(&path)?);
                 let single = is_scalars && merge.single();
                 let w = if is_scalars {
-                    write::write_scalars(&staged, &merge, true)?
+                    write::write_scalars(staged.path(), &merge, true)?
                 } else {
-                    counts::write_counts(&staged, &merge, true)?
+                    counts::write_counts(staged.path(), &merge, true)?
                 };
-                let part = publish(&*io, &staged, path, run, attempt, kind, level, single, w)?;
+                let part = publish(&*io, staged.path(), path, run, attempt, kind, level, single, w)?;
+                staged.published();
                 sync_parts(&*io, std::slice::from_ref(&part))?;
                 Ok(part)
             })
             .await?;
-            // Guard against committing a compaction built under an earlier lease epoch if this
-            // node lost and re-acquired the run while Parquet segments were being merged.
+            // Guard against committing a compaction built under an earlier lease epoch both locally
+            // and atomically inside the catalog transaction via `expected_epoch`.
             let done = if self.node.as_ref().and_then(|n| n.epoch(run)) != epoch {
                 Err(Error::Conflict(crate::cluster::FENCED.into()))
             } else {
@@ -200,7 +205,8 @@ impl Engine {
                 let floor =
                     if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
                 let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
-                let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
+                let swap =
+                    CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor, expected_epoch: epoch };
                 self.runs.commit_compaction(run, &swap).await.map(|()| (swap, floor))
             };
             if let Err(Error::Conflict(_)) = &done {
@@ -208,7 +214,7 @@ impl Engine {
                 let (io, files) = (self.io.clone(), [Some(part.path.clone()), part.sidecar.clone()]);
                 let _ = blocking(move || io.remove(&files.into_iter().flatten().collect::<Vec<_>>())).await;
             }
-            let (swap, floor) = self.lost(run, done)?;
+            let (swap, floor) = self.lost_for(hot, epoch, done)?;
             self.changed(hot).await;
             let mut s = hot.state.write();
             let mut list: Vec<Arc<Segment>> =

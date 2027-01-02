@@ -173,8 +173,12 @@ async fn a_stale_epoch_commits_nothing() {
 
     let fenced = |r: trk_core::Result<()>| matches!(r, Err(Error::Conflict(m)) if m == FENCED);
     assert!(fenced(a.runs.commit_seal(&seal("stale")).await));
-    let swap =
-        trk_store::CompactionSwap { add: vec![part("merged")], retire: vec![part("a1").path], snapshot_floor: 0 };
+    let swap = trk_store::CompactionSwap {
+        add: vec![part("merged")],
+        retire: vec![part("a1").path],
+        snapshot_floor: 0,
+        ..trk_store::CompactionSwap::default()
+    };
     assert!(fenced(a.runs.commit_compaction(run, &swap).await));
     b.runs.commit_seal(&seal("b1")).await.unwrap();
     // Both nodes, and one that starts now, agree on what was committed.

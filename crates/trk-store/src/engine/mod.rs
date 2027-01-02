@@ -27,7 +27,7 @@ use crate::{
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use io::SegmentIo;
+use io::{SegmentIo, StagedFile};
 use mem::{LiveCounts, LiveScalars, MemTable};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -755,6 +755,18 @@ impl Engine {
         }
     }
 
+    /// Evicts `hot` only if it is still the active entry in `self.hot`, so stale fenced work never
+    /// tears down a replacement `Hot` loaded under a newer lease.
+    fn evict_if(&self, hot: &Arc<Hot>) {
+        let old = {
+            let mut map = self.hot.write();
+            if map.get(&hot.run).is_some_and(|cur| Arc::ptr_eq(cur, hot)) { map.remove(&hot.run) } else { None }
+        };
+        if let Some(old) = old {
+            self.release_memory(&old);
+        }
+    }
+
     /// The live ring is filled up to here before anything has to go.
     fn soft_limit(&self) -> usize {
         self.options.live_ring_bytes / 10 * 7
@@ -834,6 +846,23 @@ impl Engine {
         }
         if moved(&result) {
             self.reload(run);
+        }
+        result
+    }
+
+    /// Epoch- and `Hot`-scoped version of [`Self::lost`]: only forgets `epoch` and evicts `hot`,
+    /// leaving any newly acquired replacement lease or `Hot` untouched.
+    pub(super) fn lost_for<T>(&self, hot: &Arc<Hot>, epoch: Option<i64>, result: Result<T>) -> Result<T> {
+        if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
+            && m == cluster::FENCED
+        {
+            if let Some(epoch) = epoch {
+                node.forget_if(hot.run, epoch);
+            }
+            self.evict_if(hot);
+        }
+        if moved(&result) {
+            self.reload(hot.run);
         }
         result
     }
@@ -974,7 +1003,7 @@ impl Engine {
         let run = hot.run;
         let epoch = self.node.as_ref().and_then(|n| n.epoch(run));
         let (reply, done) = oneshot::channel();
-        let job = Job { hot, body, epoch, _permit: permit, reply };
+        let job = Job { hot: hot.clone(), body, epoch, _permit: permit, reply };
         match &self.log {
             None => return Err(Error::Unsupported("the store is open read-only".into())),
             Some(Log::Local(wal)) => wal.submit(job)?,
@@ -982,7 +1011,7 @@ impl Engine {
         }
         let result = done.await.map_err(|_| Error::Unavailable("the commit log stopped".into()))?;
         // The batch is fine and belongs with the node that has the run now, so the client retries.
-        self.lost(run, result).map_err(|e| match e {
+        self.lost_for(&hot, epoch, result).map_err(|e| match e {
             Error::Conflict(m) if m == cluster::FENCED => {
                 Error::Unavailable("another node took over this run; retry".into())
             }
@@ -1093,6 +1122,9 @@ impl Engine {
     /// the seal names the same files, which changes nothing if they have been published already.
     async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
         let epoch = self.node.as_ref().and_then(|n| n.epoch(hot.run));
+        if self.node.is_some() && epoch.is_none() {
+            return self.lost_for(hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
         let graph = self.runs.graph(hot.run).await?;
         let from = hot.state.read().covered;
         // A seal that was interrupted has used up what had changed, so this one repeats it.
@@ -1108,9 +1140,10 @@ impl Engine {
                 parts
             }
         };
-        // Refuse to commit under a newer re-acquired lease epoch if ownership moved mid-seal.
+        // Fast-fail locally if ownership moved mid-seal, and also enforce `expected_epoch`
+        // atomically inside the catalog transaction to close any TOCTOU window.
         if self.node.as_ref().and_then(|n| n.epoch(hot.run)) != epoch {
-            return self.lost(hot.run, Err(Error::Conflict(cluster::FENCED.into())));
+            return self.lost_for(hot, epoch, Err(Error::Conflict(cluster::FENCED.into())));
         }
         // An attempt may have been deleted since they were written.
         parts.retain(|p| graph.attempt(p.attempt).is_some_and(|a| !a.deleted));
@@ -1126,9 +1159,10 @@ impl Engine {
             live,
             // Anywhere else there is one copy of a run, which cannot be loaded again.
             from_rev: self.node.is_some().then_some(from),
+            expected_epoch: epoch,
             ..SealCommit::default()
         };
-        self.lost(hot.run, self.runs.commit_seal(&commit).await)?;
+        self.lost_for(hot, epoch, self.runs.commit_seal(&commit).await)?;
         self.changed(hot).await;
         {
             let mut s = hot.state.write();
@@ -1168,17 +1202,21 @@ impl Engine {
                 let scalars = LiveScalars::new(&t, attempt);
                 if !scalars.is_empty() {
                     let path = name("scalars");
-                    let staged = io.staging(&path)?;
+                    let staged = StagedFile::new(io.staging(&path)?);
                     let single = write::SeriesSource::single(&scalars);
-                    let w = write::write_scalars(&staged, &scalars, false)?;
-                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::Scalars, 0, single, w)?);
+                    let w = write::write_scalars(staged.path(), &scalars, false)?;
+                    let part = publish(&*io, staged.path(), path, run, attempt, PartKind::Scalars, 0, single, w)?;
+                    staged.published();
+                    parts.push(part);
                 }
                 let counts = LiveCounts::new(&t, attempt);
                 if !counts.is_empty() {
                     let path = name("counts");
-                    let staged = io.staging(&path)?;
-                    let w = counts::write_counts(&staged, &counts, false)?;
-                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::FixedCounts, 0, false, w)?);
+                    let staged = StagedFile::new(io.staging(&path)?);
+                    let w = counts::write_counts(staged.path(), &counts, false)?;
+                    let part = publish(&*io, staged.path(), path, run, attempt, PartKind::FixedCounts, 0, false, w)?;
+                    staged.published();
+                    parts.push(part);
                 }
             }
             sync_parts(&*io, &parts)?;
@@ -1406,19 +1444,20 @@ fn check_counts(dict: &MetricDict, graph: &RunGraph, c: &trk_core::FixedCountsBa
 
 /// Estimates encoded + decoded in-flight WAL bytes for `batch` in 1 KiB units, capped to the
 /// semaphore's total capacity so a single valid batch can always proceed when the queue is empty.
+/// Always accounts for both the compressed frame and the decoded scalar/count columns.
 fn batch_weight_kib(batch: &BatchV4, cap_kib: u32) -> u32 {
-    let bytes = match &batch.frame {
-        Some(frame) => frame.len().saturating_mul(2),
-        None => {
-            let scalars = batch.scalars.as_ref().map_or(0, |b| b.num_rows().saturating_mul(48));
-            let counts: usize = batch
-                .fixed_counts
-                .as_ref()
-                .map_or(0, |c| c.series.iter().map(|s| s.steps.len().saturating_mul(s.width as usize * 8 + 16)).sum());
-            scalars.saturating_add(counts).saturating_mul(2)
-        }
-    };
-    (bytes.div_ceil(1024).max(1)).min(cap_kib as usize) as u32
+    let encoded = batch.frame.as_ref().map_or(0usize, |f| f.len());
+    let scalars = batch.scalars.as_ref().map_or(0usize, |b| b.num_rows().saturating_mul(48));
+    let counts: usize = batch.fixed_counts.as_ref().map_or(0usize, |c| {
+        c.series.iter().fold(0usize, |acc, s| {
+            let row_bytes = (s.width as usize).saturating_mul(8).saturating_add(16);
+            acc.saturating_add(s.steps.len().saturating_mul(row_bytes))
+        })
+    });
+    let decoded = scalars.saturating_add(counts);
+    // When `frame` is absent, `prepare()` will encode one of roughly `decoded` bytes as well.
+    let total = if batch.frame.is_some() { encoded.saturating_add(decoded) } else { decoded.saturating_mul(2) };
+    total.div_ceil(1024).max(1).min(cap_kib as usize) as u32
 }
 
 #[async_trait]
@@ -1633,10 +1672,22 @@ mod tests {
             frame: Some(bytes::Bytes::from(vec![0u8; 2048])),
         };
         let units = batch_weight_kib(&batch, 4);
-        assert_eq!(units, 4);
+        assert_eq!(units, 2);
         let permit = sem.clone().try_acquire_many_owned(units).expect("first batch fits");
-        assert!(sem.clone().try_acquire_many_owned(1).is_err(), "queue full must push back");
+        assert!(sem.clone().try_acquire_many_owned(3).is_err(), "queue full must push back");
         drop(permit);
         assert!(sem.clone().try_acquire_many_owned(units).is_ok(), "dropping job releases budget");
+
+        // A tiny compressed frame carrying large decoded columns must charge decoded size too.
+        let mut cols = ScalarColumns::default();
+        for s in 0..1000 {
+            cols.push(1, Some(s), None, None, 1.0);
+        }
+        let compressed = BatchV4 {
+            scalars: Some(cols.into_batch().unwrap()),
+            frame: Some(bytes::Bytes::from_static(&[1, 2, 3, 4])),
+            ..batch
+        };
+        assert!(batch_weight_kib(&compressed, 1024) >= 40, "decoded rows must be charged alongside compressed frame");
     }
 }
