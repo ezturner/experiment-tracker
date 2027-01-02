@@ -217,6 +217,7 @@ async fn tail_loop(
                         let kind = match kind {
                             TableKind::Trace => "trace",
                             TableKind::Rollouts => "rollout",
+                            TableKind::Custom => "table",
                         };
                         tables.push(TablesTick {
                             project: project.slug.clone(),

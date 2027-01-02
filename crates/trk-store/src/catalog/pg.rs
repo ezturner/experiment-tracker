@@ -23,16 +23,21 @@ use std::{
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, HistoryParent, MetricDef, MetricId, ProjectId, ProjectRecord, Result,
     RunId, RunRecordV4, RunState, WriterId, WriterRecord, WriterRole, WriterSpec,
+    artifact::{
+        ArtifactAlias, ArtifactEdge, ArtifactEdgeDirection, ArtifactId, ArtifactKind, ArtifactRecord,
+        ArtifactVersionId, ArtifactVersionRecord, BlobRecord, SweepRecord,
+    },
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 6] = [
+const MIGRATIONS: [(i32, &str); 7] = [
     (1, include_str!("schema.sql")),
     (2, include_str!("schema2.sql")),
     (3, include_str!("schema3.sql")),
     (4, include_str!("schema4.sql")),
     (5, include_str!("schema5.sql")),
     (6, include_str!("schema6.sql")),
+    (7, include_str!("schema7.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
@@ -265,6 +270,8 @@ macro_rules! pick {
 
 /// Everything that refers to a run, before the run itself. `$1` is the list of runs.
 const PURGE: &[&str] = &[
+    "DELETE FROM trk_artifact_edges WHERE run_id = ANY($1)",
+    "UPDATE trk_artifact_versions SET producer_run_id = NULL WHERE producer_run_id = ANY($1)",
     "DELETE FROM trk_receipts WHERE attempt_id IN (SELECT attempt_id FROM trk_attempts WHERE run_id = ANY($1))",
     "DELETE FROM trk_receipt_marks WHERE run_id = ANY($1)",
     "DELETE FROM trk_run_leases WHERE run_id = ANY($1)",
@@ -454,6 +461,7 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "path": "text" => |t| t.path.as_str(),
         "run_id": "bigint" => |t| t.run.0,
         "kind": "text" => |t| t.kind.as_str(),
+        "name": "text" => |t| t.name.as_deref(),
         "step": "bigint" => |t| t.step,
         "row_count": "bigint" => |t| t.rows,
         "bytes": "bigint" => |t| t.bytes,
@@ -488,6 +496,71 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         .await
         .map_err(db)?;
     }
+    upsert!(tx, latest(pick!(ops, Blob), |b| (b.org.clone(), b.blake3.clone())), "trk_blobs", "org_id, blake3", {
+        "org_id": "text" => |b| b.org.as_str(),
+        "blake3": "text" => |b| b.blake3.as_str(),
+        "size": "bigint" => |b| b.size as i64,
+        "content_type": "text" => |b| b.content_type.as_deref(),
+        "created_at": "bigint" => |b| b.created_at,
+        "pending_until_ms": "bigint" => |b| b.pending_until_ms,
+    });
+    upsert!(tx, latest(pick!(ops, Artifact), |a| a.id), "trk_artifacts", "artifact_id", {
+        "artifact_id": "bigint" => |a| a.id.0,
+        "project_id": "bigint" => |a| a.project.0,
+        "name": "text" => |a| a.name.as_str(),
+        "kind": "text" => |a| a.kind.as_str(),
+        "description": "text" => |a| a.description.as_deref(),
+        "created_at": "bigint" => |a| a.created_at,
+        "updated_at": "bigint" => |a| a.updated_at,
+    });
+    upsert!(tx, latest(pick!(ops, ArtifactVersion), |v| v.id), "trk_artifact_versions", "version_id", {
+        "version_id": "bigint" => |v| v.id.0,
+        "artifact_id": "bigint" => |v| v.artifact.0,
+        "project_id": "bigint" => |v| v.project.0,
+        "version_num": "integer" => |v| v.version_num,
+        "digest_blake3": "text" => |v| v.digest_blake3.as_str(),
+        "manifest_blob": "text" => |v| v.manifest_blob.as_deref(),
+        "files": "jsonb" => |v| json(&v.files),
+        "producer_run_id": "bigint" => |v| v.producer_run.map(|r| r.0),
+        "producer_step": "bigint" => |v| v.producer_step,
+        "metadata": "jsonb" => |v| json(&v.metadata),
+        "description": "text" => |v| v.description.as_deref(),
+        "state": "text" => |v| v.state.as_str(),
+        "created_at": "bigint" => |v| v.created_at,
+    });
+    upsert!(tx, latest(pick!(ops, ArtifactAlias), |a| (a.artifact, a.alias.clone())), "trk_artifact_aliases", "artifact_id, alias", {
+        "artifact_id": "bigint" => |a| a.artifact.0,
+        "alias": "text" => |a| a.alias.as_str(),
+        "version_num": "integer" => |a| a.version_num,
+        "updated_at": "bigint" => |a| a.updated_at,
+    });
+    for op in ops {
+        if let Op::ArtifactAliasRemove { artifact, alias } = op {
+            sqlx::query("DELETE FROM trk_artifact_aliases WHERE artifact_id = $1 AND alias = $2")
+                .bind(artifact.0)
+                .bind(alias)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+    }
+    upsert!(tx, latest(pick!(ops, ArtifactEdge), |e| (e.run, e.version, e.direction)), "trk_artifact_edges", "run_id, version_id, direction", {
+        "run_id": "bigint" => |e| e.run.0,
+        "version_id": "bigint" => |e| e.version.0,
+        "direction": "text" => |e| e.direction.as_str(),
+        "created_at": "bigint" => |e| e.created_at,
+    });
+    upsert!(tx, latest(pick!(ops, Sweep), |sw| sw.id), "trk_sweeps", "sweep_id", {
+        "sweep_id": "bigint" => |sw| sw.id,
+        "project_id": "bigint" => |sw| sw.project.0,
+        "name": "text" => |sw| sw.name.as_str(),
+        "state": "text" => |sw| sw.state.as_str(),
+        "config": "jsonb" => |sw| json(&sw.config),
+        "description": "text" => |sw| sw.description.as_deref(),
+        "run_count": "bigint" => |sw| sw.run_count,
+        "created_at": "bigint" => |sw| sw.created_at,
+        "updated_at": "bigint" => |sw| sw.updated_at,
+    });
     for op in ops {
         if let Op::Sample { runs, ours } = op {
             let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
@@ -744,6 +817,7 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
             path: col(r, "path")?,
             run: RunId(col(r, "run_id")?),
             kind: TableKind::parse(kind).ok_or_else(|| Error::Corrupt(format!("table kind '{kind}'")))?,
+            name: r.try_get("name").unwrap_or_default(),
             step: col(r, "step")?,
             rows: col(r, "row_count")?,
             bytes: col(r, "bytes")?,
@@ -754,11 +828,14 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
         Ok(())
     })
     .await?;
-    // Read-only callers may inspect a pre-v6 schema that predates `trk_console_chunks`.
-    let has_chunks: bool = sqlx::query_scalar("SELECT to_regclass('trk_console_chunks') IS NOT NULL")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db)?;
+    // Migration 7 table: absent only when opening a pre-v7 catalog read-only.
+    let has_chunks: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'trk_console_chunks')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)?;
     if has_chunks {
         each(conn, "SELECT * FROM trk_console_chunks ORDER BY run_id, attempt_id, ingest_seq, chunk_seq", |r| {
             let stream_s: &str = col(r, "stream")?;
@@ -777,6 +854,98 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
                 time_ms: col(r, "time_ms")?,
                 blake3: col(r, "blake3")?,
                 created_at: col(r, "created_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+    }
+    // Migration 6 tables: absent only when opening an older catalog read-only.
+    let has_v6: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'trk_artifacts')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)?;
+    if has_v6 {
+        each(conn, "SELECT * FROM trk_blobs", |r| {
+            s.apply(Op::Blob(BlobRecord {
+                org: col(r, "org_id")?,
+                blake3: col(r, "blake3")?,
+                size: col::<i64>(r, "size")? as u64,
+                content_type: col(r, "content_type")?,
+                created_at: col(r, "created_at")?,
+                pending_until_ms: col(r, "pending_until_ms")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_artifacts ORDER BY artifact_id", |r| {
+            s.apply(Op::Artifact(ArtifactRecord {
+                id: ArtifactId(col(r, "artifact_id")?),
+                project: ProjectId(col(r, "project_id")?),
+                name: col(r, "name")?,
+                kind: ArtifactKind::parse(col(r, "kind")?),
+                description: col(r, "description")?,
+                created_at: col(r, "created_at")?,
+                updated_at: col(r, "updated_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_artifact_versions ORDER BY version_id", |r| {
+            s.apply(Op::ArtifactVersion(ArtifactVersionRecord {
+                id: ArtifactVersionId(col(r, "version_id")?),
+                artifact: ArtifactId(col(r, "artifact_id")?),
+                project: ProjectId(col(r, "project_id")?),
+                version_num: col(r, "version_num")?,
+                digest_blake3: col(r, "digest_blake3")?,
+                manifest_blob: col(r, "manifest_blob")?,
+                files: doc(r, "files")?,
+                producer_run: col::<Option<i64>>(r, "producer_run_id")?.map(RunId),
+                producer_step: col(r, "producer_step")?,
+                metadata: doc(r, "metadata")?,
+                description: col(r, "description")?,
+                state: col(r, "state")?,
+                created_at: col(r, "created_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_artifact_aliases", |r| {
+            s.apply(Op::ArtifactAlias(ArtifactAlias {
+                artifact: ArtifactId(col(r, "artifact_id")?),
+                alias: col(r, "alias")?,
+                version_num: col(r, "version_num")?,
+                updated_at: col(r, "updated_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_artifact_edges", |r| {
+            let dir: &str = col(r, "direction")?;
+            let direction = ArtifactEdgeDirection::parse(dir)
+                .ok_or_else(|| Error::Corrupt(format!("artifact edge direction '{dir}'")))?;
+            s.apply(Op::ArtifactEdge(ArtifactEdge {
+                run: RunId(col(r, "run_id")?),
+                version: ArtifactVersionId(col(r, "version_id")?),
+                direction,
+                created_at: col(r, "created_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_sweeps ORDER BY sweep_id", |r| {
+            s.apply(Op::Sweep(SweepRecord {
+                id: col(r, "sweep_id")?,
+                project: ProjectId(col(r, "project_id")?),
+                name: col(r, "name")?,
+                state: col(r, "state")?,
+                config: doc(r, "config")?,
+                description: col(r, "description")?,
+                run_count: col(r, "run_count")?,
+                created_at: col(r, "created_at")?,
+                updated_at: col(r, "updated_at")?,
             }));
             Ok(())
         })

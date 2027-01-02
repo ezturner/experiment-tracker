@@ -2,6 +2,7 @@
 //! Arrow schemas every query returns. Compiles for `wasm32-unknown-unknown`, so the UI reuses it.
 
 pub mod api;
+pub mod artifact;
 pub mod batch;
 pub mod bucket;
 pub mod console;

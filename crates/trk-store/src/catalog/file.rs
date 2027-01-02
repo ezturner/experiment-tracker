@@ -592,6 +592,7 @@ mod tests {
                     path: format!("t{edit}"),
                     run,
                     kind: TableKind::Trace,
+                    name: None,
                     step: 0,
                     rows: 0,
                     bytes: 0,

@@ -12,12 +12,15 @@ use axum::{
         DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State, rejection::BytesRejection,
     },
     http::{
-        HeaderMap, StatusCode,
-        header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, IF_MATCH},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{
+            ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_MATCH,
+            X_CONTENT_TYPE_OPTIONS,
+        },
         request::Parts,
     },
     response::{IntoResponse, Response},
-    routing::{any, get, post},
+    routing::{any, get, post, put},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -26,6 +29,7 @@ use trk_core::{
     AttemptSpec, Error, Event, FixedCountsBatch, ProjectId, Receipt, RunId, SchemaOrPlacementSpec, WriterId,
     WriterSpec,
     api::*,
+    artifact::{BlobPresignRequest, BlobPresignResponse, BlobUploaded, CreateArtifact, PatchArtifact},
     batch::ScalarView,
     console::{ConsoleChunkInfo, ConsoleChunkUpload, ConsoleLogPage, ConsoleLogQuery},
     frame::Key,
@@ -63,20 +67,27 @@ pub fn router() -> Router<Shared> {
         .route(&run("/traces/summary"), get(trace_summary))
         .route(&run("/traces/flame"), get(trace_flame))
         .route(&run("/traces/perfetto"), get(trace_perfetto))
+        .route(&run("/traces/{trace}/query"), post(trace_query))
         .route(&run("/rollouts"), get(rollouts).post(add_rollouts))
         .route(&run("/rollouts/healthy"), get(healthy_rollout))
         .route(&run("/rollouts/export.parquet"), get(export_rollouts))
+        .route(&run("/tables"), get(run_tables))
+        .route(&run("/tables/{table}"), post(add_table))
+        .route(&run("/tables/{table}/query"), post(table_query))
+        .route(&run("/files/{*name}"), get(get_run_file))
         .route("/perfetto", get(perfetto_page))
+        .route("/v1/projects/{project}/blobs/presign", post(blob_presign))
+        .route("/v1/projects/{project}/blobs/{blake3}", get(blob_download))
+        .route(
+            "/v1/blobs/upload/{token}",
+            put(blob_upload).layer(DefaultBodyLimit::max(trk_store::blobs::MAX_BLOB_SIZE as usize)),
+        )
+        .route("/v1/projects/{project}/artifacts", get(list_artifacts).post(create_artifact))
+        .route("/v1/projects/{project}/artifacts/{name}/{version_or_alias}", get(get_artifact).patch(patch_artifact))
         .route("/v1/query/sql", post(sql))
+        .route("/v1/mcp", post(mcp))
         .route("/v1/watch", post(watch_stream))
         .route(&run("/stream"), get(run_stream).post(run_stream))
-        // Specified, but not part of this release.
-        .route(&run("/tables/{table}/query"), any(later))
-        .route("/v1/projects/{project}/blobs/{*rest}", any(later))
-        .route("/v1/projects/{project}/artifacts", any(later))
-        .route("/v1/projects/{project}/artifacts/{*rest}", any(later))
-        .route("/v1/blobs/{*rest}", any(later))
-        .route("/v1/mcp", any(mcp))
         .route("/v1/{*rest}", any(not_found))
         .method_not_allowed_fallback(wrong_method)
 }
@@ -86,12 +97,6 @@ pub async fn not_found() -> ApiError {
 }
 async fn wrong_method() -> ApiError {
     ApiError::Request(StatusCode::METHOD_NOT_ALLOWED, "this route does not support the method".into())
-}
-async fn mcp() -> ApiError {
-    Error::Unsupported("agents talk to `trk mcp` on stdin and stdout; there is no MCP over HTTP yet".into()).into()
-}
-async fn later() -> ApiError {
-    Error::Unsupported("this endpoint is specified but not built yet".into()).into()
 }
 
 // -------------------------------------------------------------------------------- extractors
@@ -755,4 +760,254 @@ async fn sql(State(app): State<Shared>, request: HeaderMap, Body(q): Body<SqlReq
     h.insert(headers::INSTANCE, header(&app.instance));
     h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
     Ok(response)
+}
+
+// ------------------------------------------------------------------ general trace & table queries
+
+async fn trace_query(
+    State(app): State<Shared>,
+    Named((project, run, trace)): Named<(String, String, String)>,
+    request: HeaderMap,
+    Body(q): Body<TraceQueryRequest>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let compression = query::compression(&request)?;
+    let (project_id, run_id) = find(&app, &(project, run)).await?;
+    let a = app.store.query_trace(project_id, run_id, &trace, &q).await?;
+    let accept = request.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
+        let rows = trk_core::table::json(&a.batch);
+        let columns = trk_core::table::labels(&a.batch.schema());
+        let meta: serde_json::Map<String, Value> = a.metadata.into_iter().map(|(k, v)| (k, json!(v))).collect();
+        Json(json!({ "columns": columns, "rows": rows, "metadata": meta })).into_response()
+    } else {
+        query::arrow(ipc::write_file(&a.batch, compression, &a.metadata)?)?
+    };
+    let h = response.headers_mut();
+    h.insert(headers::ROWS, header(a.batch.num_rows()));
+    h.insert(headers::PATH, header("table"));
+    h.insert(headers::INSTANCE, header(&app.instance));
+    h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    Ok(response)
+}
+
+async fn run_tables(State(app): State<Shared>, Named(path): RunPath) -> ApiResult<Response> {
+    let start = Instant::now();
+    let (_, run) = find(&app, &path).await?;
+    let tables = app.store.list_run_tables(run).await?;
+    let rows = tables.len();
+    Ok(timed(&app, tables, rows, start))
+}
+
+#[derive(Deserialize)]
+struct StepParam {
+    step: Option<i64>,
+}
+
+async fn add_table(
+    State(app): State<Shared>,
+    Named((project, run, table)): Named<(String, String, String)>,
+    Params(p): Params<StepParam>,
+    headers: HeaderMap,
+    mut req: Request,
+) -> ApiResult<Json<RunTableInfo>> {
+    let (_, run) = find(&app, &(project, run)).await?;
+    let kind = content_type(&headers);
+    DefaultBodyLimit::max(MAX_UPLOAD).apply(&mut req);
+    let data = body(Bytes::from_request(req, &app).await, MAX_UPLOAD)?;
+    let step_override = p.step;
+    let decode = move |buf: &[u8]| -> ApiResult<_> {
+        match kind.as_str() {
+            "application/json" => {
+                let up: TableUpload = parse(buf)?;
+                let step = step_override.unwrap_or(up.step);
+                let batch = trk_store::json_table_to_batch(&up.columns, &up.rows)?;
+                Ok((step, batch))
+            }
+            ipc::FILE_TYPE => {
+                let (batch, _) = ipc::read_file(buf)?;
+                Ok((step_override.unwrap_or(0), batch))
+            }
+            ipc::STREAM_TYPE => {
+                let parts = ipc::read_stream(buf)?;
+                let batch = match &parts[..] {
+                    [] => return Err(Error::invalid("the Arrow stream holds no batch").into()),
+                    [one] => one.clone(),
+                    many => arrow_select::concat::concat_batches(&many[0].schema(), many).map_err(Error::from)?,
+                };
+                Ok((step_override.unwrap_or(0), batch))
+            }
+            other => {
+                let message = format!("expected application/json or Arrow IPC, not '{other}'");
+                Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message))
+            }
+        }
+    };
+    let (step, batch) = if data.len() <= MAX_BODY {
+        decode(&data)?
+    } else {
+        tokio::task::spawn_blocking(move || decode(&data))
+            .await
+            .map_err(|e| Error::Unavailable(format!("table body: {e}")))??
+    };
+    Ok(Json(app.store.put_custom_table(run, &table, step, batch).await?))
+}
+
+async fn table_query(
+    State(app): State<Shared>,
+    Named((project, run, table)): Named<(String, String, String)>,
+    request: HeaderMap,
+    Body(q): Body<TableQueryRequest>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let compression = query::compression(&request)?;
+    let (_, run) = find(&app, &(project, run)).await?;
+    let a = app.store.query_table(run, &table, &q).await?;
+    let accept = request.get(ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let mut response = if accept.contains("application/json") && !accept.contains(ipc::FILE_TYPE) {
+        let rows = trk_core::table::json(&a.batch);
+        let columns = trk_core::table::labels(&a.batch.schema());
+        Json(json!({
+            "columns": columns, "rows": rows, "step": a.step, "total": a.total, "matched": a.matched,
+        }))
+        .into_response()
+    } else {
+        let meta = vec![
+            ("step".into(), a.step.to_string()),
+            ("total".into(), a.total.to_string()),
+            ("matched".into(), a.matched.to_string()),
+        ];
+        query::arrow(ipc::write_file(&a.batch, compression, &meta)?)?
+    };
+    let h = response.headers_mut();
+    h.insert(headers::ROWS, header(a.batch.num_rows()));
+    h.insert(headers::TOTAL, header(a.total));
+    h.insert(headers::MATCHED, header(a.matched));
+    h.insert(headers::PATH, header("table"));
+    h.insert(headers::INSTANCE, header(&app.instance));
+    h.insert(headers::SERVER_US, header(start.elapsed().as_micros()));
+    Ok(response)
+}
+
+fn raw_file_response(content_type: &str, bytes: Bytes) -> Response {
+    let ct =
+        HeaderValue::from_str(content_type).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, ct);
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    resp
+}
+
+async fn get_run_file(
+    State(app): State<Shared>,
+    Named((project, run, name)): Named<(String, String, String)>,
+) -> ApiResult<Response> {
+    let (_, run) = find(&app, &(project, run)).await?;
+    let bytes = app.store.read_file(run, &name).await?;
+    let kind = if name.ends_with(".json") || name.ends_with(".jsonl") {
+        "application/json"
+    } else if name.ends_with(".log") || name.ends_with(".txt") || name.ends_with(".yaml") || name.ends_with(".yml") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    Ok(raw_file_response(kind, bytes))
+}
+
+// ------------------------------------------------------------------------ blobs, artifacts & MCP
+
+fn request_base_url(headers: &HeaderMap) -> String {
+    let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+    let scheme = match get("x-forwarded-proto").and_then(|v| v.split(',').next()).map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
+    };
+    let valid_host = |h: &str| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    let host = get("host").map(str::trim).filter(|h| valid_host(h)).unwrap_or("127.0.0.1:8080");
+    format!("{scheme}://{host}")
+}
+
+fn upload_secret(app: &Shared) -> &str {
+    app.options.token.as_deref().unwrap_or("")
+}
+
+async fn blob_presign(
+    State(app): State<Shared>,
+    Named(project): Named<String>,
+    headers: HeaderMap,
+    Body(req): Body<BlobPresignRequest>,
+) -> ApiResult<Json<BlobPresignResponse>> {
+    let project = app.store.runs.ensure_project("local", &project).await?;
+    let base = request_base_url(&headers);
+    let resp = app.store.presign_blob(&project, &req, &base, upload_secret(&app)).await?;
+    Ok(Json(resp))
+}
+
+async fn blob_upload(
+    State(app): State<Shared>,
+    Named(token): Named<String>,
+    data: Result<Bytes, BytesRejection>,
+) -> ApiResult<Json<BlobUploaded>> {
+    let data = body(data, trk_store::blobs::MAX_BLOB_SIZE as usize)?;
+    let uploaded = app.store.upload_blob_with_token(&token, data, upload_secret(&app)).await?;
+    Ok(Json(uploaded))
+}
+
+async fn blob_download(
+    State(app): State<Shared>,
+    Named((project, blake3)): Named<(String, String)>,
+) -> ApiResult<Response> {
+    let project = app.store.project(&project).await?;
+    let (rec, bytes) = app.store.get_blob(&project, &blake3).await?;
+    let ct = rec.content_type.as_deref().unwrap_or("application/octet-stream");
+    let mut resp = raw_file_response(ct, bytes);
+    let h = resp.headers_mut();
+    h.insert(ETAG, header(format!("\"{}\"", rec.blake3)));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+    Ok(resp)
+}
+
+async fn list_artifacts(State(app): State<Shared>, Named(project): Named<String>) -> ApiResult<Response> {
+    let start = Instant::now();
+    let project = app.store.project(&project).await?;
+    let all = app.store.list_artifacts(&project).await?;
+    let rows = all.len();
+    Ok(timed(&app, all, rows, start))
+}
+
+async fn create_artifact(
+    State(app): State<Shared>,
+    Named(project): Named<String>,
+    Body(req): Body<CreateArtifact>,
+) -> ApiResult<Response> {
+    let project = app.store.runs.ensure_project("local", &project).await?;
+    let detail = app.store.create_artifact(&project, &req).await?;
+    Ok((StatusCode::CREATED, Json(detail)).into_response())
+}
+
+async fn get_artifact(
+    State(app): State<Shared>,
+    Named((project, name, version_or_alias)): Named<(String, String, String)>,
+) -> ApiResult<Json<trk_core::artifact::ArtifactDetail>> {
+    let project = app.store.project(&project).await?;
+    Ok(Json(app.store.get_artifact(&project, &name, &version_or_alias).await?))
+}
+
+async fn patch_artifact(
+    State(app): State<Shared>,
+    Named((project, name, version_or_alias)): Named<(String, String, String)>,
+    Body(patch): Body<PatchArtifact>,
+) -> ApiResult<Json<trk_core::artifact::ArtifactDetail>> {
+    let project = app.store.project(&project).await?;
+    Ok(Json(app.store.patch_artifact(&project, &name, &version_or_alias, &patch).await?))
+}
+
+/// JSON-RPC 2.0 MCP endpoint over HTTP.
+async fn mcp(State(app): State<Shared>, Body(message): Body<Value>) -> Response {
+    match app.mcp.handle(message).await {
+        Some(reply) => Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }

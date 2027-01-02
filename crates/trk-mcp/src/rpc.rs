@@ -3,7 +3,7 @@
 //! speaks.
 
 use crate::tools::{Fault, Tools};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, io, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use tokio::{
@@ -33,6 +33,12 @@ const FORBIDDEN: i64 = 403;
 /// How long calls may go on after the last request, when nobody is left to cancel them.
 const LAST: Duration = Duration::from_secs(10);
 
+/// Maximum requests in one JSON-RPC batch array.
+pub(crate) const MAX_BATCH: usize = 64;
+
+pub(crate) fn bad_request(message: &str) -> Value {
+    failed(Value::Null, error(REQUEST, message))
+}
 /// The list of tools never changes while the server runs.
 const HOUR: u64 = 3_600_000;
 
@@ -142,7 +148,7 @@ async fn call(tools: &Tools, params: &Map<String, Value>) -> Result<Value, RpcEr
 }
 
 /// The response to one message, or none if it is a notification or somebody's response.
-async fn answer(tools: Arc<Tools>, message: Value) -> Option<Value> {
+pub async fn answer(tools: Arc<Tools>, message: Value) -> Option<Value> {
     let Value::Object(message) = message else {
         return Some(failed(Value::Null, error(REQUEST, "a message is an object")));
     };
@@ -219,14 +225,21 @@ pub async fn serve(
             }
         } else if let Value::Array(all) = message {
             // Version 2025-03-26 alone allows several messages at once.
-            let (send, tools) = (send.clone(), tools.clone());
-            calls.spawn(async move {
-                let answers = futures::future::join_all(all.into_iter().map(|m| answer(tools.clone(), m))).await;
-                let answers: Vec<Value> = answers.into_iter().flatten().collect();
-                if !answers.is_empty() {
-                    let _ = send.send(answers.into());
-                }
-            });
+            if all.is_empty() {
+                let _ = send.send(bad_request("a batch request must not be empty"));
+            } else if all.len() > MAX_BATCH {
+                let _ = send.send(bad_request(&format!("a batch holds at most {MAX_BATCH} requests")));
+            } else {
+                let (send, tools) = (send.clone(), tools.clone());
+                calls.spawn(async move {
+                    let answers: Vec<Option<Value>> =
+                        futures::stream::iter(all).map(|m| answer(tools.clone(), m)).buffered(8).collect().await;
+                    let answers: Vec<Value> = answers.into_iter().flatten().collect();
+                    if !answers.is_empty() {
+                        let _ = send.send(answers.into());
+                    }
+                });
+            }
         } else if message["method"] == "tools/call" {
             let (id, send) = (message["id"].to_string(), send.clone());
             let work = answer(tools.clone(), message);

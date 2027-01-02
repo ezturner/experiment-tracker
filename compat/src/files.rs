@@ -1,15 +1,16 @@
-//! Files the client saves with a run: its config, requirements, summary and console log.
+//! Files the client saves with a run: its config, requirements, summary, tables and console log.
 
-use crate::{Adapter, Failure, Shared};
+use crate::{Adapter, Failure, Shared, base_url, raw_download_response, table_slug};
 use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
+    response::Response,
 };
 use serde_json::{Value, json};
 use trk_core::Result;
 
-fn encode(segment: &str) -> String {
+pub(crate) fn encode(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for b in segment.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
@@ -28,11 +29,9 @@ impl Adapter {
         let (entity, project, run) = (text("entityName"), text("projectName"), text("runName"));
         let found = self.run(entity, project, run).await?;
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        let scheme = header("x-forwarded-proto").unwrap_or("http");
-        let host = header("host").unwrap_or("localhost:8080");
         let entity = if entity.is_empty() { crate::LOCAL } else { entity };
         let part = |s: &str| encode(s).replace('/', "%2F");
-        let base = format!("{scheme}://{host}/files/{}/{}/{}/upload", part(entity), part(project), part(run));
+        let base = format!("{}/files/{}/{}/{}/upload", base_url(headers), part(entity), part(project), part(run));
         let names = input.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         let files: Vec<Value> = names
             .map(|n| json!({ "id": n, "name": n, "displayName": n, "uploadUrl": format!("{base}/{}", encode(n)) }))
@@ -43,14 +42,76 @@ impl Adapter {
     }
 }
 
+struct ParsedTableFile {
+    name: String,
+    step: i64,
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+}
+
+/// If `name` is a wandb table JSON (`media/table/<key>_<step>_<hash>.table.json`), extracts the
+/// table key and step, parses `columns` + `data`, and registers it as a queryable Parquet table.
+fn parse_wandb_table_file(name: &str, body: &[u8]) -> Option<ParsedTableFile> {
+    let base = name.rsplit('/').next()?;
+    let stem = base.strip_suffix(".table.json")?;
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let cols = v.get("columns")?.as_array()?;
+    let columns: Vec<String> = cols.iter().map(|c| c.as_str().map(str::to_owned)).collect::<Option<_>>()?;
+    if columns.is_empty() {
+        return None;
+    }
+    let data = v.get("data")?.as_array()?;
+    let mut rows = Vec::with_capacity(data.len());
+    for r in data {
+        let arr = r.as_array()?;
+        if arr.len() != columns.len() {
+            return None;
+        }
+        rows.push(arr.clone());
+    }
+    // wandb names uploaded tables like `eval_table_100_abcdef12.table.json` or `eval_table.table.json`.
+    let parts: Vec<&str> = stem.rsplitn(3, '_').collect();
+    let (table_key, step) = if parts.len() == 3
+        && let Ok(s) = parts[1].parse::<i64>()
+        && s >= 0
+    {
+        (parts[2], s)
+    } else {
+        (stem, 0)
+    };
+    Some(ParsedTableFile { name: table_slug(table_key), step, columns, rows })
+}
+
 pub async fn upload(
     State(app): State<Shared>,
     Path((entity, project, run, name)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
     let run = app.run(&entity, &project, &run).await?;
-    app.store.save_file(run.id, &name, body).await?;
+    app.store.save_file(run.id, &name, body.clone()).await?;
+    if name.ends_with(".table.json")
+        && let Some(t) = parse_wandb_table_file(&name, &body)
+        && let Ok(batch) = trk_store::json_table_to_batch(&t.columns, &t.rows)
+    {
+        let _ = app.store.put_custom_table(run.id, &t.name, t.step, batch).await;
+    }
     Ok(StatusCode::OK)
+}
+
+pub async fn download(
+    State(app): State<Shared>,
+    Path((entity, project, run, name)): Path<(String, String, String, String)>,
+) -> Result<Response, Failure> {
+    let run = app.run(&entity, &project, &run).await?;
+    let bytes = app.store.read_file(run.id, &name).await?;
+    let kind = if name.ends_with(".json") || name.ends_with(".jsonl") {
+        "application/json"
+    } else if name.ends_with(".log") || name.ends_with(".txt") || name.ends_with(".yaml") || name.ends_with(".yml") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    Ok(raw_download_response(kind, bytes))
 }
 
 #[cfg(test)]
@@ -58,5 +119,12 @@ mod tests {
     #[test]
     fn upload_paths_are_escaped() {
         assert_eq!(super::encode("media/a b?#é.png"), "media/a%20b%3F%23%C3%A9.png");
+    }
+
+    #[test]
+    fn wandb_table_json_is_parsed() {
+        let body = br#"{"columns":["prompt","score"],"data":[["hi",1.0],["yo",0.5]]}"#;
+        let t = super::parse_wandb_table_file("media/table/evals_250_deadbeef.table.json", body).unwrap();
+        assert_eq!((t.name.as_str(), t.step, t.columns.len(), t.rows.len()), ("evals", 250, 2, 2));
     }
 }

@@ -504,6 +504,110 @@ pub struct TableList {
     pub rollouts: Vec<RunSteps>,
 }
 
+/// One typed table (or `rollouts`) attached to a run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTableInfo {
+    pub name: String,
+    pub steps: Vec<i64>,
+    pub latest_rows: i64,
+    pub latest_bytes: i64,
+}
+
+/// `POST /v1/projects/{project}/runs/{run}/tables/{table}` JSON upload body.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableUpload {
+    #[serde(default)]
+    pub step: i64,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Json>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    #[default]
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+    In,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnFilter {
+    pub column: String,
+    #[serde(default)]
+    pub op: FilterOp,
+    pub value: Json,
+}
+
+/// `POST /v1/projects/{project}/runs/{run}/tables/{table}/query`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableQueryRequest {
+    /// Step of the table to read; defaults to the newest step for this table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
+    /// Column projection; omit for all columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    /// Structured column predicates (all must hold).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<ColumnFilter>,
+    /// Case-insensitive text search across string columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    /// Convenience status filter for rollout tables (`all`, `pass`, `fail`, `trunc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// `column:asc` or `column:desc` (also accepts `column_asc` / `column_desc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    /// Random 0-based row indices to take after filtering/sorting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_rows: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceQueryKind {
+    FlameGraph,
+    DiffGpu,
+    Timeline,
+}
+
+/// `POST /v1/projects/{project}/runs/{run}/traces/{trace}/query`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceQueryRequest {
+    pub kind: TraceQueryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, alias = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_step: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_range_ns: Option<[i64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub changed_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
 /// Most rows a SQL query returns.
 pub const MAX_SQL_ROWS: usize = 10_000;
 

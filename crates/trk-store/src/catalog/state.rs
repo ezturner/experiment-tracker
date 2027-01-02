@@ -23,7 +23,14 @@ use std::{
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, HistoryParent, MetricDef, MetricId, MetricSpec, ProjectId,
     ProjectRecord, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, WriterId, WriterRecord,
-    WriterSpec, api::PatchRun, check_slug, check_step, check_text,
+    WriterSpec,
+    api::PatchRun,
+    artifact::{
+        ArtifactAlias, ArtifactDetail, ArtifactEdge, ArtifactEdgeDirection, ArtifactEdgeInfo, ArtifactFile, ArtifactId,
+        ArtifactRecord, ArtifactSummary, ArtifactVersionId, ArtifactVersionRecord, BlobRecord, CreateArtifact,
+        PatchArtifact, SweepRecord, check_alias, check_blake3, check_content_type, manifest_digest,
+    },
+    check_slug, check_step, check_text,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +102,16 @@ pub enum Op {
         runs: Vec<RunId>,
         ours: bool,
     },
+    Blob(BlobRecord),
+    Artifact(ArtifactRecord),
+    ArtifactVersion(ArtifactVersionRecord),
+    ArtifactAlias(ArtifactAlias),
+    ArtifactAliasRemove {
+        artifact: ArtifactId,
+        alias: String,
+    },
+    ArtifactEdge(ArtifactEdge),
+    Sweep(SweepRecord),
 }
 
 /// What a new sample took the place of.
@@ -216,8 +233,20 @@ pub struct State {
     projects: BTreeMap<ProjectId, (ProjectRecord, ProjectEntry)>,
     slugs: HashMap<String, ProjectId>,
     runs: HashMap<RunId, RunEntry>,
+    blobs: BTreeMap<(String, String), BlobRecord>,
+    artifacts: BTreeMap<ArtifactId, ArtifactRecord>,
+    artifact_names: HashMap<(ProjectId, String), ArtifactId>,
+    artifact_versions: BTreeMap<ArtifactVersionId, ArtifactVersionRecord>,
+    artifact_version_index: HashMap<(ArtifactId, i32), ArtifactVersionId>,
+    artifact_aliases: BTreeMap<(ArtifactId, String), ArtifactAlias>,
+    artifact_edges: BTreeMap<(RunId, ArtifactVersionId, ArtifactEdgeDirection), ArtifactEdge>,
+    sweeps: BTreeMap<(ProjectId, String), SweepRecord>,
     pub next: Next,
     changes: u64,
+}
+
+fn one_i64() -> i64 {
+    1
 }
 
 /// Next free ids. Either one process owns the store, or nodes plan one at a time and record this.
@@ -229,10 +258,26 @@ pub struct Next {
     pub writer: i32,
     pub metric: i32,
     pub event: i64,
+    #[serde(default = "one_i64")]
+    pub artifact: i64,
+    #[serde(default = "one_i64")]
+    pub artifact_version: i64,
+    #[serde(default = "one_i64")]
+    pub sweep: i64,
 }
 impl Default for Next {
     fn default() -> Self {
-        Self { project: 1, run: 1, attempt: 1, writer: 1, metric: 1, event: 1 }
+        Self {
+            project: 1,
+            run: 1,
+            attempt: 1,
+            writer: 1,
+            metric: 1,
+            event: 1,
+            artifact: 1,
+            artifact_version: 1,
+            sweep: 1,
+        }
     }
 }
 
@@ -387,6 +432,9 @@ impl State {
                 next.writer = next.writer.max(n.writer);
                 next.metric = next.metric.max(n.metric);
                 next.event = next.event.max(n.event);
+                next.artifact = next.artifact.max(n.artifact.max(1));
+                next.artifact_version = next.artifact_version.max(n.artifact_version.max(1));
+                next.sweep = next.sweep.max(n.sweep.max(1));
             }
             Op::Purge { runs } => {
                 let gone: HashSet<RunId> = runs.into_iter().collect();
@@ -405,6 +453,12 @@ impl State {
                         Arc::make_mut(&mut r.graph).parent = None;
                     }
                 });
+                self.artifact_edges.retain(|(run, _, _), _| !gone.contains(run));
+                for v in self.artifact_versions.values_mut() {
+                    if v.producer_run.is_some_and(|r| gone.contains(&r)) {
+                        v.producer_run = None;
+                    }
+                }
             }
             Op::Sample { runs, ours } => {
                 for run in runs {
@@ -412,6 +466,32 @@ impl State {
                         Arc::make_mut(&mut entry.graph).sample = ours;
                     }
                 }
+            }
+            Op::Blob(b) => {
+                self.blobs.insert((b.org.clone(), b.blake3.clone()), b);
+            }
+            Op::Artifact(a) => {
+                self.next.artifact = self.next.artifact.max(a.id.0 + 1);
+                self.artifact_names.insert((a.project, a.name.clone()), a.id);
+                self.artifacts.insert(a.id, a);
+            }
+            Op::ArtifactVersion(v) => {
+                self.next.artifact_version = self.next.artifact_version.max(v.id.0 + 1);
+                self.artifact_version_index.insert((v.artifact, v.version_num), v.id);
+                self.artifact_versions.insert(v.id, v);
+            }
+            Op::ArtifactAlias(al) => {
+                self.artifact_aliases.insert((al.artifact, al.alias.clone()), al);
+            }
+            Op::ArtifactAliasRemove { artifact, alias } => {
+                self.artifact_aliases.remove(&(artifact, alias));
+            }
+            Op::ArtifactEdge(e) => {
+                self.artifact_edges.insert((e.run, e.version, e.direction), e);
+            }
+            Op::Sweep(sw) => {
+                self.next.sweep = self.next.sweep.max(sw.id + 1);
+                self.sweeps.insert((sw.project, sw.name.clone()), sw);
             }
         }
     }
@@ -446,6 +526,12 @@ impl State {
         if !samples.is_empty() {
             ops.push(Op::Sample { runs: samples, ours: true });
         }
+        ops.extend(self.blobs.values().cloned().map(Op::Blob));
+        ops.extend(self.artifacts.values().cloned().map(Op::Artifact));
+        ops.extend(self.artifact_versions.values().cloned().map(Op::ArtifactVersion));
+        ops.extend(self.artifact_aliases.values().cloned().map(Op::ArtifactAlias));
+        ops.extend(self.artifact_edges.values().cloned().map(Op::ArtifactEdge));
+        ops.extend(self.sweeps.values().cloned().map(Op::Sweep));
         if self.next != Next::default() {
             ops.push(Op::Next(self.next));
         }
@@ -1055,7 +1141,7 @@ impl State {
             return Err(no_run(t.run));
         }
         let now = now_ms();
-        let same = |o: &&TableFile| o.kind == t.kind && o.step == t.step && o.retired_at.is_none();
+        let same = |o: &&TableFile| o.kind == t.kind && o.name == t.name && o.step == t.step && o.retired_at.is_none();
         let old = entry.tables.values().filter(same);
         let mut ops: Vec<Op> = old.map(|o| Op::Table(TableFile { retired_at: Some(now), ..o.clone() })).collect();
         ops.push(Op::Table(t.clone()));
@@ -1146,6 +1232,578 @@ impl State {
             p.summary.update_live(&entry.record, live);
         }
         Ok(())
+    }
+
+    // ----------------------------------------------------------------- blobs, artifacts & sweeps
+
+    pub fn get_blob(&self, org: &str, blake3: &str) -> Option<BlobRecord> {
+        self.blobs.get(&(org.to_owned(), blake3.to_ascii_lowercase())).cloned()
+    }
+
+    pub fn plan_put_blob(&self, blob: &BlobRecord) -> Result<(BlobRecord, Vec<Op>)> {
+        check_slug("organization", &blob.org)?;
+        let blake3 = check_blake3(&blob.blake3)?;
+        if let Some(ct) = &blob.content_type {
+            check_content_type(ct)?;
+        }
+        let mut rec = blob.clone();
+        rec.blake3 = blake3;
+        if rec.created_at == 0 {
+            rec.created_at = now_ms();
+        }
+        if let Some(existing) = self.blobs.get(&(rec.org.clone(), rec.blake3.clone())) {
+            if existing.size != rec.size {
+                return Err(Error::Conflict(format!(
+                    "blob {} already exists with size {}, not {}",
+                    rec.blake3, existing.size, rec.size
+                )));
+            }
+            let mut merged = existing.clone();
+            merged.pending_until_ms = merged.pending_until_ms.max(rec.pending_until_ms);
+            if merged.content_type.is_none() {
+                merged.content_type = rec.content_type;
+            }
+            return Ok((merged.clone(), vec![Op::Blob(merged)]));
+        }
+        Ok((rec.clone(), vec![Op::Blob(rec)]))
+    }
+
+    pub fn plan_pin_blob(
+        &self,
+        org: &str,
+        blake3: &str,
+        pending_until_ms: i64,
+    ) -> Result<(Option<BlobRecord>, Vec<Op>)> {
+        let blake3 = check_blake3(blake3)?;
+        let Some(existing) = self.blobs.get(&(org.to_owned(), blake3)) else {
+            return Ok((None, vec![]));
+        };
+        let mut updated = existing.clone();
+        updated.pending_until_ms = updated.pending_until_ms.max(Some(pending_until_ms));
+        Ok((Some(updated.clone()), vec![Op::Blob(updated)]))
+    }
+
+    pub fn blob_gc_status(&self, now_ms: i64) -> HashMap<String, Option<i64>> {
+        let mut referenced: HashSet<(&str, &str)> = HashSet::new();
+        for v in self.artifact_versions.values() {
+            let Some((proj, _)) = self.projects.get(&v.project) else { continue };
+            let org = proj.org.as_str();
+            if let Some(mb) = &v.manifest_blob {
+                referenced.insert((org, mb.as_str()));
+            }
+            for f in &v.files {
+                if f.uri.is_none()
+                    && let Some(h) = &f.blake3
+                {
+                    referenced.insert((org, h.as_str()));
+                }
+            }
+        }
+        let mut out = HashMap::with_capacity(self.blobs.len());
+        for b in self.blobs.values() {
+            let path = crate::blobs::blob_path(&b.org, &b.blake3);
+            let live = referenced.contains(&(b.org.as_str(), b.blake3.as_str()))
+                || b.pending_until_ms.is_some_and(|until| until > now_ms);
+            let status = if live { None } else { Some(b.pending_until_ms.unwrap_or(b.created_at)) };
+            out.insert(path, status);
+        }
+        out
+    }
+
+    fn check_artifact_files(
+        &self,
+        org: &str,
+        files: &mut [ArtifactFile],
+        manifest_blob: Option<&str>,
+        committed: bool,
+    ) -> Result<()> {
+        let mut seen_paths = HashSet::with_capacity(files.len());
+        for f in files.iter_mut() {
+            f.check()?;
+            if !seen_paths.insert(f.path.clone()) {
+                return Err(Error::Invalid(format!("duplicate artifact file path '{}'", f.path)));
+            }
+            if committed
+                && f.uri.is_none()
+                && let Some(h) = &f.blake3
+            {
+                let Some(blob) = self.blobs.get(&(org.to_owned(), h.clone())) else {
+                    return Err(Error::NotFound(format!("blob {h} referenced by '{}' has not been uploaded", f.path)));
+                };
+                if f.size == 0 {
+                    f.size = blob.size;
+                } else if f.size != blob.size {
+                    return Err(Error::Conflict(format!(
+                        "file '{}' declares size {}, but blob {h} has size {}",
+                        f.path, f.size, blob.size
+                    )));
+                }
+            }
+        }
+        if committed
+            && let Some(mb) = manifest_blob
+            && !self.blobs.contains_key(&(org.to_owned(), mb.to_owned()))
+        {
+            return Err(Error::NotFound(format!("manifest blob {mb} has not been uploaded")));
+        }
+        Ok(())
+    }
+
+    fn resolve_version(&self, artifact: ArtifactId, version_or_alias: &str) -> Result<ArtifactVersionId> {
+        if let Some(al) = self.artifact_aliases.get(&(artifact, version_or_alias.to_owned()))
+            && let Some(&vid) = self.artifact_version_index.get(&(artifact, al.version_num))
+        {
+            return Ok(vid);
+        }
+        let stripped = version_or_alias.strip_prefix('v').unwrap_or(version_or_alias);
+        if let Ok(num) = stripped.parse::<i32>()
+            && let Some(&vid) = self.artifact_version_index.get(&(artifact, num))
+        {
+            return Ok(vid);
+        }
+        Err(Error::NotFound(format!("artifact version or alias '{version_or_alias}' not found")))
+    }
+
+    fn build_artifact_detail(&self, vid: ArtifactVersionId) -> Result<ArtifactDetail> {
+        let version = self
+            .artifact_versions
+            .get(&vid)
+            .ok_or_else(|| Error::NotFound(format!("artifact version {vid} not found")))?
+            .clone();
+        let artifact = self
+            .artifacts
+            .get(&version.artifact)
+            .ok_or_else(|| Error::NotFound(format!("artifact {} not found", version.artifact)))?
+            .clone();
+        let aliases: Vec<String> = self
+            .artifact_aliases
+            .values()
+            .filter(|a| a.artifact == artifact.id && a.version_num == version.version_num)
+            .map(|a| a.alias.clone())
+            .collect();
+        let producer_run_name = version.producer_run.and_then(|r| self.runs.get(&r).map(|e| e.record.name.clone()));
+        let mut edges: Vec<ArtifactEdgeInfo> = self
+            .artifact_edges
+            .values()
+            .filter(|e| e.version == vid)
+            .map(|e| ArtifactEdgeInfo {
+                run_id: e.run.0,
+                run_name: self.runs.get(&e.run).map_or_else(|| format!("run-{}", e.run), |r| r.record.name.clone()),
+                direction: e.direction,
+                created_at: e.created_at,
+            })
+            .collect();
+        edges.sort_by_key(|e| (e.created_at, e.run_id));
+        Ok(ArtifactDetail {
+            version_label: format!("v{}", version.version_num),
+            artifact,
+            version,
+            aliases,
+            producer_run_name,
+            edges,
+        })
+    }
+
+    pub fn get_artifact(&self, project: ProjectId, name: &str, version_or_alias: &str) -> Result<ArtifactDetail> {
+        let Some(&aid) = self.artifact_names.get(&(project, name.to_owned())) else {
+            return Err(Error::NotFound(format!("artifact '{name}' not found")));
+        };
+        let vid = self.resolve_version(aid, version_or_alias)?;
+        self.build_artifact_detail(vid)
+    }
+
+    pub fn get_artifact_by_version_id(&self, vid: ArtifactVersionId) -> Result<ArtifactDetail> {
+        self.build_artifact_detail(vid)
+    }
+
+    pub fn list_artifacts(&self, project: ProjectId) -> Result<Vec<ArtifactSummary>> {
+        if !self.projects.contains_key(&project) {
+            return Err(Error::NotFound(format!("project {project} not found")));
+        }
+        let mut out = vec![];
+        for artifact in self.artifacts.values().filter(|a| a.project == project) {
+            let versions: Vec<i32> =
+                self.artifact_versions.values().filter(|v| v.artifact == artifact.id).map(|v| v.version_num).collect();
+            let latest_version = versions.iter().copied().max();
+            let aliases: BTreeMap<String, i32> = self
+                .artifact_aliases
+                .values()
+                .filter(|a| a.artifact == artifact.id)
+                .map(|a| (a.alias.clone(), a.version_num))
+                .collect();
+            out.push(ArtifactSummary {
+                artifact: artifact.clone(),
+                latest_version,
+                version_count: versions.len(),
+                aliases,
+            });
+        }
+        out.sort_by(|a, b| a.artifact.name.cmp(&b.artifact.name));
+        Ok(out)
+    }
+
+    pub fn plan_create_artifact_version(
+        &mut self,
+        project: ProjectId,
+        req: &CreateArtifact,
+    ) -> Result<(ArtifactVersionId, Vec<Op>)> {
+        let Some((proj_rec, _)) = self.projects.get(&project) else {
+            return Err(Error::NotFound(format!("project {project} not found")));
+        };
+        let org = proj_rec.org.clone();
+        check_slug("artifact", &req.name)?;
+        check_text("artifact kind", req.kind.as_str(), 64)?;
+        if let Some(d) = &req.description {
+            check_text("description", d, 1 << 20)?;
+        }
+        if let Some(step) = req.producer_step {
+            check_step(step)?;
+        }
+        let state = match req.state.as_deref() {
+            None | Some("committed") => "committed".to_owned(),
+            Some("pending") => "pending".to_owned(),
+            Some(other) => {
+                return Err(Error::Invalid(format!("artifact state must be committed or pending, not '{other}'")));
+            }
+        };
+        let manifest_blob = match &req.manifest_blob {
+            Some(b) => Some(check_blake3(b)?),
+            None => None,
+        };
+        let mut files = req.files.clone();
+        self.check_artifact_files(&org, &mut files, manifest_blob.as_deref(), state == "committed")?;
+        let digest_blake3 = match &req.digest_blake3 {
+            Some(d) => check_blake3(d)?,
+            None => manifest_digest(&files),
+        };
+        for alias in &req.aliases {
+            check_alias(alias)?;
+        }
+        let producer_run = match &req.producer_run {
+            Some(name) => Some(self.run_named(project, name)?.id),
+            None => None,
+        };
+        let mut consumer_runs = Vec::with_capacity(req.consumer_runs.len());
+        for name in &req.consumer_runs {
+            consumer_runs.push(self.run_named(project, name)?.id);
+        }
+        let mut metadata = req.metadata.clone();
+        if metadata.is_null() {
+            metadata = json!({});
+        }
+        trk_core::redact::json(&mut metadata);
+
+        let now = now_ms();
+        let mut ops = vec![];
+        let artifact = match self.artifact_names.get(&(project, req.name.clone())).copied() {
+            Some(aid) => {
+                let mut a = self.artifacts[&aid].clone();
+                a.updated_at = now;
+                if req.description.is_some() {
+                    a.description = req.description.clone();
+                }
+                ops.push(Op::Artifact(a.clone()));
+                a
+            }
+            None => {
+                let id = ArtifactId(self.next.artifact);
+                self.next.artifact += 1;
+                let a = ArtifactRecord {
+                    id,
+                    project,
+                    name: req.name.clone(),
+                    kind: req.kind.clone(),
+                    description: req.description.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                ops.push(Op::Artifact(a.clone()));
+                a
+            }
+        };
+        let version_num = self
+            .artifact_versions
+            .values()
+            .filter(|v| v.artifact == artifact.id)
+            .map(|v| v.version_num)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let vid = ArtifactVersionId(self.next.artifact_version);
+        self.next.artifact_version += 1;
+        let version = ArtifactVersionRecord {
+            id: vid,
+            artifact: artifact.id,
+            project,
+            version_num,
+            digest_blake3,
+            manifest_blob,
+            files,
+            producer_run,
+            producer_step: req.producer_step,
+            metadata,
+            description: req.description.clone(),
+            state,
+            created_at: now,
+        };
+        ops.push(Op::ArtifactVersion(version));
+        if !req.skip_latest {
+            ops.push(Op::ArtifactAlias(ArtifactAlias {
+                artifact: artifact.id,
+                alias: "latest".into(),
+                version_num,
+                updated_at: now,
+            }));
+        }
+        for alias in &req.aliases {
+            ops.push(Op::ArtifactAlias(ArtifactAlias {
+                artifact: artifact.id,
+                alias: alias.clone(),
+                version_num,
+                updated_at: now,
+            }));
+        }
+        if let Some(run) = producer_run {
+            ops.extend(self.plan_claim(run));
+            ops.push(Op::ArtifactEdge(ArtifactEdge {
+                run,
+                version: vid,
+                direction: ArtifactEdgeDirection::Logged,
+                created_at: now,
+            }));
+        }
+        for run in consumer_runs {
+            ops.extend(self.plan_claim(run));
+            ops.push(Op::ArtifactEdge(ArtifactEdge {
+                run,
+                version: vid,
+                direction: ArtifactEdgeDirection::Used,
+                created_at: now,
+            }));
+        }
+        Ok((vid, ops))
+    }
+
+    pub fn plan_patch_artifact_by_id(
+        &mut self,
+        vid: ArtifactVersionId,
+        patch: &PatchArtifact,
+    ) -> Result<(ArtifactVersionId, Vec<Op>)> {
+        let mut version = self
+            .artifact_versions
+            .get(&vid)
+            .ok_or_else(|| Error::NotFound(format!("artifact version {vid} not found")))?
+            .clone();
+        let artifact = self
+            .artifacts
+            .get(&version.artifact)
+            .ok_or_else(|| Error::NotFound(format!("artifact {} not found", version.artifact)))?
+            .clone();
+        let org = self
+            .projects
+            .get(&artifact.project)
+            .map(|(p, _)| p.org.clone())
+            .ok_or_else(|| Error::NotFound(format!("project {} not found", artifact.project)))?;
+        for alias in patch.aliases_add.iter().chain(&patch.aliases_remove) {
+            check_alias(alias)?;
+        }
+        if let Some(d) = &patch.description {
+            check_text("description", d, 1 << 20)?;
+        }
+        let mut ops = vec![];
+        let mut version_changed = false;
+        let is_pending = version.state == "pending";
+        let files_replaced = patch.files.is_some();
+        if let Some(files) = patch.files.clone() {
+            if !is_pending {
+                return Err(Error::Conflict("committed artifact version files are immutable".into()));
+            }
+            version.files = files;
+            version_changed = true;
+        }
+        if let Some(digest) = &patch.digest_blake3 {
+            if !is_pending {
+                return Err(Error::Conflict("committed artifact version digest is immutable".into()));
+            }
+            version.digest_blake3 = check_blake3(digest)?;
+            version_changed = true;
+        } else if files_replaced {
+            version.digest_blake3 = manifest_digest(&version.files);
+        }
+        if let Some(mb) = &patch.manifest_blob {
+            if !is_pending {
+                return Err(Error::Conflict("committed artifact version manifest is immutable".into()));
+            }
+            version.manifest_blob = Some(check_blake3(mb)?);
+            version_changed = true;
+        }
+        if let Some(meta) = &patch.metadata {
+            let mut clean = meta.clone();
+            trk_core::redact::json(&mut clean);
+            match (&mut version.metadata, clean) {
+                (serde_json::Value::Object(old), serde_json::Value::Object(new)) => old.extend(new),
+                (old, new) => *old = new,
+            }
+            version_changed = true;
+        }
+        if let Some(desc) = &patch.description {
+            version.description = Some(desc.clone());
+            version_changed = true;
+        }
+        if let Some(state) = &patch.state {
+            match state.as_str() {
+                "committed" => {
+                    version.state = "committed".into();
+                    version_changed = true;
+                }
+                "pending" if is_pending => {}
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "cannot transition artifact version from '{}' to '{other}'",
+                        version.state
+                    )));
+                }
+            }
+        }
+        if files_replaced || patch.manifest_blob.is_some() || version.state == "committed" {
+            let manifest_blob = version.manifest_blob.clone();
+            self.check_artifact_files(
+                &org,
+                &mut version.files,
+                manifest_blob.as_deref(),
+                version.state == "committed",
+            )?;
+            if files_replaced && patch.digest_blake3.is_none() {
+                version.digest_blake3 = manifest_digest(&version.files);
+            }
+        }
+        let now = now_ms();
+        if let Some(run_name) = &patch.logged_by_run {
+            let run = self.run_named(artifact.project, run_name)?.id;
+            if version.producer_run.is_none() {
+                version.producer_run = Some(run);
+                version_changed = true;
+            }
+            ops.extend(self.plan_claim(run));
+            ops.push(Op::ArtifactEdge(ArtifactEdge {
+                run,
+                version: vid,
+                direction: ArtifactEdgeDirection::Logged,
+                created_at: now,
+            }));
+        }
+        for run_name in &patch.used_by_runs {
+            let run = self.run_named(artifact.project, run_name)?.id;
+            ops.extend(self.plan_claim(run));
+            ops.push(Op::ArtifactEdge(ArtifactEdge {
+                run,
+                version: vid,
+                direction: ArtifactEdgeDirection::Used,
+                created_at: now,
+            }));
+        }
+        for alias in &patch.aliases_add {
+            ops.push(Op::ArtifactAlias(ArtifactAlias {
+                artifact: artifact.id,
+                alias: alias.clone(),
+                version_num: version.version_num,
+                updated_at: now,
+            }));
+        }
+        for alias in &patch.aliases_remove {
+            if self.artifact_aliases.contains_key(&(artifact.id, alias.clone())) {
+                ops.push(Op::ArtifactAliasRemove { artifact: artifact.id, alias: alias.clone() });
+            }
+        }
+        if version_changed {
+            ops.push(Op::ArtifactVersion(version));
+        }
+        Ok((vid, ops))
+    }
+
+    pub fn plan_patch_artifact(
+        &mut self,
+        project: ProjectId,
+        name: &str,
+        version_or_alias: &str,
+        patch: &PatchArtifact,
+    ) -> Result<(ArtifactVersionId, Vec<Op>)> {
+        let Some(&aid) = self.artifact_names.get(&(project, name.to_owned())) else {
+            return Err(Error::NotFound(format!("artifact '{name}' not found")));
+        };
+        let vid = self.resolve_version(aid, version_or_alias)?;
+        self.plan_patch_artifact_by_id(vid, patch)
+    }
+
+    pub fn get_sweep(&self, project: ProjectId, name: &str) -> Result<SweepRecord> {
+        self.sweeps
+            .get(&(project, name.to_owned()))
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("sweep '{name}' not found")))
+    }
+
+    pub fn plan_upsert_sweep(
+        &mut self,
+        project: ProjectId,
+        name: Option<&str>,
+        config: Option<serde_json::Value>,
+        description: Option<String>,
+        state: Option<String>,
+    ) -> Result<(SweepRecord, Vec<Op>)> {
+        if !self.projects.contains_key(&project) {
+            return Err(Error::NotFound(format!("project {project} not found")));
+        }
+        let now = now_ms();
+        let name = match name.filter(|s| !s.is_empty()) {
+            Some(n) => {
+                check_slug("sweep", n)?;
+                n.to_owned()
+            }
+            None => {
+                let seed = format!("{}/{}/{now}/{}", project.0, self.next.sweep, std::process::id());
+                blake3::hash(seed.as_bytes()).to_hex()[..8].to_owned()
+            }
+        };
+        if let Some(d) = &description {
+            check_text("description", d, 1 << 20)?;
+        }
+        let mut sweep = match self.sweeps.get(&(project, name.clone())) {
+            Some(existing) => existing.clone(),
+            None => {
+                let id = self.next.sweep;
+                self.next.sweep += 1;
+                SweepRecord {
+                    id,
+                    project,
+                    name,
+                    state: "RUNNING".into(),
+                    config: json!({}),
+                    description: None,
+                    run_count: 0,
+                    created_at: now,
+                    updated_at: now,
+                }
+            }
+        };
+        if let Some(mut cfg) = config {
+            trk_core::redact::json(&mut cfg);
+            sweep.config = cfg;
+        }
+        if let Some(desc) = description {
+            sweep.description = Some(desc);
+        }
+        if let Some(st) = state {
+            sweep.state = st.to_ascii_uppercase();
+        }
+        sweep.updated_at = now;
+        Ok((sweep.clone(), vec![Op::Sweep(sweep)]))
+    }
+
+    pub fn plan_bump_sweep_runs(&self, project: ProjectId, name: &str) -> Result<(SweepRecord, Vec<Op>)> {
+        let mut sw = self.get_sweep(project, name)?;
+        sw.run_count += 1;
+        sw.updated_at = now_ms();
+        Ok((sw.clone(), vec![Op::Sweep(sw)]))
     }
 }
 
