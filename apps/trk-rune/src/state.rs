@@ -17,7 +17,7 @@ use trk_viz_scene::{
     evals::EvalMatrix,
     fleet::{self, FleetSummary},
     format, heat, ledger,
-    link::{Colormap, Compute, Screen, Theme},
+    link::{Colormap, Compute, Screen},
     moe,
     panels::{Panel, Strip, YRange},
     rollouts,
@@ -295,9 +295,11 @@ pub struct AppState {
     pub anomaly_filter_edit: TextEdit,
     pub rollout_filter_edit: TextEdit,
     pub sql_edit: TextEdit,
+    pub settings_search_edit: TextEdit,
     pub project_menu_open: bool,
     pub state_menu_open: bool,
     pub runs_row: Option<usize>,
+    pub rewind_cycle: usize,
     pub toast: Option<(String, f64)>,
     pub derived: Derived,
     last_fingerprint: u64,
@@ -334,6 +336,7 @@ impl AppState {
         let anomaly_filter_edit = TextEdit::new(&scene.anomaly_filter);
         let rollout_filter_edit = TextEdit::new(&scene.rollouts.filter);
         let sql_edit = TextEdit::new(&scene.sql.text);
+        let settings_search_edit = TextEdit::new(&scene.settings_search);
         let mut state = Self {
             scene,
             session: Session::new(client),
@@ -348,9 +351,11 @@ impl AppState {
             anomaly_filter_edit,
             rollout_filter_edit,
             sql_edit,
+            settings_search_edit,
             project_menu_open: false,
             state_menu_open: false,
             runs_row: None,
+            rewind_cycle: 0,
             toast: None,
             derived: Derived::default(),
             last_fingerprint: 0,
@@ -385,8 +390,29 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Data directory path when reading a directory directly (`--dir`).
+    pub fn data_dir(&self) -> Option<&str> {
+        self.direct.then(|| self.source_label.strip_prefix("dir:").unwrap_or(&self.source_label))
+    }
+
+    pub fn close_settings(&mut self) {
+        self.scene.close_settings();
+        self.sync_all_edits();
+        self.mark_dirty();
+    }
+
+    pub fn toggle_settings(&mut self) {
+        self.scene.toggle_settings();
+        if self.scene.settings {
+            self.project_menu_open = false;
+            self.state_menu_open = false;
+        }
+        self.sync_all_edits();
+        self.mark_dirty();
+    }
+
     /// Keeps every `TextEdit` box aligned when `Scene` fields change programmatically (e.g. run/project switch).
-    fn sync_all_edits(&mut self) {
+    pub fn sync_all_edits(&mut self) {
         if self.filter_edit.text != self.scene.filter {
             self.filter_edit = TextEdit::new(&self.scene.filter);
         }
@@ -401,6 +427,9 @@ impl AppState {
         }
         if self.sql_edit.text != self.scene.sql.text {
             self.sql_edit = TextEdit::new(&self.scene.sql.text);
+        }
+        if self.settings_search_edit.text != self.scene.settings_search {
+            self.settings_search_edit = TextEdit::new(&self.scene.settings_search);
         }
     }
 
@@ -429,6 +458,7 @@ impl AppState {
     /// Switches screens, transferring checked runs into Compare when >= 2 are checked.
     pub fn go(&mut self, screen: Screen) {
         self.scene.go(screen);
+        self.sync_all_edits();
         self.project_menu_open = false;
         self.state_menu_open = false;
         if screen == Screen::Compare
@@ -516,9 +546,8 @@ impl AppState {
             Screen::Run => {
                 self.session.is_settled(&self.scene)
                     && detail_matches
-                    && (!self.scene.ledger
-                        || (self.derived.run.ledger.is_some()
-                            && (self.derived.run.health.is_some() || self.session.health().is_err())))
+                    && (self.derived.run.health.is_some() || self.session.health().is_err())
+                    && (!self.scene.ledger || self.derived.run.ledger.is_some())
             }
             Screen::Routing => {
                 detail_matches
@@ -638,7 +667,9 @@ impl AppState {
         self.session.flame_version().hash(&mut h);
         self.session.page_version().hash(&mut h);
         self.session.is_loading().hash(&mut h);
-        self.session.health().ok().flatten().is_some().hash(&mut h);
+        self.session.hits_loaded().hash(&mut h);
+        self.session.health().is_err().hash(&mut h);
+        self.session.health().ok().flatten().map(|hl| hl.snapshot).hash(&mut h);
         self.session.projects().map(|p| p.projects.len()).hash(&mut h);
         if let Some(p) = self.session.problem(self.now_s) {
             true.hash(&mut h);
@@ -768,8 +799,10 @@ impl AppState {
                     });
                 self.derived.run.epochs = self.session.epochs();
 
-                // Docked layer heatmap.
+                // Docked layer heatmap (`LogRatio` is for MoE routing; layer norms use Inferno/Viridis).
                 if self.scene.heatmap {
+                    let layer_cmap =
+                        if self.scene.colormap == Colormap::Viridis { Colormap::Viridis } else { Colormap::Inferno };
                     let range = self.session.grid_range();
                     self.derived.run.heatmap_range = range;
                     self.derived.run.heatmap_peak = self.session.grid_peak(&self.scene, viewport);
@@ -779,7 +812,7 @@ impl AppState {
                         let hkey = (
                             gver,
                             self.scene.group.clone().unwrap_or_default(),
-                            self.scene.colormap,
+                            layer_cmap,
                             viewport.start.to_bits(),
                             viewport.end.to_bits(),
                         );
@@ -789,14 +822,14 @@ impl AppState {
                                 &grid,
                                 viewport,
                                 r,
-                                self.scene.colormap,
+                                layer_cmap,
                             );
                             self.derived.run.heatmap_dims = dims;
                             self.derived.run.last_heat_key = Some(hkey);
                         }
-                        if self.derived.run.last_ramp_map != Some(self.scene.colormap) {
-                            chart::update_ramp_pixels(&self.derived.run.ramp_pixels, self.scene.colormap);
-                            self.derived.run.last_ramp_map = Some(self.scene.colormap);
+                        if self.derived.run.last_ramp_map != Some(layer_cmap) {
+                            chart::update_ramp_pixels(&self.derived.run.ramp_pixels, layer_cmap);
+                            self.derived.run.last_ramp_map = Some(layer_cmap);
                         }
                     }
                 }
@@ -814,6 +847,7 @@ impl AppState {
                         snapshot,
                         live: self.scene.snap.is_none(),
                         mode: &mode,
+                        data_dir: self.data_dir(),
                         project: self.scene.project.as_deref().unwrap_or_default(),
                         several,
                         now_ms: self.now_ms,
@@ -1076,20 +1110,50 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 
 /// `AppSpec::on_key` hook: global keyboard shortcuts (`1-6`, `Shift+T`, `Shift+S`, `i`, `v`, `g`, `Esc`).
 pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // Ctrl/Cmd+Enter runs SQL even while typing inside the SQL drawer.
-    if s.scene.sql.open && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+    // Ctrl/Cmd+Enter runs SQL even while typing inside the SQL drawer (disabled while Settings is open).
+    if !s.scene.settings && s.scene.sql.open && ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
         s.run_sql();
         return true;
     }
 
+    // Ctrl/Cmd+, toggles Settings even while a text input (such as Settings search) has focus.
+    if matches!(&ev.key, Key::Text(t) if t == ",") && (ev.mods.cmd || ev.mods.ctrl) {
+        s.toggle_settings();
+        if !s.scene.settings {
+            tx.blur();
+        }
+        return true;
+    }
+
     if ev.key == Key::Escape {
+        if s.project_menu_open || s.state_menu_open {
+            s.project_menu_open = false;
+            s.state_menu_open = false;
+            s.mark_dirty();
+            return true;
+        }
+        if s.scene.settings {
+            tx.blur();
+            if !s.scene.settings_search.is_empty() {
+                s.scene.settings_search.clear();
+                s.sync_all_edits();
+                s.mark_dirty();
+            } else {
+                s.close_settings();
+            }
+            return true;
+        }
         if tx.text_focused() {
             tx.blur();
             return true;
         }
-        if s.project_menu_open || s.state_menu_open {
-            s.project_menu_open = false;
-            s.state_menu_open = false;
+        if s.scene.display_menu {
+            s.scene.display_menu = false;
+            s.mark_dirty();
+            return true;
+        }
+        if s.scene.help {
+            s.scene.help = false;
             s.mark_dirty();
             return true;
         }
@@ -1124,6 +1188,43 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     match &ev.key {
         Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
+            "," => {
+                s.toggle_settings();
+                true
+            }
+            "/" => {
+                if s.scene.settings {
+                    tx.focus("settings-search-input", true);
+                    true
+                } else {
+                    match s.scene.screen {
+                        Screen::Runs => {
+                            tx.focus("runs-filter-input", true);
+                            true
+                        }
+                        Screen::Run => {
+                            s.scene.tree = true;
+                            s.mark_dirty();
+                            tx.focus_when_shown("tree-search", true);
+                            true
+                        }
+                        Screen::Routing => {
+                            tx.focus("anomaly-filter-input", true);
+                            true
+                        }
+                        Screen::Rollouts => {
+                            tx.focus("rollout-search-input", true);
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            "?" => {
+                s.scene.help = !s.scene.help;
+                s.mark_dirty();
+                true
+            }
             "1" => {
                 s.go(Screen::Runs);
                 true
@@ -1163,13 +1264,28 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "S" => {
-                s.toggle_sql();
+                if s.scene.settings {
+                    s.close_settings();
+                    if !s.scene.sql.open {
+                        s.toggle_sql();
+                    }
+                } else {
+                    s.toggle_sql();
+                }
                 true
             }
             "s" if ev.mods.shift => {
-                s.toggle_sql();
+                if s.scene.settings {
+                    s.close_settings();
+                    if !s.scene.sql.open {
+                        s.toggle_sql();
+                    }
+                } else {
+                    s.toggle_sql();
+                }
                 true
             }
+            _ if s.scene.settings => false,
             "i" => {
                 if s.scene.screen != Screen::Run {
                     s.go(Screen::Run);
@@ -1200,9 +1316,34 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "b" if s.scene.screen == Screen::Run => {
+                s.scene.toggle_band();
+                s.mark_dirty();
+                true
+            }
+            "[" if s.scene.screen == Screen::Run => {
                 s.scene.tree = !s.scene.tree;
                 s.mark_dirty();
                 true
+            }
+            "+" | "=" if s.scene.screen == Screen::Run => {
+                if let Some(d) = s.derived.run.detail.clone() {
+                    let v = s.scene.viewport(&d);
+                    s.scene.zoom_at((v.start + v.end) * 0.5, 0.5, &d);
+                    s.mark_dirty();
+                    true
+                } else {
+                    false
+                }
+            }
+            "-" | "_" if s.scene.screen == Screen::Run => {
+                if let Some(d) = s.derived.run.detail.clone() {
+                    let v = s.scene.viewport(&d);
+                    s.scene.zoom_at((v.start + v.end) * 0.5, 2.0, &d);
+                    s.mark_dirty();
+                    true
+                } else {
+                    false
+                }
             }
             "0" => {
                 if s.scene.screen == Screen::Run {
@@ -1219,6 +1360,26 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => false,
         },
+        Key::Left if !s.scene.settings && s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
+            if let Some(d) = s.derived.run.detail.clone() {
+                let v = s.scene.viewport(&d);
+                s.scene.pan(-0.25 * v.span(), &d);
+                s.mark_dirty();
+                true
+            } else {
+                false
+            }
+        }
+        Key::Right if !s.scene.settings && s.scene.screen == Screen::Run && s.scene.is_zoomed() => {
+            if let Some(d) = s.derived.run.detail.clone() {
+                let v = s.scene.viewport(&d);
+                s.scene.pan(0.25 * v.span(), &d);
+                s.mark_dirty();
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -1230,13 +1391,5 @@ pub fn compute_badge(s: &AppState) -> (&'static str, &'static str) {
         (trk_viz_scene::link::ComputePolicy::Auto, Compute::Cpu) => ("○", "Auto→CPU"),
         (_, Compute::Gpu) => ("●", "GPU"),
         (_, Compute::Cpu) => ("○", "CPU"),
-    }
-}
-
-/// Short label for the active `Theme`.
-pub fn theme_icon(theme: Theme) -> &'static str {
-    match theme {
-        Theme::Dark => "☾ Dark",
-        Theme::Light => "☀ Light",
     }
 }

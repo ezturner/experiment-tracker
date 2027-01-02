@@ -1,7 +1,8 @@
 //! Screen 1: Runs table with live filter, `[Active Fleet]` triage preset, MFU/HB AGE columns, and virtualized rows.
 
+use crate::chrome::{chip_btn, keycap};
 use crate::state::AppState;
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ScrollSpec, col, el, row, text, text_input};
 use std::borrow::Cow;
 use trk_core::{NULL, RunState, filter::STALE_AFTER_MS};
@@ -63,84 +64,61 @@ fn toolbar(s: &AppState, c: &Colors) -> El {
         .gap(6.0)
         .min_w(0.0)
         .shrink()
-        .child(text("[/]").font(font::MONO).color(c.ink_muted))
-        .child(
-            row().w(280.0).h(20.0).px(6.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.filter_edit, font::MONO)
-                    .key("runs-filter-input")
-                    .label("Filter runs")
-                    .placeholder("lr <= 3e-4 loss < 2.2 state:run", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.filter_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.filter = s.filter_edit.text.clone();
-                        s.scene.sync_fleet_from_filter();
-                        s.runs_row = None;
-                        s.mark_dirty();
-                    }),
-            ),
-        )
-        .child(count_el)
+        .child(keycap("/", c))
         .child(
             row()
-                .key("btn-active-fleet")
-                .role("button")
+                .w(280.0)
                 .h(20.0)
-                .px(7.0)
+                .px(6.0)
                 .items_center()
-                .fill(if s.scene.fleet { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if s.scene.fleet { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| s.toggle_fleet())
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
                 .child(
-                    text("[Active Fleet]")
-                        .font(if s.scene.fleet { font::UI_BOLD } else { font::UI })
-                        .color(if s.scene.fleet { c.ink_primary } else { c.ink_secondary }),
+                    text_input(&s.filter_edit, font::MONO)
+                        .key("runs-filter-input")
+                        .label("Filter runs")
+                        .placeholder("lr <= 3e-4 loss < 2.2 state:run", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.filter_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.filter = s.filter_edit.text.clone();
+                            s.scene.sync_fleet_from_filter();
+                            s.runs_row = None;
+                            s.mark_dirty();
+                        }),
                 ),
         )
-        .child(
-            row()
-                .key("btn-state-filter")
-                .role("button")
-                .h(20.0)
-                .px(7.0)
-                .items_center()
-                .fill(c.bg_canvas)
-                .border(1.0, c.hairline)
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.state_menu_open = !s.state_menu_open;
-                    s.mark_dirty();
-                })
-                .child(text(format!("[State: {current_state} ▾]")).font(font::UI).color(c.ink_secondary)),
-        );
+        .child(count_el)
+        .child(chip_btn("btn-active-fleet", "Active Fleet", s.scene.fleet, c, |s: &mut AppState| s.toggle_fleet()))
+        .child(chip_btn(
+            "btn-state-filter",
+            format!("State: {current_state} ▾"),
+            s.state_menu_open,
+            c,
+            |s: &mut AppState| {
+                s.state_menu_open = !s.state_menu_open;
+                s.mark_dirty();
+            },
+        ));
 
     if !s.scene.filter.is_empty() || s.scene.fleet {
-        left = left.child(
-            row()
-                .key("btn-runs-reset")
-                .role("button")
-                .h(20.0)
-                .px(7.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.filter.clear();
-                    s.scene.fleet = false;
-                    s.sync_filter_edit();
-                })
-                .child(text("[Reset (Esc)]").font(font::UI).color(c.ink_primary)),
-        );
+        left = left.child(chip_btn("btn-runs-reset", "Reset", false, c, |s: &mut AppState| {
+            s.scene.filter.clear();
+            s.scene.fleet = false;
+            s.sync_filter_edit();
+        }));
     }
 
-    let compare_btn = row()
+    let mut compare_btn = row()
         .key("btn-compare")
         .role("button")
         .h(20.0)
         .px(8.0)
         .items_center()
-        .fill(if can_compare { c.bg_selected } else { c.bg_panel })
+        .radius(radius::CONTROL)
+        .fill(if can_compare { c.accent_tint } else { c.bg_panel })
         .border(1.0, if can_compare { c.accent_active } else { c.hairline })
         .hover(c.bg_hover)
         .on_press(|s: &mut AppState| {
@@ -148,11 +126,14 @@ fn toolbar(s: &AppState, c: &Colors) -> El {
                 s.go(Screen::Compare);
             }
         })
-        .child(
-            text(format!("[Compare ({checked})]"))
-                .font(if can_compare { font::UI_BOLD } else { font::UI })
-                .color(if can_compare { c.ink_primary } else { c.ink_muted }),
-        );
+        .child(text(format!("Compare ({checked})")).font(font::SMALL).color(if can_compare {
+            c.ink_primary
+        } else {
+            c.ink_muted
+        }));
+    if can_compare {
+        compare_btn = compare_btn.border_sides([1.0, 1.0, 2.0, 1.0], c.accent_active);
+    }
 
     row()
         .key("runs-toolbar")

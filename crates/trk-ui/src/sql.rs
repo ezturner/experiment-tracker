@@ -161,17 +161,23 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut bar = Bar::new(ui, t, row(ROW));
         let ink = if cx.scene.sql.text.trim().is_empty() { t.ink_muted } else { t.ink_primary };
         run |= bar
-            .button(Side::Left, "run sql", Spans::new("[Run (Ctrl+Enter)]", font::ui(), ink))
+            .chip(
+                Side::Left,
+                "run sql",
+                Spans::new("Run (Ctrl+Enter)", font::small(), ink),
+                !cx.scene.sql.text.trim().is_empty(),
+            )
             .is_some_and(|r| r.clicked());
         if bar
-            .button(Side::Right, "close sql", Spans::new("[×]", font::mono(), t.ink_secondary))
+            .button(Side::Right, "close sql", Spans::new("×", font::mono(), t.ink_secondary))
             .is_some_and(|r| r.on_hover_text("close (Esc)").clicked())
         {
             cx.scene.sql.open = false;
         }
         bar.gap(Side::Right, 8.0);
         if let Some(Ok((rows, _))) = &answer {
-            let copy = bar.button(Side::Right, "copy sql tsv", Spans::new("[Copy TSV]", font::ui(), t.ink_primary));
+            let copy =
+                bar.chip(Side::Right, "copy sql tsv", Spans::new("Copy TSV", font::small(), t.ink_primary), false);
             if copy.is_some_and(|r| r.clicked()) {
                 bar.ui.ctx().copy_text(table::tsv(&rows.batch));
                 cx.local.toast =
@@ -189,20 +195,13 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         for (i, p) in SQL_PRESETS.iter().enumerate() {
             let on = cx.scene.sql.preset == Some(i);
             let ink = if on { t.ink_primary } else { t.ink_secondary };
-            let label = Spans::new(format!("[{}: {}]", i + 1, p.name), font::ui(), ink);
-            if let Some(r) = bar.button(Side::Left, ("preset", i), label) {
-                if on {
-                    paint::hline(
-                        bar.ui.painter(),
-                        r.rect.left() + 4.0..=r.rect.right() - 4.0,
-                        r.rect.bottom() - 2.0,
-                        t.accent_active,
-                    );
-                }
-                if r.on_hover_text(p.sql).clicked() {
-                    cx.scene.sql.choose(i);
-                }
+            let label = Spans::new(format!("{}: {}", i + 1, p.name), font::small(), ink);
+            if let Some(r) = bar.chip(Side::Left, ("preset", i), label, on)
+                && r.on_hover_text(p.sql).clicked()
+            {
+                cx.scene.sql.choose(i);
             }
+            bar.gap(Side::Left, 4.0);
         }
         if run && !cx.scene.sql.text.trim().is_empty() {
             cx.scene.sql.ask = true;

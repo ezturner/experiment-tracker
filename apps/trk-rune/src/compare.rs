@@ -2,8 +2,9 @@
 //! and overlaid metric curves with `B - A` delta strips and readouts.
 
 use crate::chart;
+use crate::chrome::{chip_btn, seg_group};
 use crate::state::{AppState, ComparePanelSnapshot};
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align as TextAlign, El, ScrollSpec, canvas, col, el, row, text};
 use trk_viz_scene::{
     Viewport,
@@ -51,11 +52,12 @@ fn toolbar(s: &AppState, versus: &Versus, axis: &Axis, c: &Colors) -> El {
         let mut chip = row()
             .key(format!("cmp-chip-{idx}"))
             .h(20.0)
-            .px(6.0)
+            .px(7.0)
             .gap(5.0)
             .items_center()
-            .fill(if idx == 0 { c.bg_selected } else { c.bg_canvas })
-            .border(1.0, if idx == 0 { col_s } else { c.hairline })
+            .radius(radius::CONTROL)
+            .fill(if idx == 0 { c.accent_tint } else { c.bg_canvas })
+            .border(1.0, if idx == 0 { col_s } else { c.hairline_strong })
             .child(el().size(7.0, 7.0).fill(col_s))
             .child(
                 row()
@@ -87,79 +89,62 @@ fn toolbar(s: &AppState, versus: &Versus, axis: &Axis, c: &Colors) -> El {
     }
 
     // Alignment toggle: Step | Fork | Tokens
-    let mut align_seg = row().h(20.0).border(1.0, c.hairline).items_center();
-    for a in Align::ALL {
-        let allowed = compare::allows(a, &versus.runs);
-        let active = axis.align == a;
-        let lbl = match a {
-            Align::Step => "Step",
-            Align::Fork => "Fork",
-            Align::Tokens => "Tokens",
-        };
-        let ink = if active {
-            c.ink_primary
-        } else if allowed {
-            c.ink_secondary
-        } else {
-            c.ink_muted
-        };
-        align_seg = align_seg.child(
-            row()
-                .key(format!("cmp-align-{}", a.word()))
-                .role("button")
-                .h_full()
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    if allowed {
-                        s.scene.compare.align = a;
-                        s.scene.compare.reset_zoom();
-                        s.mark_dirty();
-                    }
-                })
-                .child(text(lbl).font(font::SMALL).color(ink)),
-        );
-    }
+    let align_seg = seg_group(
+        Align::ALL
+            .into_iter()
+            .map(|a| {
+                let allowed = compare::allows(a, &versus.runs);
+                let active = axis.align == a;
+                let lbl = match a {
+                    Align::Step => "Step",
+                    Align::Fork => "Fork",
+                    Align::Tokens => "Tokens",
+                };
+                let ink = if active {
+                    c.ink_primary
+                } else if allowed {
+                    c.ink_secondary
+                } else {
+                    c.ink_muted
+                };
+                let mut cell = row()
+                    .key(format!("cmp-align-{}", a.word()))
+                    .role("button")
+                    .h(18.0)
+                    .px(7.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        if allowed {
+                            s.scene.compare.align = a;
+                            s.scene.compare.reset_zoom();
+                            s.mark_dirty();
+                        }
+                    })
+                    .child(text(lbl).font(font::SMALL).color(ink));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
+            })
+            .collect(),
+        c,
+    );
 
     let right = row()
         .items_center()
         .gap(6.0)
         .child(text("Align:").font(font::SMALL).color(c.ink_muted))
         .child(align_seg)
-        .child(
-            row()
-                .key("btn-cmp-config")
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(if s.scene.compare.config { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, c.hairline)
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.compare.config = !s.scene.compare.config;
-                    s.mark_dirty();
-                })
-                .child(text("[Config Diff]").font(font::SMALL).color(c.ink_primary)),
-        )
-        .child(
-            row()
-                .key("btn-cmp-delta")
-                .role("button")
-                .h(20.0)
-                .px(6.0)
-                .items_center()
-                .fill(if s.scene.compare.delta { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, c.hairline)
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.compare.delta = !s.scene.compare.delta;
-                    s.mark_dirty();
-                })
-                .child(text("[B − A]").font(font::SMALL).color(c.ink_primary)),
-        );
+        .child(chip_btn("btn-cmp-config", "Config Diff", s.scene.compare.config, c, |s: &mut AppState| {
+            s.scene.compare.config = !s.scene.compare.config;
+            s.mark_dirty();
+        }))
+        .child(chip_btn("btn-cmp-delta", "B − A", s.scene.compare.delta, c, |s: &mut AppState| {
+            s.scene.compare.delta = !s.scene.compare.delta;
+            s.mark_dirty();
+        }));
 
     row()
         .key("compare-toolbar")
@@ -206,17 +191,19 @@ fn config_diff_table(s: &AppState, versus: &Versus, c: &Colors) -> El {
         row()
             .key("btn-cmp-all-keys")
             .role("button")
-            .px(6.0)
-            .h(16.0)
+            .px(7.0)
+            .h(18.0)
             .items_center()
-            .border(1.0, c.hairline)
+            .radius(radius::CONTROL)
+            .fill(if s.scene.compare.all_keys { c.accent_tint } else { c.bg_canvas })
+            .border(1.0, if s.scene.compare.all_keys { c.accent_active } else { c.hairline_strong })
             .hover(c.bg_hover)
             .on_press(|s: &mut AppState| {
                 s.scene.compare.all_keys = !s.scene.compare.all_keys;
                 s.mark_dirty();
             })
             .child(
-                text(if s.scene.compare.all_keys { "[Diff only]" } else { "[All keys]" })
+                text(if s.scene.compare.all_keys { "Diff only" } else { "All keys" })
                     .font(font::READOUT)
                     .color(c.ink_primary),
             ),

@@ -69,6 +69,23 @@ enum Command {
         #[command(subcommand)]
         what: StoreCommand,
     },
+    /// Upload unacknowledged records from a local client spool directory to a server.
+    Sync {
+        /// Local spool directory created by `trk-client`.
+        spool_dir: PathBuf,
+        /// Server base URL (defaults to the URL recorded in meta.json).
+        #[arg(long, env = "TRK_SERVER")]
+        server: Option<String>,
+        /// Bearer token for authenticated servers.
+        #[arg(long, env = "TRK_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Mark the run as finished once all records are uploaded.
+        #[arg(long)]
+        finish: bool,
+        /// Clear rejected metric names in meta.json so future and unacked records retry them.
+        #[arg(long)]
+        retry_rejected: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -231,6 +248,67 @@ async fn run(cli: Cli) -> Result<bool> {
                 g.in_grace,
                 mib(g.live_bytes)
             );
+        }
+        Command::Sync { spool_dir, server, token, finish, retry_rejected } => {
+            let opts = trk_client::SyncOptions {
+                mark_finished: finish,
+                retry_rejected_metrics: retry_rejected,
+                ..trk_client::SyncOptions::default()
+            };
+            let stats =
+                trk_client::sync_spool_async_with_options(&spool_dir, server.as_deref(), token.as_deref(), opts)
+                    .await
+                    .map_err(|e| match e {
+                        trk_client::ClientError::Invalid(m) => trk_core::Error::Invalid(m),
+                        trk_client::ClientError::Locked(m) => trk_core::Error::Conflict(m),
+                        trk_client::ClientError::Corrupt(m) => trk_core::Error::Corrupt(m),
+                        trk_client::ClientError::Json(j) => trk_core::Error::Corrupt(format!(
+                            "unreadable spool metadata in {}: {j}",
+                            spool_dir.display()
+                        )),
+                        trk_client::ClientError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                            trk_core::Error::NotFound(format!("no spool at {}: {io}", spool_dir.display()))
+                        }
+                        trk_client::ClientError::Server { status: 400 | 422, message, .. } => {
+                            trk_core::Error::Invalid(message)
+                        }
+                        trk_client::ClientError::Server { status: 401 | 403, message, .. } => {
+                            trk_core::Error::Forbidden(message)
+                        }
+                        trk_client::ClientError::Server { status: 409, message, .. } => {
+                            trk_core::Error::Conflict(message)
+                        }
+                        other => trk_core::Error::Unavailable(other.to_string()),
+                    })?;
+            let state = if stats.run_finished { ", run finished" } else { "" };
+            let tail = if stats.truncated_tail_bytes > 0 {
+                format!(", ignored {} torn tail bytes", stats.truncated_tail_bytes)
+            } else {
+                String::new()
+            };
+            let quarantined = if stats.quarantined_records > 0 || stats.dropped_points > 0 {
+                format!(
+                    ", dropped {} rejected points ({} quarantined records)",
+                    stats.dropped_points, stats.quarantined_records
+                )
+            } else {
+                String::new()
+            };
+            say!(
+                "synced {}: {} records ({} points), {} duplicate batches, acked seq {}/{}{state}{tail}{quarantined}",
+                spool_dir.display(),
+                stats.uploaded_records,
+                stats.uploaded_points,
+                stats.duplicates,
+                stats.acked_seq,
+                stats.latest_seq,
+            );
+            if stats.quarantined_records > 0 || stats.dropped_points > 0 {
+                if let Some(err) = stats.last_error {
+                    eprintln!("trk: sync completed with rejected data: {err}");
+                }
+                return Ok(false);
+            }
         }
     }
     Ok(true)

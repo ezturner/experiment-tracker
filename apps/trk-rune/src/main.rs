@@ -10,6 +10,7 @@ mod rollouts;
 mod routing;
 mod run;
 mod runs;
+mod settings;
 mod state;
 mod theme;
 mod traces;
@@ -110,16 +111,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.keyboard_focus_only();
     let c = Colors::of(s.scene.theme);
 
-    let screen_el = match s.scene.screen {
-        Screen::Runs => runs::view(s, &c),
-        Screen::Run => run::view(s, &c),
-        Screen::Routing => routing::view(s, &c),
-        Screen::Compare => compare::view(s, &c),
-        Screen::Traces => traces::view(s, &c),
-        Screen::Rollouts => rollouts::view(s, &c),
-        Screen::Evals => evals::view(s, &c),
-    };
-
     let mut root = col().key("trk-root").w_full().h_full().fill(c.bg_canvas).child(chrome::top_bar(s, &c));
 
     if let Some(picker) = chrome::project_picker_bar(s, &c) {
@@ -129,13 +120,34 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(problem);
     }
 
-    root = root.child(screen_el);
-
-    if let Some(sql) = chrome::sql_drawer(s, &c) {
-        root = root.child(sql);
+    if s.scene.settings {
+        root = root.child(settings::view(s, &c));
+    } else {
+        if let Some(display) = chrome::display_panel(s, &c) {
+            root = root.child(display);
+        }
+        let screen_el = match s.scene.screen {
+            Screen::Runs => runs::view(s, &c),
+            Screen::Run => run::view(s, &c),
+            Screen::Routing => routing::view(s, &c),
+            Screen::Compare => compare::view(s, &c),
+            Screen::Traces => traces::view(s, &c),
+            Screen::Rollouts => rollouts::view(s, &c),
+            Screen::Evals => evals::view(s, &c),
+        };
+        root = root.child(screen_el);
+        if let Some(sql) = chrome::sql_drawer(s, &c) {
+            root = root.child(sql);
+        }
     }
 
-    root.child(chrome::footer(s, &c))
+    if let Some(footer) = chrome::footer(s, &c) {
+        root = root.child(footer);
+    }
+    if let Some(help) = chrome::help_bar(s, &c) {
+        root = root.child(help);
+    }
+    root
 }
 
 type SceneEntry = (&'static str, fn(&mut AppState));
@@ -179,6 +191,36 @@ const SCENES: &[SceneEntry] = &[
         if !s.scene.sql.open {
             s.toggle_sql();
         }
+    }),
+    ("settings", |s| {
+        s.go(Screen::Run);
+        s.scene.open_settings();
+        s.mark_dirty();
+    }),
+    ("settings-shortcuts", |s| {
+        s.go(Screen::Run);
+        s.scene.open_settings();
+        s.scene.settings_pane = trk_viz_scene::scene::SettingsPane::Shortcuts;
+        s.mark_dirty();
+    }),
+    ("settings-env", |s| {
+        s.go(Screen::Run);
+        s.scene.open_settings();
+        s.scene.settings_pane = trk_viz_scene::scene::SettingsPane::Environment;
+        s.mark_dirty();
+    }),
+    ("settings-light", |s| {
+        s.go(Screen::Run);
+        s.scene.theme = Theme::Light;
+        s.scene.colormap = trk_viz_scene::link::Colormap::LogRatio;
+        s.scene.open_settings();
+        s.mark_dirty();
+    }),
+    ("display", |s| {
+        s.go(Screen::Run);
+        s.scene.display_menu = true;
+        s.scene.close_settings();
+        s.mark_dirty();
     }),
 ];
 
@@ -294,19 +336,49 @@ mod tests {
     }
 
     #[test]
-    fn theme_toggle_dark_and_light() {
+    fn theme_toggle_settings_display_and_opt_in_telemetry_footer() {
         let mut rt = make_runtime(Link::default());
         drive_until_settled(&mut rt);
         assert_eq!(rt.state.scene.theme, Theme::Dark);
+        // Footer is hidden by default until enabled in Settings → Developer.
+        assert!(rt.find("footer").is_none(), "render telemetry footer must be hidden by default");
 
-        // Toggle via Shift+T shortcut.
+        // Toggle theme via Shift+T shortcut.
         let shift = Mods { shift: true, ..Mods::default() };
         press_key(&mut rt, Key::Text("T".into()), shift);
         assert_eq!(rt.state.scene.theme, Theme::Light);
 
-        // Toggle back via Top Bar theme button click.
-        click(&mut rt, "btn-theme");
+        // Open full-page Option A Settings via top-bar Settings button, switch back to Dark, enable telemetry footer.
+        click(&mut rt, "btn-settings");
+        rt.frame(0.3);
+        assert!(rt.find("settings-page").is_some(), "full-page settings mounted");
+        assert!(rt.find("btn-display").is_none(), "Display ▾ must be hidden while in Settings mode");
+        click(&mut rt, "set-theme-dark");
+        rt.frame(0.3);
         assert_eq!(rt.state.scene.theme, Theme::Dark);
+        click(&mut rt, "set-telemetry-toggle");
+        rt.frame(0.3);
+        assert!(rt.state.scene.show_telemetry);
+        assert!(rt.find("footer").is_some(), "footer appears once render telemetry is enabled");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.settings);
+
+        // Switch to Curves (`2`), open Display ▾ popover, toggle Bands -> Ranks & Heatmap Off.
+        press_key(&mut rt, Key::Text("2".into()), Mods::default());
+        drive_until_settled(&mut rt);
+        rt.frame(0.3);
+        click(&mut rt, "btn-display");
+        rt.frame(0.3);
+        assert!(rt.state.scene.display_menu, "clicking btn-display must set display_menu=true");
+        assert!(rt.find("display-panel").is_some(), "display panel mounted on Curves");
+        click(&mut rt, "disp-band-ranks");
+        rt.frame(0.3);
+        assert_eq!(rt.state.scene.band, trk_viz_scene::link::BandMode::Ranks);
+        click(&mut rt, "disp-heat-off");
+        rt.frame(0.3);
+        assert!(!rt.state.scene.heatmap);
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.display_menu);
     }
 
     #[test]
@@ -630,5 +702,355 @@ mod tests {
         click(&mut rt, "btn-retry");
         // After Retry Now on a still-dead server, problem-bar must reappear.
         wait_problem(&mut rt);
+    }
+
+    #[test]
+    fn curves_zoom_pan_marks_and_anomaly_jumps() {
+        let mut rt = make_runtime(Link::parse("run=marin-535b-hero"));
+        drive_until_settled(&mut rt);
+        assert_eq!(rt.state.scene.screen, Screen::Run);
+        assert!(!rt.state.scene.is_zoomed());
+        let full_span = rt.state.derived.run.full.span();
+
+        // Zoom in via compact button `btn-zoom-in`.
+        click(&mut rt, "btn-zoom-in");
+        rt.frame(0.3);
+        assert!(rt.state.scene.is_zoomed(), "clicking btn-zoom-in must zoom Curves");
+        let z1 = rt.state.derived.run.viewport;
+        assert!(z1.span() < full_span * 0.6, "viewport span shrank: {} vs {}", z1.span(), full_span);
+
+        // Pan right and left via arrow keys.
+        press_key(&mut rt, Key::Right, Mods::default());
+        let z_right = rt.state.derived.run.viewport;
+        assert!(z_right.start > z1.start, "Right arrow must pan forward");
+        press_key(&mut rt, Key::Left, Mods::default());
+        let z_left = rt.state.derived.run.viewport;
+        assert!(z_left.start < z_right.start, "Left arrow must pan backward");
+
+        // Zoom in further with `+` key, then zoom out with `-` key, then reset with `0`.
+        press_key(&mut rt, Key::Text("+".into()), Mods::default());
+        let z2 = rt.state.derived.run.viewport;
+        assert!(z2.span() < z_left.span(), "`+` key must zoom in");
+        press_key(&mut rt, Key::Text("-".into()), Mods::default());
+        let z3 = rt.state.derived.run.viewport;
+        assert!(z3.span() > z2.span(), "`-` key must zoom out");
+        press_key(&mut rt, Key::Text("0".into()), Mods::default());
+        assert!(!rt.state.scene.is_zoomed(), "`0` key must reset zoom");
+
+        // Clicking rewind mark switches to AllAttempts and zooms around the rewind step.
+        if rt.find("btn-rewind-mark-0").is_some() {
+            rt.frame(0.3);
+            click(&mut rt, "btn-rewind-mark-0");
+            assert_eq!(rt.state.scene.view, trk_core::api::ViewName::AllAttempts);
+            assert!(rt.state.scene.is_zoomed());
+        }
+
+        // Clicking anomaly count chip jumps straight to Screen 3 filtered to NaNs.
+        assert!(rt.find("btn-anom-nans").is_some(), "marin-535b-hero has NaNs chip");
+        rt.frame(0.3);
+        click(&mut rt, "btn-anom-nans");
+        assert_eq!(rt.state.scene.screen, Screen::Routing);
+        assert_eq!(rt.state.scene.kinds, trk_viz_scene::link::Kinds::Nans);
+    }
+
+    #[test]
+    fn trust_pill_reports_anomaly_for_frozen_loss_and_dirty_git_without_opening_ledger() {
+        use trk_core::{
+            AttemptSpec, WriterSpec,
+            api::{CreateRun, Verdict},
+        };
+        use trk_store::{Mode, Store, StoreConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        tokio::runtime::Runtime::new().expect("tokio").block_on(async {
+            let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.expect("open store");
+            let proj = store.runs.ensure_project("audit", "audit").await.expect("proj").id;
+            let run = trk_core::RunId(
+                store
+                    .create_run(
+                        proj,
+                        CreateRun { name: "frozen-dirty".into(), git_dirty: true, ..CreateRun::default() },
+                    )
+                    .await
+                    .expect("run")
+                    .run_id,
+            );
+            let att = store.create_attempt(run, AttemptSpec::default()).await.expect("att").attempt_id;
+            let w = store
+                .runs
+                .register_writer(run, &WriterSpec { label: "r0".into(), rank: Some(0), ..WriterSpec::default() })
+                .await
+                .expect("writer")
+                .id
+                .0;
+            let steps: Vec<i64> = (1000..2500).collect();
+            let values: Vec<f64> = vec![2.0; steps.len()];
+            let body = serde_json::from_value(serde_json::json!({
+                "attempt": att,
+                "writer": w,
+                "seq": 1,
+                "series": [{ "metric": "train/loss", "steps": steps, "values": values }]
+            }))
+            .unwrap();
+            store.append_json(proj, run, body).await.expect("append");
+            store.close().await.expect("close");
+        });
+
+        let cfg = LaunchConfig {
+            source: DataSource::Dir(dir.path().to_path_buf()),
+            link: Link::parse("project=audit&run=frozen-dirty"),
+        };
+        let state = AppState::from_config(cfg).expect("open store");
+        let mut rt = build_app(state).headless_runtime((1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+
+        assert_eq!(rt.state.scene.screen, Screen::Run);
+        assert!(!rt.state.scene.ledger, "ledger starts closed");
+        assert_eq!(rt.state.derived.run.hits_counts, (0, 0, 0), "no spikes or NaNs");
+        let health = rt.state.derived.run.health.as_ref().expect("health fetched automatically on Curves");
+        let detail = rt.state.derived.run.detail.as_ref().expect("detail loaded");
+        assert_eq!(health.verdict(&detail.run, rt.state.now_ms), (Verdict::Anomaly, 2));
+
+        let pill = trk_viz_scene::ledger::trust_pill(
+            detail,
+            Ok(Some(health.as_ref())),
+            rt.state.session.hits_loaded(),
+            0,
+            0,
+            rt.state.now_ms,
+        );
+        assert_eq!(pill.label, "× Anomaly (2) · Ledger");
+        assert_eq!(pill.tone, trk_viz_scene::ledger::Tone::Bad);
+    }
+
+    #[test]
+    fn curves_context_bar_keeps_ledger_pill_inside_960px_zoomed_and_with_many_rewinds() {
+        use trk_core::{AttemptSpec, WriterSpec, api::CreateRun};
+        use trk_store::{Mode, Store, StoreConfig};
+
+        // Case 1: hero run at minimum 960x600 window, zoomed in (shows Reset + fork + rewind + spikes + NaNs).
+        let cfg = LaunchConfig {
+            source: DataSource::Dir(seeded_dir().to_path_buf()),
+            link: Link::parse("run=marin-535b-hero"),
+        };
+        let state = AppState::from_config(cfg).expect("open seeded store");
+        let mut rt = build_app(state).headless_runtime((960.0, 600.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+
+        click(&mut rt, "btn-zoom-in");
+        rt.frame(0.3);
+        assert!(rt.state.scene.is_zoomed());
+        assert!(rt.find("btn-reset-zoom").is_some(), "Reset visible at 960x600");
+        let (lx, ly) = rt.find("btn-ledger").expect("btn-ledger present at 960x600 zoomed");
+        assert!(lx > 0.0 && lx < 960.0 && ly > 0.0 && ly < 600.0, "btn-ledger center ({lx}, {ly}) escaped 960x600");
+        click(&mut rt, "btn-ledger");
+        assert!(rt.state.scene.ledger, "btn-ledger must remain clickable at 960x600 zoomed");
+
+        // Case 2: a run with 12 rewinds at 960x600 and 1440x900 must collapse rewinds and keep btn-ledger inside.
+        let dir = tempfile::tempdir().expect("tempdir");
+        tokio::runtime::Runtime::new().expect("tokio").block_on(async {
+            let store = Store::open(StoreConfig::new(Mode::File, dir.path())).await.expect("open store");
+            let proj = store.runs.ensure_project("rew", "rew").await.expect("proj").id;
+            let run = trk_core::RunId(
+                store
+                    .create_run(proj, CreateRun { name: "many-rewinds".into(), ..CreateRun::default() })
+                    .await
+                    .expect("run")
+                    .run_id,
+            );
+            let w = store
+                .runs
+                .register_writer(run, &WriterSpec { label: "r0".into(), rank: Some(0), ..WriterSpec::default() })
+                .await
+                .expect("writer")
+                .id
+                .0;
+            for i in 0..13i64 {
+                let spec =
+                    AttemptSpec { resume_step: if i == 0 { None } else { Some(i * 100) }, ..AttemptSpec::default() };
+                let att = store.create_attempt(run, spec).await.expect("att").attempt_id;
+                let steps: Vec<i64> = (i * 100..(i + 1) * 100 + 20).collect();
+                let values: Vec<f64> = steps.iter().map(|s| 2.0 - (*s as f64) * 1e-4).collect();
+                let body = serde_json::from_value(serde_json::json!({
+                    "attempt": att,
+                    "writer": w,
+                    "seq": i + 1,
+                    "series": [{ "metric": "train/loss", "steps": steps, "values": values }]
+                }))
+                .unwrap();
+                store.append_json(proj, run, body).await.expect("append");
+            }
+            store.close().await.expect("close");
+        });
+
+        for (w, h) in [(960.0f32, 600.0f32), (1440.0, 900.0)] {
+            let cfg = LaunchConfig {
+                source: DataSource::Dir(dir.path().to_path_buf()),
+                link: Link::parse("project=rew&run=many-rewinds"),
+            };
+            let state = AppState::from_config(cfg).expect("open store");
+            let mut rt = build_app(state).headless_runtime((w, h), Env { system_dark: true, scale: 1.0 });
+            drive_until_settled(&mut rt);
+
+            let (lx, ly) = rt.find("btn-ledger").expect("btn-ledger present with 12 rewinds");
+            assert!(lx > 0.0 && lx < w && ly > 0.0 && ly < h, "btn-ledger ({lx}, {ly}) escaped {w}x{h}");
+            let (tx, _) = rt.find("btn-toggle-tree").expect("Tree toggle present");
+            let (zx, _) = rt.find("btn-zoom-in").expect("Zoom button present");
+            assert!(tx < zx && zx < lx, "expected Tree ({tx}) < Zoom ({zx}) < Ledger ({lx})");
+            click(&mut rt, "btn-ledger");
+            assert!(rt.state.scene.ledger, "btn-ledger must be clickable with 12 rewinds at {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn option_a_settings_panes_search_reset_and_key_guard() {
+        for (w, h) in [(960.0f32, 600.0f32), (1440.0, 900.0)] {
+            let cfg = LaunchConfig {
+                source: DataSource::Dir(seeded_dir().to_path_buf()),
+                link: Link::parse("run=marin-535b-hero"),
+            };
+            let state = AppState::from_config(cfg).expect("open seeded store");
+            let mut rt = build_app(state).headless_runtime((w, h), Env { system_dark: true, scale: 1.0 });
+            drive_until_settled(&mut rt);
+            assert_eq!(rt.state.scene.screen, Screen::Run);
+            let before_heatmap = rt.state.scene.heatmap;
+            let before_band = rt.state.scene.band;
+            let before_tree = rt.state.scene.tree;
+
+            // Open full-page Option A Settings from Curves.
+            click(&mut rt, "btn-settings");
+            rt.frame(0.3);
+            assert!(rt.state.scene.settings);
+            assert_eq!(rt.state.scene.screen, Screen::Run, "origin screen preserved");
+            assert!(rt.find("settings-page").is_some());
+            assert!(rt.find("btn-display").is_none(), "Display hidden in Settings mode");
+
+            // Guard hidden-screen shortcuts while Settings is open.
+            for ch in ["h", "b", "i", "[", "+"] {
+                press_key(&mut rt, Key::Text(ch.into()), Mods::default());
+            }
+            assert_eq!(rt.state.scene.heatmap, before_heatmap, "h must not mutate hidden Curves");
+            assert_eq!(rt.state.scene.band, before_band, "b must not mutate hidden Curves");
+            assert!(!rt.state.scene.ledger, "i must not open hidden Ledger");
+            assert_eq!(rt.state.scene.tree, before_tree, "[ must not toggle hidden Tree");
+            assert!(!rt.state.scene.is_zoomed(), "+ must not zoom hidden Curves");
+
+            // Modify settings (including snapshot pin) and verify Reset Modified restores defaults.
+            click(&mut rt, "set-cmap-LogRatio");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.colormap, trk_viz_scene::link::Colormap::LogRatio);
+            assert!(rt.find("btn-settings-reset").is_some());
+            click(&mut rt, "btn-settings-reset");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.colormap, trk_viz_scene::link::Colormap::Inferno);
+
+            // Pinning a snapshot counts as modified and Reset Modified unpins it.
+            click(&mut rt, "nav-sub-workspace");
+            rt.frame(0.3);
+            let (_, snap_y) = rt.find("setting-row-Snapshot Pinning").expect("Snapshot row present");
+            assert!(snap_y < h, "clicking Workspace & Snapshot scrolls row into view at {w}x{h} (y={snap_y})");
+            click(&mut rt, "set-snap-toggle");
+            rt.frame(0.3);
+            assert!(rt.state.scene.snap.is_some());
+            assert!(rt.state.scene.has_modified_settings());
+            click(&mut rt, "nav-sub-appearance");
+            rt.frame(0.3);
+            click(&mut rt, "btn-settings-reset");
+            rt.frame(0.3);
+            assert!(rt.state.scene.snap.is_none(), "Reset Modified clears pinned snapshot");
+            assert!(!rt.state.scene.has_modified_settings());
+
+            // Switch panes via left rail.
+            click(&mut rt, "nav-settings-shortcuts");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.settings_pane, trk_viz_scene::scene::SettingsPane::Shortcuts);
+            click(&mut rt, "nav-settings-env");
+            rt.frame(0.3);
+            assert_eq!(rt.state.scene.settings_pane, trk_viz_scene::scene::SettingsPane::Environment);
+            assert!(rt.find("btn-env-copy-cli").is_some());
+            assert!(rt.find("btn-env-copy-mcp").is_some());
+
+            // `/` focuses search bar; searching "mcp" surfaces copyable MCP snippet; 2-press Escape clears then exits.
+            press_key(&mut rt, Key::Text("/".into()), Mods::default());
+            for ch in "mcp".chars() {
+                press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+            }
+            assert_eq!(rt.state.scene.settings_search, "mcp");
+            assert!(rt.find("settings-search-results").is_some());
+            assert!(rt.find("btn-env-copy-mcp").is_some(), "search covers MCP snippets");
+            press_key(&mut rt, Key::Escape, Mods::default()); // clears search + blurs in one press
+            assert!(rt.state.scene.settings);
+            assert!(rt.state.scene.settings_search.is_empty());
+            assert!(rt.state.settings_search_edit.text.is_empty());
+
+            // Closing via Back button clears both scene.settings_search and settings_search_edit (no desync on reopen).
+            press_key(&mut rt, Key::Text("/".into()), Mods::default());
+            for ch in "heatmap".chars() {
+                press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+            }
+            assert_eq!(rt.state.settings_search_edit.text, "heatmap");
+            click(&mut rt, "btn-settings-back");
+            rt.frame(0.3);
+            assert!(!rt.state.scene.settings);
+            assert!(rt.state.scene.settings_search.is_empty());
+            assert!(rt.state.settings_search_edit.text.is_empty(), "Back button syncs settings_search_edit");
+
+            // Reopen, focus search, type, and close with Ctrl+, directly while search has focus.
+            click(&mut rt, "btn-settings");
+            rt.frame(0.3);
+            assert!(rt.state.settings_search_edit.text.is_empty());
+            press_key(&mut rt, Key::Text("/".into()), Mods::default());
+            for ch in "theme".chars() {
+                press_key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+            }
+            press_key(&mut rt, Key::Text(",".into()), Mods { ctrl: true, ..Mods::default() });
+            assert!(!rt.state.scene.settings, "Ctrl+, closes Settings even when search input is focused");
+            assert!(rt.state.settings_search_edit.text.is_empty(), "Ctrl+, syncs settings_search_edit");
+            assert_eq!(rt.state.scene.screen, Screen::Run);
+        }
+    }
+
+    #[test]
+    fn settings_clears_hidden_menus_and_escape_closes_project_menu_before_settings() {
+        let dir = seeded_dir().to_path_buf();
+        let cfg = LaunchConfig { source: DataSource::Dir(dir.clone()), link: Link::parse("run=marin-535b-hero") };
+        let state = AppState::from_config(cfg).expect("open seeded store");
+        let mut rt = build_app(state).headless_runtime((1280.0, 800.0), Env { system_dark: true, scale: 1.0 });
+        drive_until_settled(&mut rt);
+
+        // Ledger CLI for a direct --dir store emits --mode=file and --data=<dir>.
+        click(&mut rt, "btn-ledger");
+        rt.frame(0.3);
+        let ledger = rt.state.derived.run.ledger.as_ref().expect("ledger built");
+        assert!(ledger.cli.contains("--mode=file"), "expected --mode=file in `{}`", ledger.cli);
+        assert!(
+            ledger.cli.contains(&format!("--data={}", trk_viz_scene::ledger::shell_quote(&dir.display().to_string()))),
+            "expected --data=<dir> in `{}`",
+            ledger.cli
+        );
+        click(&mut rt, "btn-ledger");
+        rt.frame(0.3);
+
+        // Opening Settings while Runs' State menu is open must clear state_menu_open so a single Esc exits Settings.
+        rt.state.go(Screen::Runs);
+        rt.state.state_menu_open = true;
+        rt.frame(0.3);
+        press_key(&mut rt, Key::Text(",".into()), Mods::default());
+        assert!(rt.state.scene.settings);
+        assert!(!rt.state.state_menu_open, "opening Settings must dismiss hidden state menu");
+        assert!(!rt.state.project_menu_open, "opening Settings must dismiss hidden project menu");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.settings, "single Escape must close Settings without being swallowed by hidden menu");
+
+        // Opening the project menu *over* Settings: first Escape closes the menu, second Escape closes Settings.
+        press_key(&mut rt, Key::Text(",".into()), Mods::default());
+        assert!(rt.state.scene.settings);
+        rt.state.project_menu_open = true;
+        rt.frame(0.3);
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.project_menu_open, "first Escape closes project menu");
+        assert!(rt.state.scene.settings, "Settings stays open after closing project menu");
+        press_key(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.scene.settings, "second Escape closes Settings");
     }
 }

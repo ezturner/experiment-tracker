@@ -1,15 +1,15 @@
-//! Screen 2: Single-run inspection — scrubber & trust strip, metric tree sidebar, 6 overview plots with
+//! Screen 2: Single-run inspection — unified run context bar, metric tree sidebar, 6 overview plots with
 //! rendered min-max bands & median curves, docked layer heatmap preview, and Run Integrity Ledger (`i`).
 
 use crate::chart;
 use crate::state::{AppState, PanelSnapshot};
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ImageFilter, LineCap, ScrollSpec, Shape, canvas, col, el, row, text, text_input};
 use trk_core::api::{RunDetail, Verdict, ViewName};
 use trk_viz_scene::{
     Viewport, axis, format,
-    ledger::{Ledger, Line, Tone},
-    link::{BandMode, Colormap},
+    ledger::{self, Ledger, Line, Tone},
+    link::{Kinds, Screen},
     tree,
 };
 
@@ -37,7 +37,6 @@ pub fn view(s: &AppState, c: &Colors) -> El {
 
     let mut workspace = col().grow(1.0).min_w(0.0).min_h(0.0).h_full().fill(c.bg_canvas);
     workspace = workspace.child(scrubber_bar(s, detail, c));
-    workspace = workspace.child(trust_strip(s, detail, c));
 
     // Plots + optional Ledger side panel.
     let mut main_area = row().w_full().grow(1.0).min_h(0.0);
@@ -91,21 +90,28 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             row()
                 .key("btn-toggle-tree")
                 .role("button")
-                .px(5.0)
-                .h(16.0)
+                .px(6.0)
+                .h(18.0)
                 .items_center()
-                .border(1.0, c.hairline)
+                .radius(radius::CONTROL)
+                .fill(if s.scene.tree { c.accent_tint } else { c.bg_canvas })
+                .border(1.0, if s.scene.tree { c.accent_active } else { c.hairline_strong })
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
                     s.scene.tree = !s.scene.tree;
                     s.mark_dirty();
                 })
-                .child(text(if s.scene.tree { "◧ Tree" } else { "▢ Tree" }).font(font::TICK).color(c.ink_secondary)),
+                .child(text(if s.scene.tree { "◧ Tree" } else { "▢ Tree" }).font(font::TICK).color(if s.scene.tree {
+                    c.ink_primary
+                } else {
+                    c.ink_secondary
+                })),
         )
         .child(text(start_lbl).font(font::TICK).color(c.ink_muted))
         .child(
-            el().grow(1.0)
-                .min_w(80.0)
+            el().key("run-scrubber-track")
+                .grow(1.0)
+                .min_w(64.0)
                 .h(10.0)
                 .fill(c.bg_input)
                 .border(1.0, c.hairline)
@@ -113,33 +119,21 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
         )
         .child(text(end_lbl).font(font::TICK).color(c.ink_muted));
 
-    // Zoom controls (Zoom In / Out / Reset).
+    // Unified `28 px` context bar: Tree toggle + step scrubber + compact zoom controls +
+    // shrinking/clipped optional marks & anomaly jumps + fixed Trust/Ledger pill (never pushed off-edge).
     let d_in = detail.clone();
     let d_out = detail.clone();
     bar = bar
         .child(
             row()
-                .key("btn-zoom-in")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    let v = s.scene.viewport(&d_in);
-                    let mid = (v.start + v.end) * 0.5;
-                    s.scene.zoom_at(mid, 0.5, &d_in);
-                    s.mark_dirty();
-                })
-                .child(text("[+]").font(font::TICK).color(c.ink_secondary)),
-        )
-        .child(
-            row()
                 .key("btn-zoom-out")
                 .role("button")
-                .px(5.0)
-                .h(16.0)
+                .px(6.0)
+                .h(18.0)
                 .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
                 .hover(c.bg_hover)
                 .on_press(move |s: &mut AppState| {
                     let v = s.scene.viewport(&d_out);
@@ -147,7 +141,26 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
                     s.scene.zoom_at(mid, 2.0, &d_out);
                     s.mark_dirty();
                 })
-                .child(text("[-]").font(font::TICK).color(c.ink_secondary)),
+                .child(text("−").font(font::TICK).color(c.ink_secondary)),
+        )
+        .child(
+            row()
+                .key("btn-zoom-in")
+                .role("button")
+                .px(6.0)
+                .h(18.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_canvas)
+                .border(1.0, c.hairline_strong)
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    let v = s.scene.viewport(&d_in);
+                    let mid = (v.start + v.end) * 0.5;
+                    s.scene.zoom_at(mid, 0.5, &d_in);
+                    s.mark_dirty();
+                })
+                .child(text("+").font(font::TICK).color(c.ink_secondary)),
         );
 
     if s.scene.is_zoomed() {
@@ -155,137 +168,156 @@ fn scrubber_bar(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
             row()
                 .key("btn-reset-zoom")
                 .role("button")
-                .px(5.0)
-                .h(16.0)
+                .px(7.0)
+                .h(20.0)
                 .items_center()
+                .radius(radius::CONTROL)
+                .border(1.0, c.hairline_strong)
+                .fill(c.bg_canvas)
                 .hover(c.bg_hover)
                 .on_press(|s: &mut AppState| {
                     s.scene.reset_zoom();
                     s.mark_dirty();
                 })
-                .child(text("[0:Reset]").font(font::TICK).color(c.ink_primary)),
+                .child(text("Reset").font(font::TICK).color(c.ink_primary)),
         );
     }
 
-    bar = bar
-        .child(
-            row()
-                .key("btn-band-mode")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.toggle_band();
-                    s.mark_dirty();
-                })
-                .child(
-                    text(if s.scene.band == BandMode::Bands { "[Bands]" } else { "[Ranks]" })
-                        .font(font::TICK)
-                        .color(c.ink_secondary),
-                ),
-        )
-        .child(
-            row()
-                .key("btn-toggle-heatmap")
-                .role("button")
-                .px(5.0)
-                .h(16.0)
-                .items_center()
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.heatmap = !s.scene.heatmap;
-                    s.mark_dirty();
-                })
-                .child(
-                    text(if s.scene.heatmap { "[Heatmap ✓]" } else { "[Heatmap]" })
-                        .font(font::TICK)
-                        .color(if s.scene.heatmap { c.ink_primary } else { c.ink_muted }),
-                ),
-        );
-    bar
-}
-
-fn trust_strip(s: &AppState, detail: &RunDetail, c: &Colors) -> El {
-    let (_, spikes, nans) = s.derived.run.hits_counts;
-    let verdict = s.derived.run.health.as_ref().map(|h| h.verdict(&detail.run, s.now_ms));
-    let (v_glyph, v_word, v_col) = match verdict {
-        Some((Verdict::Verified, _)) => ("●", "VERIFIED", c.healthy_green),
-        Some((Verdict::Warn, _)) => ("▲", "WARN", c.spike_amber),
-        Some((Verdict::Anomaly, _)) => ("×", "ANOMALY", c.nan_vermilion),
-        None if s.scene.ledger => ("·", "checking…", c.ink_muted),
-        None => ("●", "Can I Trust This Run?", c.ink_primary),
-    };
-    let attempts = detail.attempts.len();
-    let writers = detail.writers.len();
-    let view_tag = match s.scene.view {
-        ViewName::Lineage => "Lineage",
-        ViewName::Execution => "Execution",
-        ViewName::AllAttempts => "AllAttempts",
-    };
-
-    let mut left = row()
-        .items_center()
-        .gap(8.0)
-        .min_w(0.0)
-        .shrink()
-        .child(
-            row()
-                .key("btn-ledger")
-                .role("button")
-                .h(16.0)
-                .px(6.0)
-                .items_center()
-                .fill(if s.scene.ledger { c.bg_selected } else { c.bg_canvas })
-                .border(1.0, if s.scene.ledger { c.accent_active } else { c.hairline })
-                .hover(c.bg_hover)
-                .on_press(|s: &mut AppState| {
-                    s.scene.ledger = !s.scene.ledger;
-                    s.mark_dirty();
-                })
-                .child(text(format!("{v_glyph} {v_word} [Ledger (i)]")).font(font::TICK).color(v_col)),
-        )
-        .child(
-            text(format!("view={view_tag} · {attempts} attempts · {writers} writers"))
-                .font(font::TICK)
-                .color(c.ink_secondary),
-        );
+    let mut chips = row().key("run-context-chips").gap(6.0).items_center().min_w(0.0).shrink().clip_x();
+    let mut has_chips = false;
 
     if let Some(parent) = &detail.parent {
-        left = left.child(
-            text(format!("↳ fork {} @ {}", parent.name, format::steps(parent.link.fork_step)))
-                .font(font::TICK)
-                .color(c.annotation_cyan)
-                .truncate(),
+        let d_fork = detail.clone();
+        let fork_step = parent.link.fork_step;
+        chips = chips.child(
+            row()
+                .key("btn-fork-mark")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    s.scene.zoom_to(Viewport::around(fork_step, 200), &d_fork);
+                    s.mark_dirty();
+                })
+                .child(text(format!("fork@{}", format::steps(fork_step))).font(font::TICK).color(c.annotation_cyan)),
         );
+        has_chips = true;
     }
 
-    let right = row()
-        .items_center()
-        .gap(8.0)
-        .child(text(format!("▲ {spikes} spikes")).font(font::TICK).color(if spikes > 0 {
-            c.spike_amber
+    let rewinds: Vec<i64> = detail.attempts.iter().filter_map(|a| a.abandoned_from).collect();
+    if !rewinds.is_empty() {
+        let d_rew = detail.clone();
+        let lbl = if rewinds.len() == 1 {
+            format!("rewind@{}", format::steps(rewinds[0]))
         } else {
-            c.ink_muted
-        }))
-        .child(text(format!("⚠ {nans} NaNs")).font(font::TICK).color(if nans > 0 {
-            c.nan_vermilion
-        } else {
-            c.ink_muted
-        }));
+            format!("{} rewinds", rewinds.len())
+        };
+        chips = chips.child(
+            row()
+                .key("btn-rewind-mark-0")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(move |s: &mut AppState| {
+                    let step = rewinds[s.rewind_cycle % rewinds.len()];
+                    s.rewind_cycle = s.rewind_cycle.wrapping_add(1);
+                    s.scene.open_rewind(step, &d_rew);
+                    s.mark_dirty();
+                })
+                .child(text(lbl).font(font::TICK).color(c.spike_amber)),
+        );
+        has_chips = true;
+    }
 
-    row()
-        .key("run-trust-strip")
-        .w_full()
-        .h(size::TRUST)
-        .px(8.0)
-        .justify_between()
-        .items_center()
-        .fill(c.bg_panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
-        .child(left)
-        .child(right)
+    let (_, spikes, nans) = s.derived.run.hits_counts;
+    let hits_loaded = s.session.hits_loaded();
+    let more = if spikes + nans >= trk_viz_scene::anomaly::LIMIT { "+" } else { "" };
+    if hits_loaded && spikes > 0 {
+        chips = chips.child(
+            row()
+                .key("btn-anom-spikes")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(|s: &mut AppState| {
+                    s.scene.kinds = Kinds::Spikes;
+                    s.scene.anomaly_filter.clear();
+                    s.go(Screen::Routing);
+                })
+                .child(
+                    text(format!(
+                        "▲ {}{more} spike{}",
+                        format::steps(spikes as i64),
+                        if spikes == 1 { "" } else { "s" }
+                    ))
+                    .font(font::TICK)
+                    .color(c.spike_amber),
+                ),
+        );
+        has_chips = true;
+    }
+    if hits_loaded && nans > 0 {
+        chips = chips.child(
+            row()
+                .key("btn-anom-nans")
+                .role("button")
+                .px(5.0)
+                .h(18.0)
+                .items_center()
+                .hover(c.bg_hover)
+                .on_press(|s: &mut AppState| {
+                    s.scene.kinds = Kinds::Nans;
+                    s.scene.anomaly_filter.clear();
+                    s.go(Screen::Routing);
+                })
+                .child(
+                    text(format!("⚠ {}{more} NaN{}", format::steps(nans as i64), if nans == 1 { "" } else { "s" }))
+                        .font(font::TICK)
+                        .color(c.nan_vermilion),
+                ),
+        );
+        has_chips = true;
+    }
+    if has_chips {
+        bar = bar.child(chips);
+    }
+
+    let health_arg = match s.session.health() {
+        Ok(h) => Ok(h.map(std::sync::Arc::as_ref)),
+        Err(_) => Err(()),
+    };
+    let pill = ledger::trust_pill(detail, health_arg, hits_loaded, spikes, nans, s.now_ms);
+    let trust_col = match pill.tone {
+        Tone::Good => c.healthy_green,
+        Tone::Warn => c.spike_amber,
+        Tone::Bad => c.nan_vermilion,
+        Tone::Plain => c.ink_secondary,
+        Tone::Quiet => c.ink_muted,
+    };
+
+    bar.child(
+        row()
+            .key("btn-ledger")
+            .role("button")
+            .h(20.0)
+            .px(8.0)
+            .items_center()
+            .radius(radius::CONTROL)
+            .fill(if s.scene.ledger { c.accent_tint } else { c.bg_canvas })
+            .border(1.0, if s.scene.ledger { c.accent_active } else { c.hairline_strong })
+            .hover(c.bg_hover)
+            .on_press(|s: &mut AppState| {
+                s.scene.ledger = !s.scene.ledger;
+                s.mark_dirty();
+            })
+            .child(text(pill.label).font(font::TICK).color(trust_col)),
+    )
 }
 
 fn metric_tree_sidebar(s: &AppState, c: &Colors) -> El {
@@ -297,19 +329,27 @@ fn metric_tree_sidebar(s: &AppState, c: &Colors) -> El {
         .fill(c.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(
-            row().w_full().h(20.0).px(5.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.tree_search_edit, font::TICK)
-                    .key("tree-search")
-                    .label("Search metrics")
-                    .placeholder("Filter metrics…", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.tree_search_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.tree_search = s.tree_search_edit.text.clone();
-                        s.mark_dirty();
-                    }),
-            ),
+            row()
+                .w_full()
+                .h(20.0)
+                .px(5.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
+                .child(
+                    text_input(&s.tree_search_edit, font::TICK)
+                        .key("tree-search")
+                        .label("Search metrics")
+                        .placeholder("Filter metrics…", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.tree_search_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.tree_search = s.tree_search_edit.text.clone();
+                            s.mark_dirty();
+                        }),
+                ),
         );
 
     let mut list =
@@ -573,7 +613,7 @@ fn docked_heatmap(s: &AppState, c: &Colors) -> El {
                 .child(text(peak_note.unwrap_or_default()).font(font::TICK).color(c.spike_amber)),
         );
 
-    // Colormap switch + legend ramp.
+    // Legend ramp (colormap selection lives in Settings → Appearance & Display ▾).
     let (lo_s, hi_s) = s
         .derived
         .run
@@ -591,26 +631,7 @@ fn docked_heatmap(s: &AppState, c: &Colors) -> El {
                     .pixels(&s.derived.run.ramp_pixels)
                     .image_filter(ImageFilter::Nearest),
             )
-            .child(text(hi_s).font(font::READOUT).color(c.ink_muted))
-            .child(
-                row()
-                    .key("btn-dock-cmap")
-                    .role("button")
-                    .px(5.0)
-                    .h(15.0)
-                    .items_center()
-                    .border(1.0, c.hairline)
-                    .hover(c.bg_hover)
-                    .on_press(|s: &mut AppState| {
-                        s.scene.colormap = match s.scene.colormap {
-                            Colormap::Inferno => Colormap::Viridis,
-                            Colormap::Viridis => Colormap::LogRatio,
-                            Colormap::LogRatio => Colormap::Inferno,
-                        };
-                        s.mark_dirty();
-                    })
-                    .child(text(s.scene.colormap.name()).font(font::READOUT).color(c.ink_secondary)),
-            ),
+            .child(text(hi_s).font(font::READOUT).color(c.ink_muted)),
     );
 
     let layers = &s.derived.run.heatmap_layers;
@@ -691,7 +712,7 @@ fn ledger_drawer(l: &Ledger, c: &Colors) -> El {
                             s.scene.ledger = false;
                             s.mark_dirty();
                         })
-                        .child(text("[×]").font(font::MONO).color(c.ink_secondary)),
+                        .child(text("×").font(font::MONO).color(c.ink_secondary)),
                 ),
         );
 
@@ -734,7 +755,7 @@ fn ledger_drawer(l: &Ledger, c: &Colors) -> El {
                             s.scene.ledger = false;
                             s.go(trk_viz_scene::link::Screen::Routing);
                         })
-                        .child(text("[→]").font(font::TICK).color(c.accent_active)),
+                        .child(text("→").font(font::TICK).color(c.accent_active)),
                 );
             }
             list = list.child(r);
@@ -764,13 +785,18 @@ fn ledger_drawer(l: &Ledger, c: &Colors) -> El {
                     row()
                         .key("btn-copy-ledger-cli")
                         .role("button")
-                        .px(5.0)
+                        .px(7.0)
+                        .h(18.0)
+                        .items_center()
+                        .radius(radius::CONTROL)
+                        .fill(c.bg_canvas)
+                        .border(1.0, c.hairline_strong)
                         .hover(c.bg_hover)
                         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                             tx.copy(cli_copy.clone());
                             s.set_toast("Copied CLI health command");
                         })
-                        .child(text("[Copy CLI]").font(font::READOUT).color(c.ink_primary)),
+                        .child(text("Copy CLI").font(font::READOUT).color(c.ink_primary)),
                 ),
         )
         .child(text(l.cli.as_str()).font(font::READOUT).color(c.ink_secondary).wrap());

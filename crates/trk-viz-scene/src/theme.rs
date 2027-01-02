@@ -35,6 +35,7 @@ pub struct Palette {
     pub ink_muted: Rgba,
 
     pub accent_active: Rgba,
+    pub accent_tint: Rgba,
     pub spike_amber: Rgba,
     pub nan_vermilion: Rgba,
     pub annotation_cyan: Rgba,
@@ -56,11 +57,10 @@ pub struct Palette {
 
 /// Bar heights and gutters, in points.
 pub mod size {
-    pub const TOP_BAR: f32 = 28.0;
+    pub const TOP_BAR: f32 = 32.0;
     pub const FOOTER: f32 = 22.0;
     pub const TOOLBAR: f32 = 26.0;
-    pub const SCRUBBER: f32 = 22.0;
-    pub const TRUST: f32 = 20.0;
+    pub const SCRUBBER: f32 = 28.0;
     pub const FLEET_STRIP: f32 = 20.0;
     pub const TABLE_HEADER: f32 = 24.0;
     pub const TABLE_ROW: f32 = 22.0;
@@ -72,6 +72,16 @@ pub mod size {
     pub const GUTTER_RIGHT: f32 = 6.0;
     pub const COLOR_BAR: f32 = 14.0;
     pub const PAD: f32 = 6.0;
+}
+
+/// Shared corner radii (Zed-inspired flat wireframe geometry).
+pub mod radius {
+    /// Standard interactive controls: buttons, inputs, segmented controls, keycaps.
+    pub const CONTROL: f32 = 4.0;
+    /// Compact inline badges, swatches, and tight toolbar pills.
+    pub const COMPACT: f32 = 2.0;
+    /// Flat toggle switch track pill.
+    pub const PILL: f32 = 12.0;
 }
 
 impl Palette {
@@ -93,6 +103,7 @@ impl Palette {
         ink_muted: rgb(0x6B, 0x74, 0x84),     // #6B7484
 
         accent_active: rgb(0x3B, 0x82, 0xF6),        // #3B82F6
+        accent_tint: rgb(0x17, 0x25, 0x54),          // #172554
         spike_amber: rgb(0xF5, 0x9E, 0x0B),          // #F59E0B
         nan_vermilion: rgb(0xEF, 0x44, 0x44),        // #EF4444
         annotation_cyan: rgb(0x22, 0xD3, 0xEE),      // #22D3EE
@@ -135,6 +146,7 @@ impl Palette {
         ink_muted: rgb(0x88, 0x92, 0xA2),     // #8892A2
 
         accent_active: rgb(0x25, 0x63, 0xEB),        // #2563EB
+        accent_tint: rgb(0xDB, 0xEA, 0xFE),          // #DBEAFE
         spike_amber: rgb(0xB4, 0x53, 0x09),          // #B45309
         nan_vermilion: rgb(0xDC, 0x26, 0x26),        // #DC2626
         annotation_cyan: rgb(0x0E, 0x74, 0x90),      // #0E7490
@@ -187,7 +199,7 @@ mod tests {
     #[test]
     fn text_and_marks_stay_readable_in_both_themes() {
         for t in [&Palette::DARK, &Palette::LIGHT] {
-            for bg in [t.bg_canvas, t.bg_panel, t.bg_row_alt, t.bg_hover, t.bg_selected] {
+            for bg in [t.bg_canvas, t.bg_panel, t.bg_row_alt, t.bg_hover, t.bg_selected, t.accent_tint] {
                 assert!(contrast(t.ink_primary, bg) >= 4.5);
                 assert!(contrast(t.ink_secondary, bg) >= 4.5);
             }

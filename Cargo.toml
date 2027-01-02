@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 trk-core = { path = "crates/trk-core" }
+trk-client = { path = "crates/trk-client" }
 trk-store = { path = "crates/trk-store" }
 trk-compat = { path = "compat" }
 trk-server = { path = "crates/trk-server" }

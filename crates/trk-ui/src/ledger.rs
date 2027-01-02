@@ -1,4 +1,4 @@
-//! `[Can I Trust This Run?]`: the run's integrity ledger, below the trust strip.
+//! Run integrity ledger drawer, anchored below the run context bar.
 
 use crate::{
     app::Cx,
@@ -59,6 +59,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         snapshot,
         live: cx.scene.snap.is_none(),
         mode: &mode,
+        data_dir: cx.local.data_dir.as_deref(),
         project: cx.scene.project.as_deref().unwrap_or_default(),
         several,
         now_ms: cx.now_ms,
@@ -72,8 +73,8 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         text.size().x <= WIDTH - 2.0 - 2.0 * size::PAD - 10.0
     };
     let small = [font::tick(), font::readout()].into_iter().find(fits);
-    let command = match l.cli.split_once(" --snap ") {
-        Some((a, b)) if small.is_none() => vec![a.to_owned(), format!("    --snap {b}")],
+    let command = match l.cli.split_once(" --snap=") {
+        Some((a, b)) if small.is_none() => vec![a.to_owned(), format!("    --snap={b}")],
         _ => vec![l.cli.clone()],
     };
     let command_font = small.unwrap_or(font::tick());
@@ -94,7 +95,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         let mut head = Bar::new(ui, t, row(HEAD));
         head.text(Side::Left, Spans::new("RUN INTEGRITY LEDGER", font::small(), t.ink_primary));
         close |= head
-            .button(Side::Right, "close ledger", Spans::new("[×]", font::mono(), t.ink_secondary))
+            .button(Side::Right, "close ledger", Spans::new("×", font::mono(), t.ink_secondary))
             .is_some_and(|r| r.clicked());
         head.gap(Side::Right, 6.0);
         let (glyph, word, ink) = match l.verdict {
@@ -119,7 +120,7 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
             let mut room = from(value);
             if l.inspect.is_some() {
                 let mut bar = Bar::new(ui, t, r);
-                let button = bar.button(Side::Right, l.label, mono("[Inspect →]", t.ink_primary));
+                let button = bar.chip(Side::Right, l.label, mono("Inspect →", t.ink_primary), false);
                 if let Some(b) = button {
                     room.max.x = b.rect.left();
                     clicked = b.on_hover_text("open these in the anomaly table").clicked();
@@ -204,12 +205,13 @@ pub fn show(cx: &mut Cx<'_>, ui: &Ui, d: &RunDetail, at: Pos2) {
         section(ui, "AGENT / CLI VERIFICATION", at);
         let mut bar = Bar::new(ui, t, at);
         // Right to left.
-        for (name, text) in [("[Copy SQL]", CHECK), ("[Copy CLI]", &l.cli), ("[Copy MCP]", &l.mcp)] {
-            if let Some(b) = bar.button(Side::Right, name, mono(name, t.ink_primary))
+        for (name, text) in [("Copy SQL", CHECK), ("Copy CLI", &l.cli), ("Copy MCP", &l.mcp)] {
+            if let Some(b) = bar.chip(Side::Right, name, mono(name, t.ink_primary), false)
                 && b.on_hover_text(text).clicked()
             {
-                copy = Some((text.to_owned(), name == "[Copy SQL]"));
+                copy = Some((text.to_owned(), name == "Copy SQL"));
             }
+            bar.gap(Side::Right, 4.0);
         }
         let at = row(COMMAND + LINE * (command.len() - 1) as f32).shrink2(vec2(size::PAD, 1.0));
         ui.painter().rect_filled(at, 0.0, t.bg_input);

@@ -156,11 +156,11 @@ The browser's address always holds the current view, and the desktop app takes t
 | `sweep` | `1` opens the profiler and runs the A/B sweep once the run is on screen |
 | `q`, `sort` | the runs filter, and a column as in `loss:asc` |
 | `snap` | a pinned snapshot, so every number stays the same |
-| `theme`, `compute`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `webgl2` to try the fallback |
+| `theme`, `compute`, `telemetry`, `renderer` | `dark` or `light`; `auto` (default), `gpu` or `cpu`; `1` shows the developer render telemetry footer; `webgl2` to try the fallback |
 
-`?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
+`?` shows the keys of a screen. The main ones are `1` to `7` for the screens, `,` / `Ctrl+,` for Settings (theme, heatmap palette, compute backend, snapshot pin, developer telemetry footer), `Shift+S` for SQL, `/` to filter, `v` for the view, `b` for
 the five ranks that stray furthest, `h` for the heatmap, `i` for the integrity ledger, `g` to compute on `Auto`, the GPU or the CPU, `Shift+P` for
-the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else.
+the profiler, `Shift+T` for the theme and `Ctrl+K` for everything else. The intended UI layout and design tokens are tracked in OpenPencil at [`design/trk-ui.fig`](../design/trk-ui.fig) ([`design/DESIGN.md`](../design/DESIGN.md)).
 
 To compare runs, check them in the table and press `4`. Runs that share history are lined up at their fork, where
 `Δ=0`; `a` switches to steps or tokens. Below every plot is `B − A`, green where B is better. `div@` marks where B
@@ -193,9 +193,9 @@ in Rust. The same kernels also run on the CPU. `Auto` picks one of them for ever
 | Curves only, desktop | from 4,096 points | below 2,048 |
 | Curves only, browser | from 512 points | below 256 |
 
-In between it stays where it was, so zooming does not flicker. The footer shows the choice, as in `Auto→GPU`, and the
+In between it stays where it was, so zooming does not flicker. The opt-in render telemetry footer (enable in **Settings → Developer** via `,` / `Ctrl+,`, or pass `?telemetry=1`) shows the choice, as in `Auto→GPU`, and the
 profiler (`Shift+P`) the reason, as in `Auto→GPU (47,830 pts >= 4k)`. Its A/B sweep times both on the screen you are on: one
-run, or a comparison. Without WebGPU everything runs on the CPU and the page says so.
+run, or a comparison. Without WebGPU everything runs on the CPU and Settings says so.
 
 The input stays on the GPU: a frame without changes uploads nothing, and a pan only a few hundred bytes per plot. While a run is live its curves
 follow within about two seconds. Its counts and maxima in the table of runs are updated when data is sealed,
@@ -235,11 +235,40 @@ Without `step`, the newest is used. `GET /tables` of a project lists which runs 
 
 Build with `cargo build --release -p trk-cli --features compat` to accept scalar logs from existing training scripts. See the [compatibility guide](../spec/compatibility.md).
 
+## Log from Rust & offline sync
+
+`trk-client` provides a disk-backed, non-blocking, crash-safe Rust logging client (`spec/clients.md`). Every `log()` call appends a sequenced, BLAKE3-checksummed frame to an append-only local WAL (`spool.wal`, not compacted automatically) without touching the network, while a dedicated background thread uploads binary `TRKB` batches on the configured `flush_interval` cadence with exponential backoff, `Retry-After` handling, and Unix fork isolation.
+
+Each active writer holds an exclusive `spool.lock` on its directory. For multi-rank jobs writing to the same run, give every rank the **same explicit** `client_attempt_token` (e.g. a job/attempt ID shared across ranks — do not reuse `ClientConfig::new`'s auto-generated token), a **unique** `writer_label` (e.g. `rank-0`, `rank-1`), and its own `spool_dir`, and call `close()` on non-leader ranks so only rank 0 marks the run `finished`:
+
+```rust
+use std::time::Duration;
+use trk_client::{ClientConfig, RunHandle};
+
+let mut cfg = ClientConfig::new("http://127.0.0.1:8080", "east", "my-run", "./spool/my-run/rank-0");
+cfg.client_attempt_token = "job-42-attempt-1".into(); // share across all ranks of one attempt
+cfg.writer_label = "rank-0".into();                   // unique per rank
+let run = RunHandle::open(cfg)?;
+run.log(0, &[("train/loss", 2.45), ("train/lr", 3e-4)])?;
+run.finish(Duration::from_secs(10))?;                 // non-leader ranks call run.close(...)
+```
+
+If a training process crashes (`kill -9`) or runs offline while the server is unreachable, replay the local spool idempotently with `trk sync`. Passing `--server` (or setting `TRK_SERVER`) overrides the server URL recorded in `meta.json`:
+
+```sh
+trk sync ./spool/my-run/rank-0 --server http://127.0.0.1:8080 --finish
+```
+
+Two offline attempt-ordering notes:
+- If an attempt ran completely offline (never reached the server) and the same spool is later resumed with a new `client_attempt_token` from an earlier checkpoint, the offline backlog is uploaded under the newer attempt token so the older token is never registered after the newer one; any abandoned steps past the rewind point remain visible until the newer attempt passes them.
+- When syncing separate spool directories that belong to different attempts of the same run, run `trk sync` on older attempts before newer ones so an older token is not registered after a newer one. Never go back to an earlier `client_attempt_token`. For wall-clock metrics across multiple ranks sharing one token, the first rank to register the attempt sets its `started_at`, so open ranks together (or let the earliest rank register first). For legacy servers that do not return a `store_id`, keep using a single URL for that server.
+
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
 | `trk-core` | Types, the binary batch format, Arrow schemas, metric grouping. Also builds for `wasm32` |
+| `trk-client` | Disk-backed, non-blocking, crash-safe Rust logging client (`spool.wal` + `TRKB` uploader + fork recovery) |
 | `trk-store` | Catalogs, WAL, Parquet segments, pyramids, queries, seeder, checks. Nothing above it sees SQL or a file |
 | `trk-sql` | The read-only SQL engine: DataFusion over tables built from `trk-store`. Never part of the web build |
 | `trk-compat` | Client protocol translation for scalar logging |

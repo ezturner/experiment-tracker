@@ -4627,6 +4627,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -5734,11 +5736,35 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "trk-client",
  "trk-core",
  "trk-mcp",
  "trk-server",
  "trk-sql",
  "trk-store",
+]
+
+[[package]]
+name = "trk-client"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "axum",
+ "blake3",
+ "libc",
+ "reqwest 0.13.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.28",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "trk-core",
+ "trk-server",
+ "trk-store",
+ "url",
 ]
 
 [[package]]

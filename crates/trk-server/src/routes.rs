@@ -178,6 +178,7 @@ async fn stats(State(app): State<Shared>) -> Json<Value> {
         "mode": app.store.mode.as_str(),
         "version": env!("CARGO_PKG_VERSION"),
         "instance": app.instance,
+        "store_id": app.store.store_id,
         "uptime_ms": app.started.elapsed().as_millis() as u64,
         "engine": app.store.metrics.stats(),
         "queries": {

@@ -125,6 +125,7 @@ fn cors(options: &Options) -> CorsLayer {
             header::CONTENT_TYPE,
             header::IF_MATCH,
             HeaderName::from_static(headers::COMPRESSION),
+            HeaderName::from_static(headers::STORE_ID),
         ])
         .expose_headers(headers::ALL.map(HeaderName::from_static))
         .max_age(Duration::from_secs(600))

@@ -13,8 +13,9 @@ use trk_core::{
 };
 use trk_viz_data::{Failure, series::median};
 use trk_viz_scene::{
+    evals::{EvalMode, EvalSort},
     format,
-    link::{Compute, ComputePolicy, Kinds, Screen, Theme},
+    link::{Align, BandMode, Colormap, Compute, ComputePolicy, Kinds, Screen},
     timing::{Quantiles, SweepResult, ratio},
 };
 
@@ -27,93 +28,100 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut bar = Bar::new(ui, t, r);
         bar.text(Side::Left, Spans::new("trk", font::brand(), t.ink_primary));
 
-        if cx.gpu.compute {
-            bar.gap(Side::Right, 6.0);
-            let now = cx.scene.chosen_compute();
-            let items = ComputePolicy::ALL.map(|c| {
-                let name = ["Auto", "GPU", "CPU"][c as usize];
-                (c, Spans::new(name, font::ui(), if c == now { t.ink_primary } else { t.ink_secondary }))
-            });
-            // Where the footer has the live route, this has the choice.
-            if let Some(c) = bar.segments(Side::Right, "compute", &items, |c| c == now) {
-                cx.scene.choose_compute(c);
+        // Right actions (Zed / Linear quiet header): Settings | Display ▾ | SQL | (pinned snap)
+        let in_settings = cx.scene.settings;
+        let settings_ink = if in_settings { t.ink_primary } else { t.ink_secondary };
+        let settings_galley = Spans::new("Settings", font::ui(), settings_ink).galley(bar.ui.painter());
+        if let Some(btn_r) = bar.take(Side::Right, settings_galley.size().x.ceil() + 24.0) {
+            let resp = bar
+                .click(btn_r, "settings")
+                .on_hover_text("Appearance, compute, workspace & developer settings (Ctrl ,)");
+            if in_settings {
+                let face = btn_r.shrink2(vec2(0.0, 3.0));
+                bar.ui.painter().rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
+                let line = Rect::from_min_max(
+                    pos2(btn_r.left() + 4.0, btn_r.bottom() - 2.0),
+                    pos2(btn_r.right() - 4.0, btn_r.bottom()),
+                );
+                bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
             }
-            bar.gap(Side::Right, 4.0);
-        } else {
-            // One word where every point counts; the footer has the rest.
-            let name = match cx.gpu.backend {
-                _ if r.width() < 1180.0 => "CPU",
-                "WebGL2" => "CPU WASM · WebGL2",
-                _ => "CPU Rust · no compute",
-            };
-            let label = Spans::new("[", font::mono(), t.ink_muted)
-                .then("○", font::mono(), t.ink_secondary)
-                .then(format!(" {name}"), font::mono(), t.ink_muted)
-                .then("]", font::mono(), t.ink_muted);
-            if let Some(r) = bar.button(Side::Right, "compute", label) {
-                r.on_hover_text(format!("{} has no compute shaders: the CPU runs the kernels", cx.gpu.backend));
+            let gear_center = pos2(btn_r.left() + 11.0, btn_r.center().y);
+            paint::gear(bar.ui.painter(), gear_center, 5.2, if in_settings { t.accent_active } else { settings_ink });
+            let at = pos2(btn_r.left() + 20.0, btn_r.center().y - settings_galley.size().y * 0.5);
+            bar.ui.painter().galley(paint::snap(bar.ui.painter(), at), settings_galley, egui::Color32::PLACEHOLDER);
+            if resp.clicked() {
+                cx.scene.toggle_settings();
+            }
+        }
+        if !in_settings && cx.scene.screen.has_display_options() {
+            bar.separator(Side::Right);
+            let disp_ink = if cx.scene.display_menu { t.ink_primary } else { t.ink_secondary };
+            if let Some(r) = bar.button(Side::Right, "display", Spans::new("Display ▾", font::ui(), disp_ink)) {
+                if cx.scene.display_menu {
+                    let line = Rect::from_min_max(
+                        pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
+                        pos2(r.rect.right() - 4.0, r.rect.bottom()),
+                    );
+                    bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
+                }
+                if r.on_hover_text("View and overlay options for this screen").clicked() {
+                    cx.scene.display_menu = !cx.scene.display_menu;
+                    if cx.scene.display_menu {
+                        cx.scene.close_settings();
+                    }
+                }
             }
         }
         bar.separator(Side::Right);
-        if let Some(r) = bar.take(Side::Right, 22.0) {
-            let response = bar.click(r, "theme").on_hover_text("dark / light (Shift T)");
-            let p = bar.ui.painter();
-            let ink = if response.hovered() { t.ink_primary } else { t.ink_secondary };
-            if cx.scene.theme == Theme::Dark {
-                let back = if response.hovered() { t.bg_hover } else { t.bg_panel };
-                paint::moon(p, r.center(), 4.5, ink, back);
-            } else {
-                place(p, r, Align2::CENTER_CENTER, Spans::new("☀", font::mono(), ink));
-            }
-            if response.clicked() {
-                cx.scene.toggle_theme();
-            }
-        }
-        bar.separator(Side::Right);
-        let mode = cx.session.projects().map_or("", |p| match p.mode.as_str() {
-            "local" => "PG+Local",
-            "cluster" => "Cluster",
-            _ => "Mem/File",
-        });
-        let source = if cx.local.direct { format!("{mode} · direct") } else { mode.into() };
-        bar.text(Side::Right, Spans::new(source, font::ui(), t.ink_muted));
-        bar.separator(Side::Right);
-        let ink = if cx.scene.sql.open { t.ink_primary } else { t.ink_secondary };
-        if let Some(r) = bar.button(Side::Right, "sql", Spans::new("[SQL]", font::ui(), ink)) {
-            if cx.scene.sql.open {
+        let sql_on = !in_settings && cx.scene.sql.open;
+        let sql_ink = if sql_on { t.ink_primary } else { t.ink_secondary };
+        if let Some(r) = bar.button(Side::Right, "sql", Spans::new("SQL", font::ui(), sql_ink)) {
+            if sql_on {
                 let line = Rect::from_min_max(
                     pos2(r.rect.left() + 4.0, r.rect.bottom() - 2.0),
                     pos2(r.rect.right() - 4.0, r.rect.bottom()),
                 );
                 bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
             }
-            if r.on_hover_text("ask with SQL, read-only (Shift S)").clicked() {
-                crate::sql::toggle(cx.scene, cx.local);
+            if r.on_hover_text("Ask with SQL, read-only (Shift S)").clicked() {
+                if in_settings {
+                    cx.scene.close_settings();
+                    if !cx.scene.sql.open {
+                        crate::sql::toggle(cx.scene, cx.local);
+                    }
+                } else {
+                    crate::sql::toggle(cx.scene, cx.local);
+                }
+            }
+        }
+        if let Some(snap) = cx.scene.snap {
+            bar.separator(Side::Right);
+            let label = Spans::new(format!("snap={snap} ×"), font::mono(), t.spike_amber);
+            if bar
+                .button(Side::Right, "unpin_snap", label)
+                .is_some_and(|r| r.on_hover_text("Pinned snapshot — click to resume live updates").clicked())
+            {
+                cx.scene.snap = None;
+                cx.session.refresh_run();
             }
         }
         bar.separator(Side::Left);
 
-        // Tabs and toggles keep their room. Below 1200 px, compact tab names so the 28 px top bar never wraps.
+        // Clean screen tabs without `1:`..`7:` numeric prefixes (1-7 hotkeys remain active).
         let on_run = cx.scene.screen.has_run();
-        let views = matches!(cx.scene.screen, Screen::Run | Screen::Routing);
-        let compact = r.width() < 1200.0;
+        let compact = r.width() < 1100.0;
         let tabs = Screen::ALL.map(|s| {
             let label = if compact { s.short_name() } else { s.name() };
-            (s, format!("{}:{label}", s.digit()))
+            (s, label)
         });
         let width = |ui: &Ui, s: &str| Spans::new(s, font::ui(), t.ink_primary).galley(ui.painter()).size().x;
-        let mut need: f32 = tabs.iter().map(|(_, name)| width(bar.ui, name) + TAB).sum::<f32>() + 18.0;
-        let segments = 9.0 + ["Lineage", "Exec", "All"].iter().map(|n| width(bar.ui, n).ceil() + 12.0).sum::<f32>();
-        let views = views && bar.room() - need - segments > SELECTOR;
-        if views {
-            need += segments;
-        }
+        let need: f32 = tabs.iter().map(|(_, name)| width(bar.ui, name) + TAB).sum::<f32>() + 18.0;
         if let Some(name) = selector(cx, bar.ui, on_run, bar.room() - need)
             && let Some(r) = bar.button(Side::Left, "selector", name)
         {
             let (project, run) = (cx.scene.project.as_deref().unwrap_or("…"), cx.scene.run.as_deref());
             let full = run.filter(|_| on_run).map_or(project.into(), |r| format!("{project} / {r}"));
-            if r.on_hover_text(format!("{full}\ngo to a run (Ctrl K)")).clicked() {
+            if r.on_hover_text(format!("{full}\nGo to a run (Ctrl K)")).clicked() {
                 cx.open_palette();
             }
         }
@@ -121,10 +129,14 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
 
         for (i, (screen, name)) in tabs.iter().enumerate() {
             let on = cx.scene.screen == *screen;
-            let ink = if on { t.ink_primary } else { t.ink_secondary };
-            let galley = Spans::new(name, font::ui(), ink).galley(bar.ui.painter());
+            let ink = if on && !in_settings { t.ink_primary } else { t.ink_secondary };
+            let galley = Spans::new(*name, font::ui(), ink).galley(bar.ui.painter());
             let Some(tab) = bar.take(Side::Left, galley.size().x + TAB) else { continue };
-            let response = bar.click(tab, ("tab", i));
+            let response = bar.click(tab, ("tab", i)).on_hover_text(format!("{} ({})", screen.name(), screen.digit()));
+            if on && !in_settings {
+                let face = tab.shrink2(vec2(1.0, 3.0));
+                bar.ui.painter().rect_filled(face, crate::theme::radius::CONTROL, t.accent_tint);
+            }
             let at = tab.center() - galley.size() / 2.0;
             bar.ui.painter().galley(paint::snap(bar.ui.painter(), at), galley, t.ink_primary);
             if on {
@@ -132,25 +144,11 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
                     pos2(tab.left() + 4.0, tab.bottom() - 2.0),
                     pos2(tab.right() - 4.0, tab.bottom()),
                 );
-                bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
+                let bar_color = if in_settings { t.hairline_strong } else { t.accent_active };
+                bar.ui.painter().rect_filled(line, 0.0, bar_color);
             }
             if response.clicked() {
                 cx.go(*screen);
-            }
-        }
-        if views {
-            bar.separator(Side::Left);
-            let label = |v: ViewName, name: &str| {
-                (v, Spans::new(name, font::ui(), if cx.scene.view == v { t.ink_primary } else { t.ink_secondary }))
-            };
-            let items = [
-                label(ViewName::Lineage, "Lineage"),
-                label(ViewName::Execution, "Exec"),
-                label(ViewName::AllAttempts, "All"),
-            ];
-            let now = cx.scene.view;
-            if let Some(v) = bar.segments(Side::Left, "view", &items, |v| v == now) {
-                cx.scene.view = v;
             }
         }
     });
@@ -158,8 +156,6 @@ pub fn top_bar(cx: &mut Cx<'_>, ui: &mut Ui) {
 
 /// Space around the name of a tab.
 const TAB: f32 = 14.0;
-/// What the run's name can do with at least.
-const SELECTOR: f32 = 150.0;
 
 /// `project / run ▾` in at most `room`: without the project first, then with the end of the run cut off.
 fn selector(cx: &Cx<'_>, ui: &Ui, on_run: bool, room: f32) -> Option<Spans> {
@@ -222,7 +218,7 @@ pub fn problem(cx: &mut Cx<'_>, ui: &mut Ui) {
         let mut bar = Bar::new(ui, t, r);
         let ink = if p.failure.is_temporary() { t.spike_amber } else { t.nan_vermilion };
         if bar
-            .button(Side::Right, "retry", Spans::new("[Retry Now]", font::ui(), t.ink_primary))
+            .chip(Side::Right, "retry", Spans::new("Retry Now", font::small(), t.ink_primary), false)
             .is_some_and(|r| r.clicked())
         {
             cx.session.retry();
@@ -259,7 +255,7 @@ pub fn missing_run(cx: &mut Cx<'_>, ui: &mut Ui) {
                 place(ui.painter(), line(0.0), Align2::LEFT_CENTER, Spans::new(text, font::mono(), t.nan_vermilion));
                 let mut bar = Bar::new(ui, t, line(1.0));
                 if bar
-                    .button(Side::Left, "back", Spans::new("[Back to Runs (1)]", font::ui(), t.ink_primary))
+                    .chip(Side::Left, "back", Spans::new("Back to Runs (1)", font::small(), t.ink_primary), false)
                     .is_some_and(|r| r.clicked())
                 {
                     cx.go(Screen::Runs);
@@ -299,7 +295,9 @@ pub fn stand_in(cx: &mut Cx<'_>, ui: &mut Ui, what: &str) {
         let mut bar = Bar::new(ui, t, r);
         let mono = |s: &str, c| Spans::new(s, font::mono(), c);
         let small = |s: &str| Spans::new(s, font::small(), t.ink_muted);
-        if bar.button(Side::Right, "keep", mono("[Open Its Curves (2)]", t.ink_secondary)).is_some_and(|b| b.clicked())
+        if bar
+            .chip(Side::Right, "keep", Spans::new("Open Its Curves (2)", font::small(), t.ink_secondary), false)
+            .is_some_and(|b| b.clicked())
         {
             cx.scene.keep_stand_in();
             cx.go(Screen::Run);
@@ -308,9 +306,8 @@ pub fn stand_in(cx: &mut Cx<'_>, ui: &mut Ui, what: &str) {
         bar.text(Side::Left, mono(&missing, t.ink_secondary));
         bar.text(Side::Left, small(&format!("  logged no {what} · showing  ")));
         let now = cx.scene.run.clone().unwrap_or_default();
-        let label =
-            mono("[", t.ink_muted).then(&now, font::mono(), t.ink_primary).then(" ▾]", font::mono(), t.ink_muted);
-        if let Some(b) = bar.button(Side::Left, "other run", label)
+        let label = mono(&now, t.ink_primary).then(" ▾", font::mono(), t.ink_muted);
+        if let Some(b) = bar.chip(Side::Left, "other run", label, false)
             && b.clicked()
         {
             cx.local.open_menu(Menu::Run, b.rect.left_bottom());
@@ -344,10 +341,11 @@ pub fn missing_files(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
         let mut bar = Bar::new(ui, t, line(1.0));
         bar.text(Side::Left, Spans::new(format!("{what} at:"), font::mono(), t.ink_muted));
         for s in steps.iter().rev().take(8) {
-            let label = Spans::new(format!("[{}]", format::steps(*s)), font::mono(), t.ink_primary);
-            if bar.button(Side::Left, ("step", s), label).is_some_and(|b| b.clicked()) {
+            let label = Spans::new(format::steps(*s), font::mono(), t.ink_primary);
+            if bar.chip(Side::Left, ("step", s), label, false).is_some_and(|b| b.clicked()) {
                 if traces { cx.scene.traces.open(*s) } else { cx.scene.rollouts.open(*s) }
             }
+            bar.gap(Side::Left, 4.0);
         }
     } else if steps.is_empty() && cx.session.knows_files() && cx.session.runs_with(cx.scene.screen).is_empty() {
         say(ui, 0.0, format!("no run of this project has logged {what} yet"), t.ink_secondary);
@@ -360,13 +358,15 @@ pub fn missing_files(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
 pub fn footer(cx: &mut Cx<'_>, ui: &mut Ui) {
     let t = cx.t;
     let frame = Frame::new().fill(t.bg_panel);
-    Panel::bottom("trk_footer").exact_size(size::FOOTER).frame(frame).show_separator_line(false).show(ui, |ui| {
-        let r = ui.max_rect();
-        paint::hline(ui.painter(), r.left()..=r.right(), r.top(), t.hairline);
-        let r = Rect::from_min_max(r.min + vec2(0.0, 1.0), r.max);
-        let left = telemetry(cx, ui, r);
-        watermarks(cx, ui, Rect::from_min_max(r.min, pos2(left, r.bottom())));
-    });
+    if cx.scene.show_telemetry {
+        Panel::bottom("trk_footer").exact_size(size::FOOTER).frame(frame).show_separator_line(false).show(ui, |ui| {
+            let r = ui.max_rect();
+            paint::hline(ui.painter(), r.left()..=r.right(), r.top(), t.hairline);
+            let r = Rect::from_min_max(r.min + vec2(0.0, 1.0), r.max);
+            let left = telemetry(cx, ui, r);
+            watermarks(cx, ui, Rect::from_min_max(r.min, pos2(left, r.bottom())));
+        });
+    }
     if cx.scene.help {
         Panel::bottom("trk_help").exact_size(size::FOOTER).frame(frame).show_separator_line(false).show(ui, |ui| {
             let r = ui.max_rect();
@@ -387,7 +387,7 @@ fn help(screen: Screen) -> impl Iterator<Item = (&'static str, &'static str)> {
     // On the sixth screen the first digits filter.
     let digits = if screen == Screen::Rollouts { "4-7" } else { "1-7" };
     let screens = std::iter::once((digits, "screens"));
-    let all: &[_] = &[("Ctrl K", "go to"), ("Shift S", "SQL")];
+    let all: &[_] = &[("Ctrl K", "go to"), ("Ctrl ,", "settings"), ("Shift S", "SQL")];
     let own: &[_] = match screen {
         Screen::Runs => &[("/", "filter"), ("j k", "rows"), ("Enter", "open"), ("Space", "check")],
         Screen::Run => &[
@@ -457,7 +457,7 @@ fn watermarks(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) {
     };
     let snap = cx.session.snapshot(cx.scene).unwrap_or(d.snapshot);
     let label = match cx.scene.snap {
-        Some(_) => mono(format!("snap={snap} [pinned · Resume Live]"), t.spike_amber),
+        Some(_) => mono(format!("snap={snap} · pinned · Resume Live"), t.spike_amber),
         None => mono("snap=".into(), t.ink_muted).then(snap.to_string(), font::footer(), t.ink_primary),
     };
     let tip = if cx.scene.snap.is_some() {
@@ -499,7 +499,7 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     let mut bar = Bar::new(ui, t, r);
     let mono = |s: String, c| Spans::new(s, font::footer(), c);
     const DIGIT: f32 = 6.6;
-    if bar.button(Side::Right, "help", mono("[?]".into(), t.ink_secondary)).is_some_and(|r| r.clicked()) {
+    if bar.chip(Side::Right, "help", mono("?".into(), t.ink_secondary), cx.scene.help).is_some_and(|r| r.clicked()) {
         cx.scene.help = !cx.scene.help;
     }
     bar.separator(Side::Right);
@@ -555,11 +555,8 @@ fn telemetry(cx: &mut Cx<'_>, ui: &mut Ui, r: Rect) -> f32 {
     bar.separator(Side::Right);
     let (glyph, name, ink) = route_label(cx);
     let dot = if on_gpu { t.accent_active } else { t.ink_secondary };
-    let label = mono("[".into(), t.ink_muted)
-        .then(glyph, font::footer(), dot)
-        .then(format!(" {name}"), font::footer(), ink)
-        .then("]", font::footer(), t.ink_muted);
-    let button = bar.button(Side::Right, "profile", label);
+    let label = mono(glyph.into(), dot).then(format!(" {name}"), font::footer(), ink);
+    let button = bar.chip(Side::Right, "profile", label, cx.scene.profiler);
     let all = button.as_ref().map(|b| Rect::from_min_max(b.rect.min, pos2(r.right() - 34.0, r.bottom())));
     if let Some(all) = all {
         let r = bar
@@ -607,7 +604,7 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
         let row = |i: f32| Rect::from_min_size(r.min + vec2(0.0, 24.0 + 18.0 * i), vec2(r.width(), 18.0));
         let mut head = Bar::new(ui, t, Rect::from_min_size(r.min, vec2(r.width(), 24.0)));
         if head
-            .button(Side::Right, "close profiler", Spans::new("[×]", font::mono(), t.ink_secondary))
+            .button(Side::Right, "close profiler", Spans::new("×", font::mono(), t.ink_secondary))
             .is_some_and(|r| r.clicked())
         {
             cx.scene.profiler = false;
@@ -693,7 +690,7 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
             None => {
                 let on = cx.scene.can_sweep() && cx.session.viewport(cx.scene).is_some();
                 let ink = if on { t.ink_primary } else { t.ink_muted };
-                let b = bar.button(Side::Left, "sweep", Spans::new("[Run 100-Frame A/B Sweep]", font::ui(), ink));
+                let b = bar.chip(Side::Left, "sweep", Spans::new("Run 100-Frame A/B Sweep", font::small(), ink), false);
                 let tip = if on {
                     "10 warm-up and 100 measured frames each, panning ±1 %"
                 } else {
@@ -705,8 +702,9 @@ pub fn profiler(cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
         }
         if progress.is_none() {
+            bar.gap(Side::Left, 6.0);
             let s = swept.unwrap_or(SweepResult { gpu, cpu });
-            let b = bar.button(Side::Left, "copy tsv", Spans::new("[Copy TSV]", font::ui(), t.ink_primary));
+            let b = bar.chip(Side::Left, "copy tsv", Spans::new("Copy TSV", font::small(), t.ink_primary), false);
             if b.is_some_and(|b| b.clicked()) {
                 ui_copy(cx, bar.ui, s.tsv(cx.gpu.backend));
             }
@@ -774,6 +772,8 @@ enum Command {
     ResetZoom,
     Compute(ComputePolicy),
     Theme,
+    Settings,
+    Telemetry,
     Profiler,
     Pin,
     Ledger,
@@ -824,6 +824,8 @@ fn commands(screen: Screen, checked: usize) -> Vec<(Command, String, String)> {
         add(Command::Compute(c), &format!("compute: {name}"), "g");
     }
     add(Command::Theme, "toggle: dark / light", "Shift T");
+    add(Command::Settings, "open: settings", "Ctrl ,");
+    add(Command::Telemetry, "toggle: render telemetry footer", "");
     add(Command::Profiler, "toggle: profiler", "Shift P");
     add(Command::Pin, "toggle: pin snapshot", "");
     add(Command::CopyLink, "copy: link to this view", "");
@@ -921,6 +923,8 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
     let on_run = |cx: &mut Cx<'_>| {
         if !matches!(cx.scene.screen, Screen::Run | Screen::Routing) {
             cx.scene.go(Screen::Run);
+        } else {
+            cx.scene.close_settings();
         }
     };
     match c {
@@ -945,21 +949,48 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.go(Screen::Run);
             cx.scene.tree = !cx.scene.tree;
         }
-        Command::ResetZoom => cx.scene.reset_zoom(),
+        Command::ResetZoom => {
+            cx.scene.close_settings();
+            cx.scene.reset_zoom();
+        }
         Command::Compute(c) => cx.scene.choose_compute(c),
         Command::Theme => cx.scene.toggle_theme(),
-        Command::Profiler => cx.scene.profiler = !cx.scene.profiler,
+        Command::Settings => cx.scene.toggle_settings(),
+        Command::Telemetry => cx.scene.show_telemetry = !cx.scene.show_telemetry,
+        Command::Profiler => {
+            if cx.scene.settings {
+                cx.scene.close_settings();
+                cx.scene.profiler = true;
+            } else {
+                cx.scene.profiler = !cx.scene.profiler;
+            }
+        }
         Command::Pin => {
             cx.scene.snap = if cx.scene.snap.is_some() { None } else { cx.session.snapshot(cx.scene) };
             cx.session.refresh_run();
         }
         Command::Ledger => {
+            let from_settings = cx.scene.settings;
             let on = cx.scene.screen == Screen::Run && cx.scene.ledger;
             cx.go(Screen::Run);
-            cx.scene.ledger = !on;
+            cx.scene.ledger = if from_settings { true } else { !on };
         }
-        Command::Sql(None) => crate::sql::toggle(cx.scene, cx.local),
-        Command::Sql(Some(i)) => cx.scene.sql.choose(i),
+        Command::Sql(None) => {
+            if cx.scene.settings {
+                cx.scene.close_settings();
+                if !cx.scene.sql.open {
+                    crate::sql::toggle(cx.scene, cx.local);
+                } else {
+                    cx.local.focus_sql = true;
+                }
+            } else {
+                crate::sql::toggle(cx.scene, cx.local);
+            }
+        }
+        Command::Sql(Some(i)) => {
+            cx.scene.close_settings();
+            cx.scene.sql.choose(i);
+        }
         Command::OnlyChecked => {
             cx.go(Screen::Runs);
             cx.local.only_checked = !cx.local.only_checked;
@@ -969,15 +1000,28 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             ctx.copy_text(link);
             cx.local.toast = Some(("link copied".into(), cx.time + 1.5));
         }
-        Command::Perfetto => crate::traces::perfetto(cx),
-        Command::SaveTrace => crate::traces::save(cx),
-        Command::ExportRollouts => crate::rollouts::export(cx),
-        Command::CopyEpisode => crate::rollouts::copy_json(cx, ctx),
+        Command::Perfetto => {
+            cx.scene.close_settings();
+            crate::traces::perfetto(cx);
+        }
+        Command::SaveTrace => {
+            cx.scene.close_settings();
+            crate::traces::save(cx);
+        }
+        Command::ExportRollouts => {
+            cx.scene.close_settings();
+            crate::rollouts::export(cx);
+        }
+        Command::CopyEpisode => {
+            cx.scene.close_settings();
+            crate::rollouts::copy_json(cx, ctx);
+        }
         Command::Run(name) => {
             if matches!(cx.scene.screen, Screen::Routing | Screen::Traces | Screen::Rollouts) {
-                cx.scene.select_run(&name)
+                cx.scene.select_run(&name);
+                cx.scene.close_settings();
             } else {
-                cx.scene.open_run(&name)
+                cx.scene.open_run(&name);
             }
         }
         Command::Metric(id) => {
@@ -989,6 +1033,376 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.heatmap = true;
             cx.scene.group = Some(key);
         }
+    }
+}
+
+const DISPLAY_W: f32 = 288.0;
+const DISPLAY_HEAD: f32 = 30.0;
+const DISPLAY_TOP_GAP: f32 = 6.0;
+const DISPLAY_ROW: f32 = 28.0;
+const DISPLAY_PAD_BOTTOM: f32 = 8.0;
+
+const fn display_popover_rows(screen: Screen) -> usize {
+    match screen {
+        Screen::Run => 5,
+        Screen::Routing => 2,
+        Screen::Compare => 4,
+        Screen::Evals => 3,
+        _ => 0,
+    }
+}
+
+const fn display_popover_height(screen: Screen) -> f32 {
+    DISPLAY_HEAD + DISPLAY_TOP_GAP + DISPLAY_ROW * display_popover_rows(screen) as f32 + DISPLAY_PAD_BOTTOM
+}
+
+/// Contextual `Display ▾` popover (Linear pattern) matching `design/trk-ui.fig`.
+pub fn display_popover(cx: &mut Cx<'_>, ctx: &egui::Context) {
+    if !cx.scene.screen.has_display_options() {
+        cx.scene.display_menu = false;
+        return;
+    }
+    let t = cx.t;
+    let screen = ctx.content_rect();
+    let size_box = vec2(DISPLAY_W, display_popover_height(cx.scene.screen));
+    let at = pos2((screen.right() - size_box.x - 64.0).max(12.0), size::TOP_BAR + 8.0);
+    let r = Rect::from_min_size(at, size_box);
+    let mut close = false;
+
+    Area::new(Id::unique("display_popover")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+        ui.allocate_rect(r, Sense::click());
+        paint::box_(ui.painter(), t, r);
+        let mut y = r.top();
+        let next_row = |y: &mut f32, rh: f32| {
+            let rect = Rect::from_min_size(pos2(r.left() + 8.0, *y), vec2(r.width() - 16.0, rh));
+            *y += rh;
+            rect
+        };
+        let head_r = next_row(&mut y, DISPLAY_HEAD);
+        paint::hline(ui.painter(), r.left()..=r.right(), head_r.bottom(), t.hairline);
+        let mut head = Bar::new(ui, t, head_r);
+        head.text(
+            Side::Left,
+            Spans::new(format!("Display · {}", cx.scene.screen.name()), font::brand(), t.ink_primary),
+        );
+        if head
+            .button(Side::Right, "close_display", Spans::new("×", font::mono(), t.ink_secondary))
+            .is_some_and(|b| b.clicked())
+        {
+            close = true;
+        }
+        y += DISPLAY_TOP_GAP;
+
+        match cx.scene.screen {
+            Screen::Run => {
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Attempt view", font::ui(), t.ink_primary));
+                    let now = cx.scene.view;
+                    let items = [
+                        (
+                            ViewName::Lineage,
+                            Spans::new(
+                                "Lineage",
+                                font::small(),
+                                if now == ViewName::Lineage { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            ViewName::Execution,
+                            Spans::new(
+                                "Exec",
+                                font::small(),
+                                if now == ViewName::Execution { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            ViewName::AllAttempts,
+                            Spans::new(
+                                "All",
+                                font::small(),
+                                if now == ViewName::AllAttempts { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_view", &items, |x| x == now) {
+                        cx.scene.view = v;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Series style", font::ui(), t.ink_primary));
+                    let now = cx.scene.band;
+                    let items = [
+                        (
+                            BandMode::Bands,
+                            Spans::new(
+                                "Bands",
+                                font::small(),
+                                if now == BandMode::Bands { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            BandMode::Ranks,
+                            Spans::new(
+                                "Ranks",
+                                font::small(),
+                                if now == BandMode::Ranks { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                    ];
+                    if let Some(b) = row.segments(Side::Right, "disp_band", &items, |x| x == now) {
+                        cx.scene.band = b;
+                        cx.scene.writer = None;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Layer heatmap dock", font::ui(), t.ink_primary));
+                    let on = cx.scene.heatmap;
+                    let items = [
+                        (true, Spans::new("On", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
+                        (false, Spans::new("Off", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_heat", &items, |x| x == on) {
+                        cx.scene.heatmap = v;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Metric tree sidebar", font::ui(), t.ink_primary));
+                    let on = cx.scene.tree;
+                    let items = [
+                        (true, Spans::new("On", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
+                        (false, Spans::new("Off", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_tree", &items, |x| x == on) {
+                        cx.scene.tree = v;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Integrity ledger", font::ui(), t.ink_primary));
+                    let lbl = if cx.scene.ledger { "Close (i)" } else { "Open (i)" };
+                    if row
+                        .button(Side::Right, "disp_ledger", Spans::new(lbl, font::small(), t.accent_active))
+                        .is_some_and(|b| b.clicked())
+                    {
+                        cx.scene.ledger = !cx.scene.ledger;
+                        close = true;
+                    }
+                }
+            }
+            Screen::Routing => {
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Attempt view", font::ui(), t.ink_primary));
+                    let now = cx.scene.view;
+                    let items = [
+                        (
+                            ViewName::Lineage,
+                            Spans::new(
+                                "Lineage",
+                                font::small(),
+                                if now == ViewName::Lineage { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            ViewName::Execution,
+                            Spans::new(
+                                "Exec",
+                                font::small(),
+                                if now == ViewName::Execution { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            ViewName::AllAttempts,
+                            Spans::new(
+                                "All",
+                                font::small(),
+                                if now == ViewName::AllAttempts { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_r_view", &items, |x| x == now) {
+                        cx.scene.view = v;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Heatmap palette", font::ui(), t.ink_primary));
+                    let now = cx.scene.colormap;
+                    let items = Colormap::ALL.map(|c| {
+                        (c, Spans::new(c.name(), font::small(), if c == now { t.ink_primary } else { t.ink_secondary }))
+                    });
+                    if let Some(cm) = row.segments(Side::Right, "disp_r_cmap", &items, |x| x == now) {
+                        cx.scene.colormap = cm;
+                    }
+                }
+            }
+            Screen::Compare => {
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Align X-axis", font::ui(), t.ink_primary));
+                    let now = cx.scene.compare.align;
+                    let items = [
+                        (
+                            Align::Step,
+                            Spans::new(
+                                "Step",
+                                font::small(),
+                                if now == Align::Step { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            Align::Fork,
+                            Spans::new(
+                                "Fork",
+                                font::small(),
+                                if now == Align::Fork { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            Align::Tokens,
+                            Spans::new(
+                                "Tokens",
+                                font::small(),
+                                if now == Align::Tokens { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                    ];
+                    if let Some(a) = row.segments(Side::Right, "disp_c_align", &items, |x| x == now) {
+                        cx.scene.compare.align = a;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Config diff panel", font::ui(), t.ink_primary));
+                    let on = cx.scene.compare.config;
+                    let items = [
+                        (true, Spans::new("On", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
+                        (false, Spans::new("Off", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_c_cfg", &items, |x| x == on) {
+                        cx.scene.compare.config = v;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("All config keys", font::ui(), t.ink_primary));
+                    let on = cx.scene.compare.all_keys;
+                    let items = [
+                        (true, Spans::new("All", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
+                        (false, Spans::new("Diff", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_c_keys", &items, |x| x == on) {
+                        cx.scene.compare.all_keys = v;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("B − A residual strip", font::ui(), t.ink_primary));
+                    let on = cx.scene.compare.delta;
+                    let items = [
+                        (true, Spans::new("On", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
+                        (false, Spans::new("Off", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_c_delta", &items, |x| x == on) {
+                        cx.scene.compare.delta = v;
+                    }
+                }
+            }
+            Screen::Evals => {
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Cell values", font::ui(), t.ink_primary));
+                    let now = cx.scene.evals.mode;
+                    let items = [
+                        (
+                            EvalMode::Delta,
+                            Spans::new(
+                                "Δ Base",
+                                font::small(),
+                                if now == EvalMode::Delta { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            EvalMode::ZScore,
+                            Spans::new(
+                                "z-σ",
+                                font::small(),
+                                if now == EvalMode::ZScore { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            EvalMode::Raw,
+                            Spans::new(
+                                "Raw",
+                                font::small(),
+                                if now == EvalMode::Raw { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                    ];
+                    if let Some(m) = row.segments(Side::Right, "disp_e_mode", &items, |x| x == now) {
+                        cx.scene.evals.mode = m;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Sort order", font::ui(), t.ink_primary));
+                    let now = cx.scene.evals.sort;
+                    let items = [
+                        (
+                            EvalSort::WorstFirst,
+                            Spans::new(
+                                "Worst",
+                                font::small(),
+                                if now == EvalSort::WorstFirst { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            EvalSort::BestFirst,
+                            Spans::new(
+                                "Best",
+                                font::small(),
+                                if now == EvalSort::BestFirst { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                        (
+                            EvalSort::Grouped,
+                            Spans::new(
+                                "Grouped",
+                                font::small(),
+                                if now == EvalSort::Grouped { t.ink_primary } else { t.ink_secondary },
+                            ),
+                        ),
+                    ];
+                    if let Some(s) = row.segments(Side::Right, "disp_e_sort", &items, |x| x == now) {
+                        cx.scene.evals.sort = s;
+                    }
+                }
+                {
+                    let mut row = Bar::new(ui, t, next_row(&mut y, 28.0));
+                    row.text(Side::Left, Spans::new("Curve drawer", font::ui(), t.ink_primary));
+                    let on = cx.scene.evals.drawer;
+                    let items = [
+                        (true, Spans::new("On", font::small(), if on { t.ink_primary } else { t.ink_secondary })),
+                        (false, Spans::new("Off", font::small(), if !on { t.ink_primary } else { t.ink_secondary })),
+                    ];
+                    if let Some(v) = row.segments(Side::Right, "disp_e_drawer", &items, |x| x == on) {
+                        cx.scene.evals.drawer = v;
+                    }
+                }
+            }
+            _ => {}
+        }
+        debug_assert!(y <= r.bottom(), "display_popover rows ({y}) overflowed box ({})", r.bottom());
+    });
+    let outside = ctx.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p) && p.y > size::TOP_BAR)
+    });
+    if close || outside {
+        cx.scene.display_menu = false;
     }
 }
 
@@ -1023,10 +1437,90 @@ mod tests {
     }
 
     #[test]
+    fn the_display_popover_fits_its_rows() {
+        for screen in [Screen::Run, Screen::Routing, Screen::Compare, Screen::Evals] {
+            let h = display_popover_height(screen);
+            let used = DISPLAY_HEAD + DISPLAY_TOP_GAP + DISPLAY_ROW * display_popover_rows(screen) as f32;
+            assert!(used + DISPLAY_PAD_BOTTOM <= h, "{screen:?}: used={used}, box={h}");
+        }
+    }
+
+    #[test]
     fn profiler_numbers_line_up_at_the_slash() {
         let q = |p50, p95| Some(Quantiles { p50, p95, mean: p50 });
         let rows = [pair(q(3.24, 45.17), 1), pair(q(580.0, 12_345.6), 1), pair(q(1.88, 4.06), 2), pair(None, 1)];
         assert_eq!(rows, ["   3.2 /   45.2", " 580.0 /  12346", "  1.88 /   4.06", "     — /      —"]);
         assert!(rows.iter().all(|r| r.chars().count() == 15 && r.chars().nth(7) == Some('/')));
+    }
+
+    #[test]
+    fn command_palette_closes_settings_and_never_toggles_open_drawers_off() {
+        use crate::{app::Local, gpu::Gpu};
+        use std::sync::Arc;
+        use trk_viz_data::Client;
+        use trk_viz_scene::{Link, Scene, Session};
+
+        let ctx = egui::Context::default();
+        let gpu = Gpu {
+            backend: "Vulkan",
+            adapter: "headless".into(),
+            compute: true,
+            timestamps: false,
+            meter: Arc::default(),
+        };
+        let mut session = Session::new(Client::http("http://127.0.0.1:1", None, || ()));
+        let mut local = Local::for_test();
+
+        let run_cmd = |scene: &mut Scene, local: &mut Local, session: &mut Session, cmd: Command| {
+            let mut cx = Cx {
+                t: WireframeTheme::of(scene.theme),
+                scene,
+                session,
+                gpu: &gpu,
+                local,
+                keys: Default::default(),
+                frame: 1,
+                repeat: None,
+                now_ms: 0,
+                time: 0.1,
+            };
+            execute(&mut cx, &ctx, cmd);
+        };
+
+        // View change from Settings over Routing closes Settings.
+        let mut scene = Scene::open(Link::parse("screen=routing&run=hero"));
+        scene.open_settings();
+        scene.settings_search = "foo".into();
+        run_cmd(&mut scene, &mut local, &mut session, Command::View(ViewName::Execution));
+        assert!(!scene.settings && scene.settings_search.is_empty());
+        assert_eq!(scene.view, ViewName::Execution);
+
+        // Selecting a run from Settings over Routing closes Settings.
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Run("other".into()));
+        assert!(!scene.settings);
+        assert_eq!(scene.run.as_deref(), Some("other"));
+
+        // ResetZoom closes Settings.
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::ResetZoom);
+        assert!(!scene.settings);
+
+        // SQL and Profiler from Settings keep already-open drawers open instead of toggling them off.
+        scene.sql.open = true;
+        scene.profiler = true;
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Sql(None));
+        assert!(!scene.settings && scene.sql.open, "SQL stays open when invoked from Settings");
+
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Profiler);
+        assert!(!scene.settings && scene.profiler, "Profiler stays open when invoked from Settings");
+
+        scene.go(Screen::Run);
+        scene.ledger = true;
+        scene.open_settings();
+        run_cmd(&mut scene, &mut local, &mut session, Command::Ledger);
+        assert!(!scene.settings && scene.ledger, "Ledger stays open when invoked from Settings");
     }
 }

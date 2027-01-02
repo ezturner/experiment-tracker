@@ -12,7 +12,7 @@ use trk_viz_scene::{
     theme::{Palette, Rgba},
 };
 
-pub use trk_viz_scene::theme::size;
+pub use trk_viz_scene::theme::{radius, size};
 
 const fn c32(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied_const(c[0], c[1], c[2], c[3])
@@ -36,6 +36,7 @@ pub struct WireframeTheme {
     pub ink_muted: Color32,
 
     pub accent_active: Color32,
+    pub accent_tint: Color32,
     pub spike_amber: Color32,
     pub nan_vermilion: Color32,
     pub annotation_cyan: Color32,
@@ -99,6 +100,7 @@ impl WireframeTheme {
             ink_secondary: c32(p.ink_secondary),
             ink_muted: c32(p.ink_muted),
             accent_active: c32(p.accent_active),
+            accent_tint: c32(p.accent_tint),
             spike_amber: c32(p.spike_amber),
             nan_vermilion: c32(p.nan_vermilion),
             annotation_cyan: c32(p.annotation_cyan),
@@ -209,7 +211,7 @@ impl WireframeTheme {
             bg_fill: fill,
             weak_bg_fill: fill,
             bg_stroke: Stroke::new(1.0, line),
-            corner_radius: CornerRadius::same(2),
+            corner_radius: CornerRadius::same(radius::CONTROL as u8),
             fg_stroke: Stroke::new(1.0, ink),
             expansion: 0.0,
         };
@@ -308,6 +310,30 @@ mod tests {
                     let delta_ratio = contrast(rgba(delta_ink), rgba(fill));
                     assert!(delta_ratio >= 7.0, "delta contrast {delta_ratio:.2} < 7:1 for z={z} over {bg:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_fonts_contain_ui_symbols_and_secondary_ink_meets_aa_contrast() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let glyphs = ['←', '→', '—', '–', '×', '·', '▾', '●', '▲', '✓', 'µ', 'Δ', 'σ', '−', '…'];
+            ui.ctx().fonts_mut(|f| {
+                for ch in glyphs {
+                    assert!(f.has_glyph(&font::ui(), ch), "missing proportional glyph U+{:04X} ({ch})", ch as u32);
+                    assert!(f.has_glyph(&font::mono(), ch), "missing monospace glyph U+{:04X} ({ch})", ch as u32);
+                }
+            });
+        });
+        out.textures_delta.clear();
+
+        // Secondary ink used for Settings descriptions, subtitles, and rail navigation must pass WCAG AA (>= 4.5:1).
+        for t in [&WireframeTheme::DARK, &WireframeTheme::LIGHT] {
+            for bg in [t.bg_canvas, t.bg_panel] {
+                let ratio = contrast(rgba(t.ink_secondary), rgba(bg));
+                assert!(ratio >= 4.5, "ink_secondary contrast {ratio:.2} < 4.5:1 over {bg:?}");
             }
         }
     }

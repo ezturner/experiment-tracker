@@ -18,7 +18,7 @@ use trk_viz_scene::{
     Viewport,
     anomaly::{self, Row},
     format,
-    link::{Colormap, Kinds},
+    link::Kinds,
     moe::{self, Epoch, HIGH_IMBALANCE, Matrix, SCALE_TOP},
     session::{counts_group, drop_metric},
 };
@@ -253,14 +253,6 @@ fn hover_row(
     r: Rect,
 ) {
     let t = cx.t;
-    let now = cx.scene.colormap;
-    let label = |c: Colormap| Spans::new(c.name(), font::small(), if c == now { t.ink_primary } else { t.ink_muted });
-    let maps = Colormap::ALL.map(|c| (c, label(c)));
-    // The bar is lower than the others, so the frame gets all of it.
-    let mut maps_bar = Bar::new(ui, t, r.expand2(vec2(0.0, 3.0)));
-    if let Some(c) = maps_bar.segments(Side::Right, "colormap", &maps, |c| c == now) {
-        cx.scene.colormap = c;
-    }
     let mono = |s: &str, c| Spans::new(s, font::mono(), c);
     // Nothing under the pointer: the hottest cell is the one worth reading.
     let hot = m.and_then(|m| m.kpi.hot).map(|(row, e, _)| (row, e));
@@ -447,6 +439,6 @@ fn cells(cx: &Cx<'_>, row: &mut egui_extras::TableRow<'_, '_>, a: &Row) {
         let over = ui
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| p.y >= ui.max_rect().top() && p.y < ui.max_rect().bottom());
-        cell(ui, true, mono("[Jump →]", if over { t.accent_active } else { t.ink_muted }));
+        cell(ui, true, mono("Jump →", if over { t.accent_active } else { t.ink_muted }));
     });
 }

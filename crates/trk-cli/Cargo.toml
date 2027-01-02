@@ -15,6 +15,7 @@ path = "src/main.rs"
 compat = ["trk-server/compat"]
 
 [dependencies]
+trk-client.workspace = true
 trk-core.workspace = true
 trk-mcp.workspace = true
 trk-server.workspace = true

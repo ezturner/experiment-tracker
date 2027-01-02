@@ -1,0 +1,755 @@
+//! Disk-backed, non-blocking, crash-safe Rust logging client for `trk` (`spec/clients.md`).
+//!
+//! `log()` appends a sequenced, BLAKE3-checksummed frame to a local WAL file (`spool.wal`) and
+//! returns immediately without touching the network. A dedicated background thread uploads
+//! unacknowledged records in binary `TRKB` batches on the configured `flush_interval` cadence
+//! using idempotent `(attempt, writer, seq)` sequence numbers, persists batch boundaries in
+//! `batches.log`, and advances `cursor.json` atomically only after server acknowledgement.
+
+mod error;
+mod spool;
+mod uploader;
+
+pub use error::{ClientError, Result};
+
+use serde_json::json;
+use spool::{
+    SpoolLock, SpoolMeta, SpoolWriter, TokenTransition, load_cursor_checked, load_meta, meta_path, save_cursor,
+    save_meta,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use uploader::{
+    SharedProgress, WorkerCommand, WorkerHandle, normalize_server, spawn_worker, sync_spool_async_inner,
+    validate_server_url,
+};
+
+/// Default background flush cadence.
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// Default time budget for [`RunHandle::finish`].
+pub const DEFAULT_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default maximum scalar points packed into a single HTTP `TRKB` batch.
+pub const DEFAULT_MAX_BATCH_POINTS: usize = 8_192;
+/// Exclusive upper bound for valid millisecond timestamps (matches `trk-store`).
+pub const MAX_TIME_MS: i64 = 1 << 53;
+
+const AUTO_TOKEN_PREFIX: &str = "trk-auto-";
+static ATTEMPT_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Configuration for opening a disk-backed [`RunHandle`].
+#[derive(Clone, Debug)]
+pub struct ClientConfig {
+    pub server: String,
+    pub token: Option<String>,
+    pub project: String,
+    pub run_name: String,
+    pub spool_dir: PathBuf,
+    pub flush_interval: Duration,
+    pub finish_timeout: Duration,
+    pub max_batch_points: usize,
+    pub config: serde_json::Value,
+    pub group: Option<String>,
+    pub tags: Vec<String>,
+    pub writer_label: String,
+    pub client_attempt_token: String,
+}
+
+impl ClientConfig {
+    /// Creates a config with sensible defaults (`flush_interval = 1s`, `finish_timeout = 10s`,
+    /// `max_batch_points = 8192`, `writer_label = "rank-0"`, and a unique attempt token).
+    pub fn new(
+        server: impl Into<String>,
+        project: impl Into<String>,
+        run_name: impl Into<String>,
+        spool_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            server: server.into(),
+            token: None,
+            project: project.into(),
+            run_name: run_name.into(),
+            spool_dir: spool_dir.into(),
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            finish_timeout: DEFAULT_FINISH_TIMEOUT,
+            max_batch_points: DEFAULT_MAX_BATCH_POINTS,
+            config: json!({}),
+            group: None,
+            tags: Vec::new(),
+            writer_label: "rank-0".into(),
+            client_attempt_token: fresh_attempt_token(),
+        }
+    }
+}
+
+/// Options for standalone [`sync_spool_with_options`] / [`sync_spool_async_with_options`].
+#[derive(Clone, Copy, Debug)]
+pub struct SyncOptions {
+    /// Number of retries for transient network / 503 / 429 failures.
+    pub max_retries: usize,
+    /// When `true`, marks the run `finished` once all pending records are acknowledged.
+    pub mark_finished: bool,
+    /// When `true`, clears any previously rejected metric names in `meta.json` and retries them.
+    pub retry_rejected_metrics: bool,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self { max_retries: 3, mark_finished: false, retry_rejected_metrics: false }
+    }
+}
+
+/// Summary returned by [`RunHandle::flush`], [`RunHandle::finish`], [`RunHandle::close`],
+/// [`RunHandle::stats`], and [`sync_spool`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    pub acked_seq: u64,
+    pub latest_seq: u64,
+    pub uploaded_records: u64,
+    pub uploaded_points: u64,
+    pub duplicates: u64,
+    pub pending_bytes: u64,
+    pub truncated_tail_bytes: u64,
+    pub quarantined_records: u64,
+    pub dropped_points: u64,
+    pub run_finished: bool,
+    pub last_snapshot: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+impl SyncStats {
+    /// True when every logged record up to `latest_seq` has been acknowledged by the server.
+    pub fn is_drained(&self) -> bool {
+        self.acked_seq >= self.latest_seq && self.pending_bytes == 0
+    }
+}
+
+/// Process-local runtime state for a [`RunHandle`]. Replaced atomically in a forked child
+/// without ever touching the pre-fork parent's mutexes or threads.
+struct HandleInner {
+    config: ClientConfig,
+    active_attempt_token: String,
+    writer: Mutex<SpoolWriter>,
+    worker: Mutex<Option<WorkerHandle>>,
+    progress: Arc<SharedProgress>,
+    _lock: SpoolLock,
+}
+
+impl HandleInner {
+    fn open(cfg: ClientConfig, force_attempt_token: bool) -> Result<Self> {
+        validate_config(&cfg)?;
+        let lock = SpoolLock::acquire(&cfg.spool_dir)?;
+        let normalized_server = validate_server_url(&cfg.server)?;
+        let cursor = load_cursor_checked(&cfg.spool_dir)?;
+        let mut needs_store_check = false;
+
+        let (writer, active_attempt_token) = if meta_path(&cfg.spool_dir).exists() {
+            let mut existing = load_meta(&cfg.spool_dir)?;
+            if existing.project != cfg.project || existing.run_name != cfg.run_name {
+                return Err(ClientError::Invalid(format!(
+                    "spool directory {} already belongs to {}/{} (cannot open for {}/{})",
+                    cfg.spool_dir.display(),
+                    existing.project,
+                    existing.run_name,
+                    cfg.project,
+                    cfg.run_name,
+                )));
+            }
+            let writer = SpoolWriter::open(&cfg.spool_dir, &cursor, existing.metric_clocks.clone())?;
+            let has_unsent_backlog = writer.last_seq() > cursor.acked_seq;
+            let mut meta_dirty = false;
+
+            if normalize_server(&existing.server) != normalized_server {
+                needs_store_check = true;
+            }
+
+            let caller_is_auto = cfg.client_attempt_token.starts_with(AUTO_TOKEN_PREFIX);
+            let current_active = existing.active_attempt_token().to_owned();
+
+            // Decide whether a new attempt token should take effect for new records:
+            // - `force_attempt_token` (forked child inheriting parent's active token): ALWAYS adopt.
+            // - Explicit caller token (`!caller_is_auto`): NEVER silently replace with a private
+            //   auto token! If it differs from `current_active`, adopt it; if identical after
+            //   `finish()`, stay in the SAME attempt and transition run state back to `running`.
+            // - Auto caller token (`caller_is_auto`): rotate to a fresh attempt only when reopening
+            //   a previously `finished` run.
+            let desired_new_token = if force_attempt_token || !caller_is_auto {
+                if cfg.client_attempt_token != current_active {
+                    Some(cfg.client_attempt_token.clone())
+                } else {
+                    if existing.run_finished {
+                        existing.run_finished = false;
+                        existing.reopen_running = true;
+                        meta_dirty = true;
+                    }
+                    None
+                }
+            } else if existing.run_finished {
+                Some(if cfg.client_attempt_token != current_active {
+                    cfg.client_attempt_token.clone()
+                } else {
+                    fresh_attempt_token()
+                })
+            } else {
+                None
+            };
+
+            if let Some(new_tok) = desired_new_token {
+                // Always record `(from_seq, token)` in the non-destructive attempt history so
+                // every store (including after detours between servers) knows the exact token
+                // boundary for every sequence number in `spool.wal`.
+                existing.record_attempt_token(writer.next_seq(), new_tok.clone(), now_ms());
+                if !has_unsent_backlog {
+                    existing.client_attempt_token = new_tok;
+                    existing.attempt_id = None;
+                    existing.reopen_running = false;
+                }
+                existing.run_finished = false;
+                meta_dirty = true;
+            }
+
+            if meta_dirty {
+                save_meta(&cfg.spool_dir, &existing)?;
+            }
+            let active = existing.active_attempt_token().to_owned();
+            (writer, active)
+        } else {
+            let meta = SpoolMeta {
+                version: 1,
+                server: normalized_server.clone(),
+                store_id: None,
+                project: cfg.project.clone(),
+                run_name: cfg.run_name.clone(),
+                config: cfg.config.clone(),
+                group: cfg.group.clone(),
+                tags: cfg.tags.clone(),
+                writer_label: cfg.writer_label.clone(),
+                client_attempt_token: cfg.client_attempt_token.clone(),
+                token_transitions: vec![TokenTransition {
+                    from_seq: 1,
+                    token: cfg.client_attempt_token.clone(),
+                    started_at_ms: Some(now_ms()),
+                }],
+                max_batch_points: cfg.max_batch_points.clamp(1, trk_core::frame::MAX_POINTS),
+                run_id: None,
+                attempt_id: None,
+                writer_id: None,
+                metric_ids: BTreeMap::new(),
+                metric_clocks: BTreeMap::new(),
+                rejected_metrics: BTreeSet::new(),
+                run_finished: false,
+                reopen_running: false,
+            };
+            save_meta(&cfg.spool_dir, &meta)?;
+            save_cursor(&cfg.spool_dir, &cursor)?;
+            let writer = SpoolWriter::open(&cfg.spool_dir, &cursor, BTreeMap::new())?;
+            (writer, cfg.client_attempt_token.clone())
+        };
+
+        let progress =
+            Arc::new(SharedProgress::new(writer.last_seq(), writer.wal_len(), writer.logged_points(), &cursor));
+        let server_override = if needs_store_check { Some(normalized_server) } else { None };
+        let worker = spawn_worker(
+            cfg.spool_dir.clone(),
+            server_override,
+            cfg.token.clone(),
+            cfg.flush_interval,
+            needs_store_check,
+            Arc::clone(&progress),
+        )?;
+        if writer.last_seq() > cursor.acked_seq {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+
+        Ok(Self {
+            config: cfg,
+            active_attempt_token,
+            writer: Mutex::new(writer),
+            worker: Mutex::new(Some(worker)),
+            progress,
+            _lock: lock,
+        })
+    }
+}
+
+/// Non-blocking, disk-backed, fork-safe handle to a single `trk` run writer.
+///
+/// Holds an exclusive lock (`spool.lock`) on `spool_dir`. If the process calls Unix `fork()`,
+/// any call in the child process detects the PID change atomically without touching parent locks
+/// or global logging locks, isolates the child into `<spool_dir>/fork-<child_pid>` with a distinct
+/// writer label sharing the parent's active attempt token, and spawns a fresh background uploader.
+pub struct RunHandle {
+    base_config: ClientConfig,
+    /// Active attempt token resolved from `meta.json` (immutable after open; safe to read in a
+    /// forked child without locks so forked children stay on the parent's attempt).
+    active_attempt_token: String,
+    inner: AtomicPtr<HandleInner>,
+    owner_pid: AtomicU32,
+    lock_fd: AtomicI32,
+    fork_init_pid: AtomicU32,
+}
+
+// SAFETY: `HandleInner` is `Send + Sync` and `inner` is only mutated during exclusive post-fork
+// initialization or `&mut self` drop.
+unsafe impl Send for RunHandle {}
+unsafe impl Sync for RunHandle {}
+
+impl RunHandle {
+    /// Initializes or reopens `cfg.spool_dir`, acquires an exclusive directory lock, repairs any
+    /// true torn trailing WAL frame from an earlier crash, and spawns the background uploader.
+    pub fn open(cfg: ClientConfig) -> Result<Self> {
+        let base_config = cfg.clone();
+        let inner = HandleInner::open(cfg, false)?;
+        let active_attempt_token = inner.active_attempt_token.clone();
+        let lock_fd = {
+            #[cfg(unix)]
+            {
+                inner._lock.raw_fd()
+            }
+            #[cfg(not(unix))]
+            {
+                -1
+            }
+        };
+        let pid = current_pid();
+        let ptr = Box::into_raw(Box::new(inner));
+        Ok(Self {
+            base_config,
+            active_attempt_token,
+            inner: AtomicPtr::new(ptr),
+            owner_pid: AtomicU32::new(pid),
+            lock_fd: AtomicI32::new(lock_fd),
+            fork_init_pid: AtomicU32::new(0),
+        })
+    }
+
+    fn current_inner(&self) -> Result<&HandleInner> {
+        let now_pid = current_pid();
+        if self.owner_pid.load(Ordering::Acquire) == now_pid {
+            // SAFETY: `inner` was initialized by `open` or `reinit_after_fork` for `now_pid` and
+            // is never freed until `Drop(&mut self)`.
+            return Ok(unsafe { &*self.inner.load(Ordering::Acquire) });
+        }
+        self.reinit_after_fork(now_pid)
+    }
+
+    fn reinit_after_fork(&self, now_pid: u32) -> Result<&HandleInner> {
+        loop {
+            let cur = self.fork_init_pid.load(Ordering::Acquire);
+            if cur == now_pid {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self.fork_init_pid.compare_exchange_weak(cur, now_pid, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                break;
+            }
+        }
+
+        struct PidGuard<'a>(&'a AtomicU32);
+        impl Drop for PidGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Release);
+            }
+        }
+        let _guard = PidGuard(&self.fork_init_pid);
+
+        if self.owner_pid.load(Ordering::Acquire) == now_pid {
+            // SAFETY: already reinitialized by a sibling thread in this child process.
+            return Ok(unsafe { &*self.inner.load(Ordering::Acquire) });
+        }
+
+        // Deliberately do NOT emit `tracing::*` events here: a subscriber using a mutex-protected
+        // log writer could have been held by another parent thread at `fork()` time.
+        let mut child_cfg = self.base_config.clone();
+        child_cfg.spool_dir = self.base_config.spool_dir.join(format!("fork-{now_pid}"));
+        child_cfg.writer_label = format!("{}-pid-{now_pid}", self.base_config.writer_label);
+        child_cfg.client_attempt_token = self.active_attempt_token.clone();
+
+        // Always force adoption of the parent's active attempt token even when a container restart
+        // reuses an existing `fork-<pid>` directory from an earlier run.
+        let child_inner = HandleInner::open(child_cfg, true)?;
+        let new_lock_fd = {
+            #[cfg(unix)]
+            {
+                child_inner._lock.raw_fd()
+            }
+            #[cfg(not(unix))]
+            {
+                -1
+            }
+        };
+
+        let new_ptr = Box::into_raw(Box::new(child_inner));
+        let old_fd = self.lock_fd.swap(new_lock_fd, Ordering::AcqRel);
+        #[cfg(unix)]
+        if old_fd >= 0 {
+            // SAFETY: closing only this child's duplicate descriptor leaves the parent's lock intact.
+            unsafe {
+                libc::close(old_fd);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = old_fd;
+
+        self.inner.store(new_ptr, Ordering::Release);
+        self.owner_pid.store(now_pid, Ordering::Release);
+
+        // SAFETY: `new_ptr` was just allocated and remains valid until `Drop(&mut self)`.
+        Ok(unsafe { &*new_ptr })
+    }
+
+    /// Appends a sequenced record at `step` to `spool.wal` and wakes the background uploader.
+    ///
+    /// Never blocks on the network. Returns the 1-based sequence number assigned to this record.
+    pub fn log(&self, step: i64, metrics: &[(&str, f64)]) -> Result<u64> {
+        trk_core::check_step(step)?;
+        validate_metrics(metrics)?;
+        self.append_record(Some(step), Some(now_ms()), metrics)
+    }
+
+    /// Convenience wrapper around [`Self::log`] for a single scalar metric.
+    pub fn log_point(&self, step: i64, metric: &str, value: f64) -> Result<u64> {
+        self.log(step, &[(metric, value)])
+    }
+
+    /// Appends wall-time-only metrics (no step) to `spool.wal` and wakes the background uploader.
+    ///
+    /// `time_ms` must be in `[0, 2^53)` (milliseconds since epoch, not nanoseconds).
+    pub fn log_wall_time(&self, time_ms: i64, metrics: &[(&str, f64)]) -> Result<u64> {
+        validate_time_ms(time_ms)?;
+        validate_metrics(metrics)?;
+        self.append_record(None, Some(time_ms), metrics)
+    }
+
+    fn append_record(&self, step: Option<i64>, time_ms: Option<i64>, metrics: &[(&str, f64)]) -> Result<u64> {
+        let inner = self.current_inner()?;
+        let (seq, wal_len, logged_points) = {
+            let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = w.append(step, time_ms, metrics)?;
+            (seq, w.wal_len(), w.logged_points())
+        };
+        inner.progress.record_append(seq, wal_len, logged_points);
+        let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+        Ok(seq)
+    }
+
+    /// Waits up to `timeout` for all currently logged records to be acknowledged by the server.
+    pub fn flush(&self, timeout: Duration) -> Result<SyncStats> {
+        let inner = self.current_inner()?;
+        let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+
+        {
+            let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(worker) = guard.as_ref() else {
+                let reason = inner.progress.fatal_error().unwrap_or_else(|| "uploader thread is not running".into());
+                return Err(ClientError::Uploader(reason));
+            };
+            if worker.tx.send(WorkerCommand::Flush { target_seq, deadline, reply: reply_tx }).is_err() {
+                let reason =
+                    inner.progress.fatal_error().unwrap_or_else(|| "uploader thread exited unexpectedly".into());
+                return Err(ClientError::Uploader(reason));
+            }
+        }
+
+        match reply_rx.recv_timeout(timeout + Duration::from_millis(250)) {
+            Ok(stats) => Ok(stats),
+            Err(_) => {
+                let err = inner.progress.fatal_error().or_else(|| Some("flush timed out".into()));
+                Ok(inner.progress.snapshot(target_seq, err))
+            }
+        }
+    }
+
+    /// Drains pending records (including any pending `fork-*` child spools) up to `timeout`,
+    /// marks the run `finished` if fully drained and all child spools succeeded, and shuts down.
+    pub fn finish(self, timeout: Duration) -> Result<SyncStats> {
+        self.shutdown_inner(timeout, true)
+    }
+
+    /// Drains pending records up to `timeout` and shuts down the background uploader WITHOUT
+    /// marking the run `finished` (useful for non-leader ranks in a multi-rank job).
+    pub fn close(self, timeout: Duration) -> Result<SyncStats> {
+        self.shutdown_inner(timeout, false)
+    }
+
+    fn shutdown_inner(self, timeout: Duration, mark_finished: bool) -> Result<SyncStats> {
+        let inner = self.current_inner()?;
+        let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+
+        let worker = inner.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(mut worker) = worker else {
+            return Ok(inner.progress.snapshot(target_seq, None));
+        };
+
+        let send_ok =
+            worker.tx.send(WorkerCommand::Finish { target_seq, deadline, mark_finished, reply: reply_tx }).is_ok();
+
+        let stats = if send_ok {
+            match reply_rx.recv_timeout(timeout + Duration::from_millis(250)) {
+                Ok(stats) => stats,
+                Err(_) => {
+                    let err = inner.progress.fatal_error().or_else(|| Some("finish timed out".into()));
+                    inner.progress.snapshot(target_seq, err)
+                }
+            }
+        } else {
+            let err = inner.progress.fatal_error().unwrap_or_else(|| "uploader thread exited unexpectedly".into());
+            inner.progress.snapshot(target_seq, Some(err))
+        };
+
+        worker.stop_and_wait(Duration::from_millis(200));
+        Ok(stats)
+    }
+
+    /// Convenience wrapper around [`Self::finish`] using `config.finish_timeout`.
+    pub fn finish_default(self) -> Result<SyncStats> {
+        let timeout = self.base_config.finish_timeout;
+        self.finish(timeout)
+    }
+
+    /// Reads current local WAL and cursor progress in O(1) without touching the network or
+    /// rescanning `spool.wal`.
+    pub fn stats(&self) -> Result<SyncStats> {
+        let inner = self.current_inner()?;
+        let target_seq = inner.progress.latest_seq.load(Ordering::Acquire);
+        Ok(inner.progress.snapshot(target_seq, None))
+    }
+
+    /// Path to this handle's active local spool directory (isolated in forked children).
+    pub fn spool_dir(&self) -> &Path {
+        match self.current_inner() {
+            Ok(inner) => &inner.config.spool_dir,
+            Err(_) => &self.base_config.spool_dir,
+        }
+    }
+}
+
+impl Drop for RunHandle {
+    fn drop(&mut self) {
+        let now_pid = current_pid();
+        if self.owner_pid.load(Ordering::Acquire) != now_pid {
+            #[cfg(unix)]
+            {
+                let old_fd = self.lock_fd.swap(-1, Ordering::AcqRel);
+                if old_fd >= 0 {
+                    // SAFETY: closes only this child's duplicate descriptor.
+                    unsafe {
+                        libc::close(old_fd);
+                    }
+                }
+            }
+            return;
+        }
+        let ptr = self.inner.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` belongs to `now_pid` and `&mut self` guarantees exclusive access.
+            let mut boxed = unsafe { Box::from_raw(ptr) };
+            if let Some(mut worker) = boxed.worker.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                worker.stop_and_wait(Duration::from_millis(200));
+            }
+            drop(boxed);
+        }
+    }
+}
+
+/// Replays all unacknowledged frames from `spool_dir` (and any pending `fork-*` child spools) to
+/// `server` idempotently.
+pub fn sync_spool(spool_dir: impl AsRef<Path>, server: Option<&str>, token: Option<&str>) -> Result<SyncStats> {
+    sync_spool_with_options(spool_dir, server, token, SyncOptions::default())
+}
+
+/// Like [`sync_spool`], with customizable retry, finish, and rejected-metric options.
+pub fn sync_spool_with_options(
+    spool_dir: impl AsRef<Path>,
+    server: Option<&str>,
+    token: Option<&str>,
+    opts: SyncOptions,
+) -> Result<SyncStats> {
+    let dir = spool_dir.as_ref().to_path_buf();
+    let server = server.map(str::to_owned);
+    let token = token.map(str::to_owned);
+
+    let run = move || -> Result<SyncStats> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| ClientError::Uploader(format!("failed to build sync runtime: {e}")))?;
+        let res = rt.block_on(sync_spool_async_inner(&dir, server.as_deref(), token, opts));
+        rt.shutdown_background();
+        res
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::Builder::new()
+            .name("trk-sync".into())
+            .spawn(run)
+            .map_err(|e| ClientError::Uploader(format!("failed to spawn sync thread: {e}")))?
+            .join()
+            .map_err(|_| ClientError::Uploader("sync thread panicked".into()))?
+    } else {
+        run()
+    }
+}
+
+/// Async version of [`sync_spool`] for callers already inside an async runtime (such as `trk-cli`).
+pub async fn sync_spool_async(
+    spool_dir: impl AsRef<Path>,
+    server: Option<&str>,
+    token: Option<&str>,
+) -> Result<SyncStats> {
+    sync_spool_async_with_options(spool_dir, server, token, SyncOptions::default()).await
+}
+
+/// Async version of [`sync_spool_with_options`].
+pub async fn sync_spool_async_with_options(
+    spool_dir: impl AsRef<Path>,
+    server: Option<&str>,
+    token: Option<&str>,
+    opts: SyncOptions,
+) -> Result<SyncStats> {
+    sync_spool_async_inner(spool_dir.as_ref(), server, token.map(str::to_owned), opts).await
+}
+
+fn validate_config(cfg: &ClientConfig) -> Result<()> {
+    let _ = validate_server_url(&cfg.server)?;
+    trk_core::check_slug("project", &cfg.project)?;
+    trk_core::check_slug("run", &cfg.run_name)?;
+    if cfg.run_name == "columns" {
+        return Err(ClientError::Invalid("'columns' is a reserved route; pick another run name".into()));
+    }
+    if cfg.writer_label.trim().is_empty() {
+        return Err(ClientError::Invalid("writer_label cannot be empty".into()));
+    }
+    trk_core::check_text("writer_label", &cfg.writer_label, 128)?;
+    if cfg.client_attempt_token.trim().is_empty() {
+        return Err(ClientError::Invalid("client_attempt_token cannot be empty".into()));
+    }
+    trk_core::check_text("client_attempt_token", &cfg.client_attempt_token, 128)?;
+    if let Some(group) = &cfg.group {
+        trk_core::check_text("group", group, 128)?;
+    }
+    if cfg.tags.len() > 64 {
+        return Err(ClientError::Invalid("at most 64 tags are allowed".into()));
+    }
+    for tag in &cfg.tags {
+        trk_core::check_text("tag", tag, 128)?;
+    }
+    if cfg.max_batch_points == 0 {
+        return Err(ClientError::Invalid("max_batch_points must be at least 1".into()));
+    }
+    Ok(())
+}
+
+fn validate_time_ms(time_ms: i64) -> Result<()> {
+    if !(0..MAX_TIME_MS).contains(&time_ms) {
+        return Err(ClientError::Invalid(format!(
+            "time_ms {time_ms} is out of range [0, 2^53) (expected milliseconds since epoch)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_metrics(metrics: &[(&str, f64)]) -> Result<()> {
+    if metrics.is_empty() {
+        return Err(ClientError::Invalid("at least one metric is required".into()));
+    }
+    for &(name, _) in metrics {
+        if name.is_empty() {
+            return Err(ClientError::Invalid("metric name cannot be empty".into()));
+        }
+        trk_core::check_text("metric", name, 512)?;
+    }
+    Ok(())
+}
+
+fn fresh_attempt_token() -> String {
+    let nonce = ATTEMPT_NONCE.fetch_add(1, Ordering::Relaxed);
+    format!("{AUTO_TOKEN_PREFIX}{}-{}-{nonce}", current_pid(), now_ms())
+}
+
+#[cfg(unix)]
+fn current_pid() -> u32 {
+    // SAFETY: `libc::getpid()` is always safe and async-signal-safe on Unix.
+    unsafe { libc::getpid() as u32 }
+}
+
+#[cfg(not(unix))]
+fn current_pid() -> u32 {
+    std::process::id()
+}
+
+fn now_ms() -> i64 {
+    let raw = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    raw.clamp(0, MAX_TIME_MS - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_slugs_time_clocks_and_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_url = ClientConfig::new("ftp://127.0.0.1:1", "proj", "run", dir.path());
+        assert!(RunHandle::open(bad_url).is_err());
+
+        let empty_url = ClientConfig::new("   ", "proj", "run", dir.path());
+        assert!(RunHandle::open(empty_url).is_err());
+
+        let bad_run = ClientConfig::new("http://127.0.0.1:1", "proj", "../bad", dir.path());
+        assert!(RunHandle::open(bad_run).is_err());
+
+        let reserved = ClientConfig::new("http://127.0.0.1:1", "proj", "columns", dir.path());
+        assert!(RunHandle::open(reserved).is_err());
+
+        let mut bad_token = ClientConfig::new("http://127.0.0.1:1", "proj", "run", dir.path());
+        bad_token.client_attempt_token = "a".repeat(200);
+        assert!(RunHandle::open(bad_token).is_err());
+
+        let ok = ClientConfig::new("http://127.0.0.1:1", "proj", "good-run", dir.path());
+        let handle = RunHandle::open(ok).unwrap();
+        assert!(handle.log(-1, &[("loss", 1.0)]).is_err());
+        assert!(handle.log(0, &[]).is_err());
+        assert!(handle.log(0, &[("", 1.0)]).is_err());
+        assert!(handle.log_wall_time(1_700_000_000_000_000_000, &[("gpu", 1.0)]).is_err());
+        assert!(handle.log_wall_time(-1, &[("gpu", 1.0)]).is_err());
+        assert_eq!(handle.log_point(0, "loss", 1.0).unwrap(), 1);
+        assert!(handle.log_wall_time(1_700_000_000_000, &[("loss", 1.0)]).is_err());
+        assert_eq!(handle.log_wall_time(1_700_000_000_000, &[("gpu/temp", 55.0)]).unwrap(), 2);
+        assert!(handle.log_point(1, "gpu/temp", 56.0).is_err());
+        drop(handle);
+    }
+
+    #[test]
+    fn fork_pid_change_isolates_child_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ClientConfig::new("http://127.0.0.1:1", "proj", "fork-test", dir.path());
+        let handle = RunHandle::open(cfg).unwrap();
+        assert_eq!(handle.log_point(0, "loss", 1.0).unwrap(), 1);
+
+        let fake_parent_pid = current_pid().wrapping_add(1).max(1);
+        handle.owner_pid.store(fake_parent_pid, Ordering::Release);
+        handle.lock_fd.store(-1, Ordering::Release);
+
+        assert_eq!(handle.log_point(1, "loss", 0.5).unwrap(), 1);
+        assert_eq!(handle.owner_pid.load(Ordering::Acquire), current_pid());
+        assert!(handle.spool_dir().ends_with(format!("fork-{}", current_pid())));
+
+        let stats = handle.finish(Duration::from_millis(50)).unwrap();
+        assert_eq!(stats.latest_seq, 1);
+    }
+}

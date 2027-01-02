@@ -164,9 +164,8 @@ fn controls(cx: &mut Cx<'_>, ui: &mut Ui, page: Option<&RolloutPage>, r: Rect) {
     for (glyph, forward) in [("◀", false), ("▶", true)] {
         if forward {
             let label = step.map_or("—".into(), format::steps);
-            let label =
-                mono("[", t.ink_muted).then(label, font::mono(), t.ink_primary).then(" ▾]", font::mono(), t.ink_muted);
-            if let Some(b) = bar.button(Side::Left, "step", label)
+            let label = mono(&label, t.ink_primary).then(" ▾", font::mono(), t.ink_muted);
+            if let Some(b) = bar.chip(Side::Left, "step", label, cx.local.menu.is_some_and(|m| m.0 == Menu::Step))
                 && b.clicked()
             {
                 menu = Some((Menu::Step, b.rect.left_bottom()));
@@ -215,10 +214,9 @@ fn controls(cx: &mut Cx<'_>, ui: &mut Ui, page: Option<&RolloutPage>, r: Rect) {
     }
     bar.separator(Side::Left);
     bar.text(Side::Left, Spans::new("Sort: ", font::ui(), t.ink_muted));
-    let label = mono("[", t.ink_muted)
-        .then(rollouts::sort_label(cx.scene.rollouts.sort), font::mono(), t.ink_primary)
-        .then(" ▾]", font::mono(), t.ink_muted);
-    if let Some(b) = bar.button(Side::Left, "sort", label)
+    let label =
+        mono(&rollouts::sort_label(cx.scene.rollouts.sort), t.ink_primary).then(" ▾", font::mono(), t.ink_muted);
+    if let Some(b) = bar.chip(Side::Left, "sort", label, cx.local.menu.is_some_and(|m| m.0 == Menu::Sort))
         && b.clicked()
     {
         menu = Some((Menu::Sort, b.rect.left_bottom()));
@@ -254,27 +252,38 @@ fn filter(cx: &mut Cx<'_>, ui: &mut Ui, page: &RolloutPage, r: Rect) {
     let t = cx.t;
     let mut bar = Bar::new(ui, t, Rect::from_min_max(r.min - vec2(0.0, 1.0), r.max));
     let marked = page.step.map_or(0, |s| cx.scene.rollouts.marks(s).len());
-    let label = if marked > 0 { format!("[e: Export {marked} Marked]") } else { "[e: Export Parquet]".into() };
+    let label = if marked > 0 { format!("Export {marked} Marked") } else { "Export Parquet".into() };
     let tip = if marked > 0 {
-        "save the marked episodes, transcripts included, as Parquet"
+        "save the marked episodes, transcripts included, as Parquet (e)"
     } else {
-        "save the rows of this list, transcripts included, as Parquet"
+        "save the rows of this list, transcripts included, as Parquet (e)"
     };
     if bar
-        .button(Side::Right, "export", Spans::new(label, font::ui(), t.ink_primary))
+        .chip(Side::Right, "copy json top", Spans::new("Copy JSON", font::small(), t.ink_secondary), false)
+        .is_some_and(|b| b.on_hover_text("copy the open episode with its transcript").clicked())
+    {
+        let ctx = bar.ui.ctx().clone();
+        copy_json(cx, &ctx);
+    }
+    bar.gap(Side::Right, 6.0);
+    if bar
+        .chip(Side::Right, "export", Spans::new(label, font::small(), t.ink_primary), false)
         .is_some_and(|b| b.on_hover_text(tip).clicked())
     {
         export(cx);
     }
     if marked > 0
         && let Some(step) = page.step
-        && bar
-            .button(Side::Right, "sql marks", Spans::new("[SQL]", font::ui(), t.ink_secondary))
-            .is_some_and(|b| b.on_hover_text("ask about the marked episodes in SQL").clicked())
     {
-        let text = cx.scene.rollouts.sql(step);
-        cx.scene.sql.show(text);
-        cx.scene.sql.ask = true;
+        bar.gap(Side::Right, 6.0);
+        if bar
+            .chip(Side::Right, "sql marks", Spans::new("SQL", font::small(), t.ink_secondary), false)
+            .is_some_and(|b| b.on_hover_text("ask about the marked episodes in SQL").clicked())
+        {
+            let text = cx.scene.rollouts.sql(step);
+            cx.scene.sql.show(text);
+            cx.scene.sql.ask = true;
+        }
     }
     let focus = std::mem::take(&mut cx.local.focus_filter);
     let id = egui::Id::unique("episode filter");
@@ -507,22 +516,22 @@ fn verdict(cx: &mut Cx<'_>, ui: &mut Ui, e: &Episode, healthy: Option<&Option<Ar
     let ink = if on { t.accent_active } else { t.ink_primary };
     let (label, tip) = match healthy {
         None => {
-            (Spans::new("[d: Diff Healthy]", font::mono(), t.ink_muted), "looking for an earlier episode that passed")
+            (Spans::new("Diff Healthy", font::mono(), t.ink_muted), "looking for an earlier episode that passed (d)")
         }
         Some(None) => (
-            Spans::new("[d: no earlier pass to compare with]", font::mono(), t.ink_muted),
+            Spans::new("No earlier pass", font::mono(), t.ink_muted),
             "no episode of this prompt or environment passed at an earlier step",
         ),
         Some(Some(h)) => {
             let same = h.matched_by == "prompt_hash";
-            let label = Spans::new("[d: Diff vs step ", font::mono(), ink)
+            let label = Spans::new("Diff vs step ", font::mono(), ink)
                 .then(
                     format!("{} #{} ", format::steps(h.episode.step), h.episode.rollout.episode_id),
                     font::mono(),
                     ink,
                 )
                 .then("✓", font::mono(), t.healthy_green)
-                .then(if same { "]" } else { " same env]" }, font::mono(), ink);
+                .then(if same { "" } else { " same env" }, font::mono(), ink);
             (
                 label,
                 if same {
@@ -533,17 +542,10 @@ fn verdict(cx: &mut Cx<'_>, ui: &mut Ui, e: &Episode, healthy: Option<&Option<Ar
             )
         }
     };
-    if let Some(b) = bar.button(Side::Right, "diff", label) {
-        if on && matches!(healthy, Some(Some(_))) {
-            let line = Rect::from_min_max(
-                pos2(b.rect.left() + 4.0, r.bottom() - 3.0),
-                pos2(b.rect.right() - 4.0, r.bottom() - 1.0),
-            );
-            bar.ui.painter().rect_filled(line, 0.0, t.accent_active);
-        }
-        if b.on_hover_text(tip).clicked() {
-            cx.scene.rollouts.diff = !on;
-        }
+    if let Some(b) = bar.chip(Side::Right, "diff", label, on && matches!(healthy, Some(Some(_))))
+        && b.on_hover_text(tip).clicked()
+    {
+        cx.scene.rollouts.diff = !on;
     }
     let ok = e.rollout.status == Some(Status::Pass);
     let word = Spans::new("verifier=", font::mono(), t.ink_muted).then(
@@ -734,11 +736,12 @@ pub fn footer(cx: &mut Cx<'_>, bar: &mut Bar<'_>) {
     );
     bar.separator(Side::Left);
     let button = |s: &str| Spans::new(s, font::footer(), t.ink_secondary);
-    if bar.button(Side::Left, "export below", button("[Export Parquet]")).is_some_and(|b| b.clicked()) {
+    if bar.chip(Side::Left, "export below", button("Export Parquet"), false).is_some_and(|b| b.clicked()) {
         export(cx);
     }
+    bar.gap(Side::Left, 4.0);
     if bar
-        .button(Side::Left, "copy json", button("[Copy JSON]"))
+        .chip(Side::Left, "copy json", button("Copy JSON"), false)
         .is_some_and(|b| b.on_hover_text("copy the open episode with its transcript").clicked())
     {
         let ctx = bar.ui.ctx().clone();

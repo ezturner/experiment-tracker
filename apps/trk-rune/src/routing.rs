@@ -1,11 +1,12 @@
 //! Screen 3: MoE Routing Matrix heatmap, KPI strip, colormap toggle, and Spike/NaN anomaly jump table.
 
+use crate::chrome::seg_group;
 use crate::state::AppState;
-use crate::theme::{Colors, font, size};
+use crate::theme::{Colors, font, radius, size};
 use rune::{Align, El, ImageFilter, ScrollSpec, col, el, row, text, text_input};
 use trk_viz_scene::{
     anomaly, format,
-    link::{Colormap, Kinds},
+    link::Kinds,
     moe::{self, HIGH_IMBALANCE},
 };
 
@@ -78,31 +79,6 @@ fn kpi_strip(s: &AppState, c: &Colors) -> El {
         left = left.child(text(format!("drop {:.2}%", drop_f * 100.0)).font(font::MONO).color(c.ink_secondary));
     }
 
-    // Colormap selector: Inferno | Viridis | LogRatio.
-    let mut cmaps = row().h(20.0).border(1.0, c.hairline).items_center();
-    for map in Colormap::ALL {
-        let active = s.scene.colormap == map;
-        cmaps = cmaps.child(
-            row()
-                .key(format!("routing-cmap-{}", map.name()))
-                .role("button")
-                .h_full()
-                .px(6.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.colormap = map;
-                    s.mark_dirty();
-                })
-                .child(text(map.name()).font(font::READOUT).color(if active {
-                    c.ink_primary
-                } else {
-                    c.ink_secondary
-                })),
-        );
-    }
-
     row()
         .key("routing-kpi-strip")
         .w_full()
@@ -114,17 +90,11 @@ fn kpi_strip(s: &AppState, c: &Colors) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.hairline)
         .child(left)
         .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    el().w(72.0)
-                        .h(8.0)
-                        .border(1.0, c.hairline)
-                        .pixels(&s.derived.routing.ramp_pixels)
-                        .image_filter(ImageFilter::Nearest),
-                )
-                .child(cmaps),
+            el().w(72.0)
+                .h(8.0)
+                .border(1.0, c.hairline)
+                .pixels(&s.derived.routing.ramp_pixels)
+                .image_filter(ImageFilter::Nearest),
         )
 }
 
@@ -196,31 +166,38 @@ fn anomaly_toolbar(s: &AppState, c: &Colors) -> El {
         (Kinds::Nans, format!("⚠ NaNs ({nn_n})")),
     ];
 
-    let mut seg = row().h(20.0).border(1.0, c.hairline).items_center();
-    for (k, lbl) in kinds {
-        let active = s.scene.kinds == k;
-        let ink = match k {
-            Kinds::Spikes if active => c.spike_amber,
-            Kinds::Nans if active => c.nan_vermilion,
-            _ if active => c.ink_primary,
-            _ => c.ink_secondary,
-        };
-        seg = seg.child(
-            row()
-                .key(format!("anom-kind-{k:?}"))
-                .role("button")
-                .h_full()
-                .px(7.0)
-                .items_center()
-                .fill(if active { c.bg_selected } else { c.bg_canvas })
-                .hover(c.bg_hover)
-                .on_press(move |s: &mut AppState| {
-                    s.scene.kinds = k;
-                    s.mark_dirty();
-                })
-                .child(text(lbl).font(font::SMALL).color(ink)),
-        );
-    }
+    let seg = seg_group(
+        kinds
+            .into_iter()
+            .map(|(k, lbl)| {
+                let active = s.scene.kinds == k;
+                let ink = match k {
+                    Kinds::Spikes if active => c.spike_amber,
+                    Kinds::Nans if active => c.nan_vermilion,
+                    _ if active => c.ink_primary,
+                    _ => c.ink_secondary,
+                };
+                let mut cell = row()
+                    .key(format!("anom-kind-{k:?}"))
+                    .role("button")
+                    .h(18.0)
+                    .px(8.0)
+                    .items_center()
+                    .fill(if active { c.accent_tint } else { c.bg_canvas })
+                    .hover(c.bg_hover)
+                    .on_press(move |s: &mut AppState| {
+                        s.scene.kinds = k;
+                        s.mark_dirty();
+                    })
+                    .child(text(lbl).font(font::SMALL).color(ink));
+                if active {
+                    cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], c.accent_active);
+                }
+                cell
+            })
+            .collect(),
+        c,
+    );
 
     row()
         .key("anomaly-toolbar")
@@ -234,19 +211,27 @@ fn anomaly_toolbar(s: &AppState, c: &Colors) -> El {
         .child(text("ANOMALY JUMP TABLE").font(font::SMALL).color(c.ink_primary))
         .child(seg)
         .child(
-            row().w(220.0).h(20.0).px(6.0).items_center().fill(c.bg_input).border(1.0, c.hairline).child(
-                text_input(&s.anomaly_filter_edit, font::TICK)
-                    .key("anomaly-filter-input")
-                    .label("Filter anomalies")
-                    .placeholder("metric or writer…", c.ink_muted)
-                    .color(c.ink_primary)
-                    .grow(1.0)
-                    .on_edit(|s: &mut AppState| &mut s.anomaly_filter_edit)
-                    .on_input_change(|s: &mut AppState, _| {
-                        s.scene.anomaly_filter = s.anomaly_filter_edit.text.clone();
-                        s.mark_dirty();
-                    }),
-            ),
+            row()
+                .w(220.0)
+                .h(20.0)
+                .px(6.0)
+                .items_center()
+                .radius(radius::CONTROL)
+                .fill(c.bg_input)
+                .border(1.0, c.hairline_strong)
+                .child(
+                    text_input(&s.anomaly_filter_edit, font::TICK)
+                        .key("anomaly-filter-input")
+                        .label("Filter anomalies")
+                        .placeholder("metric or writer…", c.ink_muted)
+                        .color(c.ink_primary)
+                        .grow(1.0)
+                        .on_edit(|s: &mut AppState| &mut s.anomaly_filter_edit)
+                        .on_input_change(|s: &mut AppState, _| {
+                            s.scene.anomaly_filter = s.anomaly_filter_edit.text.clone();
+                            s.mark_dirty();
+                        }),
+                ),
         )
         .child(
             text(format!("{shown_n} shown · click any row to jump to step & layer"))

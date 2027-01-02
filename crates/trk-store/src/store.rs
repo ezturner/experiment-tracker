@@ -112,6 +112,7 @@ struct Identity {
 
 pub struct Store {
     pub mode: Mode,
+    pub store_id: String,
     pub data: PathBuf,
     pub runs: Arc<dyn RunStoreV4>,
     pub metrics: Arc<dyn MetricStoreV4>,
@@ -247,12 +248,12 @@ impl Store {
             }
         };
         if known.is_none() {
-            let text = serde_json::to_vec(&Identity { store_id: id, mode: cfg.mode }).unwrap_or_default();
+            let text = serde_json::to_vec(&Identity { store_id: id.clone(), mode: cfg.mode }).unwrap_or_default();
             log::replace(&data.join("store.json"), &text)?;
         }
         let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
         let engine = Engine::open(runs.clone(), io, data.join("wal"), cfg.engine.clone(), cfg.read_only).await?;
-        Ok(Self::start(cfg, runs, engine, None, guard))
+        Ok(Self::start(cfg, id, runs, engine, None, guard))
     }
 
     /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
@@ -295,13 +296,13 @@ impl Store {
         .await?;
         if !cfg.read_only {
             // So that no other mode mistakes the directory for one of its own.
-            let text = serde_json::to_vec(&Identity { store_id: id, mode: Mode::Cluster }).unwrap_or_default();
+            let text = serde_json::to_vec(&Identity { store_id: id.clone(), mode: Mode::Cluster }).unwrap_or_default();
             log::replace(&cfg.data.join("store.json"), &text)?;
         }
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
         let engine = Engine::join(runs.clone(), Arc::new(io), node.clone(), cfg.engine.clone(), cfg.read_only);
         let listen = cfg.background || cfg.read_only;
-        let store = Self::start(cfg, runs, engine, Some(node), None);
+        let store = Self::start(cfg, id, runs, engine, Some(node), None);
         if listen {
             let runs = Arc::downgrade(&store.runs);
             store.background.lock().push(tokio::spawn(cluster::listen(runs, pool)));
@@ -311,6 +312,7 @@ impl Store {
 
     fn start(
         cfg: StoreConfig,
+        store_id: String,
         runs: Arc<dyn RunStoreV4>,
         engine: Arc<Engine>,
         node: Option<Arc<Node>>,
@@ -318,6 +320,7 @@ impl Store {
     ) -> Arc<Self> {
         let store = Arc::new(Self {
             mode: cfg.mode,
+            store_id,
             data: cfg.data,
             runs,
             metrics: engine.clone(),
