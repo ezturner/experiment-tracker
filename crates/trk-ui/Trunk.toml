@@ -4,6 +4,11 @@ dist = "dist"
 # A rebuilt bundle never mixes with a cached one.
 filehash = true
 
+[tools]
+# Pin exact versions matching Cargo.lock and deterministic container builds.
+wasm_bindgen = "0.2.132"
+wasm_opt = "version_131"
+
 [watch]
 watch = ["src", "index.html", "../trk-viz-data/src", "../trk-viz-scene/src", "../trk-shaders/src"]
 

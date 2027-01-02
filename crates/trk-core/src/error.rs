@@ -81,6 +81,7 @@ impl Error {
     }
 }
 
+#[cfg(feature = "arrow")]
 impl From<arrow_schema::ArrowError> for Error {
     fn from(e: arrow_schema::ArrowError) -> Self {
         Self::Invalid(format!("arrow: {e}"))

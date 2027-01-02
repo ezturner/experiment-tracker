@@ -400,9 +400,7 @@ fn answers_arrive_even_after_the_last_question() {
 }
 
 fn http_client() -> reqwest::Client {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::new()
+    trk_core::http::build_client("http://127.0.0.1", std::time::Duration::from_secs(5), None).unwrap()
 }
 
 /// While a server is writing, new questions see new data and pinned ones do not.

@@ -4,11 +4,11 @@
 //! bytes through [`trk_core::watch::SseParser`], delivers decoded [`WatchEvent`]s over an `mpsc`
 //! channel, and calls `wake()` so idle windows repaint immediately.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
-    mpsc,
-};
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(feature = "http")]
+use std::sync::{Arc, mpsc};
+#[cfg(feature = "http")]
 use trk_core::watch::{WatchEvent, WatchRequest};
 
 /// Health of the live control-plane transport.
@@ -28,6 +28,7 @@ pub enum LiveStatus {
 }
 
 impl LiveStatus {
+    #[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
     fn as_u8(self) -> u8 {
         match self {
             Self::Inactive => 0,
@@ -38,6 +39,7 @@ impl LiveStatus {
         }
     }
 
+    #[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Connecting,
@@ -59,18 +61,21 @@ impl LiveStatus {
     }
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 pub(crate) struct SharedStatus {
     code: AtomicU8,
     pub(crate) paused: AtomicBool,
     pub(crate) disabled: AtomicBool,
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 impl Default for SharedStatus {
     fn default() -> Self {
         Self { code: AtomicU8::new(0), paused: AtomicBool::new(false), disabled: AtomicBool::new(false) }
     }
 }
 
+#[cfg(any(feature = "http", all(feature = "directory", not(target_arch = "wasm32"))))]
 impl SharedStatus {
     pub fn get(&self) -> LiveStatus {
         LiveStatus::from_u8(self.code.load(Ordering::Relaxed))
@@ -87,10 +92,12 @@ impl SharedStatus {
 }
 
 /// Idle timeout before reconnecting a silent SSE stream (server emits `: keepalive` every 15 s).
+#[cfg(feature = "http")]
 const IDLE_TIMEOUT_MS: u64 = 45_000;
 
 /// Adds 0–25% randomized jitter to reconnect backoffs without needing an external RNG crate:
 /// OS CSPRNG via `RandomState` on native, and `Math.random()` per browser tab on `wasm32`.
+#[cfg(feature = "http")]
 fn jittered_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
     let spread = (base_ms / 4).max(1);
     #[cfg(not(target_arch = "wasm32"))]
@@ -106,17 +113,18 @@ fn jittered_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
     base_ms.saturating_add(extra)
 }
 
+#[cfg(feature = "http")]
 fn is_missing_endpoint(status: u16, body: &str) -> bool {
     matches!(status, 405 | 501) || (status == 404 && (body.contains("no such route") || !body.contains("not found")))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub(crate) use native::{HttpFetcher, HttpWatcher};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "http", target_arch = "wasm32"))]
 pub(crate) use wasm::{HttpFetcher, HttpWatcher};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 mod native {
     use super::*;
     use std::time::Duration;
@@ -222,26 +230,7 @@ mod native {
     }
 
     fn build_http(base: &str) -> Option<reqwest::Client> {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        if let Ok(c) = reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build() {
-            return Some(c);
-        }
-        if base.starts_with("http://") {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .ok()?
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
-            return reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .tls_backend_preconfigured(tls)
-                .build()
-                .ok();
-        }
-        None
+        trk_core::http::build_client(base, Duration::from_secs(5), None).ok()
     }
 
     async fn send_unary(
@@ -457,8 +446,13 @@ mod native {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "http", target_arch = "wasm32"))]
 mod wasm {
+    #[cfg(target_feature = "atomics")]
+    compile_error!(
+        "trk-viz-data wasm HttpWatcher holds Rc<RefCell<_>> and is only sound on single-threaded wasm32 without `atomics`"
+    );
+
     use super::*;
     use js_sys::{Promise, Reflect, Uint8Array};
     use std::cell::RefCell;
@@ -501,8 +495,13 @@ mod wasm {
         status: Arc<SharedStatus>,
     }
 
-    // SAFETY: wasm32 is single-threaded; `Client` is never sent across OS threads on wasm32.
+    // SAFETY: guarded above against `target_feature = "atomics"`; without wasm threads,
+    // wasm32 executes on a single thread and `HttpWatcher` cannot cross OS threads.
+    #[cfg(not(target_feature = "atomics"))]
     unsafe impl Send for HttpWatcher {}
+    // SAFETY: guarded above against `target_feature = "atomics"`; without wasm threads,
+    // wasm32 executes on a single thread and `HttpWatcher` cannot be accessed concurrently.
+    #[cfg(not(target_feature = "atomics"))]
     unsafe impl Sync for HttpWatcher {}
 
     impl HttpWatcher {

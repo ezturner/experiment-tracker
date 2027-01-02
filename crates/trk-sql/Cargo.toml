@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 trk-core.workspace = true
 trk-store.workspace = true
@@ -16,10 +19,10 @@ arrow-select.workspace = true
 datafusion.workspace = true
 futures.workspace = true
 moka.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

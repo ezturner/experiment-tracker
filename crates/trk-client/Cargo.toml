@@ -7,12 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Uses targeted `unsafe` for fork-safe slot pointers, flock, and getpid; every block must document its invariants.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [dependencies]
-trk-core.workspace = true
+trk-core = { workspace = true, default-features = false, features = ["http-client"] }
 blake3.workspace = true
-# Shares the workspace's rustls + ring stack so `https://` servers work without OpenSSL/C toolchains.
+# Shares the workspace's rustls + ring stack via `trk-core/http-client` (zero OpenSSL / `aws-lc`).
 reqwest.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -27,6 +30,8 @@ libc.workspace = true
 arrow-array.workspace = true
 axum.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber.workspace = true
+trk-core = { workspace = true, features = ["arrow"] }
 trk-server.workspace = true
 trk-store.workspace = true

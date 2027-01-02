@@ -1,3 +1,5 @@
+# Offline shader generator workspace (see `shaders/README.md` for pinned `rust-gpu` commit
+# `251620a2e9ac5c5c9d5470247ca4afedb3192c38` and regeneration steps).
 [workspace]
 
 [package]
@@ -8,7 +10,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+# Requires sibling checkout at `../rust-gpu` @ 251620a2e9ac5c5c9d5470247ca4afedb3192c38.
 spirv-builder = { path = "../../../rust-gpu/crates/spirv-builder", default-features = false }
+# Translates SPIR-V -> WGSL; emitted WGSL is validated against workspace `naga 30` by `cargo test -p trk-shaders`.
 naga = { version = "31.0.1", features = ["spv-in", "wgsl-in", "wgsl-out"] }
 wgpu = "31.0.1"
 pollster = "0.4"

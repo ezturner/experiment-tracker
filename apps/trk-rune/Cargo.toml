@@ -8,23 +8,27 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+default = ["directory"]
+# Direct `--dir` data directory access on native desktop builds.
+directory = ["trk-viz-data/directory"]
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "42247a112c69bbe14f2b37263fff36341c73709b", features = ["tooling"] }
 trk-core = { path = "../../crates/trk-core" }
 trk-shaders = { path = "../../crates/trk-shaders" }
-trk-viz-data = { path = "../../crates/trk-viz-data", features = ["directory"] }
+trk-viz-data = { path = "../../crates/trk-viz-data", default-features = false, features = ["http"] }
 trk-viz-scene = { path = "../../crates/trk-viz-scene" }
-arrow-array = "60.3"
-arrow-schema = "60.3"
 clap = { version = "4.6", features = ["derive", "env"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 web-time = "1.1"
 
 [dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 trk-store = { path = "../../crates/trk-store" }
+trk-viz-data = { path = "../../crates/trk-viz-data", features = ["directory"] }
 
 [profile.release]
 opt-level = 3

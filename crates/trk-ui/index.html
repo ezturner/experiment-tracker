@@ -6,7 +6,13 @@
     <meta name="color-scheme" content="dark light" />
     <title>trk</title>
     <link rel="icon" href="data:," />
-    <link data-trunk rel="rust" data-bin="trk-ui" data-wasm-opt="3" data-wasm-opt-params="--all-features" />
+    <link
+      data-trunk
+      rel="rust"
+      data-bin="trk-ui"
+      data-wasm-opt="s"
+      data-wasm-opt-params="--enable-bulk-memory --enable-multivalue --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types --enable-sign-ext"
+    />
     <style>
       html,
       body {

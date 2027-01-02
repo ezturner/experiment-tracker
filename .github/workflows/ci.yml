@@ -28,6 +28,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       lint: ${{ steps.filter.outputs.lint }}
+      deny: ${{ steps.filter.outputs.deny }}
+      web: ${{ steps.filter.outputs.web }}
+      miri: ${{ steps.filter.outputs.miri }}
       test: ${{ steps.filter.outputs.test }}
       chart: ${{ steps.filter.outputs.chart }}
       docker: ${{ steps.filter.outputs.docker }}
@@ -51,6 +54,9 @@ jobs:
           emit_all() {
             {
               echo "lint=true"
+              echo "deny=true"
+              echo "web=true"
+              echo "miri=true"
               echo "test=true"
               echo "chart=true"
               echo "docker=true"
@@ -88,9 +94,12 @@ jobs:
 
           {
             echo "lint=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.cargo/|crates/|compat/|benchmarks/continuous/)')"
+            echo "deny=$(has_match '^(deny\.toml$|Cargo\.toml$|Cargo\.lock$|apps/trk-rune/Cargo\.toml$|apps/trk-rune/Cargo\.lock$|crates/.*/Cargo\.toml$|compat/.*/Cargo\.toml$)')"
+            echo "web=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|crates/trk-(core|shaders|viz-data|viz-scene|ui)/)')"
+            echo "miri=$(has_match '^(Cargo\.toml$|Cargo\.lock$|crates/trk-client/)')"
             echo "test=$(has_match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|crates/|compat/|docker-compose\.yml$|examples/|tools/store-interface/|spec/data-access\.md$)')"
             echo "chart=$(has_match '^(charts/|deploy/)')"
-            echo "docker=$(has_match '^(Dockerfile$|\.dockerignore$|Cargo\.toml$|Cargo\.lock$|\.cargo/|LICENSE$|crates/|compat/|examples/)')"
+            echo "docker=$(has_match '^(Dockerfile$|\.dockerignore$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|LICENSE$|crates/|compat/|examples/)')"
             echo "rune=$(has_match '^(apps/trk-rune/|Cargo\.toml$|rustfmt\.toml$|\.cargo/|crates/trk-(core|shaders|viz-data|viz-scene|store|sql)/)')"
           } >> "$GITHUB_OUTPUT"
 
@@ -138,6 +147,94 @@ jobs:
       - name: Clippy desktop UI without the storage engine
         run: cargo clippy --locked -p trk-ui --no-default-features -- -D warnings
 
+      - name: Verify lean feature builds (SDK, HTTP-only viz/UI)
+        run: |
+          cargo check --locked -p trk-core --no-default-features
+          cargo check --locked -p trk-client
+          cargo check --locked -p trk-viz-data --no-default-features
+          cargo check --locked -p trk-viz-data --no-default-features --features http
+          cargo check --locked -p trk-viz-data --no-default-features --features directory
+
+  deny:
+    name: Supply-chain policy (cargo-deny)
+    needs: changes
+    if: needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustc --version && cargo --version
+
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version 0.20.2
+
+      - name: Check workspace dependencies
+        run: cargo deny check
+
+      - name: Check Rune desktop dependencies
+        run: cargo deny --manifest-path apps/trk-rune/Cargo.toml check
+
+  web:
+    name: WebAssembly bundle validation & size gate
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: web-release
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Install trunk and wasm-tools
+        run: |
+          cargo install --locked trunk --version 0.22.3
+          cargo install --locked wasm-tools --version 1.264.0
+
+      - name: Build release WebAssembly bundle
+        working-directory: crates/trk-ui
+        run: trunk build --release --locked --cargo-profile web-release --dist /tmp/trk-web-dist
+
+      - name: Validate baseline WASM features and enforce gzipped size budget
+        run: |
+          wasm="$(find /tmp/trk-web-dist -maxdepth 1 -name '*.wasm' | head -n1)"
+          test -n "$wasm"
+          wasm-tools validate --features=-all,bulk-memory,mutable-globals,sign-extension,saturating-float-to-int,multi-value,reference-types "$wasm"
+          gz_bytes="$(gzip -9 -c "$wasm" | wc -c)"
+          echo "WASM raw: $(wc -c < "$wasm") bytes, gzipped: ${gz_bytes} bytes"
+          # Guard against accidental bloat (e.g. pulling native/Arrow/TLS stacks into wasm32).
+          test "$gz_bytes" -lt 4194304
+
+  miri:
+    name: Miri unsafe audit (trk-client ForkSlot)
+    needs: changes
+    if: needs.changes.outputs.miri == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install nightly toolchain with Miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri --version
+
+      - name: Run Miri on trk-client ForkSlot concurrency & fork tests
+        run: cargo +nightly miri test -p trk-client --lib fork_slot
+
   test:
     name: Test workspace and services
     needs: changes
@@ -178,7 +275,7 @@ jobs:
         run: cargo test --profile ci --locked --workspace --all-features
 
       - name: Run store-interface conformance tests
-        run: cargo test --release --manifest-path tools/store-interface/Cargo.toml
+        run: cargo test --release --locked --manifest-path tools/store-interface/Cargo.toml
 
       - name: Dump service logs on failure
         if: failure() && steps.services.outcome != 'skipped'
@@ -291,7 +388,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
 
       - name: Clippy Rune desktop app
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo check --locked --no-default-features
 
       - name: Test Rune desktop app (headless runtime)
         run: cargo test --locked

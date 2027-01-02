@@ -7,6 +7,7 @@ use moka::future::Cache;
 use object_store::{
     ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig, WriteMultipart,
     aws::{AmazonS3, AmazonS3Builder},
+    client::{HttpClient, HttpConnector},
     path::Path as Key,
     signer::Signer,
 };
@@ -86,6 +87,22 @@ impl std::fmt::Debug for S3Config {
     }
 }
 
+/// `object_store` connector that uses our explicit `ring` + platform-verifier `reqwest::Client`
+/// instead of calling `CryptoProvider::install_default()` globally.
+#[derive(Debug)]
+struct ExplicitTlsConnector {
+    endpoint: String,
+}
+
+impl HttpConnector for ExplicitTlsConnector {
+    fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let client =
+            trk_core::http::build_client(&self.endpoint, Duration::from_secs(5), Some(Duration::from_secs(30)))
+                .map_err(|e| object_store::Error::Generic { store: "S3", source: e.into() })?;
+        Ok(HttpClient::new(client))
+    }
+}
+
 impl S3Config {
     /// The defaults, overridden by `TRK_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_ACCESS_KEY`, `_SECRET_KEY`.
     pub fn from_env() -> Self {
@@ -101,10 +118,6 @@ impl S3Config {
     }
 
     fn client(&self) -> Result<AmazonS3> {
-        // `ring` for TLS, as in the rest of the workspace. Someone else may have chosen already. It is
-        // deprecated for its lack of post-quantum key exchange, but needs no C toolchain.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let plain = self.endpoint.starts_with("http://");
         let retry = RetryConfig { max_retries: 5, retry_timeout: Duration::from_secs(30), ..RetryConfig::default() };
         AmazonS3Builder::new()
@@ -114,6 +127,7 @@ impl S3Config {
             .with_access_key_id(&self.access_key)
             .with_secret_access_key(&self.secret_key)
             .with_retry(retry)
+            .with_http_connector(ExplicitTlsConnector { endpoint: self.endpoint.clone() })
             .with_client_options(
                 ClientOptions::new().with_allow_http(plain).with_connect_timeout(Duration::from_secs(5)),
             )
@@ -196,7 +210,7 @@ impl ObjectIo {
             let made = if new {
                 // Whatever the reason, creating the bucket gives the clearest answer.
                 tracing::debug!("listing bucket '{bucket}': {e}");
-                create(&store, &bucket).await
+                create(&store, &endpoint, &bucket).await
             } else {
                 Err(e.to_string())
             };
@@ -293,12 +307,12 @@ impl ObjectIo {
 }
 
 /// `CreateBucket`, which `object_store` leaves out.
-async fn create(store: &AmazonS3, bucket: &str) -> Result<(), String> {
+async fn create(store: &AmazonS3, endpoint: &str, bucket: &str) -> Result<(), String> {
     let url = store
         .signed_url(reqwest::Method::PUT, &Key::default(), Duration::from_secs(60))
         .await
         .map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let client = trk_core::http::build_client(endpoint, Duration::from_secs(5), Some(Duration::from_secs(10)))?;
     // Without the URL: its query holds a signature.
     let reply = client.put(url).send().await.map_err(|e| format!("{:?}", e.without_url()))?;
     let status = reply.status();
