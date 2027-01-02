@@ -1,14 +1,16 @@
-//! A scalar logging adapter for existing training scripts.
+//! A logging adapter for existing training scripts.
 //!
 //! Everything known about the client's protocol stays in this crate, and everything it stores goes
 //! through [`trk_store::Store`]. The protocol was learned from the MIT-licensed client and from the
 //! requests it sends to our own server.
 
 mod api;
+mod artifacts;
 mod files;
 mod graphql;
 mod rows;
 mod stream;
+mod sweeps;
 pub mod wire;
 
 use axum::{
@@ -16,12 +18,17 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, post, put},
+    routing::{any, get, post, put},
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc};
-use trk_core::{Error, ProjectId, ProjectRecord, Result, RunId, RunRecordV4, WriterRole, WriterSpec, check_slug};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+use trk_core::{
+    Error, GlobalAttemptId, ProjectId, ProjectRecord, Result, RunId, RunRecordV4, WriterRole, WriterSpec, check_slug,
+};
 use trk_store::Store;
 
 /// Largest request body, before and after decompression.
@@ -33,10 +40,22 @@ const TAKEN: &str = "this name is taken: ";
 /// `host_meta.client` of the runs made here.
 const CLIENT: &str = "compat";
 
+struct SweepAgent {
+    entity: String,
+    project: String,
+    sweep: String,
+}
+
 struct Adapter {
     store: Arc<Store>,
-    /// Warnings already given, so a skipped image is mentioned once and not at every step.
+    /// Warnings already given, so a skipped value is mentioned once and not at every step.
     warned: Mutex<HashSet<(RunId, String)>>,
+    /// Active primary writer labels per `(run, attempt)` in shared mode.
+    primary_writers: Mutex<HashMap<(RunId, GlobalAttemptId), HashSet<String>>>,
+    /// Structured events/tables already recorded for `(run, attempt, writer, seq)` (dedup across retries).
+    recorded_structured: Mutex<HashSet<(RunId, GlobalAttemptId, String, i64)>>,
+    /// Registered sweep agents by agent id.
+    agents: Mutex<HashMap<String, SweepAgent>>,
 }
 
 type Shared = Arc<Adapter>;
@@ -51,10 +70,21 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/graphql", post(api::graphql))
         .route("/files/{entity}/{project}/{run}/file_stream", post(stream::file_stream))
         .route("/files/{entity}/{project}/{run}/upload/{*name}", put(files::upload))
+        .route("/files/{entity}/{project}/{run}/download/{*name}", get(files::download))
+        .route(
+            "/files/{entity}/{project}/artifacts/{version_id}/{*name}",
+            put(artifacts::upload_artifact_file).get(artifacts::download_artifact_file),
+        )
         // The client's telemetry about itself. Nothing here is the user's data, so it is dropped.
         .route("/sdk/otel/{*rest}", any(|| async { StatusCode::OK }))
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(Arc::new(Adapter { store, warned: Mutex::default() }))
+        .with_state(Arc::new(Adapter {
+            store,
+            warned: Mutex::default(),
+            primary_writers: Mutex::default(),
+            recorded_structured: Mutex::default(),
+            agents: Mutex::default(),
+        }))
 }
 
 /// A request the client should see fail. It retries 429 and 5xx, except 501.
@@ -120,12 +150,44 @@ fn check_name(kind: &str, slug: &str, owner: Option<&str>, name: &str) -> Result
     }
 }
 
+fn infer_role(label: &str) -> WriterRole {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("orchestrator") {
+        WriterRole::Orchestrator
+    } else if lower.contains("sampler") || lower.contains("rollout") {
+        WriterRole::Sampler
+    } else if lower.contains("eval") {
+        WriterRole::Evaluator
+    } else if lower.contains("hardware") || lower.contains("system") {
+        WriterRole::Hardware
+    } else {
+        WriterRole::Trainer
+    }
+}
+
 /// Every history line has its own `seq`, so this writer must never carry anything else.
 fn history_writer() -> WriterSpec {
     WriterSpec { label: wire::HISTORY_WRITER.into(), ..WriterSpec::default() }
 }
+
+fn history_writer_for(label: Option<&str>) -> WriterSpec {
+    match label.filter(|s| !s.is_empty()) {
+        None => history_writer(),
+        Some(l) => WriterSpec { label: format!("wandb:{l}"), role: infer_role(l), ..WriterSpec::default() },
+    }
+}
+
 fn system_writer() -> WriterSpec {
     WriterSpec { label: wire::SYSTEM_WRITER.into(), role: WriterRole::Hardware, ..WriterSpec::default() }
+}
+
+fn system_writer_for(label: Option<&str>) -> WriterSpec {
+    match label.filter(|s| !s.is_empty()) {
+        None => system_writer(),
+        Some(l) => {
+            WriterSpec { label: format!("wandb-system:{l}"), role: WriterRole::Hardware, ..WriterSpec::default() }
+        }
+    }
 }
 
 impl Adapter {

@@ -3,6 +3,7 @@
 // Reads take lists of ranges, and a list may well hold one.
 #![allow(clippy::single_range_in_vec_init, clippy::type_complexity)]
 
+pub mod blobs;
 pub mod catalog;
 pub mod check;
 pub mod cluster;
@@ -23,6 +24,7 @@ pub mod wire;
 pub use engine::EngineOptions;
 pub use events::{EventBus, StoreEvent};
 pub use store::{Garbage, Mode, Resolved, Store, StoreConfig};
+pub use tables::{TableQueryAnswer, TraceQueryAnswer, json_table_to_batch};
 pub use traits::*;
 
 use trk_core::Error;

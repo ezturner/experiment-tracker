@@ -592,9 +592,6 @@ async fn bad_input_gets_a_clear_answer() {
     api.get("/v1/what").await.error(404, "NotFound");
     api.get("/what").await.error(404, "NotFound");
     api.get(&batches).await.error(405, "Invalid");
-    for later in ["/v1/mcp", "/v1/projects/demo/artifacts/x"] {
-        api.post(later, json!({})).await.error(501, "Unsupported");
-    }
     // None of it changed the run.
     let t = q(json!({ "kind": "scan", "metric": "loss" })).await.table();
     assert_eq!(floats(&t, "value"), (0..10).map(f64::from).collect::<Vec<_>>());
@@ -980,4 +977,352 @@ both_modes!(no_cache_recomputes_every_query, env, {
     assert_eq!(stats["queries"]["cache_bytes"], 0);
     assert_eq!(stats["engine"]["tile_cache_bytes"], 0);
     assert!(stats["queries"]["computed"].as_u64().unwrap() >= 2);
+});
+
+both_modes!(content_addressed_blobs_and_artifacts_dag, env, {
+    let api = env.serve(Options::default()).await;
+    api.register(1, &["loss"]).await;
+    api.post("/v1/projects/demo/runs", json!({ "name": "eval-run" })).await.ok();
+
+    let payload = b"weights-v1-binary-payload-0123456789".to_vec();
+    let digest = blake3::hash(&payload).to_hex().to_string();
+    let presign = api
+        .post(
+            "/v1/projects/demo/blobs/presign",
+            json!({ "blake3": digest, "size": payload.len(), "content_type": "application/octet-stream" }),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(presign["exists"], false);
+    assert_eq!(presign["method"], "PUT");
+    let upload_url = presign["upload_url"].as_str().unwrap().to_owned();
+    let token = presign["token"].as_str().unwrap().to_owned();
+
+    // Bad uploads fail without writing.
+    api.send(api.http.put(&upload_url).body(b"short".to_vec())).await.error(400, "Invalid");
+    let mut wrong = payload.clone();
+    wrong[0] ^= 0xff;
+    api.send(api.http.put(&upload_url).body(wrong)).await.error(400, "Invalid");
+    let bad_url = upload_url.replace(&token, "tampered.token");
+    api.send(api.http.put(&bad_url).body(payload.clone())).await.error(403, "Forbidden");
+
+    // Valid upload succeeds, re-presign deduplicates and pins pending_refs.
+    let up = api.send(api.http.put(&upload_url).body(payload.clone())).await.ok().json();
+    assert_eq!((&up["blake3"], &up["stored"]), (&json!(digest), &json!(true)));
+
+    let again = api
+        .post("/v1/projects/demo/blobs/presign", json!({ "blake3": digest, "size": payload.len() }))
+        .await
+        .ok()
+        .json();
+    assert_eq!((&again["exists"], &again["upload_url"]), (&json!(true), &Value::Null));
+
+    // Download returns exact bytes + immutable caching headers.
+    let dl = api.get(&format!("/v1/projects/demo/blobs/{digest}")).await.ok();
+    assert_eq!(dl.body.as_ref(), payload.as_slice());
+    assert_eq!(dl.header("etag"), format!("\"{digest}\""));
+    assert!(dl.header("cache-control").contains("immutable"));
+
+    // Referencing an un-uploaded blob fails.
+    let missing_blob = "f".repeat(64);
+    api.post(
+        "/v1/projects/demo/artifacts",
+        json!({
+            "name": "ckpt",
+            "kind": "checkpoint",
+            "files": [{ "path": "model.bin", "blake3": missing_blob, "size": 10 }]
+        }),
+    )
+    .await
+    .error(404, "NotFound");
+
+    // Create v1 with producer run, files, and aliases (`latest` auto-set + `best`).
+    let v1 = api
+        .post(
+            "/v1/projects/demo/artifacts",
+            json!({
+                "name": "ckpt",
+                "kind": "checkpoint",
+                "description": "step 100 checkpoint",
+                "metadata": { "val_loss": 1.25, "api_key": "secret-123" },
+                "files": [{ "path": "weights.bin", "blake3": digest, "size": payload.len() }],
+                "producer_run": "r1",
+                "producer_step": 100,
+                "aliases": ["best"]
+            }),
+        )
+        .await;
+    assert_eq!(v1.status, StatusCode::CREATED);
+    let v1 = v1.json();
+    assert_eq!((&v1["version_label"], &v1["producer_run_name"]), (&json!("v1"), &json!("r1")));
+    assert_eq!(v1["version"]["metadata"]["api_key"], "[redacted]");
+    let v1_aliases: Vec<&str> = v1["aliases"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(v1_aliases.contains(&"latest") && v1_aliases.contains(&"best"), "{v1_aliases:?}");
+
+    // Create v2: `latest` moves to v2 while `best` remains on v1.
+    let v2 = api
+        .post(
+            "/v1/projects/demo/artifacts",
+            json!({
+                "name": "ckpt",
+                "kind": "checkpoint",
+                "files": [{ "path": "weights.bin", "blake3": digest, "size": payload.len() }],
+                "producer_run": "r1",
+                "producer_step": 200
+            }),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(v2["version_label"], "v2");
+    assert_eq!(api.get("/v1/projects/demo/artifacts/ckpt/latest").await.ok().json()["version_label"], "v2");
+    assert_eq!(api.get("/v1/projects/demo/artifacts/ckpt/best").await.ok().json()["version_label"], "v1");
+
+    // Patch v2: move `best` alias, record consumer run DAG edge, verify committed files are immutable.
+    let patch_url = "/v1/projects/demo/artifacts/ckpt/v2";
+    api.send(api.request(Method::PATCH, patch_url).json(&json!({ "files": [] }))).await.error(409, "Conflict");
+    let patched = api
+        .send(
+            api.request(Method::PATCH, patch_url)
+                .json(&json!({ "aliases_add": ["best"], "used_by_runs": ["eval-run"] })),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(api.get("/v1/projects/demo/artifacts/ckpt/best").await.ok().json()["version_label"], "v2");
+    let edges = patched["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e["run_name"] == "r1" && e["direction"] == "logged"), "{edges:?}");
+    assert!(edges.iter().any(|e| e["run_name"] == "eval-run" && e["direction"] == "used"), "{edges:?}");
+
+    let list = api.get("/v1/projects/demo/artifacts").await.ok().json();
+    assert_eq!((&list[0]["artifact"]["name"], &list[0]["version_count"]), (&json!("ckpt"), &json!(2)));
+
+    // Survives server restart.
+    api.server.stop().await.unwrap();
+    let api = env.serve(Options::default()).await;
+    assert_eq!(api.get(&format!("/v1/projects/demo/blobs/{digest}")).await.ok().body.as_ref(), payload.as_slice());
+    let persisted = api.get("/v1/projects/demo/artifacts/ckpt/best").await.ok().json();
+    assert_eq!((&persisted["version_label"], persisted["edges"].as_array().unwrap().len()), (&json!("v2"), 2));
+    api.server.stop().await.unwrap();
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_blob_upload_works_with_token_auth_enabled() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let token = "a-long-enough-secret";
+    let api = env.serve(Options { token: Some(token.into()), ..Options::default() }).await;
+    let payload = b"authenticated-blob".to_vec();
+    let digest = blake3::hash(&payload).to_hex().to_string();
+
+    // Presign requires bearer auth.
+    api.post("/v1/projects/demo/blobs/presign", json!({ "blake3": digest, "size": payload.len() }))
+        .await
+        .error(401, "Unauthorized");
+    let presign = api
+        .send(
+            api.request(Method::POST, "/v1/projects/demo/blobs/presign")
+                .bearer_auth(token)
+                .json(&json!({ "blake3": digest, "size": payload.len() })),
+        )
+        .await
+        .ok()
+        .json();
+    let upload_url = presign["upload_url"].as_str().unwrap();
+    // Presigned PUT works using its signed capability token (no Bearer header needed), while forged tokens fail.
+    api.send(api.http.put(upload_url).body(payload.clone())).await.ok();
+    api.send(api.http.put(format!("{}/v1/blobs/upload/forged.sig", api.base)).body(payload.clone()))
+        .await
+        .error(403, "Forbidden");
+
+    // Download requires bearer auth.
+    api.get(&format!("/v1/projects/demo/blobs/{digest}")).await.error(401, "Unauthorized");
+    let dl =
+        api.send(api.request(Method::GET, &format!("/v1/projects/demo/blobs/{digest}")).bearer_auth(token)).await.ok();
+    assert_eq!(dl.body.as_ref(), payload.as_slice());
+    api.server.stop().await.unwrap();
+}
+
+both_modes!(general_table_and_trace_query_endpoints, env, {
+    let api = env.serve(Options::default()).await;
+    api.register(1, &["loss"]).await;
+
+    // Upload a custom typed table via JSON.
+    let upload = json!({
+        "step": 50,
+        "columns": ["id", "prompt", "score", "passed"],
+        "rows": [
+            [1, "add 2+2", 0.9, true],
+            [2, "sort list", 0.2, false],
+            [3, "add 3+3", 0.8, true],
+            [4, "parse json", 0.5, false]
+        ]
+    });
+    let info = api.post(&format!("{RUN}/tables/evals"), upload).await.ok().json();
+    assert_eq!((&info["name"], &info["latest_rows"]), (&json!("evals"), &json!(4)));
+
+    // Upload rollouts too so we can query both `rollouts` and custom tables uniformly.
+    let rollouts = json!({
+        "step": 50,
+        "max_tokens": 64,
+        "episodes": [
+            { "episode_id": 10, "prompt": "2+2?", "env_id": "math", "completion": "4", "reward": 1.0, "tokens": 4, "verifier": "ok" },
+            { "episode_id": 11, "prompt": "3+3?", "env_id": "math", "completion": "5", "reward": 0.0, "tokens": 6, "verifier": "wrong" }
+        ]
+    });
+    api.post(&format!("{RUN}/rollouts"), rollouts).await.ok();
+
+    let listed = api.get(&format!("{RUN}/tables")).await.ok().json();
+    let table_names: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(table_names, ["evals", "rollouts"]);
+
+    // Filter + sort + project custom table as Arrow IPC.
+    let r = api
+        .post(
+            &format!("{RUN}/tables/evals/query"),
+            json!({
+                "filters": [
+                    { "column": "passed", "op": "eq", "value": true },
+                    { "column": "score", "op": "ge", "value": 0.8 }
+                ],
+                "sort": "score:asc",
+                "columns": ["id", "score"]
+            }),
+        )
+        .await;
+    let t = r.table();
+    assert_eq!((r.number(headers::TOTAL), r.number(headers::MATCHED)), (4, 2));
+    assert_eq!(ints::<Int64Type>(&t, "id"), [3, 1]);
+    assert_eq!(floats(&t, "score"), [0.8, 0.9]);
+
+    // Random `take_rows` + JSON response via Accept header.
+    let r = api
+        .send(
+            api.request(Method::POST, &format!("{RUN}/tables/evals/query"))
+                .header("accept", "application/json")
+                .json(&json!({ "sort": "id:asc", "take_rows": [3, 0], "columns": ["id", "prompt"] })),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(r["rows"], json!([{ "id": 4, "prompt": "parse json" }, { "id": 1, "prompt": "add 2+2" }]));
+
+    // Query `rollouts` through the general table endpoint.
+    let r = api
+        .post(
+            &format!("{RUN}/tables/rollouts/query"),
+            json!({ "status": "fail", "columns": ["episode_id", "reward", "verifier"] }),
+        )
+        .await;
+    let t = r.table();
+    assert_eq!(ints::<Int64Type>(&t, "episode_id"), [11]);
+
+    // Upload a GPU profile trace and query `flame_graph`, `diff_gpu`, and `timeline` as Arrow IPC.
+    let ms = 1_000_000;
+    let rank = |rank: i64, comm_ms: i64| {
+        json!({
+            "rank": rank, "node": "node-00",
+            "spans": [
+                { "name": "step_40", "category": "ckpt", "start_ns": 0, "dur_ns": (20 + comm_ms) * ms },
+                { "name": "gemm", "category": "compute", "start_ns": 0, "dur_ns": 20 * ms, "parent": 0, "track": "stream 7" },
+                { "name": "all_to_all", "category": "comm", "start_ns": 20 * ms, "dur_ns": comm_ms * ms, "parent": 0, "track": "stream 13" }
+            ]
+        })
+    };
+    api.post(&format!("{RUN}/traces"), json!({ "step": 40, "ranks": [rank(0, 10), rank(1, 30), rank(2, 10)] }))
+        .await
+        .ok();
+
+    let flame = api
+        .post(&format!("{RUN}/traces/40/query"), json!({ "kind": "flame_graph", "target": "1", "ref": "median" }))
+        .await
+        .table();
+    assert_eq!(flame.num_rows(), 3);
+    assert_eq!(flame.column_by_name("name").unwrap().as_string::<i32>().value(2), "all_to_all");
+
+    let diff = api
+        .post(
+            &format!("{RUN}/traces/latest/query"),
+            json!({ "kind": "diff_gpu", "target": "slowest", "ref": "median", "changed_only": true }),
+        )
+        .await
+        .table();
+    assert_eq!(diff.num_rows(), 1);
+    assert_eq!(diff.column_by_name("name").unwrap().as_string::<i32>().value(0), "all_to_all");
+    assert_eq!(floats(&diff, "delta_ms"), [20.0]);
+
+    let timeline = api
+        .post(
+            &format!("{RUN}/traces/40/query"),
+            json!({ "kind": "timeline", "rank": "1", "category": "comm", "time_range_ns": [15_000_000, 60_000_000] }),
+        )
+        .await
+        .table();
+    assert_eq!(timeline.num_rows(), 1);
+    assert_eq!(timeline.column_by_name("name").unwrap().as_string::<i32>().value(0), "all_to_all");
+    assert_eq!(ints::<Int64Type>(&timeline, "dur_ns"), [30 * ms]);
+
+    api.server.stop().await.unwrap();
+});
+
+both_modes!(mcp_over_http_serves_json_rpc, env, {
+    let api = env.serve(Options::default()).await;
+    let ids = api.register(1, &["train/loss"]).await;
+    let key = Key { attempt: ids.attempt, writer: ids.writers[0], seq: 1 };
+    let c = series(ids.metrics[0], 0..100, |s| if s == 50 { f64::NAN } else { 2.0 - s as f64 * 0.01 });
+    api.frame(RUN, key, &c, &FixedCountsBatch::default()).await.ok();
+
+    let init = api
+        .post(
+            "/v1/mcp",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(init["result"]["serverInfo"]["name"], "trk");
+
+    // Notification returns 202 Accepted with empty body.
+    let notif = api.post("/v1/mcp", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+    assert_eq!(notif.status, StatusCode::ACCEPTED);
+
+    // tools/list returns all read-only tools.
+    let tools = api.post("/v1/mcp", json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).await.ok().json();
+    let names: Vec<&str> =
+        tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"list_runs") && names.contains(&"run_health") && names.contains(&"query_sql"));
+
+    // tools/call run_health sees the NaN at step 50.
+    let health = api
+        .post(
+            "/v1/mcp",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "run_health", "arguments": { "project": "demo", "run": "r1" } }
+            }),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(health["result"]["isError"], false);
+    let text = health["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"ANOMALY\"") && text.contains("\"count\":1"), "{text}");
+
+    // Batch JSON-RPC array works too.
+    let batch = api
+        .post(
+            "/v1/mcp",
+            json!([
+                { "jsonrpc": "2.0", "id": "a", "method": "ping" },
+                { "jsonrpc": "2.0", "id": "b", "method": "tools/call", "params": { "name": "list_runs", "arguments": { "project": "demo" } } }
+            ]),
+        )
+        .await
+        .ok()
+        .json();
+    assert_eq!(batch.as_array().unwrap().len(), 2);
+    api.server.stop().await.unwrap();
 });

@@ -142,7 +142,7 @@ async fn call(tools: &Tools, params: &Map<String, Value>) -> Result<Value, RpcEr
 }
 
 /// The response to one message, or none if it is a notification or somebody's response.
-async fn answer(tools: Arc<Tools>, message: Value) -> Option<Value> {
+pub async fn answer(tools: Arc<Tools>, message: Value) -> Option<Value> {
     let Value::Object(message) = message else {
         return Some(failed(Value::Null, error(REQUEST, "a message is an object")));
     };

@@ -133,6 +133,8 @@ pub struct Store {
     engine: Arc<Engine>,
     /// Serializes attempt creation per run, so 64 ranks with one token create one attempt.
     creating: Mutex<HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes live console log merges per run.
+    log_locks: Mutex<HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
     folds: Mutex<HashMap<RunId, (blake3::Hash, Arc<Vec<Group>>)>>,
     contents: moka::sync::Cache<ContentsKey, Arc<Contents>>,
     pub(crate) healths: moka::sync::Cache<ContentsKey, Arc<Health>>,
@@ -388,6 +390,7 @@ impl Store {
             events,
             engine,
             creating: Mutex::default(),
+            log_locks: Mutex::default(),
             folds: Mutex::default(),
             contents: moka::sync::Cache::builder()
                 .max_capacity(if cfg.cache { MAX_CONTENTS } else { 0 })
@@ -413,6 +416,10 @@ impl Store {
 
     pub(crate) fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub(crate) fn log_lock(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
+        self.log_locks.lock().entry(run).or_default().clone()
     }
 
     /// Whether in-memory caches are enabled for this store.

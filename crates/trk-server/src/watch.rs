@@ -531,6 +531,7 @@ async fn handle_event(
                     let kind = match kind {
                         TableKind::Trace => "trace",
                         TableKind::Rollouts => "rollout",
+                        TableKind::Custom => "table",
                     };
                     pending_tables.push(TablesTick {
                         project: project_slug.to_owned(),

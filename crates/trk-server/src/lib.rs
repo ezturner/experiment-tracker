@@ -70,6 +70,7 @@ pub(crate) struct App {
     pub options: Options,
     pub queries: query::Queries,
     pub sql: trk_sql::Sql,
+    pub mcp: trk_mcp::HttpMcp,
     /// Ingest has its own admission pool, so slow queries never hold up a training job.
     pub ingest: Semaphore,
     /// Long-lived SSE control-plane watch streams have their own bounded pool.
@@ -96,6 +97,7 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
     let state: Shared = Arc::new(App {
         queries: query::Queries::new(result_cache_bytes, cores.max(4)),
         sql: trk_sql::Sql::new(store.clone()),
+        mcp: trk_mcp::HttpMcp::from_store(store.clone(), None),
         ingest: Semaphore::new(1024),
         watch_slots: Arc::new(Semaphore::new(2048)),
         watch_clients: parking_lot::Mutex::default(),
@@ -135,7 +137,7 @@ fn cors(options: &Options) -> CorsLayer {
     let allowed = options.cors_origin.clone();
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _| guard::origin_allowed(&allowed, origin)))
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,

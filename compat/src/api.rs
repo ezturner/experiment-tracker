@@ -1,9 +1,9 @@
-//! `POST /graphql`: starting and resuming runs. Everything else is refused by name.
+//! `POST /graphql`: runs, artifacts, sweeps, alerts and file uploads.
 
 use crate::{
-    Adapter, CLIENT, Failure, LOCAL, Shared, TAKEN, check_name, full_name,
+    Adapter, CLIENT, Failure, LOCAL, Shared, SweepAgent, TAKEN, check_name, full_name,
     graphql::{self, Field},
-    history_writer, rows, slug, system_writer, wire,
+    history_writer, history_writer_for, project_slug, rows, slug, sweeps, system_writer, wire,
 };
 use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
 use serde::Deserialize;
@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use trk_core::{
     AttemptRecord, Error, Event, GlobalAttemptId, Result, RunId, RunRecordV4, RunState, SummaryValues, WriterSpec,
     api::{CreateRun, PatchRun},
+    artifact::SweepRecord,
     float::Float,
 };
 
@@ -45,10 +46,25 @@ fn now_running(state: RunState) -> Option<RunState> {
     (state != RunState::Running).then_some(RunState::Running)
 }
 
+fn sweep_json(sw: &SweepRecord, entity: &str, project: &str, runs: Vec<Value>) -> Value {
+    json!({
+        "id": format!("sweep-{}", sw.id),
+        "name": sw.name,
+        "state": sw.state,
+        "config": sw.config.to_string(),
+        "description": sw.description,
+        "runCount": sw.run_count,
+        "createdAt": sw.created_at.to_string(),
+        "updatedAt": sw.updated_at.to_string(),
+        "project": project_json(entity, project),
+        "runs": { "edges": runs.into_iter().map(|node| json!({ "node": node })).collect::<Vec<_>>() },
+    })
+}
+
 impl Adapter {
     /// Creates or updates a run. The client sends this once when a process starts, and again
     /// whenever the config or name changes.
-    async fn upsert(&self, input: &Value) -> Result<Value> {
+    async fn upsert(&self, input: &Value, headers: &HeaderMap) -> Result<Value> {
         let entity = text(input, "entityName").unwrap_or(LOCAL);
         let project = text(input, "modelName").unwrap_or("uncategorized");
         let project_id = self.project(entity, project).await?;
@@ -90,18 +106,42 @@ impl Adapter {
         let run = self.store.runs.claim_run(id, &raw).await?;
         check_name("run", &run.name, run.external_name.as_deref(), &raw)?;
 
+        // Shared mode: a labeled writer joining an active running run attaches to the current
+        // attempt instead of forcing a restart.
+        let hdr = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
+        let shared_label = text(input, "label")
+            .or_else(|| text(input, "x_label"))
+            .or_else(|| hdr("x-wandb-label"))
+            .or_else(|| hdr("x-trk-writer-label"));
+        let shared_mode = input.get("shared").and_then(Value::as_bool).unwrap_or(false)
+            || hdr("x-wandb-shared").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            || shared_label.is_some();
+        let primary = input
+            .get("primary")
+            .or_else(|| input.get("x_primary"))
+            .and_then(Value::as_bool)
+            .or_else(|| hdr("x-wandb-primary").and_then(|v| v.parse::<bool>().ok()))
+            .unwrap_or(true);
+
         // Only a process that is starting says where it runs. One that starts over a run with data
         // is a restart, with its own line numbers. The same startup sent again finds no data yet.
         let starting = text(input, "host").is_some() || text(input, "jobProgram").is_some();
         let graph = self.store.runs.graph(id).await?;
         // Read after the attempts: a new one also sets the run running.
         let run = self.store.runs.get_run_by_id(id).await?;
-        let over = match graph.attempts.iter().rev().find(|a| !a.deleted) {
-            Some(a) => starting && (run.state.is_terminal() || self.is_used(a).await?),
-            None => true,
+        let active_attempt = match graph.attempts.iter().rev().find(|a| !a.deleted) {
+            Some(a) if shared_mode && !run.state.is_terminal() && a.ended_at.is_none() => a.id,
+            Some(a) if starting && (run.state.is_terminal() || self.is_used(a).await?) => {
+                self.next_attempt(&graph).await?
+            }
+            Some(a) => a.id,
+            None => self.next_attempt(&graph).await?,
         };
-        if over {
-            self.next_attempt(&graph).await?;
+        if let Some(lbl) = shared_label {
+            self.store.runs.register_writer(id, &history_writer_for(Some(lbl))).await?;
+            if primary {
+                self.primary_writers.lock().entry((id, active_attempt)).or_default().insert(lbl.to_owned());
+            }
         }
         let mut summary = vec![];
         if let Some(row) = text(input, "summaryMetrics").and_then(rows::object) {
@@ -164,6 +204,7 @@ impl Adapter {
     async fn bucket(&self, r: &RunRecordV4, name: &str) -> Result<Value> {
         let history = self.line_count(r.id, &history_writer()).await?;
         let events = self.line_count(r.id, &system_writer()).await?;
+        let log_lines = self.store.log_line_count(r.id).await?;
         let runtime = r.summary.get("_runtime").and_then(|s| s.sum).unwrap_or(0.0);
         let mut summary: Map<String, Value> =
             r.summary.iter().filter_map(|(k, v)| Some((k.clone(), json!(Float(v.sum.or(v.lst)?))))).collect();
@@ -180,17 +221,19 @@ impl Adapter {
         Ok(json!({
             "id": format!("run-{}", r.id), "name": name, "displayName": r.display_name.as_deref().unwrap_or(name),
             "description": r.notes, "notes": r.notes, "groupName": r.group, "group": r.group, "tags": r.tags,
-            "state": r.state.as_str(), "commit": r.git_sha, "sweepName": null, "jobType": r.host_meta.get("job_type"),
+            "state": r.state.as_str(), "commit": r.git_sha,
+            "sweepName": r.host_meta.get("sweep").cloned().unwrap_or(Value::Null),
+            "jobType": r.host_meta.get("job_type"),
             "config": Value::Object(config).to_string(), "summaryMetrics": Value::Object(summary).to_string(),
-            "historyLineCount": history, "eventsLineCount": events, "logLineCount": 0,
+            "historyLineCount": history, "eventsLineCount": events, "logLineCount": log_lines,
             "historyTail": json!(tail).to_string(), "eventsTail": "[]",
             // Present once a process has started the run, as opposed to only naming it.
             (wire::CONFIG): json!({ "t": {} }).to_string(),
         }))
     }
 
-    /// `model(name, entityName) { bucket(name) }`.
-    async fn model(&self, f: &Field) -> Result<Value> {
+    /// `model(name, entityName) { bucket(name) artifact(name) artifactType(name) sweep(sweepName) }`.
+    async fn model(&self, f: &Field, headers: &HeaderMap) -> Result<Value> {
         let entity = f.text("entityName").filter(|e| !e.is_empty()).unwrap_or(LOCAL);
         let project = f.text("name").unwrap_or("uncategorized");
         let mut out = project_json(entity, project);
@@ -203,7 +246,172 @@ impl Adapter {
             };
             out[b.name.as_str()] = found;
         }
+        if let Some(a) = f.child(&["artifact"]) {
+            let name = a.text("name").unwrap_or("");
+            out["artifact"] = self.query_artifact_by_name(entity, project, name, headers).await?;
+        }
+        if let Some(at) = f.child(&["artifactType"]) {
+            let type_name = at.text("name").unwrap_or("model");
+            let mut at_json = json!({ "id": format!("atype-{type_name}"), "name": type_name });
+            if let Some(art_f) = at.child(&["artifact"]) {
+                let name = art_f.text("name").unwrap_or("");
+                at_json["artifact"] = self.query_artifact_by_name(entity, project, name, headers).await?;
+            }
+            if let Some(col_f) = at.child(&["artifactCollection"]) {
+                let cname = col_f.text("name").unwrap_or("");
+                at_json["artifactCollection"] = self.query_artifact_collection(entity, project, cname, headers).await?;
+            }
+            out["artifactType"] = at_json;
+        }
+        if let Some(col_f) = f.child(&["artifactCollection"]) {
+            let cname = col_f.text("name").unwrap_or("");
+            out["artifactCollection"] = self.query_artifact_collection(entity, project, cname, headers).await?;
+        }
+        if let Some(sw) = f.child(&["sweep"]) {
+            let sname = sw.text("sweepName").or_else(|| sw.text("name")).unwrap_or("");
+            out["sweep"] = self.query_sweep(entity, project, sname).await?;
+        }
         Ok(out)
+    }
+
+    async fn query_artifact_collection(
+        &self,
+        entity: &str,
+        project_name: &str,
+        collection: &str,
+        headers: &HeaderMap,
+    ) -> Result<Value> {
+        let proj = match self.store.project(&project_slug(entity, project_name)).await {
+            Ok(p) => p,
+            Err(Error::NotFound(_)) => return Ok(Value::Null),
+            Err(e) => return Err(e),
+        };
+        let all = self.store.list_artifacts(&proj).await?;
+        let target = slug(collection);
+        let Some(summary) = all.into_iter().find(|s| s.artifact.name == target) else {
+            return Ok(Value::Null);
+        };
+        let mut edges = vec![];
+        if let Some(latest) = summary.latest_version {
+            for v in 1..=latest {
+                if let Ok(node) =
+                    self.query_artifact_by_name(entity, project_name, &format!("{collection}:v{v}"), headers).await
+                    && !node.is_null()
+                {
+                    edges.push(json!({ "node": node }));
+                }
+            }
+        }
+        Ok(json!({
+            "id": format!("acol-{}", summary.artifact.id.0),
+            "name": summary.artifact.name,
+            "description": summary.artifact.description,
+            "defaultArtifactType": {
+                "id": format!("atype-{}", summary.artifact.kind.as_str()),
+                "name": summary.artifact.kind.as_str(),
+            },
+            "artifacts": { "edges": edges },
+        }))
+    }
+
+    async fn upsert_sweep(&self, input: &Value) -> Result<Value> {
+        let entity = text(input, "entityName").unwrap_or(LOCAL);
+        let project = text(input, "projectName").unwrap_or("uncategorized");
+        let project_id = self.project(entity, project).await?;
+        let config = text(input, "config").map(sweeps::parse_config);
+        let sw = self
+            .store
+            .runs
+            .upsert_sweep(project_id, text(input, "name"), config, owned(input, "description"), owned(input, "state"))
+            .await?;
+        Ok(json!({
+            "sweep": sweep_json(&sw, entity, project, vec![]),
+            "configValidationWarnings": [],
+        }))
+    }
+
+    async fn query_sweep(&self, entity: &str, project_name: &str, sweep_name: &str) -> Result<Value> {
+        let proj = match self.store.project(&project_slug(entity, project_name)).await {
+            Ok(p) => p,
+            Err(Error::NotFound(_)) => return Ok(Value::Null),
+            Err(e) => return Err(e),
+        };
+        let sw = match self.store.runs.get_sweep(proj.id, sweep_name).await {
+            Ok(sw) => sw,
+            Err(Error::NotFound(_)) => return Ok(Value::Null),
+            Err(e) => return Err(e),
+        };
+        let all_runs = self.store.runs.all_runs(proj.id).await?;
+        let mut run_nodes = vec![];
+        for r in all_runs.into_iter().filter(|r| {
+            r.deleted_at.is_none() && r.host_meta.get("sweep").and_then(Value::as_str) == Some(sw.name.as_str())
+        }) {
+            let ext = r.external_name.clone().unwrap_or_else(|| r.name.clone());
+            run_nodes.push(self.bucket(&r, &ext).await?);
+        }
+        Ok(sweep_json(&sw, entity, project_name, run_nodes))
+    }
+
+    async fn create_agent(&self, input: &Value) -> Result<Value> {
+        let entity = text(input, "entityName").unwrap_or(LOCAL);
+        let project = text(input, "projectName").unwrap_or("uncategorized");
+        let sweep_name = text(input, "sweep").ok_or_else(|| Error::invalid("createAgent needs sweep"))?;
+        let proj = self.store.project(&project_slug(entity, project)).await?;
+        let _sw = self.store.runs.get_sweep(proj.id, sweep_name).await?;
+        let host = text(input, "host").unwrap_or("localhost").to_owned();
+        let seed =
+            format!("{entity}/{project}/{sweep_name}/{host}/{}/{}", trk_store::now_ms(), self.agents.lock().len());
+        let id = format!("agent-{}", &blake3::hash(seed.as_bytes()).to_hex()[..12]);
+        let agent = SweepAgent { entity: entity.to_owned(), project: project.to_owned(), sweep: sweep_name.to_owned() };
+        self.agents.lock().insert(id.clone(), agent);
+        Ok(json!({
+            "agent": { "id": id, "name": id, "state": "RUNNING", "host": host }
+        }))
+    }
+
+    async fn agent_heartbeat(&self, input: &Value) -> Result<Value> {
+        let id = text(input, "id").ok_or_else(|| Error::invalid("agentHeartbeat needs id"))?;
+        let (entity, project, sweep_name) = {
+            let agents = self.agents.lock();
+            let a = agents.get(id).ok_or_else(|| Error::NotFound(format!("agent '{id}' not found")))?;
+            (a.entity.clone(), a.project.clone(), a.sweep.clone())
+        };
+        let proj = self.store.project(&project_slug(&entity, &project)).await?;
+        let sw = self.store.runs.get_sweep(proj.id, &sweep_name).await?;
+        let commands = if sw.state != "RUNNING" {
+            json!([{ "type": "exit" }])
+        } else {
+            // Only issue a new run command if the agent does not currently report a running run.
+            let busy = input
+                .get("runState")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+                .is_some_and(|m| m.values().any(|v| v == "running" || v == "preempting"));
+            if busy {
+                json!([])
+            } else {
+                let idx = sw.run_count as u64;
+                match sweeps::next_params(&sw.name, &sw.config, idx) {
+                    Some(args) => {
+                        let updated = self.store.runs.bump_sweep_runs(proj.id, &sw.name).await?;
+                        let run_seed = format!("{}/{}/{}", sw.name, updated.run_count, trk_store::now_ms());
+                        let run_id = blake3::hash(run_seed.as_bytes()).to_hex()[..8].to_owned();
+                        json!([{ "type": "run", "run_id": run_id, "args": args }])
+                    }
+                    None => {
+                        self.store
+                            .runs
+                            .upsert_sweep(proj.id, Some(&sw.name), None, None, Some("FINISHED".into()))
+                            .await?;
+                        json!([{ "type": "exit" }])
+                    }
+                }
+            }
+        };
+        Ok(json!({
+            "agent": { "id": id, "state": if sw.state == "RUNNING" { "RUNNING" } else { "STOPPED" } },
+            "commands": commands.to_string(),
+        }))
     }
 
     async fn alert(&self, input: &Value) -> Result<Value> {
@@ -221,7 +429,7 @@ impl Adapter {
     async fn mutate(&self, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
         let input = f.args.get("input").unwrap_or(&Value::Null);
         Ok(Some(match f.name.as_str() {
-            "upsertBucket" => self.upsert(input).await?,
+            "upsertBucket" => self.upsert(input, headers).await?,
             "createRunFiles" => self.create_files(input, headers).await?,
             "notifyScriptableRunAlert" => self.alert(input).await?,
             "upsertModel" => {
@@ -230,6 +438,20 @@ impl Adapter {
                 self.project(entity, project).await?;
                 json!({ "model": project_json(entity, project), "project": project_json(entity, project), "inserted": true })
             }
+            // Artifacts
+            "createArtifactType" => self.create_artifact_type(input).await?,
+            "createArtifactCollection" | "createArtifactSequence" => self.create_artifact_collection(input).await?,
+            "createArtifact" => self.create_artifact(input, headers).await?,
+            "createArtifactManifest" => self.create_artifact_manifest(input, headers).await?,
+            "createArtifactFiles" => self.create_artifact_files(input, headers).await?,
+            "commitArtifact" => self.commit_artifact(input, headers).await?,
+            "useArtifact" => self.use_artifact(input, headers).await?,
+            "addAliases" => self.update_aliases(input, true).await?,
+            "deleteAliases" => self.update_aliases(input, false).await?,
+            // Sweeps
+            "upsertSweep" => self.upsert_sweep(input).await?,
+            "createAgent" => self.create_agent(input).await?,
+            "agentHeartbeat" => self.agent_heartbeat(input).await?,
             // Views and reports only arrange charts, so a script that saves one may go on.
             name if ["view", "report"].iter().any(|w| name.to_ascii_lowercase().contains(w)) => return Ok(None),
             // Anything else would lose data if it seemed to work.
@@ -237,7 +459,7 @@ impl Adapter {
         }))
     }
 
-    async fn query(&self, f: &Field) -> Result<Option<Value>> {
+    async fn query(&self, f: &Field, headers: &HeaderMap) -> Result<Option<Value>> {
         Ok(Some(match f.name.as_str() {
             "viewer" => viewer(),
             "serverInfo" => json!({
@@ -246,7 +468,8 @@ impl Adapter {
                 "features": [], "supportsLargeFilesInUploadUrls": false,
             }),
             "entity" => entity_json(f.text("name").unwrap_or(LOCAL)),
-            "model" | "project" => self.model(f).await?,
+            "model" | "project" => self.model(f, headers).await?,
+            "artifact" => self.query_artifact_by_id(f, headers).await?,
             _ => return Ok(None),
         }))
     }
@@ -287,7 +510,7 @@ pub async fn graphql(State(app): State<Shared>, headers: HeaderMap, body: Bytes)
             tracing::warn!("compat client: {message}");
             errors.push(json!({ "message": message, "path": [f.key], "extensions": { "code": code } }));
         };
-        let answer = if op.mutation { app.mutate(f, &headers).await } else { app.query(f).await };
+        let answer = if op.mutation { app.mutate(f, &headers).await } else { app.query(f, &headers).await };
         let value = match answer {
             Ok(Some(v)) => {
                 let mut missing = vec![];

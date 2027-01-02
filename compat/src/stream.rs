@@ -1,11 +1,13 @@
-//! `file_stream`: history rows, hardware samples and the summary, sent as numbered lines of files.
+//! `file_stream`: history rows, hardware samples, live console output, and the summary, sent as
+//! numbered lines of files.
 //!
 //! The client retries a timed-out request from the same line with newer lines added at the end, so
 //! no two requests need to match. Each line is therefore its own batch, with `seq = line + 1`, and
 //! a retry stores only what the first attempt did not.
 
+use crate::rows::{HistogramValue, InlineTable, MediaValue};
 use crate::wire;
-use crate::{Adapter, Failure, MAX_BODY, Shared, history_writer, rows, system_writer};
+use crate::{Adapter, Failure, MAX_BODY, Shared, history_writer_for, rows, slug, system_writer_for};
 use axum::{
     Json,
     body::Bytes,
@@ -13,14 +15,15 @@ use axum::{
     http::{HeaderMap, header},
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io::Read,
 };
 use trk_core::{
-    AttemptSpec, Clock, Error, FixedCountsBatch, GlobalAttemptId, MetricId, MetricKind, MetricSpec, Result,
-    RunRecordV4, RunState, ScalarColumns, SummaryValues, WriterSpec, api::PatchRun, check_step, frame::Key,
+    AttemptSpec, Clock, Counts, Error, Event, FixedCountsBatch, FixedCountsSeries, GlobalAttemptId, MetricId,
+    MetricKind, MetricSpec, Result, RunRecordV4, RunState, ScalarColumns, SchemaOrPlacementSpec, SummaryValues,
+    WriterSpec, api::PatchRun, check_step, frame::Key,
 };
 use trk_store::{MetricDict, catalog::RunGraph};
 
@@ -32,6 +35,12 @@ struct Post {
     complete: Option<bool>,
     #[serde(default)]
     exitcode: Option<i64>,
+    /// Optional shared-mode writer label.
+    #[serde(default, alias = "x_label")]
+    label: Option<String>,
+    /// Optional shared-mode primary flag (defaults to true).
+    #[serde(default, alias = "x_primary")]
+    primary: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -48,17 +57,30 @@ struct Line {
     step: Option<i64>,
     time_ms: Option<i64>,
     values: Vec<(String, f64)>,
+    histograms: Vec<HistogramValue>,
+    tables: Vec<InlineTable>,
+    media: Vec<MediaValue>,
+    lists: Vec<(String, Vec<Value>)>,
+    texts: Vec<(String, String)>,
 }
 
-/// A parsed request, plus the kinds of values in it that are not scalars.
+struct LogChunk {
+    offset: i64,
+    content: Vec<String>,
+}
+
+/// A parsed request, plus the kinds of values in it that could not be stored.
 #[derive(Default)]
 struct Parsed {
     history: Vec<Line>,
     system: Vec<Line>,
     summary: Vec<(String, f64)>,
+    logs: Option<LogChunk>,
     skipped: BTreeSet<String>,
-    /// Exit code, once the run has ended.
+    /// Exit code, once the writer/run has ended.
     ended: Option<i64>,
+    label: Option<String>,
+    primary: Option<bool>,
 }
 
 fn lines(chunk: &Chunk, clock: Clock, skipped: &mut BTreeSet<String>) -> Result<Vec<Line>> {
@@ -83,10 +105,28 @@ fn lines(chunk: &Chunk, clock: Clock, skipped: &mut BTreeSet<String>) -> Result<
             skipped.insert("line without a usable step or time".into());
             continue;
         }
-        let mut values = vec![];
-        rows::flatten(&row, &mut |k, v| values.push((k, v)), &mut |why| skipped.extend([why.to_owned()]));
-        if !values.is_empty() {
-            out.push(Line { seq: line + 1, step, time_ms, values });
+        let ex = rows::extract(&row);
+        for why in ex.skipped {
+            skipped.insert(why);
+        }
+        let has_any = !ex.scalars.is_empty()
+            || !ex.histograms.is_empty()
+            || !ex.tables.is_empty()
+            || !ex.media.is_empty()
+            || !ex.lists.is_empty()
+            || !ex.texts.is_empty();
+        if has_any {
+            out.push(Line {
+                seq: line + 1,
+                step,
+                time_ms,
+                values: ex.scalars,
+                histograms: ex.histograms,
+                tables: ex.tables,
+                media: ex.media,
+                lists: ex.lists,
+                texts: ex.texts,
+            });
         }
     }
     Ok(out)
@@ -106,10 +146,10 @@ fn parse(body: &[u8], gzip: bool) -> Result<Parsed> {
     };
     // An empty body is a heartbeat.
     let post: Post = match body {
-        b"" => Post { files: None, complete: None, exitcode: None },
+        b"" => Post { files: None, complete: None, exitcode: None, label: None, primary: None },
         _ => serde_json::from_slice(body).map_err(|e| Error::Invalid(format!("file_stream body: {e}")))?,
     };
-    let mut p = Parsed::default();
+    let mut p = Parsed { label: post.label.filter(|s| !s.is_empty()), primary: post.primary, ..Parsed::default() };
     for (name, chunk) in post.files.iter().flatten() {
         match name.as_str() {
             wire::HISTORY => p.history = lines(chunk, Clock::Step, &mut p.skipped)?,
@@ -121,8 +161,12 @@ fn parse(body: &[u8], gzip: bool) -> Result<Parsed> {
                     p.summary.extend(row.get("_runtime").and_then(rows::number).map(|v| ("_runtime".into(), v)));
                 }
             }
-            // The whole log arrives as an uploaded file when the run ends.
-            "output.log" => p.skipped.extend(["live console output".into()]),
+            "output.log" => {
+                if !(0..i64::MAX / 2).contains(&chunk.offset) {
+                    return Err(Error::invalid("output.log chunk needs a line offset of 0 or more"));
+                }
+                p.logs = Some(LogChunk { offset: chunk.offset, content: chunk.content.clone() });
+            }
             other => p.skipped.extend([format!("streamed file '{other}'")]),
         }
     }
@@ -130,13 +174,13 @@ fn parse(body: &[u8], gzip: bool) -> Result<Parsed> {
     Ok(p)
 }
 
-/// The metric a name stands for here. One that already holds something else, such as counts, keeps
-/// its meaning, and the new values use the adapter’s conflict prefix.
-fn metric(dict: &MetricDict, name: &str, clock: Clock) -> Found {
+/// The metric a name stands for here. One that already holds something else, such as counts vs
+/// scalars, keeps its meaning, and the new values use the adapter's conflict prefix.
+fn metric(dict: &MetricDict, name: &str, kind: MetricKind, clock: Clock) -> Found {
     for (renamed, name) in [(false, name.to_owned()), (true, format!("{}{name}", wire::CONFLICT_PREFIX))] {
         match dict.by_name.get(name.as_str()).and_then(|id| dict.by_id.get(id)) {
             None => return Found::New(name),
-            Some(d) if d.spec.kind == MetricKind::Scalar && d.spec.clock == clock => return Found::Known(d.id),
+            Some(d) if d.spec.kind == kind && d.spec.clock == clock => return Found::Known(d.id),
             Some(_) if renamed => break,
             Some(_) => {}
         }
@@ -168,6 +212,34 @@ impl Adapter {
         Ok(GlobalAttemptId(self.store.create_attempt(seen.run, spec).await?.attempt_id))
     }
 
+    /// Checks whether structured non-scalar items for `(run, attempt, writer_label, seq)` were
+    /// already persisted (either in memory or in the event log from before a restart).
+    async fn mark_structured_once(
+        &self,
+        run: &RunRecordV4,
+        attempt: GlobalAttemptId,
+        writer_label: &str,
+        seq: i64,
+    ) -> Result<bool> {
+        let key = (run.id, attempt, writer_label.to_owned(), seq);
+        if self.recorded_structured.lock().contains(&key) {
+            return Ok(false);
+        }
+        // Check persisted events once in case the server restarted before a retry.
+        let existing = self.store.runs.events(run.id).await?;
+        let already = existing.iter().any(|e| {
+            e.attempt == Some(attempt)
+                && e.detail.get("_seq").and_then(Value::as_i64) == Some(seq)
+                && e.detail.get("_writer").and_then(Value::as_str) == Some(writer_label)
+        });
+        let mut set = self.recorded_structured.lock();
+        if set.len() > 200_000 {
+            set.clear();
+        }
+        set.insert(key);
+        Ok(!already)
+    }
+
     /// Stores the lines that are not stored yet, all at once so that they share one disk sync.
     async fn append(
         &self,
@@ -180,31 +252,59 @@ impl Adapter {
         if lines.is_empty() {
             return Ok(());
         }
+        let writer_label = spec.label.clone();
         let writer = self.store.runs.register_writer(run.id, &spec).await?.id;
         let mut dict = self.store.runs.metrics(run.project).await?;
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<(String, MetricKind)> = HashSet::new();
         let mut fresh = vec![];
-        for (name, _) in lines.iter().flat_map(|l| &l.values) {
-            if seen.insert(name.as_str())
-                && let Found::New(name) = metric(&dict, name, clock)
-            {
-                fresh.push(MetricSpec { clock, ..MetricSpec::scalar(name) });
+        for l in &lines {
+            for (name, _) in &l.values {
+                if seen.insert((name.clone(), MetricKind::Scalar))
+                    && let Found::New(name) = metric(&dict, name, MetricKind::Scalar, clock)
+                {
+                    fresh.push(MetricSpec { clock, ..MetricSpec::scalar(name) });
+                }
+            }
+            for h in &l.histograms {
+                if seen.insert((h.key.clone(), MetricKind::FixedCounts))
+                    && let Found::New(name) = metric(&dict, &h.key, MetricKind::FixedCounts, Clock::Step)
+                {
+                    fresh.push(MetricSpec { clock: Clock::Step, ..MetricSpec::fixed_counts(name) });
+                }
             }
         }
         if !fresh.is_empty() {
             self.store.runs.intern_metrics(run.project, &fresh).await?;
             dict = self.store.runs.metrics(run.project).await?;
         }
+
+        // Register any histogram bin-edge schemas needed by this batch.
+        let mut schema_ids: HashMap<Vec<u64>, u32> = HashMap::new();
+        for l in &lines {
+            for h in &l.histograms {
+                let key: Vec<u64> = h.edges.iter().map(|e| e.to_bits()).collect();
+                if let std::collections::hash_map::Entry::Vacant(e) = schema_ids.entry(key) {
+                    let id = self
+                        .store
+                        .runs
+                        .register_schema(run.id, &SchemaOrPlacementSpec::Histogram { edges: h.edges.clone() })
+                        .await?;
+                    e.insert(id);
+                }
+            }
+        }
+
         // Receipts of very old lines are gone, but the client only moves on from lines it knows
         // were stored, so anything before the window is a repeat.
         let windows = self.store.metrics.seqs(run.id, writer).await?;
         let oldest = windows.iter().find(|(a, _)| *a == attempt).map_or(0, |(_, [oldest, _])| *oldest);
 
         let mut appends = vec![];
+        let mut structured_lines = vec![];
         for l in lines.into_iter().filter(|l| l.seq >= oldest) {
             let mut points: Vec<(i32, f64)> = Vec::with_capacity(l.values.len());
             for (name, value) in &l.values {
-                match metric(&dict, name, clock) {
+                match metric(&dict, name, MetricKind::Scalar, clock) {
                     Found::Known(id) => points.push((id.0, *value)),
                     _ => self
                         .warn_once(run, format!("'{name}' already holds another kind of data; its values are skipped")),
@@ -213,51 +313,235 @@ impl Adapter {
             // `{"a.b": 1, "a": {"b": 2}}` names one metric twice.
             points.sort_by_key(|p| p.0);
             points.dedup_by_key(|p| p.0);
-            if points.is_empty() {
-                continue;
+
+            let mut fc = FixedCountsBatch::default();
+            if let Some(step) = l.step {
+                for h in &l.histograms {
+                    match metric(&dict, &h.key, MetricKind::FixedCounts, Clock::Step) {
+                        Found::Known(id) => {
+                            let edge_key: Vec<u64> = h.edges.iter().map(|e| e.to_bits()).collect();
+                            let schema_id = schema_ids[&edge_key];
+                            fc.series.push(FixedCountsSeries {
+                                metric: id.0,
+                                schema_id,
+                                placement_id: 0,
+                                width: h.counts.len() as u32,
+                                steps: vec![step],
+                                times_ms: vec![l.time_ms.unwrap_or(0)],
+                                counts: Counts::U64(h.counts.clone()),
+                            });
+                        }
+                        _ => self.warn_once(
+                            run,
+                            format!("'{}' already holds another kind of data; its histogram is skipped", h.key),
+                        ),
+                    }
+                }
             }
-            let mut c = ScalarColumns::with_capacity(points.len());
-            points.iter().for_each(|(id, v)| c.push(*id, l.step, l.time_ms, None, *v));
-            let key = Key { attempt: attempt.0, writer: writer.0, seq: l.seq };
-            appends.push(self.store.append_columns(run.project, run.id, key, c, FixedCountsBatch::default()));
+
+            if !points.is_empty() || !fc.series.is_empty() {
+                let mut c = ScalarColumns::with_capacity(points.len());
+                points.iter().for_each(|(id, v)| c.push(*id, l.step, l.time_ms, None, *v));
+                let key = Key { attempt: attempt.0, writer: writer.0, seq: l.seq };
+                appends.push(self.store.append_columns(run.project, run.id, key, c, fc));
+            }
+            if !l.tables.is_empty() || !l.media.is_empty() || !l.lists.is_empty() || !l.texts.is_empty() {
+                structured_lines.push((l.seq, l.step, l.time_ms, l.tables, l.media, l.lists, l.texts));
+            }
         }
         let mut failed = None;
         for r in futures::future::join_all(appends).await {
             failed = failed.or(r.err());
         }
         match failed {
-            None => Ok(()),
-            Some(Error::Conflict(_)) => Err(Error::Conflict(format!(
-                "run '{}' already has other data on these lines. Several processes writing one run (mode=\"shared\") \
-                 is not supported yet: give each its own id and one group",
-                run.name
-            ))),
-            Some(e) => Err(e),
+            None => {}
+            Some(Error::Conflict(_)) => {
+                return Err(Error::Conflict(format!(
+                    "run '{}' already has other data on these lines. To write from several processes in shared mode, \
+                     give each process its own writer label via X-WANDB-LABEL or label",
+                    run.name
+                )));
+            }
+            Some(e) => return Err(e),
         }
+
+        // Persist structured non-scalar values (inline tables, media descriptors, lists, text).
+        for (seq, step, time_ms, tables, media, lists, texts) in structured_lines {
+            if !self.mark_structured_once(run, attempt, &writer_label, seq).await? {
+                continue;
+            }
+            let ts = time_ms.unwrap_or_else(trk_store::now_ms);
+            for t in tables {
+                if let Ok(batch) = trk_store::json_table_to_batch(&t.columns, &t.rows) {
+                    let table_name = slug(&t.key);
+                    let _ = self.store.put_custom_table(run.id, &table_name, step.unwrap_or(0), batch).await;
+                    let detail = json!({
+                        "key": t.key, "table": table_name, "columns": t.columns, "rows": t.rows.len(),
+                        "_seq": seq, "_writer": writer_label,
+                    });
+                    let _ = self
+                        .store
+                        .runs
+                        .add_event(
+                            run.id,
+                            &Event {
+                                attempt: Some(attempt),
+                                time_ms: ts,
+                                step,
+                                kind: "table".into(),
+                                detail,
+                                ..Event::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+            for m in media {
+                let detail = json!({
+                    "key": m.key, "type": m.kind, "media": m.detail,
+                    "_seq": seq, "_writer": writer_label,
+                });
+                let _ = self
+                    .store
+                    .runs
+                    .add_event(
+                        run.id,
+                        &Event {
+                            attempt: Some(attempt),
+                            time_ms: ts,
+                            step,
+                            kind: "media".into(),
+                            detail,
+                            ..Event::default()
+                        },
+                    )
+                    .await;
+            }
+            for (k, vals) in lists {
+                let detail = json!({ "key": k, "values": vals, "_seq": seq, "_writer": writer_label });
+                let _ = self
+                    .store
+                    .runs
+                    .add_event(
+                        run.id,
+                        &Event {
+                            attempt: Some(attempt),
+                            time_ms: ts,
+                            step,
+                            kind: "list".into(),
+                            detail,
+                            ..Event::default()
+                        },
+                    )
+                    .await;
+            }
+            for (k, val) in texts {
+                let detail = json!({
+                    "key": k, "value": trk_core::redact::text(&val),
+                    "_seq": seq, "_writer": writer_label,
+                });
+                let _ = self
+                    .store
+                    .runs
+                    .add_event(
+                        run.id,
+                        &Event {
+                            attempt: Some(attempt),
+                            time_ms: ts,
+                            step,
+                            kind: "text".into(),
+                            detail,
+                            ..Event::default()
+                        },
+                    )
+                    .await;
+            }
+        }
+        Ok(())
     }
 
-    async fn store_post(&self, run: RunRecordV4, p: Parsed) -> Result<()> {
+    async fn store_post(
+        &self,
+        run: RunRecordV4,
+        p: Parsed,
+        header_label: Option<String>,
+        header_primary: Option<bool>,
+    ) -> Result<()> {
         for what in &p.skipped {
             self.warn_once(&run, format!("{what} is not stored by this version of trk"));
         }
+        let label = p.label.or(header_label);
+        let primary = p.primary.or(header_primary).unwrap_or(true);
+        let hist_spec = history_writer_for(label.as_deref());
+        let sys_spec = system_writer_for(label.as_deref());
+
         let attempt = self.attempt(&run).await?;
+        if let Some(lbl) = label.as_deref()
+            && primary
+        {
+            self.primary_writers.lock().entry((run.id, attempt)).or_default().insert(lbl.to_owned());
+        }
         let last_step = p.history.last().and_then(|l| l.step);
         let sampled = !p.system.is_empty();
         let (history, system) = tokio::join!(
-            self.append(&run, attempt, history_writer(), Clock::Step, p.history),
-            self.append(&run, attempt, system_writer(), Clock::WallTime, p.system),
+            self.append(&run, attempt, hist_spec.clone(), Clock::Step, p.history),
+            self.append(&run, attempt, sys_spec.clone(), Clock::WallTime, p.system),
         );
         history.and(system)?;
-        let writer = self.store.runs.register_writer(run.id, &history_writer()).await?.id;
+        if let Some(log) = p.logs {
+            self.store.append_log_lines(run.id, log.offset, &log.content).await?;
+        }
+
+        let writer = self.store.runs.register_writer(run.id, &hist_spec).await?.id;
         self.store.heartbeat(run.id, writer, last_step).await?;
         if sampled {
-            let writer = self.store.runs.register_writer(run.id, &system_writer()).await?.id;
+            let writer = self.store.runs.register_writer(run.id, &sys_spec).await?.id;
             self.store.heartbeat(run.id, writer, None).await?;
         }
 
-        let state = p.ended.map(|code| if code == 0 { RunState::Finished } else { RunState::Failed });
-        // A repeated last request finds the run already ended.
-        let state = state.filter(|_| !run.state.is_terminal());
+        // Shared-mode completion: a non-primary writer (e.g. sampler/evaluator) finishing does not
+        // close the run while primary writers remain active.
+        let mut should_finish = p.ended.is_some();
+        if let Some(code) = p.ended
+            && let Some(lbl) = label.as_deref()
+        {
+            {
+                let mut map = self.primary_writers.lock();
+                if !primary {
+                    let has_primary = map.get(&(run.id, attempt)).is_some_and(|s| !s.is_empty());
+                    if has_primary {
+                        should_finish = false;
+                    }
+                } else if let Some(set) = map.get_mut(&(run.id, attempt)) {
+                    set.remove(lbl);
+                    if !set.is_empty() {
+                        should_finish = false;
+                    }
+                }
+            }
+            if !should_finish {
+                let detail = json!({ "writer": lbl, "primary": primary, "exitcode": code });
+                let _ = self
+                    .store
+                    .runs
+                    .add_event(
+                        run.id,
+                        &Event {
+                            attempt: Some(attempt),
+                            step: last_step,
+                            kind: "writer_finished".into(),
+                            detail,
+                            ..Event::default()
+                        },
+                    )
+                    .await;
+            }
+        }
+
+        let state = should_finish
+            .then(|| p.ended.map(|code| if code == 0 { RunState::Finished } else { RunState::Failed }))
+            .flatten()
+            .filter(|_| !run.state.is_terminal());
         if state.is_some() || !p.summary.is_empty() {
             let explicit = |(k, v)| (k, SummaryValues { sum: Some(v), ..SummaryValues::default() });
             let summary = p.summary.into_iter().map(explicit).collect();
@@ -277,8 +561,17 @@ pub async fn file_stream(
 ) -> Result<Json<Value>, Failure> {
     let run = app.run(&entity, &project, &run).await?;
     let gzip = headers.get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
+    let header_label = h("x-wandb-label").or_else(|| h("x-trk-writer-label")).map(str::to_owned);
+    let header_primary = h("x-wandb-primary").and_then(|v| v.parse::<bool>().ok());
     let parsed = tokio::task::spawn_blocking(move || parse(&body, gzip)).await;
-    app.store_post(run, parsed.map_err(|_| Error::Unavailable("the request was not read".into()))??).await?;
+    app.store_post(
+        run,
+        parsed.map_err(|_| Error::Unavailable("the request was not read".into()))??,
+        header_label,
+        header_primary,
+    )
+    .await?;
     Ok(Json(serde_json::json!({ "exitcode": null, "limits": {} })))
 }
 
@@ -296,20 +589,23 @@ mod tests {
                 ]},
                 (wire::EVENTS): {"offset": 0, "content": [
                     r#"{"system.cpu":5,"_timestamp":2}"#, r#"{"system.cpu":5}"#
-                ]}
+                ]},
+                "output.log": {"offset": 0, "content": ["epoch 1\n", "epoch 2\n"]}
             },
             "complete": true, "exitcode": 3
         });
         let p = parse(&serde_json::to_vec(&body).unwrap(), false).unwrap();
         let keys: Vec<_> = p.history.iter().map(|l| (l.seq, l.step, l.time_ms)).collect();
-        assert_eq!(keys, [(8, Some(70), Some(1500)), (11, Some(10), None)]);
+        assert_eq!(keys, [(8, Some(70), Some(1500)), (10, Some(71), None), (11, Some(10), None)]);
         assert!(p.history[0].values[0].1.is_nan());
+        assert_eq!(p.history[1].texts, [("note".into(), "x".into())]);
         assert_eq!(p.system.len(), 1);
         assert_eq!(p.system[0].time_ms, Some(2000));
+        assert_eq!(p.logs.as_ref().unwrap().content, ["epoch 1\n", "epoch 2\n"]);
         assert_eq!(p.ended, Some(3));
         assert_eq!(
             p.skipped.into_iter().collect::<Vec<_>>(),
-            ["line without a usable step or time", "text", "unreadable line"]
+            ["line without a usable step or time", "unreadable line"]
         );
     }
 

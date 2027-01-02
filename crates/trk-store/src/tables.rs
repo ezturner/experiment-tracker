@@ -12,7 +12,8 @@ use crate::{
     traits::{TableFile, TableKind},
 };
 use arrow_array::{
-    Array, ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
+    UInt32Array,
     builder::{Float32Builder, Int32Builder, ListBuilder},
     cast::AsArray,
     types::{ArrowPrimitiveType, Float32Type, Float64Type, Int32Type, Int64Type},
@@ -29,7 +30,7 @@ use parquet::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     ops::Range,
     sync::{
         Arc,
@@ -38,11 +39,15 @@ use std::{
 };
 use trk_core::{
     Error, ProjectId, Result, RunId,
-    api::{RunSteps, TableList},
+    api::{
+        ColumnFilter, FilterOp, RunSteps, RunTableInfo, TableList, TableQueryRequest, TraceQueryKind, TraceQueryRequest,
+    },
+    check_slug,
     rollout::{
         Episode, Filter, Healthy, Rollout, RolloutInfo, RolloutPage, RolloutQuery, RolloutUpload, Sort, Status,
         StatusCounts,
     },
+    table::{Cell, cell},
     trace::{Category, Flame, Frame, Pick, Profile, RankFacts, RankTrace, Span, TraceInfo, TraceSummary, TraceUpload},
 };
 
@@ -455,6 +460,7 @@ pub(crate) fn verify(io: &dyn SegmentIo, file: &TableFile) -> Result<()> {
     match file.kind {
         TableKind::Trace => read_profile(io, file).map(drop),
         TableKind::Rollouts => read_rollouts(io, file, true).map(drop),
+        TableKind::Custom => Ok(()),
     }
 }
 
@@ -554,6 +560,7 @@ impl Store {
         let what = match kind {
             TableKind::Trace => "profile",
             TableKind::Rollouts => "rollouts",
+            TableKind::Custom => "table",
         };
         let at = match step {
             None => all.len().checked_sub(1),
@@ -570,10 +577,12 @@ impl Store {
     }
 
     /// Returns the file's [`revision`].
+    #[allow(clippy::too_many_arguments)]
     async fn put_file(
         &self,
         run: RunId,
         kind: TableKind,
+        name: Option<String>,
         step: i64,
         data: Vec<u8>,
         rows: i64,
@@ -584,6 +593,7 @@ impl Store {
             path: path.clone(),
             run,
             kind,
+            name,
             step,
             rows,
             bytes: data.len() as i64,
@@ -615,7 +625,7 @@ impl Store {
         let step = up.step;
         let (data, rows, info) = blocking(move || encode_trace(&up)).await?;
         let facts = serde_json::to_value(&info).map_err(io_err("describe a profile"))?;
-        let revision = self.put_file(run, TableKind::Trace, step, data, rows, facts).await?;
+        let revision = self.put_file(run, TableKind::Trace, None, step, data, rows, facts).await?;
         Ok(TraceInfo { run: name, revision, ..info })
     }
 
@@ -656,6 +666,7 @@ impl Store {
             let list = match f.kind {
                 TableKind::Trace => &mut out.traces,
                 TableKind::Rollouts => &mut out.rollouts,
+                TableKind::Custom => continue,
             };
             match list.iter_mut().find(|r| r.run == *name) {
                 Some(r) => r.steps.push(f.step),
@@ -749,7 +760,7 @@ impl Store {
         self.runs.get_run_by_id(run).await?;
         let step = up.step;
         let (data, rows, facts) = blocking(move || encode_rollouts(up)).await?;
-        self.put_file(run, TableKind::Rollouts, step, data, rows, facts).await?;
+        self.put_file(run, TableKind::Rollouts, None, step, data, rows, facts).await?;
         Ok(rows as usize)
     }
 
@@ -897,5 +908,553 @@ fn outline(r: &Rollout) -> Rollout {
         exit_code: r.exit_code,
         verifier_ms: r.verifier_ms,
         ..Rollout::default()
+    }
+}
+
+// --------------------------------------------------------------- custom tables & Arrow queries
+
+const MAX_TABLE_QUERY_ROWS: usize = 100_000;
+
+/// Result of `POST /v1/projects/{project}/runs/{run}/tables/{table}/query`.
+pub struct TableQueryAnswer {
+    pub batch: RecordBatch,
+    pub total: usize,
+    pub matched: usize,
+    pub step: i64,
+}
+
+/// Result of `POST /v1/projects/{project}/runs/{run}/traces/{trace}/query`.
+pub struct TraceQueryAnswer {
+    pub batch: RecordBatch,
+    pub metadata: Vec<(String, String)>,
+}
+
+/// Converts JSON column names + row-major values into a typed Arrow [`RecordBatch`].
+pub fn json_table_to_batch(columns: &[String], rows: &[Vec<serde_json::Value>]) -> Result<RecordBatch> {
+    if columns.is_empty() {
+        return Err(Error::invalid("a table needs at least one column"));
+    }
+    if columns.len() > 2048 {
+        return Err(Error::TooLarge("a table holds at most 2,048 columns".into()));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if r.len() != columns.len() {
+            return Err(Error::Invalid(format!("row {i} has {} values, expected {} columns", r.len(), columns.len())));
+        }
+    }
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
+    for (col_idx, name) in columns.iter().enumerate() {
+        let (mut has_bool, mut has_int, mut has_float, mut has_other) = (false, false, false, false);
+        for row in rows {
+            match &row[col_idx] {
+                serde_json::Value::Null => {}
+                serde_json::Value::Bool(_) => has_bool = true,
+                serde_json::Value::Number(n) if n.is_i64() => has_int = true,
+                serde_json::Value::Number(_) => has_float = true,
+                _ => has_other = true,
+            }
+        }
+        let (dt, array): (DataType, ArrayRef) = if !has_other && has_bool && !has_int && !has_float {
+            let vals: Vec<Option<bool>> = rows.iter().map(|r| r[col_idx].as_bool()).collect();
+            (DataType::Boolean, Arc::new(BooleanArray::from(vals)))
+        } else if !has_other && !has_bool && has_int && !has_float {
+            let vals: Vec<Option<i64>> = rows.iter().map(|r| r[col_idx].as_i64()).collect();
+            (DataType::Int64, Arc::new(Int64Array::from(vals)))
+        } else if !has_other && !has_bool && (has_int || has_float) {
+            let vals: Vec<Option<f64>> = rows.iter().map(|r| r[col_idx].as_f64()).collect();
+            (DataType::Float64, Arc::new(Float64Array::from(vals)))
+        } else {
+            let vals: Vec<Option<String>> = rows
+                .iter()
+                .map(|r| match &r[col_idx] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(trk_core::redact::text(s)),
+                    other => Some(other.to_string()),
+                })
+                .collect();
+            (DataType::Utf8, Arc::new(StringArray::from(vals)))
+        };
+        fields.push(Field::new(name, dt, true));
+        arrays.push(array);
+    }
+    let schema = Arc::new(Schema::new(fields));
+    Ok(RecordBatch::try_new(schema, arrays)?)
+}
+
+fn encode_custom_table(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let zstd = ZstdLevel::try_new(1).map_err(io_err("configure zstd"))?;
+    let format = KeyValue::new("trk.table".into(), TableKind::Custom.as_str().to_owned());
+    let p = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(zstd))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_created_by("trk".into())
+        .set_key_value_metadata(Some(vec![format]))
+        .build();
+    let failed = io_err::<parquet::errors::ParquetError>("write custom table");
+    let mut out = ArrowWriter::try_new(vec![], batch.schema(), Some(p)).map_err(&failed)?;
+    out.write(batch).map_err(&failed)?;
+    out.into_inner().map_err(&failed)
+}
+
+fn read_parquet_all(io: &dyn SegmentIo, file: &TableFile) -> Result<RecordBatch> {
+    let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
+    let num_rows = meta.metadata().file_metadata().num_rows() as u64;
+    if num_rows == 0 {
+        return Ok(RecordBatch::new_empty(meta.schema().clone()));
+    }
+    let batches = read_rows(io, &file.path, &meta, size, &[0..num_rows], |_| true)?;
+    match &batches[..] {
+        [] => Ok(RecordBatch::new_empty(meta.schema().clone())),
+        [one] => Ok(one.clone()),
+        many => Ok(arrow_select::concat::concat_batches(&many[0].schema(), many)?),
+    }
+}
+
+fn matches_filter(batch: &RecordBatch, row: usize, col_idx: usize, f: &ColumnFilter) -> bool {
+    let c = cell(batch.column(col_idx), row);
+    match f.op {
+        FilterOp::Eq => compare_cell(c, &f.value).is_some_and(|o| o == std::cmp::Ordering::Equal),
+        FilterOp::Ne => !compare_cell(c, &f.value).is_some_and(|o| o == std::cmp::Ordering::Equal),
+        FilterOp::Lt => compare_cell(c, &f.value).is_some_and(|o| o == std::cmp::Ordering::Less),
+        FilterOp::Le => compare_cell(c, &f.value).is_some_and(|o| o != std::cmp::Ordering::Greater),
+        FilterOp::Gt => compare_cell(c, &f.value).is_some_and(|o| o == std::cmp::Ordering::Greater),
+        FilterOp::Ge => compare_cell(c, &f.value).is_some_and(|o| o != std::cmp::Ordering::Less),
+        FilterOp::Contains => match (c, f.value.as_str()) {
+            (Cell::Text(s), Some(needle)) => s.to_lowercase().contains(&needle.to_lowercase()),
+            _ => false,
+        },
+        FilterOp::In => match f.value.as_array() {
+            Some(list) => list.iter().any(|v| compare_cell(c, v).is_some_and(|o| o == std::cmp::Ordering::Equal)),
+            None => false,
+        },
+    }
+}
+
+fn compare_cell(c: Cell<'_>, v: &serde_json::Value) -> Option<std::cmp::Ordering> {
+    match (c, v) {
+        (Cell::Null, serde_json::Value::Null) => Some(std::cmp::Ordering::Equal),
+        (Cell::Null, _) | (_, serde_json::Value::Null) => None,
+        (Cell::Bool(a), serde_json::Value::Bool(b)) => Some(a.cmp(b)),
+        (Cell::Text(a), serde_json::Value::String(b)) => Some(a.cmp(b.as_str())),
+        (c, serde_json::Value::Number(n)) => {
+            let a = c.number()?;
+            let b = n.as_f64()?;
+            if a.is_nan() || b.is_nan() { None } else { a.partial_cmp(&b) }
+        }
+        _ => None,
+    }
+}
+
+fn compare_cells(a: Cell<'_>, b: Cell<'_>, desc: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Cell::Null, Cell::Null) => std::cmp::Ordering::Equal,
+        (Cell::Null, _) => std::cmp::Ordering::Greater,
+        (_, Cell::Null) => std::cmp::Ordering::Less,
+        _ => {
+            let ord = if let (Some(fa), Some(fb)) = (a.number(), b.number()) {
+                match (fa.is_nan(), fb.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => return std::cmp::Ordering::Greater,
+                    (false, true) => return std::cmp::Ordering::Less,
+                    (false, false) => fa.total_cmp(&fb),
+                }
+            } else {
+                a.to_string().cmp(&b.to_string())
+            };
+            if desc { ord.reverse() } else { ord }
+        }
+    }
+}
+
+fn parse_sort(sort: &str) -> Result<(&str, bool)> {
+    if let Some((col, dir)) = sort.rsplit_once(':') {
+        return match dir {
+            "asc" => Ok((col, false)),
+            "desc" => Ok((col, true)),
+            other => Err(Error::Invalid(format!("sort direction must be asc or desc, not '{other}'"))),
+        };
+    }
+    if let Some(col) = sort.strip_suffix("_desc") {
+        return Ok((col, true));
+    }
+    if let Some(col) = sort.strip_suffix("_asc") {
+        return Ok((col, false));
+    }
+    Ok((sort, false))
+}
+
+fn apply_table_query(batch: &RecordBatch, req: &TableQueryRequest) -> Result<(RecordBatch, usize, usize)> {
+    let total = batch.num_rows();
+    let schema = batch.schema();
+    // Resolve filter column indices.
+    let mut filters = Vec::with_capacity(req.filters.len() + 1);
+    for f in &req.filters {
+        let idx = schema
+            .index_of(&f.column)
+            .map_err(|_| Error::Invalid(format!("column '{}' not found in table", f.column)))?;
+        filters.push((idx, f.clone()));
+    }
+    if let Some(status) = req.status.as_deref().filter(|s| !matches!(*s, "" | "all")) {
+        Status::parse(status)
+            .ok_or_else(|| Error::Invalid(format!("status '{status}' is not all, pass, fail or trunc")))?;
+        if let Ok(idx) = schema.index_of("status") {
+            filters.push((idx, ColumnFilter { column: "status".into(), op: FilterOp::Eq, value: status.into() }));
+        }
+    }
+    let needle = req.q.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let text_cols: Vec<usize> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.data_type(), DataType::Utf8))
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut rows: Vec<usize> = (0..total)
+        .filter(|&r| {
+            filters.iter().all(|(idx, f)| matches_filter(batch, r, *idx, f))
+                && needle.as_ref().is_none_or(|n| {
+                    text_cols.iter().any(|&c| {
+                        let arr = batch.column(c).as_string::<i32>();
+                        arr.is_valid(r) && arr.value(r).to_lowercase().contains(n)
+                    })
+                })
+        })
+        .collect();
+
+    if let Some(sort_spec) = req.sort.as_deref().filter(|s| !s.is_empty()) {
+        let (col_name, desc) = parse_sort(sort_spec)?;
+        let col_idx = schema
+            .index_of(col_name)
+            .map_err(|_| Error::Invalid(format!("sort column '{col_name}' not found in table")))?;
+        let col = batch.column(col_idx);
+        rows.sort_by(|&a, &b| compare_cells(cell(col, a), cell(col, b), desc));
+    }
+
+    let matched = rows.len();
+    let selected: Vec<u32> = if let Some(indices) = &req.take_rows {
+        let mut out = Vec::with_capacity(indices.len().min(MAX_TABLE_QUERY_ROWS));
+        for &idx in indices.iter().take(MAX_TABLE_QUERY_ROWS) {
+            let Some(&row) = rows.get(idx) else {
+                return Err(Error::Invalid(format!("take_rows index {idx} out of bounds (matched {matched} rows)")));
+            };
+            out.push(row as u32);
+        }
+        out
+    } else {
+        let offset = req.offset.unwrap_or(0).min(matched);
+        let limit = req.limit.unwrap_or(MAX_TABLE_QUERY_ROWS).min(MAX_TABLE_QUERY_ROWS);
+        rows.into_iter().skip(offset).take(limit).map(|r| r as u32).collect()
+    };
+
+    let idx_array = UInt32Array::from(selected);
+    let col_indices: Vec<usize> = match &req.columns {
+        Some(cols) if !cols.is_empty() => cols
+            .iter()
+            .map(|c| schema.index_of(c).map_err(|_| Error::Invalid(format!("column '{c}' not found in table"))))
+            .collect::<Result<_>>()?,
+        _ => (0..schema.fields().len()).collect(),
+    };
+    let proj_fields: Vec<Field> = col_indices.iter().map(|&i| schema.field(i).clone()).collect();
+    let proj_cols: Vec<ArrayRef> = col_indices
+        .iter()
+        .map(|&i| arrow_select::take::take(batch.column(i).as_ref(), &idx_array, None).map_err(Error::from))
+        .collect::<Result<_>>()?;
+    let out = RecordBatch::try_new(Arc::new(Schema::new(proj_fields)), proj_cols)?;
+    Ok((out, total, matched))
+}
+
+fn flame_to_batch(flame: &Flame, changed_only: bool, sort_by_delta: bool, limit: Option<usize>) -> Result<RecordBatch> {
+    let mut nodes: Vec<&trk_core::trace::FlameNode> =
+        flame.nodes.iter().filter(|n| !changed_only || n.changed).collect();
+    if sort_by_delta {
+        nodes.sort_by(|a, b| b.delta_ms.abs().total_cmp(&a.delta_ms.abs()).then(a.id.cmp(&b.id)));
+    }
+    if let Some(lim) = limit {
+        nodes.truncate(lim);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("parent_id", DataType::Int32, true),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("target_ms", DataType::Float64, false),
+        Field::new("ref_ms", DataType::Float64, false),
+        Field::new("delta_ms", DataType::Float64, false),
+        Field::new("delta_pct", DataType::Float64, true),
+        Field::new("self_target_ms", DataType::Float64, false),
+        Field::new("self_ref_ms", DataType::Float64, false),
+        Field::new("self_delta_ms", DataType::Float64, false),
+        Field::new("self_delta_pct", DataType::Float64, true),
+        Field::new("changed", DataType::Boolean, false),
+        Field::new("calls", DataType::Int32, false),
+        Field::new("depth", DataType::Int32, false),
+        Field::new("start_frac", DataType::Float64, false),
+        Field::new("width_frac", DataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values(nodes.iter().map(|n| n.id as i32))) as ArrayRef,
+            Arc::new(nodes.iter().map(|n| n.parent_id.map(|p| p as i32)).collect::<Int32Array>()),
+            Arc::new(StringArray::from_iter_values(nodes.iter().map(|n| n.name.as_str()))),
+            Arc::new(StringArray::from_iter_values(nodes.iter().map(|n| n.category.short()))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.target_ms))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.ref_ms))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.delta_ms))),
+            Arc::new(nodes.iter().map(|n| n.delta_pct).collect::<Float64Array>()),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.self_target_ms))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.self_ref_ms))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.self_delta_ms))),
+            Arc::new(nodes.iter().map(|n| n.self_delta_pct).collect::<Float64Array>()),
+            Arc::new(BooleanArray::from_iter(nodes.iter().map(|n| Some(n.changed)))),
+            Arc::new(Int32Array::from_iter_values(nodes.iter().map(|n| n.calls as i32))),
+            Arc::new(Int32Array::from_iter_values(nodes.iter().map(|n| n.depth as i32))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.start_frac))),
+            Arc::new(Float64Array::from_iter_values(nodes.iter().map(|n| n.width_frac))),
+        ],
+    )?;
+    Ok(batch)
+}
+
+fn timeline_to_batch(
+    trace: &RankTrace,
+    time_range_ns: Option<[i64; 2]>,
+    category: Option<Category>,
+    limit: Option<usize>,
+) -> Result<RecordBatch> {
+    let mut rows: Vec<(i32, &Span)> = trace
+        .spans
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            category.is_none_or(|c| s.category == c)
+                && time_range_ns.is_none_or(|[lo, hi]| s.start_ns < hi && s.start_ns + s.dur_ns > lo)
+        })
+        .map(|(i, s)| (i as i32, s))
+        .collect();
+    if let Some(lim) = limit {
+        rows.truncate(lim);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("rank", DataType::Int32, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("parent", DataType::Int32, true),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("track", DataType::Utf8, false),
+        Field::new("start_ns", DataType::Int64, false),
+        Field::new("dur_ns", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![trace.rank; rows.len()])) as ArrayRef,
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|(id, _)| *id))),
+            Arc::new(rows.iter().map(|(_, s)| s.parent.map(|p| p as i32)).collect::<Int32Array>()),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|(_, s)| s.name.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|(_, s)| s.category.short()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|(_, s)| s.track.as_str()))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|(_, s)| s.start_ns))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|(_, s)| s.dur_ns))),
+        ],
+    )?;
+    Ok(batch)
+}
+
+impl Store {
+    async fn custom_table_files(&self, run: RunId, table_name: &str) -> Result<Vec<Found>> {
+        let mut out: Vec<Found> = vec![];
+        let (mut next, mut end) = (Some(run), i64::MAX);
+        for _ in 0..1000 {
+            let Some(run) = next else { break };
+            let graph = self.runs.graph(run).await?;
+            let files = self.runs.tables(run, TableKind::Custom).await?;
+            if !files.is_empty() {
+                let name = self.runs.get_run_by_id(run).await?.name;
+                let live = files
+                    .into_iter()
+                    .filter(|f| f.retired_at.is_none() && f.step < end && f.name.as_deref() == Some(table_name));
+                out.extend(live.map(|file| Found { run: name.clone(), file }));
+            }
+            next = graph.parent.map(|p| p.parent_run);
+            end = end.min(graph.parent.map_or(end, |p| p.parent_end()));
+        }
+        out.sort_by_key(|f| f.file.step);
+        out.dedup_by_key(|f| f.file.step);
+        Ok(out)
+    }
+
+    /// Stores a named typed table (Parquet) attached to `(run, step)`.
+    pub async fn put_custom_table(
+        &self,
+        run: RunId,
+        table_name: &str,
+        step: i64,
+        batch: RecordBatch,
+    ) -> Result<RunTableInfo> {
+        self.writable()?;
+        check_slug("table", table_name)?;
+        if table_name == "rollouts" {
+            return Err(Error::invalid("'rollouts' is reserved for RL rollout tables; use POST .../rollouts"));
+        }
+        self.runs.get_run_by_id(run).await?;
+        let rows = batch.num_rows() as i64;
+        let columns: Vec<String> = batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+        let data = blocking(move || encode_custom_table(&batch)).await?;
+        let bytes = data.len() as i64;
+        let facts = serde_json::json!({ "name": table_name, "columns": columns });
+        self.put_file(run, TableKind::Custom, Some(table_name.to_owned()), step, data, rows, facts).await?;
+        let files = self.custom_table_files(run, table_name).await?;
+        Ok(RunTableInfo {
+            name: table_name.to_owned(),
+            steps: files.iter().map(|f| f.file.step).collect(),
+            latest_rows: rows,
+            latest_bytes: bytes,
+        })
+    }
+
+    /// Lists every queryable table (`rollouts` and custom tables) visible on `run`.
+    pub async fn list_run_tables(&self, run: RunId) -> Result<Vec<RunTableInfo>> {
+        let mut by_name: BTreeMap<String, Vec<TableFile>> = BTreeMap::new();
+        for f in self.table_files(run, TableKind::Rollouts).await? {
+            by_name.entry("rollouts".into()).or_default().push(f.file);
+        }
+        let mut custom: Vec<TableFile> = vec![];
+        let (mut next, mut end) = (Some(run), i64::MAX);
+        for _ in 0..1000 {
+            let Some(r) = next else { break };
+            let graph = self.runs.graph(r).await?;
+            for f in self.runs.tables(r, TableKind::Custom).await? {
+                if f.retired_at.is_none() && f.step < end {
+                    custom.push(f);
+                }
+            }
+            next = graph.parent.map(|p| p.parent_run);
+            end = end.min(graph.parent.map_or(end, |p| p.parent_end()));
+        }
+        for f in custom {
+            if let Some(name) = f.name.clone() {
+                by_name.entry(name).or_default().push(f);
+            }
+        }
+        let mut out = Vec::with_capacity(by_name.len());
+        for (name, mut files) in by_name {
+            files.sort_by_key(|f| f.step);
+            files.dedup_by_key(|f| f.step);
+            let latest = files.last();
+            out.push(RunTableInfo {
+                name,
+                steps: files.iter().map(|f| f.step).collect(),
+                latest_rows: latest.map_or(0, |f| f.rows),
+                latest_bytes: latest.map_or(0, |f| f.bytes),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Queries a run's `rollouts` or custom named table with filtering, sorting, pagination,
+    /// column projection, or random `take_rows`, returning an Arrow [`RecordBatch`].
+    pub async fn query_table(&self, run: RunId, table: &str, req: &TableQueryRequest) -> Result<TableQueryAnswer> {
+        let file = if table == "rollouts" {
+            self.table_at(run, TableKind::Rollouts, req.step).await?.file
+        } else {
+            let mut files = self.custom_table_files(run, table).await?;
+            let at = match req.step {
+                None => files.len().checked_sub(1),
+                Some(s) => files.iter().position(|f| f.file.step == s),
+            };
+            match (at, req.step) {
+                (Some(i), _) => files.swap_remove(i).file,
+                (None, Some(s)) if !files.is_empty() => {
+                    return Err(Error::NotFound(format!("table '{table}' has no data at step {s}")));
+                }
+                _ => return Err(Error::NotFound(format!("table '{table}' not found on this run"))),
+            }
+        };
+        let step = file.step;
+        let io = self.engine().io().clone();
+        let req = req.clone();
+        let (batch, total, matched) = blocking(move || {
+            let all = read_parquet_all(&*io, &file)?;
+            apply_table_query(&all, &req)
+        })
+        .await?;
+        Ok(TableQueryAnswer { batch, total, matched, step })
+    }
+
+    /// Arrow-native query over a GPU profile trace: `flame_graph`, `diff_gpu`, or `timeline`.
+    pub async fn query_trace(
+        &self,
+        project: ProjectId,
+        run: RunId,
+        trace: &str,
+        req: &TraceQueryRequest,
+    ) -> Result<TraceQueryAnswer> {
+        let step = if trace == "latest" {
+            None
+        } else {
+            let raw = trace.strip_prefix("step_").unwrap_or(trace);
+            let s: i64 = raw
+                .parse()
+                .map_err(|_| Error::Invalid(format!("trace '{trace}' must be a step number or 'latest'")))?;
+            Some(s)
+        };
+        if let Some([lo, hi]) = req.time_range_ns
+            && lo >= hi
+        {
+            return Err(Error::invalid("time_range_ns must be a non-empty [start, end)"));
+        }
+        match req.kind {
+            TraceQueryKind::FlameGraph | TraceQueryKind::DiffGpu => {
+                let target = req.target.as_deref().map(Pick::parse).transpose()?.unwrap_or(Pick::Slowest);
+                let reference = req.reference.as_deref().map(Pick::parse).transpose()?.unwrap_or(Pick::Median);
+                let ref_run = match req.ref_run.as_deref().filter(|s| !s.is_empty()) {
+                    Some(name) => {
+                        check_slug("ref_run", name)?;
+                        let (r, _) = self.runs.get_run(project, name).await?;
+                        Some((r.id, name.to_owned()))
+                    }
+                    None => None,
+                };
+                let flame = self.trace_flame_against(run, step, target, ref_run, req.ref_step, reference).await?;
+                let meta = vec![
+                    ("step".into(), flame.step.to_string()),
+                    ("target".into(), flame.target.clone()),
+                    ("ref".into(), flame.reference.clone()),
+                    ("target_ms".into(), flame.target_ms.to_string()),
+                    ("ref_ms".into(), flame.ref_ms.to_string()),
+                    ("delta_ms".into(), flame.delta_ms.to_string()),
+                ];
+                let batch = flame_to_batch(&flame, req.changed_only, req.kind == TraceQueryKind::DiffGpu, req.limit)?;
+                Ok(TraceQueryAnswer { batch, metadata: meta })
+            }
+            TraceQueryKind::Timeline => {
+                let pick = req.rank.as_deref().map(Pick::parse).transpose()?.unwrap_or(Pick::Slowest);
+                let category = match req.category.as_deref() {
+                    None => None,
+                    Some(c) => Some(
+                        Category::parse(c)
+                            .or_else(|| match c.to_ascii_lowercase().as_str() {
+                                "compute" => Some(Category::Compute),
+                                "comm" => Some(Category::Comm),
+                                "io" => Some(Category::Io),
+                                "ckpt" => Some(Category::Ckpt),
+                                _ => None,
+                            })
+                            .ok_or_else(|| Error::Invalid(format!("unknown trace category '{c}'")))?,
+                    ),
+                };
+                let (_, actual_step, rank_trace) = self.rank_trace(run, step, pick).await?;
+                let meta = vec![
+                    ("step".into(), actual_step.to_string()),
+                    ("rank".into(), rank_trace.rank.to_string()),
+                    ("node".into(), rank_trace.node.clone()),
+                ];
+                let batch = timeline_to_batch(&rank_trace, req.time_range_ns, category, req.limit)?;
+                Ok(TraceQueryAnswer { batch, metadata: meta })
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 # API Specification (`/v1` HTTP, Binary Columnar, Arrow IPC and SSE)
 
-> The [server router](../crates/trk-server/src/routes.rs) defines the implemented endpoints. Streaming, general table queries and artifact APIs are planned. MCP runs over stdio.
+> The [server router](../crates/trk-server/src/routes.rs) defines the implemented endpoints across live SSE streaming (`/v1/watch`, `/stream`), blobs, artifacts, general table/trace queries, SQL, and HTTP MCP.
 
 One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**, **`trk-client`**, **`trk-cli`**, and **AI agents (MCP/SQL)** identically across all three storage modes (`file` flat-file/in-memory, `local` Docker Postgres 17 + local Parquet, `cluster` scaled Postgres + S3).
 
@@ -50,17 +50,21 @@ One versioned HTTP + Arrow IPC contract serves **Web WASM**, **Native Desktop**,
 | `POST /v1/projects/{project}/runs/{run}/query` | `json` / `application/vnd.apache.arrow.file` | Unified metric query: `kind: bands \| chart \| scan \| summary \| heatmap \| find \| routing_sum`, with `view: lineage \| execution \| all_attempts`, optional `snapshot`, `since_snapshot`, `precision: exact \| f32_display`, `metrics`/`groups`, `writers`, `step_range`, `time_range_ms`, `max_buckets`. |
 | `POST /v1/watch` | `json` / `text/event-stream` | Multiplexed SSE control-plane stream (HTTP/2 and HTTP/1.1; consumed via `fetch()` streaming in WASM so `Authorization: Bearer` works cleanly). Subscribes to active fleet patches (`fleet: true`), trace/rollout uploads (`tables: true`), and up to 64 runs (`runs: [...]`), emitting `hello`, `run_tick`, `fleet_patch`, `tables_changed`, and `draining` events; clients pull snapshot-pinned Arrow IPC deltas over `/query`. |
 | `GET /v1/projects/{project}/runs/{run}/stream` | — / `text/event-stream` | Single-run SSE control-plane stream (consistent-hashed to the owner pod under HAProxy; PG `LISTEN`/`NOTIFY` cross-node fan-out in Mode 3) emitting `hello`, `run_tick`, and `draining` events. |
-| `POST /v1/projects/{project}/runs/{run}/traces/{trace}/query` | `json` / `arrow` | `kind: flame_graph \| diff_gpu \| timeline` (13.5M-event GPU traces) |
-| `POST /v1/projects/{project}/runs/{run}/tables/{table}/query` | `json` / `arrow` | Filter/paginate or random `take_rows` over typed tables or RL rollout datasets |
+| `POST /v1/projects/{project}/runs/{run}/traces/{trace}/query` | `json` / `arrow` or `json` | `kind: flame_graph \| diff_gpu \| timeline` (`{trace}` is a step number or `latest`; returns Arrow IPC or JSON when `Accept: application/json`) |
+| `GET /v1/projects/{project}/runs/{run}/tables` | — / `json` | List queryable tables (`rollouts` and custom typed tables) with steps, row counts and byte sizes |
+| `POST /v1/projects/{project}/runs/{run}/tables/{table}` | `json` or `arrow` / `json` | Upload a named typed table (`{ step, columns, rows }` or Arrow IPC) stored as Parquet |
+| `POST /v1/projects/{project}/runs/{run}/tables/{table}/query` | `json` / `arrow` or `json` | Filter, sort, project, paginate or random `take_rows` over typed tables or `rollouts` |
+| `GET /v1/projects/{project}/runs/{run}/files/{*name}` | — / raw bytes | Read an uploaded run file or live streamed console log (`output.log`) |
 
 ### Artifacts, Blobs, SQL & Operations
 | Method & Path | Purpose |
 | --- | --- |
-| `POST /v1/projects/{project}/blobs/presign` | Org-scoped content-addressed check (`blake3` + `size`): atomically pins `pending_refs` if `{ exists: true }`, or returns presigned S3 PUT URL (Mode 3) / signed local `PUT /v1/blobs/upload/{token}` URL (Modes 1–2) |
-| `PUT /v1/blobs/upload/{token}` · `GET /v1/projects/{project}/blobs/{blake3}` | Local/Mode 1–2 direct blob upload & download parity when no external S3 exists |
-| `POST /v1/projects/{project}/artifacts` / `GET .../{name}/{version_or_alias}` | Register immutable artifact version, move mutable aliases (`latest`, `best`), inspect producer/consumer run DAG |
+| `POST /v1/projects/{project}/blobs/presign` | Org-scoped content-addressed check (`blake3` + `size`): atomically pins `pending_refs` if `{ exists: true }`, or returns a signed `PUT /v1/blobs/upload/{token}` URL |
+| `PUT /v1/blobs/upload/{token}` · `GET /v1/projects/{project}/blobs/{blake3}` | Verified content-addressed blob upload (checks token, size and BLAKE3 digest) & immutable download |
+| `GET /v1/projects/{project}/artifacts` · `POST /v1/projects/{project}/artifacts` | List project artifacts or register a new immutable artifact version (`v1`, `v2`, …), update mutable aliases (`latest`, `best`), and record producer/consumer run DAG edges |
+| `GET /v1/projects/{project}/artifacts/{name}/{version_or_alias}` · `PATCH ...` | Inspect an artifact version (by version or alias) with files and run DAG edges; `PATCH` moves/removes aliases, records `used_by_runs`, updates metadata, or commits a pending version |
 | `POST /v1/query/sql` | Sandboxed read-only SQL (DuckDB worker or DataFusion `TableProvider`) with strict CPU/RAM/byte/time caps; returns Arrow IPC or JSON. `anomalies`, `routing` and `metrics` are pinned to `snapshot`; `runs` and `rollouts` have no history, and an answer that read them as they are now says so in `x-trk-live-tables` / `live_tables` |
-| `POST /v1/mcp` | Compact JSON-RPC / MCP tool surface for coding agents (`list_runs`, `run_health`, `query_sql`, `diff_runs`, `find_spikes`) |
+| `POST /v1/mcp` | Compact JSON-RPC 2.0 MCP tool surface over HTTP (`initialize`, `tools/list`, `tools/call`: `list_runs`, `run_health`, `find_anomalies`, `compare_runs`, `straggler_summary`, `rollout_failures`, `query_sql`, `eval_matrix`) |
 | `GET /livez` · `GET /readyz` · `GET /v1/stats` | Unauthenticated liveness/readiness probes + storage mode & telemetry counters |
 
 ## 3. Binary Columnar Ingest Frame (`application/vnd.trk.batch.v1`)

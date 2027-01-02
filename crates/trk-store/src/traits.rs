@@ -17,6 +17,9 @@ use trk_core::{
     Receipt, Result, RunId, RunRecordV4, RunState, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId,
     WriterRecord, WriterSpec,
     api::{MetricInfo, PatchRun, RunsTableQuery, Spike, Test},
+    artifact::{
+        ArtifactDetail, ArtifactSummary, ArtifactVersionId, BlobRecord, CreateArtifact, PatchArtifact, SweepRecord,
+    },
     schema::PrecisionMode,
 };
 
@@ -309,6 +312,7 @@ pub enum TableKind {
     #[default]
     Trace,
     Rollouts,
+    Custom,
 }
 
 impl TableKind {
@@ -316,21 +320,25 @@ impl TableKind {
         match self {
             Self::Trace => "trace",
             Self::Rollouts => "rollouts",
+            Self::Custom => "custom",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Trace, Self::Rollouts].into_iter().find(|k| k.as_str() == s)
+        [Self::Trace, Self::Rollouts, Self::Custom].into_iter().find(|k| k.as_str() == s)
     }
 }
 
-/// Manifest row of one Parquet file that is not metric history: a profile or the rollouts of a step.
-/// A run has at most one live file per kind and step.
+/// Manifest row of one Parquet file that is not metric history: a profile, rollouts, or typed table.
+/// A run has at most one live file per kind, optional table name, and step.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableFile {
     /// Path below the data directory; unique, never reused.
     pub path: String,
     pub run: RunId,
     pub kind: TableKind,
+    /// Table name for [`TableKind::Custom`]; `None` for traces and rollouts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub step: i64,
     pub rows: i64,
     pub bytes: i64,
@@ -493,6 +501,38 @@ pub trait RunStoreV4: Send + Sync {
     /// Every segment, retired or not, for GC and checks.
     async fn all_parts(&self) -> Result<Vec<SegmentPart>>;
     async fn all_heads(&self) -> Result<HashMap<RunId, RunHead>>;
+
+    // Content-addressed blobs (org-scoped).
+    async fn put_blob(&self, blob: &BlobRecord) -> Result<BlobRecord>;
+    async fn get_blob(&self, org: &str, blake3: &str) -> Result<Option<BlobRecord>>;
+    async fn pin_blob(&self, org: &str, blake3: &str, pending_until_ms: i64) -> Result<Option<BlobRecord>>;
+
+    // Artifacts, immutable versions, mutable aliases, and producer/consumer run DAG edges.
+    async fn create_artifact_version(&self, project: ProjectId, req: &CreateArtifact) -> Result<ArtifactDetail>;
+    async fn get_artifact(&self, project: ProjectId, name: &str, version_or_alias: &str) -> Result<ArtifactDetail>;
+    async fn get_artifact_by_version_id(&self, id: ArtifactVersionId) -> Result<ArtifactDetail>;
+    async fn list_artifacts(&self, project: ProjectId) -> Result<Vec<ArtifactSummary>>;
+    async fn patch_artifact(
+        &self,
+        project: ProjectId,
+        name: &str,
+        version_or_alias: &str,
+        patch: &PatchArtifact,
+    ) -> Result<ArtifactDetail>;
+    async fn patch_artifact_by_id(&self, id: ArtifactVersionId, patch: &PatchArtifact) -> Result<ArtifactDetail>;
+
+    // Hyperparameter sweeps (compat & tracking).
+    async fn upsert_sweep(
+        &self,
+        project: ProjectId,
+        name: Option<&str>,
+        config: Option<serde_json::Value>,
+        description: Option<String>,
+        state: Option<String>,
+    ) -> Result<SweepRecord>;
+    async fn get_sweep(&self, project: ProjectId, name: &str) -> Result<SweepRecord>;
+    async fn bump_sweep_runs(&self, project: ProjectId, name: &str) -> Result<SweepRecord>;
+
     async fn ping(&self) -> Result<()>;
     /// Compact row patch for one active run, matching `/runs/columns` headline aliases.
     async fn run_row_patch(&self, _run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
