@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from trk import wandb
+from trk._api import Api, ApiRun
+from trk._env import capture_python_env
 from trk._errors import (
     InvalidArgumentError,
     ServerError,
@@ -24,6 +26,7 @@ from trk._native import (
 )
 from trk._run import Run, init, login, sync
 from trk._types import AlertLevel, Artifact, Config, Histogram, Image, Routing, Settings, Summary, Table
+from trk import integrations
 
 install_wandb_shim = wandb.install
 uninstall_wandb_shim = wandb.uninstall
@@ -31,6 +34,8 @@ uninstall_wandb_shim = wandb.uninstall
 __all__ = [
     "__version__",
     "AlertLevel",
+    "Api",
+    "ApiRun",
     "Artifact",
     "Client",
     "Config",
@@ -51,9 +56,11 @@ __all__ = [
     "UploaderError",
     "blake3_bytes",
     "blake3_file",
+    "capture_python_env",
     "check_slug",
     "init",
     "install_wandb_shim",
+    "integrations",
     "login",
     "normalize_slug",
     "sync",

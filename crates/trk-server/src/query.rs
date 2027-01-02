@@ -11,7 +11,10 @@ use crate::{
 };
 use axum::{
     body::Body,
-    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    http::{
+        HeaderMap, StatusCode,
+        header::{ACCEPT, CONTENT_TYPE, VARY},
+    },
     response::Response,
 };
 use bytes::Bytes;
@@ -171,6 +174,39 @@ fn key(run: RunId, r: &Resolved, q: &QueryRequest, compression: Compression) -> 
     h.finalize().into()
 }
 
+/// Maximum rows returned as JSON from `POST .../query`; larger queries must use Arrow IPC.
+const MAX_JSON_ROWS: usize = 100_000;
+
+fn parse_q(params: &str) -> f32 {
+    for param in params.split(';') {
+        if let Some((k, v)) = param.split_once('=')
+            && k.trim().eq_ignore_ascii_case("q")
+        {
+            return v.trim().parse::<f32>().ok().filter(|q| q.is_finite()).map_or(0.0, |q| q.clamp(0.0, 1.0));
+        }
+    }
+    1.0
+}
+
+fn wants_json(headers: &HeaderMap) -> bool {
+    let mut json_q = 0.0_f32;
+    let mut arrow_q = 0.0_f32;
+    for value in headers.get_all(ACCEPT) {
+        let Ok(raw) = value.to_str() else { continue };
+        for item in raw.split(',') {
+            let (media, params) = item.split_once(';').unwrap_or((item, ""));
+            let media = media.trim();
+            let q = parse_q(params);
+            if media.eq_ignore_ascii_case("application/json") {
+                json_q = json_q.max(q);
+            } else if media.eq_ignore_ascii_case(ipc::FILE_TYPE) {
+                arrow_q = arrow_q.max(q);
+            }
+        }
+    }
+    json_q > 0.0 && json_q > arrow_q
+}
+
 pub async fn run(
     app: &Shared,
     run: RunId,
@@ -182,8 +218,35 @@ pub async fn run(
     let resolved = app.store.resolve(run, &q).await?;
     let key = key(run, &resolved, &q, compression);
     let (done, cached) = app.queries.answer(key, &app.store, &resolved, q, compression).await?;
-    let mut response = arrow(done.body.clone())?;
+    let mut response = if wants_json(request) {
+        if done.rows > MAX_JSON_ROWS {
+            return Err(Error::TooLarge(format!(
+                "JSON query response has {} rows (limit {MAX_JSON_ROWS}); request {} instead",
+                done.rows,
+                ipc::FILE_TYPE
+            ))
+            .into());
+        }
+        let body = done.body.clone();
+        let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let (batch, _) = ipc::read_file(&body)?;
+            let rows = trk_core::table::json(&batch);
+            let columns = trk_core::table::labels(&batch.schema());
+            serde_json::to_vec(&serde_json::json!({ "columns": columns, "rows": rows }))
+                .map_err(|e| Error::Unavailable(format!("encoding JSON result failed: {e}")))
+        })
+        .await
+        .map_err(|_| Error::Unavailable("encoding JSON result failed".into()))??;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(encoded))
+            .map_err(|e| ApiError::Request(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    } else {
+        arrow(done.body.clone())?
+    };
     let h = response.headers_mut();
+    h.insert(VARY, header("Accept"));
     h.insert(headers::SNAPSHOT, header(resolved.scope.snapshot));
     h.insert(headers::LINEAGE_EPOCH, header(resolved.lineage_epoch));
     if let Some(step) = resolved.truncate_from {

@@ -5,6 +5,8 @@ import contextlib
 import datetime
 import fnmatch
 import glob as glob_mod
+import gzip
+import io
 import json
 import math
 import os
@@ -21,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from trk._env import capture_python_env
 from trk._errors import InvalidArgumentError, ServerError
 from trk._flatten import (
     flatten_log_payload,
@@ -275,12 +278,12 @@ def _validate_timeout(value: float, name: str = "timeout") -> float:
 
 
 def _parse_fork_spec(
-    fork_from: str | None,
+    fork_from: tuple[str, int] | str | None,
     fork_step: int | None,
     fork_pinned_snapshot: int | None,
     history_parent: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Parses `fork_from`/`fork_step` (including wandb `parent?_step=N` syntax) or `history_parent`."""
+    """Parses `fork_from`/`fork_step` (including `(parent, step)` and wandb `parent?_step=N`) or `history_parent`."""
     if history_parent is not None:
         if fork_from is not None or fork_step is not None or fork_pinned_snapshot is not None:
             raise InvalidArgumentError("Specify either `history_parent` or `fork_from`/`fork_step`, not both")
@@ -297,33 +300,51 @@ def _parse_fork_spec(
         step_int = int(raw_step)
         snap_int = int(raw_snap) if raw_snap is not None else None
     elif fork_from is not None:
-        raw = str(fork_from).strip()
-        if not raw:
-            raise InvalidArgumentError("fork_from cannot be empty")
         parsed_step = fork_step
-        if "?" in raw:
-            parent_part, query_part = raw.split("?", 1)
-            parent_slug = parent_part.strip()
-            for kv in query_part.split("&"):
-                if "=" in kv:
-                    k, v = kv.split("=", 1)
-                    if k.strip() in ("_step", "step"):
-                        if parsed_step is None:
-                            try:
-                                parsed_step = int(v.strip())
-                            except ValueError as exc:
-                                raise InvalidArgumentError(
-                                    f"Invalid step in fork_from {fork_from!r}"
-                                ) from exc
-        elif ":" in raw and parsed_step is None:
-            parent_part, step_part = raw.rsplit(":", 1)
-            parent_slug = parent_part.strip()
-            try:
-                parsed_step = int(step_part.strip())
-            except ValueError as exc:
-                raise InvalidArgumentError(f"Invalid step in fork_from {fork_from!r}") from exc
+        if isinstance(fork_from, (tuple, list)):
+            if len(fork_from) != 2:
+                raise InvalidArgumentError(
+                    f"fork_from tuple/list must have length 2 (parent_run, step), got {fork_from!r}"
+                )
+            if not isinstance(fork_from[0], str) or not fork_from[0].strip():
+                raise InvalidArgumentError(f"fork_from parent must be a non-empty string, got {fork_from[0]!r}")
+            if isinstance(fork_from[1], bool) or not isinstance(fork_from[1], int):
+                raise InvalidArgumentError(f"fork_from step must be an integer, got {fork_from[1]!r}")
+            if parsed_step is not None and int(parsed_step) != fork_from[1]:
+                raise InvalidArgumentError("Conflicting step values in fork_from tuple and fork_step")
+            parent_slug = fork_from[0].strip()
+            parsed_step = fork_from[1]
+        elif isinstance(fork_from, str):
+            raw = fork_from.strip()
+            if not raw:
+                raise InvalidArgumentError("fork_from cannot be empty")
+            if "?" in raw:
+                parent_part, query_part = raw.split("?", 1)
+                parent_slug = parent_part.strip()
+                for kv in query_part.split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        if k.strip() in ("_step", "step"):
+                            if parsed_step is None:
+                                try:
+                                    parsed_step = int(v.strip())
+                                except ValueError as exc:
+                                    raise InvalidArgumentError(
+                                        f"Invalid step in fork_from {fork_from!r}"
+                                    ) from exc
+            elif ":" in raw and parsed_step is None:
+                parent_part, step_part = raw.rsplit(":", 1)
+                parent_slug = parent_part.strip()
+                try:
+                    parsed_step = int(step_part.strip())
+                except ValueError as exc:
+                    raise InvalidArgumentError(f"Invalid step in fork_from {fork_from!r}") from exc
+            else:
+                parent_slug = raw
         else:
-            parent_slug = raw
+            raise InvalidArgumentError(
+                f"fork_from must be (parent_run, step) or 'parent?_step=N', got {fork_from!r}"
+            )
         if parsed_step is None or isinstance(parsed_step, bool):
             raise InvalidArgumentError(
                 "fork_step is required when fork_from is set (or pass fork_from='parent?_step=N')"
@@ -425,11 +446,19 @@ class Run:
         writer_label: str = "rank-0",
         client_attempt_token: str | None = None,
         leader: bool = True,
-        fork_from: str | None = None,
+        fork_from: tuple[str, int] | str | None = None,
         fork_step: int | None = None,
         fork_pinned_snapshot: int | None = None,
         history_parent: Mapping[str, Any] | None = None,
         on_finish: Any = None,
+        checkpoint_inputs: Sequence[Mapping[str, Any]] | None = None,
+        capture_repro: bool = True,
+        git_sha: str | None = None,
+        git_dirty: bool | None = None,
+        command: str | None = None,
+        host_meta: Mapping[str, Any] | None = None,
+        hardware_interval: float | None = None,
+        local_gpu_idx: int = 0,
     ) -> None:
         _ = reinit
         self.settings = Settings(settings) if settings is not None else Settings()
@@ -557,9 +586,39 @@ class Run:
         self._finished: bool = False
         self._final_stats: SyncStats | None = None
         self._handle: RunHandle | None = None
+        self._checkpoint_inputs: list[dict[str, Any]] | None = None
+        self._git_sha: str | None = None
+        self._git_dirty: bool = False
+        self._command: str | None = None
+        self._host_meta: dict[str, Any] | None = None
+
+        if isinstance(local_gpu_idx, bool) or not isinstance(local_gpu_idx, int) or local_gpu_idx < 0:
+            raise InvalidArgumentError(f"local_gpu_idx must be a non-negative integer, got {local_gpu_idx!r}")
 
         if not self.disabled:
+            merged_host_meta: dict[str, Any] = {}
+            if capture_repro:
+                merged_host_meta["python_env"] = capture_python_env()
+            if host_meta:
+                merged_host_meta.update(to_json_safe(dict(host_meta)))
+            if checkpoint_inputs:
+                self._checkpoint_inputs = to_json_safe(list(checkpoint_inputs))
+
             config_json = json.dumps(self.config.as_dict(), allow_nan=False)
+            ckpt_json = (
+                json.dumps(self._checkpoint_inputs, allow_nan=False)
+                if self._checkpoint_inputs
+                else None
+            )
+            host_meta_json = (
+                json.dumps(to_json_safe(merged_host_meta), allow_nan=False) if merged_host_meta else None
+            )
+            hw_interval_secs = (
+                _validate_timeout(hardware_interval, "hardware_interval")
+                if hardware_interval is not None
+                else None
+            )
+
             self._handle = RunHandle(
                 self._server,
                 self.project,
@@ -580,7 +639,35 @@ class Run:
                 writer_label=writer_label,
                 client_attempt_token=effective_attempt_token,
                 offline=self.offline,
+                checkpoint_inputs_json=ckpt_json,
+                capture_repro=bool(capture_repro),
+                git_sha=git_sha,
+                git_dirty=git_dirty,
+                command=command,
+                host_meta_json=host_meta_json,
+                hardware_interval_secs=hw_interval_secs,
+                local_gpu_idx=local_gpu_idx,
             )
+            # Load the synchronously merged & secret-redacted repro metadata written by Rust's
+            # `RunHandle::open` into `meta.json` so `_ensure_remote_run()` never sends raw secrets
+            # or drops auto-captured git/SLURM/host provenance if it races the Rust uploader.
+            meta_file = self.spool_dir / "meta.json"
+            if meta_file.is_file():
+                try:
+                    spooled_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(spooled_meta, dict):
+                        if isinstance(spooled_meta.get("git_sha"), str):
+                            self._git_sha = spooled_meta["git_sha"]
+                        if isinstance(spooled_meta.get("git_dirty"), bool):
+                            self._git_dirty = spooled_meta["git_dirty"]
+                        if isinstance(spooled_meta.get("command"), str):
+                            self._command = spooled_meta["command"]
+                        if isinstance(spooled_meta.get("host_meta"), dict):
+                            self._host_meta = spooled_meta["host_meta"]
+                        if isinstance(spooled_meta.get("checkpoint_inputs"), list):
+                            self._checkpoint_inputs = spooled_meta["checkpoint_inputs"]
+                except Exception:
+                    pass
             if self.mode == "online":
                 self._start_aux_worker()
             with _OPEN_RUNS_LOCK:
@@ -694,7 +781,10 @@ class Run:
     @property
     def path(self) -> str:
         if self.entity:
-            return f"{self.entity}/{self.project}/{self.id}"
+            ent_slug = normalize_slug(self.entity)
+            prefix = f"{ent_slug}--"
+            raw_proj = self.project[len(prefix) :] if self.project.startswith(prefix) else self.project
+            return f"{self.entity}/{raw_proj}/{self.id}"
         return f"{self.project}/{self.id}"
 
     @property
@@ -754,8 +844,8 @@ class Run:
             )
             self._metric_defs[name] = defn
 
-        # Non-blocking server interning for concrete (non-glob) metric names in online mode.
-        if self._http is not None and not any(ch in name for ch in "*?["):
+        # Persist explicit MetricSpec via WAL v2 (works offline & online) and best-effort intern.
+        if not any(ch in name for ch in "*?["):
             spec: dict[str, Any] = {"name": name, "kind": "scalar", "clock": "step"}
             if unit is not None:
                 spec["unit"] = unit
@@ -765,15 +855,21 @@ class Run:
                 spec["summary"] = summary
             if step_metric is not None:
                 spec["step_metric"] = step_metric
-            http = self._http
-
-            def _intern() -> None:
+            if self._handle is not None and not self._finished and summary != "none":
                 try:
-                    http.intern_metrics(self.project, [spec])
+                    self._handle.define_metric_json(json.dumps(spec, allow_nan=False))
                 except Exception:
                     pass
+            if self._http is not None:
+                http = self._http
 
-            self._enqueue_aux(_intern)
+                def _intern() -> None:
+                    try:
+                        http.intern_metrics(self.project, [spec])
+                    except Exception:
+                        pass
+
+                self._enqueue_aux(_intern)
         return defn
 
     def _match_metric_def(self, metric_name: str) -> _MetricDefinition | None:
@@ -1027,6 +1123,159 @@ class Run:
             ts_opt = int(time_ms) if time_ms is not None else None
             return self._handle.log_routing_batch(step_int, items, time_ms=ts_opt)
 
+    def log_histogram_counts(
+        self,
+        step: int,
+        metric: str,
+        edges: Sequence[float],
+        counts: Sequence[int],
+        *,
+        time_ms: int | None = None,
+    ) -> int:
+        """Logs fixed-width histogram bin edges and counts via the binary WAL spool."""
+        step_int = int(step)
+        if step_int < 0:
+            raise InvalidArgumentError(f"step must be non-negative, got {step_int}")
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_histogram_counts() on a finished run")
+            if self._handle is None:
+                return 0
+            ts_opt = int(time_ms) if time_ms is not None else None
+            return self._handle.log_histogram(
+                step_int,
+                str(metric),
+                [float(e) for e in edges],
+                [int(c) for c in counts],
+                time_ms=ts_opt,
+            )
+
+    def log_trace(
+        self,
+        trace: Mapping[str, Any] | bytes | str | os.PathLike[str],
+        *,
+        step: int | None = None,
+        format: str = "auto",
+        rank: int | None = None,
+    ) -> int:
+        """Logs a profiler trace (`TraceUpload` dict, raw JSON/gzip bytes, or file path) via WAL v2."""
+        max_bytes = 64 * 1024 * 1024
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_trace() on a finished run")
+            handle = self._handle
+            if handle is None:
+                return 0
+
+        if isinstance(trace, Mapping):
+            payload = dict(trace)
+            if step is not None and "step" not in payload:
+                payload["step"] = int(step)
+            encoded = json.dumps(to_json_safe(payload), allow_nan=False)
+            if len(encoded.encode("utf-8")) > max_bytes:
+                raise InvalidArgumentError(f"Trace payload exceeds {max_bytes} byte limit")
+            with self._lock:
+                if self._finished:
+                    raise InvalidArgumentError("Cannot call log_trace() on a finished run")
+            return handle.log_trace_json(encoded)
+
+        source: str | None = None
+        if isinstance(trace, (str, os.PathLike)):
+            path = Path(trace)
+            source = path.name
+            with path.open("rb") as f:
+                raw = f.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise InvalidArgumentError(f"Trace file exceeds {max_bytes} byte limit")
+        elif isinstance(trace, (bytes, bytearray)):
+            if len(trace) > max_bytes:
+                raise InvalidArgumentError(f"Trace bytes exceed {max_bytes} byte limit")
+            raw = bytes(trace)
+        else:
+            raise InvalidArgumentError(f"Unsupported trace input type: {type(trace).__name__}")
+
+        if raw[:2] == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                raw = gz.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise InvalidArgumentError(f"Decompressed trace exceeds {max_bytes} byte limit")
+
+        step_arg = int(step) if step is not None else None
+        rank_arg = int(rank) if rank is not None else None
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_trace() on a finished run")
+        return handle.import_trace_bytes(raw, step_arg, format, rank_arg, source)
+
+    def log_torch_profiler(
+        self,
+        prof: Any,
+        *,
+        step: int | None = None,
+        rank: int | None = None,
+    ) -> int:
+        """Exports a `torch.profiler.profile` Chrome trace and spools it into `5:Traces`."""
+        export_fn = getattr(prof, "export_chrome_trace", None)
+        if not callable(export_fn):
+            raise InvalidArgumentError("prof must expose an export_chrome_trace(path) method")
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_torch_profiler() on a finished run")
+            if self._handle is None:
+                return 0
+            eff_step = step if step is not None else self._step
+        with tempfile.TemporaryDirectory(prefix="trk-prof-") as tmp_dir:
+            trace_path = Path(tmp_dir) / "kineto_trace.json"
+            export_fn(str(trace_path))
+            return self.log_trace(trace_path, step=eff_step, format="kineto", rank=rank)
+
+    def log_rollouts(
+        self,
+        step: int,
+        episodes: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int | None = None,
+    ) -> int:
+        """Spools an RL / agent rollout batch (`RolloutUpload`) at `step` via WAL v2."""
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_rollouts() on a finished run")
+            if self._handle is None:
+                return 0
+            payload: dict[str, Any] = {"step": int(step), "episodes": [dict(r) for r in episodes]}
+            if max_tokens is not None:
+                payload["max_tokens"] = int(max_tokens)
+            return self._handle.log_rollouts_json(json.dumps(to_json_safe(payload), allow_nan=False))
+
+    def log_console(
+        self,
+        lines: str | Sequence[str],
+        *,
+        stream: str = "combined",
+    ) -> int:
+        """Spools secret-redacted console log lines (`stdout`, `stderr`, or `combined`) via WAL v2."""
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_console() on a finished run")
+            if self._handle is None:
+                return 0
+            line_list = lines.splitlines() if isinstance(lines, str) else [str(x) for x in lines]
+            if not line_list:
+                return 0
+            return self._handle.log_console(line_list, stream)
+
+    def should_stop(self) -> bool:
+        """Lock-free O(1) cooperative remote stop check updated on every background heartbeat."""
+        if self._handle is None:
+            return False
+        return self._handle.should_stop()
+
+    def check_stop(self, timeout: float = 5.0) -> bool:
+        """Actively polls the server heartbeat (releasing the GIL) to check stop status."""
+        if self._handle is None:
+            return False
+        return self._handle.check_stop(_validate_timeout(timeout, "timeout"))
+
     # ------------------------------------------------------------------ media & histograms
 
     def _ensure_remote_run(self, *, timeout: float | None = None) -> bool:
@@ -1043,7 +1292,12 @@ class Run:
                 tags=list(self.tags),
                 notes=self.notes,
                 config=self.config.as_dict(),
+                git_sha=self._git_sha,
+                git_dirty=self._git_dirty,
+                command=self._command,
+                host_meta=self._host_meta,
                 history_parent=self._history_parent,
+                checkpoint_inputs=self._checkpoint_inputs,
                 timeout=timeout,
             )
             self._run_ensured_remote = True
@@ -1839,10 +2093,18 @@ def init(
     writer_label: str = "rank-0",
     client_attempt_token: str | None = None,
     leader: bool = True,
-    fork_from: str | None = None,
+    fork_from: tuple[str, int] | str | None = None,
     fork_step: int | None = None,
     fork_pinned_snapshot: int | None = None,
     history_parent: Mapping[str, Any] | None = None,
+    checkpoint_inputs: Sequence[Mapping[str, Any]] | None = None,
+    capture_repro: bool = True,
+    git_sha: str | None = None,
+    git_dirty: bool | None = None,
+    command: str | None = None,
+    host_meta: Mapping[str, Any] | None = None,
+    hardware_interval: float | None = None,
+    local_gpu_idx: int = 0,
 ) -> Run:
     """Opens a new native `trk.Run` backed by `trk-client`'s WAL spool & background uploader."""
     return Run(
@@ -1871,6 +2133,14 @@ def init(
         fork_step=fork_step,
         fork_pinned_snapshot=fork_pinned_snapshot,
         history_parent=history_parent,
+        checkpoint_inputs=checkpoint_inputs,
+        capture_repro=capture_repro,
+        git_sha=git_sha,
+        git_dirty=git_dirty,
+        command=command,
+        host_meta=host_meta,
+        hardware_interval=hardware_interval,
+        local_gpu_idx=local_gpu_idx,
     )
 
 

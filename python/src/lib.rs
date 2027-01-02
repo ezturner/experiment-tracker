@@ -193,6 +193,14 @@ impl PyRunHandle {
         writer_label = None,
         client_attempt_token = None,
         offline = false,
+        checkpoint_inputs_json = None,
+        capture_repro = true,
+        git_sha = None,
+        git_dirty = None,
+        command = None,
+        host_meta_json = None,
+        hardware_interval_secs = None,
+        local_gpu_idx = 0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -216,6 +224,14 @@ impl PyRunHandle {
         writer_label: Option<String>,
         client_attempt_token: Option<String>,
         offline: bool,
+        checkpoint_inputs_json: Option<String>,
+        capture_repro: bool,
+        git_sha: Option<String>,
+        git_dirty: Option<bool>,
+        command: Option<String>,
+        host_meta_json: Option<String>,
+        hardware_interval_secs: Option<f64>,
+        local_gpu_idx: u32,
     ) -> PyResult<Self> {
         let mut cfg = ClientConfig::new(server, project, run_name, spool_dir);
         cfg.token = token.filter(|t| !t.is_empty());
@@ -240,6 +256,10 @@ impl PyRunHandle {
         }
         cfg.fork_from = match (fork_from, fork_step, fork_pinned_snapshot) {
             (Some(parent_run), Some(fork_step_inclusive), pinned_snapshot) => {
+                trk_core::check_slug("parent_run", &parent_run)
+                    .map_err(|e| InvalidArgumentError::new_err(e.to_string()))?;
+                trk_core::check_step(fork_step_inclusive)
+                    .map_err(|e| InvalidArgumentError::new_err(e.to_string()))?;
                 Some(ForkSpec { parent_run, fork_step_inclusive, pinned_snapshot })
             }
             (Some(_), None, _) => {
@@ -259,6 +279,26 @@ impl PyRunHandle {
             cfg.client_attempt_token = tok;
         }
         cfg.offline = offline;
+        if let Some(raw) = checkpoint_inputs_json {
+            let inputs: Vec<trk_core::CheckpointInput> = serde_json::from_str(&raw)
+                .map_err(|e| InvalidArgumentError::new_err(format!("invalid checkpoint_inputs_json: {e}")))?;
+            cfg.checkpoint_inputs = inputs;
+        }
+        cfg.capture_repro = capture_repro;
+        cfg.git_sha = git_sha;
+        cfg.git_dirty = git_dirty;
+        cfg.command = command;
+        if let Some(raw) = host_meta_json {
+            cfg.host_meta = Some(
+                serde_json::from_str(&raw)
+                    .map_err(|e| InvalidArgumentError::new_err(format!("invalid host_meta_json: {e}")))?,
+            );
+        }
+        if let Some(hw_secs) = hardware_interval_secs {
+            let dur = duration_from_secs(hw_secs, "hardware_interval_secs")?;
+            cfg = cfg.with_hardware_telemetry(dur);
+        }
+        cfg.local_gpu_idx = local_gpu_idx;
         let default_finish_timeout = cfg.finish_timeout;
         let inner = py.detach(|| RunHandle::open(cfg)).map_err(to_py_err)?;
         Ok(Self { inner, default_finish_timeout })
@@ -371,6 +411,91 @@ impl PyRunHandle {
             });
         }
         self.inner.log_fixed_counts(step, time_ms, &entries).map_err(to_py_err)
+    }
+
+    /// Spools a JSON-serialized `TraceUpload` via WAL v2 (auto-attaching local GPU thermals).
+    fn log_trace_json(&self, py: Python<'_>, trace_json: &str) -> PyResult<u64> {
+        let raw = trace_json.to_owned();
+        py.detach(move || {
+            let upload: trk_core::trace::TraceUpload = serde_json::from_str(&raw)
+                .map_err(|e| ClientError::Invalid(format!("invalid trace_json: {e}")))?;
+            self.inner.log_trace(upload)
+        })
+        .map_err(to_py_err)
+    }
+
+    /// Parses raw profiler JSON bytes (Kineto/XProf/TraceML/nsys) off-GIL and spools via WAL v2.
+    #[pyo3(signature = (data, step = None, format = "auto", rank = None, source = None))]
+    fn import_trace_bytes(
+        &self,
+        py: Python<'_>,
+        data: &[u8],
+        step: Option<i64>,
+        format: &str,
+        rank: Option<i32>,
+        source: Option<String>,
+    ) -> PyResult<u64> {
+        let fmt = trk_core::trace_import::ImportFormat::parse(format)
+            .map_err(|e| InvalidArgumentError::new_err(e.to_string()))?;
+        let owned = data.to_vec();
+        let hint = trk_core::trace_import::RankHint {
+            rank_override: rank,
+            filename_rank: source.as_deref().and_then(trk_core::trace_import::infer_rank_from_name),
+            source,
+            ..trk_core::trace_import::RankHint::default()
+        };
+        py.detach(move || {
+            let upload = trk_core::trace_import::import_traces(&[(&owned, hint)], fmt, step)
+                .map_err(|e| ClientError::Invalid(e.to_string()))?;
+            self.inner.log_trace(upload)
+        })
+        .map_err(to_py_err)
+    }
+
+    /// Spools a JSON-serialized `RolloutUpload` via WAL v2.
+    fn log_rollouts_json(&self, py: Python<'_>, rollouts_json: &str) -> PyResult<u64> {
+        let raw = rollouts_json.to_owned();
+        py.detach(move || {
+            let upload: trk_core::rollout::RolloutUpload = serde_json::from_str(&raw)
+                .map_err(|e| ClientError::Invalid(format!("invalid rollouts_json: {e}")))?;
+            self.inner.log_rollouts(upload)
+        })
+        .map_err(to_py_err)
+    }
+
+    /// Spools secret-redacted console log lines (`stdout`, `stderr`, or `combined`) via WAL v2.
+    #[pyo3(signature = (lines, stream = "combined"))]
+    fn log_console(&self, py: Python<'_>, lines: Vec<String>, stream: &str) -> PyResult<u64> {
+        let parsed = trk_core::console::ConsoleStream::parse(stream)
+            .map_err(|e| InvalidArgumentError::new_err(e.to_string()))?;
+        py.detach(move || {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            self.inner.log_console(parsed, &refs)
+        })
+        .map_err(to_py_err)
+    }
+
+    /// Registers an explicit JSON-serialized `MetricSpec` via WAL v2.
+    fn define_metric_json(&self, py: Python<'_>, spec_json: &str) -> PyResult<u64> {
+        let raw = spec_json.to_owned();
+        py.detach(move || {
+            let spec: trk_core::MetricSpec = serde_json::from_str(&raw)
+                .map_err(|e| ClientError::Invalid(format!("invalid spec_json: {e}")))?;
+            self.inner.define_metric(spec)
+        })
+        .map_err(to_py_err)
+    }
+
+    /// Lock-free O(1) cooperative stop check (updated automatically on every background heartbeat).
+    fn should_stop(&self) -> bool {
+        self.inner.should_stop()
+    }
+
+    /// Actively polls the server heartbeat (releasing the GIL) to check cooperative stop status.
+    #[pyo3(signature = (timeout_secs = 5.0))]
+    fn check_stop(&self, py: Python<'_>, timeout_secs: f64) -> PyResult<bool> {
+        let timeout = duration_from_secs(timeout_secs, "timeout_secs")?;
+        py.detach(|| self.inner.check_stop(timeout)).map_err(to_py_err)
     }
 
     /// Waits up to `timeout_secs` for all currently logged records to be acknowledged.
