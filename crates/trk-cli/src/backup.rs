@@ -83,11 +83,31 @@ pub(crate) async fn run_backup(args: BackupArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn format_verify_error_json(dir: &std::path::Path, err: &trk_core::Error) -> Result<String> {
+    let body = serde_json::json!({
+        "backup_dir": dir,
+        "ok": false,
+        "code": err.code(),
+        "error": err.to_string(),
+    });
+    serde_json::to_string_pretty(&body).map_err(|e| trk_core::Error::Invalid(format!("serialize verify error: {e}")))
+}
+
 pub(crate) async fn run_verify(args: VerifyBackupArgs) -> Result<ExitCode> {
-    let dir = args.dir;
-    let report = tokio::task::spawn_blocking(move || verify_backup(&dir))
+    let dir = args.dir.clone();
+    let res = tokio::task::spawn_blocking(move || verify_backup(&dir))
         .await
-        .map_err(|_| trk_core::Error::Unavailable("backup verification task failed".into()))??;
+        .map_err(|_| trk_core::Error::Unavailable("backup verification task failed".into()))
+        .and_then(|r| r);
+    let report = match res {
+        Ok(report) => report,
+        Err(err) if args.json => {
+            let rendered = format_verify_error_json(&args.dir, &err)?;
+            say!("{rendered}");
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(err) => return Err(err),
+    };
     let ok = report.is_ok();
     if args.json {
         let rendered = serde_json::to_string_pretty(&report)
@@ -144,9 +164,10 @@ pub(crate) async fn run_restore(args: RestoreArgs) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use super::{VerifyBackupArgs, format_verify_error_json, run_verify};
     use crate::{Cli, Command, StoreCommand};
     use clap::Parser;
-    use std::path::Path;
+    use std::{path::Path, process::ExitCode};
     use trk_store::Mode;
 
     #[test]
@@ -208,5 +229,23 @@ mod tests {
             }
             _ => panic!("expected StoreCommand::Restore"),
         }
+    }
+
+    #[tokio::test]
+    async fn verify_backup_json_returns_failure_exit_code_on_corrupt_or_missing_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let code_missing = run_verify(VerifyBackupArgs { dir: dir.path().to_owned(), json: true }).await.unwrap();
+        assert_eq!(code_missing, ExitCode::FAILURE);
+
+        std::fs::write(dir.path().join("manifest.json"), b"{not valid json").unwrap();
+        let err = trk_store::backup::verify_backup(dir.path()).unwrap_err();
+        let json_out = format_verify_error_json(dir.path(), &err).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+        assert_eq!(parsed["code"], serde_json::Value::String("Corrupt".into()));
+        assert!(parsed["error"].as_str().unwrap().contains("manifest.json"));
+
+        let code_corrupt = run_verify(VerifyBackupArgs { dir: dir.path().to_owned(), json: true }).await.unwrap();
+        assert_eq!(code_corrupt, ExitCode::FAILURE);
     }
 }

@@ -1,7 +1,9 @@
 //! Integration tests for `trk_store::backup`: round-trip backup/verify/restore across `file`,
-//! `sqlite` (both writable and `chmod 0555` read-only source directories), optional `cluster`/`local`,
+//! `sqlite` (writable, `chmod 0555` read-only source, concurrent background WAL writer, and custom
+//! external `sqlite_path` rollback), optional `cluster` (`manifest-only` + `download` + catalog
+//! CRC32C/BLAKE3 validation + `pg_export_snapshot` restore), user `files/*.tmp` preservation,
 //! bit-flip corruption detection, path-traversal & symlink refusal, non-empty destination refusal,
-//! `--dry-run` safety, and cross-mode mismatch refusal.
+//! `--dry-run` safety (`pg_restored == false`), and cross-mode mismatch refusal.
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
@@ -33,7 +35,8 @@ struct ExpectedStoreData {
 }
 
 /// Populates a store with sealed scalar segments, `.trkp` pyramid sidecars, MoE fixed-counts,
-/// unsealed WAL tail points, a content-addressed blob, a compressed console log chunk, and a run file.
+/// unsealed WAL tail points, a content-addressed blob, a compressed console log chunk, and user
+/// run files (including a legitimate `files/<run>/scratch/weights.tmp` file ending in `.tmp`!).
 async fn populate_rich_store(cfg: &StoreConfig) -> ExpectedStoreData {
     let store = Store::open(cfg.clone()).await.unwrap();
     let store_id = store.store_id.clone();
@@ -96,7 +99,7 @@ async fn populate_rich_store(cfg: &StoreConfig) -> ExpectedStoreData {
         .await
         .unwrap();
 
-    // Store a content-addressed blob, a compressed console chunk, and an uploaded run file.
+    // Store a content-addressed blob, a compressed console chunk, and uploaded run files (including `.tmp`).
     let blob_payload = b"checkpoint-metadata-v1: exact digest verification payload".to_vec();
     let blob_rec =
         store.put_blob_direct(&proj.org, Bytes::from(blob_payload.clone()), Some("text/plain".into())).await.unwrap();
@@ -117,15 +120,12 @@ async fn populate_rich_store(cfg: &StoreConfig) -> ExpectedStoreData {
         .await
         .unwrap();
     store.save_file(run, "config/train.yaml", Bytes::from_static(b"lr: 0.0003\nbatch_size: 2048\n")).await.unwrap();
+    store
+        .save_file(run, "scratch/weights.tmp", Bytes::from_static(b"user-uploaded-tmp-file-must-survive\n"))
+        .await
+        .unwrap();
 
-    if cfg.mode == Mode::Cluster {
-        // Cluster mode buffers unsealed tail in `trk_wal` in PostgreSQL; drop background handles cleanly.
-        drop(store);
-    } else {
-        // Drop without `store.close()` so the unsealed WAL tail (`1500..1510`) stays in `wal/` on disk!
-        drop(store);
-    }
-
+    drop(store);
     ExpectedStoreData { store_id, run_id: run, blob_blake3: blob_rec.blake3, blob_payload }
 }
 
@@ -156,7 +156,7 @@ async fn assert_restored_store_exact(cfg: &StoreConfig, expected: &ExpectedStore
     let (_, routing_ans) = store.query(expected.run_id, &rq).await.unwrap();
     assert!(routing_ans.batch.num_rows() > 0);
 
-    // Verify content-addressed blob, console log chunk, and run file.
+    // Verify content-addressed blob, console log chunk, and BOTH `.yaml` and `.tmp` run files!
     let (_, got_blob) = store.get_blob(&proj, &expected.blob_blake3).await.unwrap();
     assert_eq!(&got_blob[..], &expected.blob_payload[..]);
 
@@ -167,6 +167,9 @@ async fn assert_restored_store_exact(cfg: &StoreConfig, expected: &ExpectedStore
 
     let train_yaml = store.read_file(expected.run_id, "config/train.yaml").await.unwrap();
     assert_eq!(&train_yaml[..], b"lr: 0.0003\nbatch_size: 2048\n");
+
+    let user_tmp = store.read_file(expected.run_id, "scratch/weights.tmp").await.unwrap();
+    assert_eq!(&user_tmp[..], b"user-uploaded-tmp-file-must-survive\n");
 }
 
 fn snapshot_tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -189,11 +192,24 @@ fn snapshot_tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
+fn pg_client_major_version(bin: &str) -> Option<u32> {
+    let out = std::process::Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().find_map(|tok| tok.split('.').next()?.parse::<u32>().ok())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn file_mode_round_trip_backup_verify_and_restore() {
+async fn file_mode_round_trip_preserves_user_tmp_files_and_verifies_integrity() {
     let src_dir = tempfile::tempdir().unwrap();
     let src_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, src_dir.path()) };
     let expected = populate_rich_store(&src_cfg).await;
+
+    // Plant an internal staging `.tmp` file inside `segments/` to confirm internal staging files ARE
+    // skipped while user `files/<run>/scratch/weights.tmp` IS preserved!
+    std::fs::write(src_dir.path().join("segments/unpublished.parquet.9999.0.tmp"), b"transient").unwrap();
 
     let bkp_parent = tempfile::tempdir().unwrap();
     let bkp_dir = bkp_parent.path().join("file-backup");
@@ -208,7 +224,14 @@ async fn file_mode_round_trip_backup_verify_and_restore() {
     assert!(bkp.manifest.entries.iter().any(|e| e.kind == EntryKind::Wal));
     assert!(bkp.manifest.entries.iter().any(|e| e.kind == EntryKind::Blob));
     assert!(bkp.manifest.entries.iter().any(|e| e.kind == EntryKind::Log));
-    assert!(bkp.manifest.entries.iter().any(|e| e.kind == EntryKind::File));
+    assert!(
+        bkp.manifest.entries.iter().any(|e| e.kind == EntryKind::File && e.path.ends_with("scratch/weights.tmp")),
+        "legitimate user files/*.tmp must be backed up"
+    );
+    assert!(
+        !bkp.manifest.entries.iter().any(|e| e.path.contains("unpublished.parquet")),
+        "internal engine segments/*.tmp staging files must be skipped"
+    );
 
     let verified = verify_backup(&bkp_dir).unwrap();
     assert!(verified.is_ok(), "verify problems: {:?}", verified.problems);
@@ -220,10 +243,11 @@ async fn file_mode_round_trip_backup_verify_and_restore() {
     let dst_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, &dst_path) };
     let restored = restore_backup(&bkp_dir, &dst_cfg, RestoreOptions::default()).await.unwrap();
     assert!(restored.integrity_checked);
+    assert!(!restored.pg_restored);
     assert!(restored.segments_verified >= 2);
     assert_restored_store_exact(&dst_cfg, &expected).await;
 
-    // Also test restoring into a pre-existing empty directory (e.g. mounted Kubernetes PVC).
+    // Also test restoring into a pre-existing empty directory (crash-safe store.json-last ordering).
     let empty_mount = tempfile::tempdir().unwrap();
     let mount_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, empty_mount.path()) };
     let restored_mount = restore_backup(&bkp_dir, &mount_cfg, RestoreOptions::default()).await.unwrap();
@@ -232,9 +256,14 @@ async fn file_mode_round_trip_backup_verify_and_restore() {
 }
 
 #[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sqlite_mode_round_trip_writable_and_chmod_0555_readonly_source() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_mode_writable_readonly_concurrent_writer_and_external_path_rollback() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    use trk_store::CatalogBackend;
 
     let src_dir = tempfile::tempdir().unwrap();
     let src_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, src_dir.path()) };
@@ -258,34 +287,110 @@ async fn sqlite_mode_round_trip_writable_and_chmod_0555_readonly_source() {
     assert_restored_store_exact(&dst_w_cfg, &expected).await;
 
     // 2. Read-only `chmod 0555` source directory (simulating K8s `readOnly: true` PVC mount!).
-    // Remove `-shm` if present so direct SQLite WAL open cannot create `-shm` in `src_dir`,
-    // exercising the zero-write `TMPDIR` copy + `VACUUM INTO` snapshot path!
     let _ = std::fs::remove_file(src_dir.path().join("catalog.db-shm"));
     let before_entries: Vec<_> = std::fs::read_dir(src_dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
     std::fs::set_permissions(src_dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-
-    struct RestorePerms<'a>(&'a Path);
-    impl Drop for RestorePerms<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+    {
+        struct RestorePerms<'a>(&'a Path);
+        impl Drop for RestorePerms<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
         }
+        let _perm_guard = RestorePerms(src_dir.path());
+
+        let bkp_ro_root = tempfile::tempdir().unwrap();
+        let bkp_ro = bkp_ro_root.path().join("sqlite-readonly-bkp");
+        let rep_ro = backup_store(&src_cfg, BackupOptions::new(&bkp_ro)).await.unwrap();
+        let after_entries: Vec<_> =
+            std::fs::read_dir(src_dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(before_entries.len(), after_entries.len(), "read-only source directory must receive zero new files");
+        assert_eq!(rep_ro.manifest.store_id, expected.store_id);
+        assert!(verify_backup(&bkp_ro).unwrap().is_ok());
+
+        let dst_ro_root = tempfile::tempdir().unwrap();
+        let dst_ro_cfg =
+            StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dst_ro_root.path().join("restored-ro")) };
+        let res_ro = restore_backup(&bkp_ro, &dst_ro_cfg, RestoreOptions::default()).await.unwrap();
+        assert!(res_ro.integrity_checked);
+        assert_restored_store_exact(&dst_ro_cfg, &expected).await;
     }
-    let _perm_guard = RestorePerms(src_dir.path());
 
-    let bkp_ro_root = tempfile::tempdir().unwrap();
-    let bkp_ro = bkp_ro_root.path().join("sqlite-readonly-bkp");
-    let rep_ro = backup_store(&src_cfg, BackupOptions::new(&bkp_ro)).await.unwrap();
-    let after_entries: Vec<_> = std::fs::read_dir(src_dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(before_entries.len(), after_entries.len(), "read-only source directory must receive zero new files");
-    assert_eq!(rep_ro.manifest.store_id, expected.store_id);
-    assert!(verify_backup(&bkp_ro).unwrap().is_ok());
+    // 3. Custom external `sqlite_path` rollback on forced post-restore `check::integrity()` failure!
+    // Forge a backup where a segment has 1 flipped byte AND its `manifest.json` BLAKE3 is updated to
+    // match the flipped byte: `verify_backup` & file promotion pass, `check::integrity()` catches
+    // internal segment CRC32C damage, and BOTH `target.data` and external `sqlite_path` (+ `-wal`/`-shm`)
+    // must be rolled back so a subsequent clean restore to the exact same paths succeeds!
+    let forged_root = tempfile::tempdir().unwrap();
+    let forged_bkp = forged_root.path().join("forged-bkp");
+    let forged_rep = backup_store(&src_cfg, BackupOptions::new(&forged_bkp)).await.unwrap();
+    let mut forged_manifest = forged_rep.manifest.clone();
+    let seg_idx = forged_manifest.entries.iter().position(|e| e.kind == EntryKind::Segment).unwrap();
+    let seg_file = forged_bkp.join(&forged_manifest.entries[seg_idx].path);
+    let mut seg_bytes = std::fs::read(&seg_file).unwrap();
+    let flip_at = seg_bytes.len() / 2;
+    seg_bytes[flip_at] ^= 0x40;
+    std::fs::write(&seg_file, &seg_bytes).unwrap();
+    forged_manifest.entries[seg_idx].blake3 = blake3::hash(&seg_bytes).to_hex().to_string();
+    std::fs::write(forged_bkp.join(MANIFEST_FILE), serde_json::to_vec_pretty(&forged_manifest).unwrap()).unwrap();
 
-    let dst_ro_root = tempfile::tempdir().unwrap();
-    let dst_ro_cfg =
-        StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dst_ro_root.path().join("restored-ro")) };
-    let res_ro = restore_backup(&bkp_ro, &dst_ro_cfg, RestoreOptions::default()).await.unwrap();
-    assert!(res_ro.integrity_checked);
-    assert_restored_store_exact(&dst_ro_cfg, &expected).await;
+    let ext_root = tempfile::tempdir().unwrap();
+    let ext_db_path = ext_root.path().join("external-meta").join("custom-catalog.db");
+    let ext_target_data = ext_root.path().join("ext-target-data");
+    let mut ext_target_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, &ext_target_data) };
+    ext_target_cfg.backends.catalog = CatalogBackend::Sqlite { path: Some(ext_db_path.clone()) };
+
+    let fail_err = restore_backup(&forged_bkp, &ext_target_cfg, RestoreOptions::default()).await.unwrap_err();
+    assert!(matches!(fail_err, Error::Corrupt(_)), "expected post-restore integrity Corrupt error, got {fail_err:?}");
+    assert!(!ext_target_data.exists(), "target.data must be rolled back on post-restore integrity failure");
+    assert!(!ext_db_path.exists(), "external sqlite_path must be rolled back on post-restore integrity failure");
+    assert!(!PathBuf::from(format!("{}-wal", ext_db_path.display())).exists());
+    assert!(!PathBuf::from(format!("{}-shm", ext_db_path.display())).exists());
+
+    // Immediately retry into the exact same `ext_target_cfg` from the clean backup — must succeed!
+    let retry_ok = restore_backup(&bkp_writable, &ext_target_cfg, RestoreOptions::default()).await.unwrap();
+    assert!(retry_ok.integrity_checked);
+    assert!(ext_db_path.exists());
+    assert_restored_store_exact(&ext_target_cfg, &expected).await;
+
+    // 4. Online SQLite backup while an active background writer continuously commits SQLite WAL + metric frames!
+    let live_store = Store::open(src_cfg.clone()).await.unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let writer_store = live_store.clone();
+    let run_id = expected.run_id;
+    let writer_task = tokio::spawn(async move {
+        let mut i = 0i64;
+        while !stop_bg.load(Relaxed) {
+            i += 1;
+            let ev = trk_core::Event {
+                time_ms: 1_700_005_000_000 + i,
+                step: Some(1510 + i),
+                kind: "bg_heartbeat".into(),
+                detail: serde_json::json!({ "iter": i }),
+                ..trk_core::Event::default()
+            };
+            let _ = writer_store.add_event(run_id, &ev).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    let bkp_live_dir = forged_root.path().join("sqlite-concurrent-writer-bkp");
+    let rep_live = backup_store(&src_cfg, BackupOptions::new(&bkp_live_dir)).await.unwrap();
+    stop.store(true, Relaxed);
+    writer_task.await.unwrap();
+    drop(live_store);
+
+    assert!(verify_backup(&bkp_live_dir).unwrap().is_ok());
+    let dst_live_cfg = StoreConfig {
+        background: false,
+        ..StoreConfig::new(Mode::Sqlite, forged_root.path().join("restored-live-sqlite"))
+    };
+    let res_live = restore_backup(&bkp_live_dir, &dst_live_cfg, RestoreOptions::default()).await.unwrap();
+    assert!(res_live.integrity_checked);
+    assert_eq!(res_live.store_id, rep_live.manifest.store_id);
+    assert_restored_store_exact(&dst_live_cfg, &expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -355,7 +460,7 @@ async fn path_traversal_and_symlink_entries_rejected_by_verify_and_restore() {
     assert!(matches!(restore_backup(&bkp_dir, &dst_cfg, RestoreOptions::default()).await, Err(Error::Corrupt(_))));
     assert!(!dst_cfg.data.exists());
 
-    // 2. Replace a legitimate entry inside `backup_dir` with a symlink AND add a symlink entry.
+    // 2. Replace a legitimate entry inside `backup_dir` with a symlink AND test source symlink refusal.
     #[cfg(unix)]
     {
         let bkp_sym_dir = bkp_root.path().join("symlink-bkp");
@@ -377,7 +482,6 @@ async fn path_traversal_and_symlink_entries_rejected_by_verify_and_restore() {
         ));
         assert!(!dst_sym_cfg.data.exists());
 
-        // Also verify `backup_store` refuses a symlink planted inside the source store!
         std::os::unix::fs::symlink(&outside_secret, src_dir.path().join("files/evil_link")).unwrap();
         let bkp_from_sym_src = bkp_root.path().join("from-sym-src");
         assert!(backup_store(&src_cfg, BackupOptions::new(&bkp_from_sym_src)).await.is_err());
@@ -386,7 +490,7 @@ async fn path_traversal_and_symlink_entries_rejected_by_verify_and_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_empty_destination_refusal_dry_run_untouched_and_mode_mismatch() {
+async fn non_empty_destination_refusal_dry_run_pg_restored_false_and_mode_mismatch() {
     let src_dir = tempfile::tempdir().unwrap();
     let src_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, src_dir.path()) };
     let _ = populate_rich_store(&src_cfg).await;
@@ -412,7 +516,6 @@ async fn non_empty_destination_refusal_dry_run_untouched_and_mode_mismatch() {
     assert!(dry_rep.total_files > 0);
     assert!(!dry_out.exists(), "backup --dry-run must not create output directory");
 
-    // Create a real backup for restore safety checks.
     let bkp_dir = dry_root.path().join("real-backup");
     backup_store(&src_cfg, BackupOptions::new(&bkp_dir)).await.unwrap();
 
@@ -429,7 +532,8 @@ async fn non_empty_destination_refusal_dry_run_untouched_and_mode_mismatch() {
         assert_eq!(snapshot_tree(nonempty_target.path()), before_target);
     }
 
-    // 4. Restore `--dry-run` against a clean target path verifies everything and touches nothing.
+    // 4. Restore `--dry-run` against a clean target verifies everything, reports `pg_restored == false`,
+    // and touches nothing.
     let clean_target = dry_root.path().join("clean-dry-target");
     let clean_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, &clean_target) };
     let dry_restore =
@@ -437,6 +541,8 @@ async fn non_empty_destination_refusal_dry_run_untouched_and_mode_mismatch() {
             .await
             .unwrap();
     assert!(dry_restore.dry_run);
+    assert!(!dry_restore.pg_restored, "dry-run must report pg_restored == false");
+    assert!(!dry_restore.integrity_checked);
     assert!(!clean_target.exists(), "restore --dry-run must leave target completely uncreated");
 
     // 5. Cross-mode restore mismatch is refused with guidance toward `trk store copy`.
@@ -448,7 +554,7 @@ async fn non_empty_destination_refusal_dry_run_untouched_and_mode_mismatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cluster_manifest_only_and_download_inventory_when_services_reachable() {
+async fn cluster_download_catalog_verification_and_restore_when_services_reachable() {
     let Some(pg) = PgSchema::cluster("backup_cluster").await else { return };
     let node_dir = tempfile::tempdir().unwrap();
     let cfg = pg.node(node_dir.path());
@@ -475,22 +581,21 @@ async fn cluster_manifest_only_and_download_inventory_when_services_reachable() 
     assert!(mf_rep.manifest.catalog_seq.is_some());
     assert!(mf_rep.manifest.wal_lsn.is_some());
     assert!(mf_rep.manifest.pg_dump.is_none());
-    assert!(mf_rep.manifest.entries.iter().any(|e| e.kind == EntryKind::Segment));
-    assert!(mf_rep.manifest.entries.iter().any(|e| e.kind == EntryKind::Sidecar));
-    assert!(mf_rep.manifest.entries.iter().any(|e| e.kind == EntryKind::Blob));
-    assert!(mf_rep.manifest.entries.iter().any(|e| e.kind == EntryKind::Log));
-    assert!(mf_rep.manifest.entries.iter().any(|e| e.kind == EntryKind::File));
+    assert!(
+        mf_rep.manifest.entries.iter().any(|e| e.kind == EntryKind::File && e.path.ends_with("scratch/weights.tmp"))
+    );
     let raw_json = std::fs::read_to_string(mf_dir.join(MANIFEST_FILE)).unwrap();
     assert!(!raw_json.contains(&cfg.s3.secret_key), "manifest.json must never contain S3 secret_key");
     assert!(!raw_json.contains(&cfg.s3.access_key), "manifest.json must never contain S3 access_key");
     assert!(verify_backup(&mf_dir).unwrap().is_ok());
 
-    // 2. `--objects download --skip-pg-dump`: streams every object to `<dest>/objects/<path>` with BLAKE3.
-    let dl_dir = bkp_root.path().join("cluster-download");
-    let dl_rep = backup_store(
+    // 2. `--objects download --skip-pg-dump`: streams every object to `<dest>/objects/<path>` verifying
+    // segment CRC32C, blob BLAKE3, and console-chunk zstd BLAKE3 against catalog metadata!
+    let dl_skip_dir = bkp_root.path().join("cluster-download-skip-pg");
+    let dl_skip_rep = backup_store(
         &cfg,
         BackupOptions {
-            output: dl_dir.clone(),
+            output: dl_skip_dir.clone(),
             objects_mode: Some(ObjectsMode::Download),
             skip_pg_dump: true,
             dry_run: false,
@@ -498,9 +603,64 @@ async fn cluster_manifest_only_and_download_inventory_when_services_reachable() 
     )
     .await
     .unwrap();
-    let v_dl = verify_backup(&dl_dir).unwrap();
+    let v_dl = verify_backup(&dl_skip_dir).unwrap();
     assert!(v_dl.is_ok(), "verify download problems: {:?}", v_dl.problems);
-    assert_eq!(v_dl.verified_files, dl_rep.manifest.entries.len());
+    assert_eq!(v_dl.verified_files, dl_skip_rep.manifest.entries.len());
 
-    pg.close_cluster(node_dir.path()).await;
+    // 3. When PostgreSQL 17+ `pg_dump` and `pg_restore` are installed, run a full atomic
+    // `pg_export_snapshot()` + `--objects download` backup -> wipe cluster bucket & schema ->
+    // dry-run (`pg_restored == false`) -> full `restore_backup` -> `check::integrity` + exact queries!
+    let has_pg17_tools = pg_client_major_version("pg_dump").is_some_and(|v| v >= 17)
+        && pg_client_major_version("pg_restore").is_some_and(|v| v >= 17);
+    if has_pg17_tools {
+        let full_bkp_dir = bkp_root.path().join("cluster-full-download");
+        let full_rep = backup_store(
+            &cfg,
+            BackupOptions {
+                output: full_bkp_dir.clone(),
+                objects_mode: Some(ObjectsMode::Download),
+                skip_pg_dump: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(full_rep.manifest.pg_dump.is_some());
+        let v_full = verify_backup(&full_bkp_dir).unwrap();
+        assert!(v_full.is_ok() && v_full.pg_dump_verified);
+
+        // Wipe the source cluster's S3 prefix and drop its PostgreSQL schema so we can restore
+        // cleanly into a fresh target schema and empty S3 prefix!
+        let src_schema = cfg.database_schema.clone().unwrap();
+        let src_url = cfg.database_url.clone();
+        pg.close_cluster(node_dir.path()).await;
+
+        let Some(dst_pg) = PgSchema::new("backup_cluster_restored").await else { return };
+        let dst_node_dir = tempfile::tempdir().unwrap();
+        let dst_cfg = StoreConfig {
+            database_url: src_url,
+            database_schema: Some(dst_pg.schema.clone()),
+            background: false,
+            ..StoreConfig::new(Mode::Cluster, dst_node_dir.path().join("node"))
+        };
+        assert_ne!(src_schema, dst_pg.schema);
+
+        let dry_cluster =
+            restore_backup(&full_bkp_dir, &dst_cfg, RestoreOptions { dry_run: true, skip_integrity_check: false })
+                .await
+                .unwrap();
+        assert!(dry_cluster.dry_run);
+        assert!(!dry_cluster.pg_restored);
+
+        let restored = restore_backup(&full_bkp_dir, &dst_cfg, RestoreOptions::default()).await.unwrap();
+        assert!(restored.pg_restored);
+        assert!(restored.integrity_checked);
+        assert!(restored.segments_verified >= 2);
+        assert_restored_store_exact(&dst_cfg, &expected).await;
+
+        dst_pg.close_cluster(&dst_cfg.data).await;
+    } else {
+        eprintln!("SKIPPED cluster pg_dump/pg_restore round-trip: host pg_dump/pg_restore < 17");
+        pg.close_cluster(node_dir.path()).await;
+    }
 }

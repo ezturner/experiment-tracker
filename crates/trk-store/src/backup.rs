@@ -3,22 +3,23 @@
 
 use crate::{
     BlobBackend, BlobStore, CatalogBackend, Mode, Store, StoreConfig, blocking,
-    catalog::{file as file_catalog, pg},
+    catalog::{Op, State, file as file_catalog, pg},
     check,
     cluster::{self, ObjectIo},
     io_err, log, now_ms,
+    wire::crc32c,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
-use trk_core::{Error, Result, artifact::ArtifactFile};
+use trk_core::{Error, ProjectId, Result, RunId, artifact::ArtifactFile};
 
 /// Current `manifest.json` schema version.
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
@@ -290,7 +291,13 @@ fn check_blake3_lower(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// RAII cleanup guard for an in-progress backup output directory or temporary scratch directory.
+fn sidecar_path_os(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// RAII cleanup guard for an in-progress backup/restore directory or temporary scratch directory.
 struct OutputDirGuard {
     path: PathBuf,
     remove_root: bool,
@@ -364,6 +371,35 @@ impl Drop for OutputDirGuard {
     }
 }
 
+/// RAII rollback guard for a custom `--sqlite-path` outside `target.data` (including `-wal`/`-shm`).
+struct ExternalSqliteGuard {
+    db_path: Option<PathBuf>,
+    committed: bool,
+}
+
+impl ExternalSqliteGuard {
+    fn new(db_path: Option<PathBuf>) -> Self {
+        Self { db_path, committed: false }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ExternalSqliteGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(db) = &self.db_path {
+            let _ = std::fs::remove_file(db);
+            let _ = std::fs::remove_file(sidecar_path_os(db, "-wal"));
+            let _ = std::fs::remove_file(sidecar_path_os(db, "-shm"));
+        }
+    }
+}
+
 /// Ensures no existing ancestor of `path` is a symlink.
 fn ensure_no_symlink_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
@@ -416,6 +452,28 @@ fn lstat_dir(path: &Path) -> Result<std::fs::Metadata> {
         return Err(Error::Invalid(format!("expected a directory at {}", path.display())));
     }
     Ok(meta)
+}
+
+/// Returns `(byte_len, mtime_nanos)` for `path` if present, rejecting symlinks and non-regular files.
+fn regular_file_stamp(path: &Path) -> Result<Option<(u64, u128)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::Invalid(format!("refusing symlink at {}", path.display())));
+            }
+            if !meta.file_type().is_file() {
+                return Err(Error::Invalid(format!("expected regular file at {}", path.display())));
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Ok(Some((meta.len(), mtime)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err("stat file")(e)),
+    }
 }
 
 /// Creates subdirectories for `rel_path` inside `root`, verifying no component is a symlink.
@@ -557,8 +615,14 @@ fn holds_local_data(data: &Path) -> bool {
     DATA_DIRS.iter().any(|d| std::fs::read_dir(data.join(d)).is_ok_and(|mut it| it.next().is_some()))
 }
 
-/// Walks `data/<sub_dir>` rejecting symlinks, skipping transient `*.tmp` staging files, and either
-/// stream-copying into `output` or stream-hashing in place (`dry_run`).
+/// Only internal engine directories write `.tmp` staging files (`LocalIo::staging` / `log::replace`).
+/// User-uploaded run files under `files/` may legitimately end with `.tmp` and must never be skipped!
+fn should_skip_staging_tmp(sub_dir: &str, file_name: &str) -> bool {
+    matches!(sub_dir, "segments" | "tables" | "blobs" | "logs" | "catalog") && file_name.ends_with(".tmp")
+}
+
+/// Walks `data/<sub_dir>` rejecting symlinks, skipping transient `*.tmp` staging files only in
+/// internal engine directories, and either stream-copying into `output` or stream-hashing in place.
 fn snapshot_data_subdir(
     data: &Path,
     sub_dir: &str,
@@ -602,7 +666,7 @@ fn snapshot_data_subdir(
             if meta.file_type().is_dir() {
                 stack.push((child_path, child_rel));
             } else if meta.file_type().is_file() {
-                if name.ends_with(".tmp") {
+                if should_skip_staging_tmp(sub_dir, name) {
                     continue;
                 }
                 validate_rel_path(&child_rel)?;
@@ -644,15 +708,202 @@ fn snapshot_marker_file(data: &Path, output: &Path, dry_run: bool) -> Result<Bac
     Ok(BackupEntry { path: "store.json".into(), bytes, blake3, kind: EntryKind::Marker })
 }
 
-/// Snapshots Mode 1 (`file`) `catalog/` using a `CURRENT` generation-match retry loop so concurrent
-/// compaction can never produce a torn `.snap`/`.log` pair, with zero writes to `data`.
-fn snapshot_file_catalog(data: &Path, output: &Path, dry_run: bool) -> Result<(i64, Vec<BackupEntry>)> {
+#[derive(Clone, Debug)]
+struct ExpectedLocalObject {
+    path: String,
+    kind: EntryKind,
+    expected_bytes: Option<u64>,
+    expected_blake3: Option<String>,
+}
+
+/// Extracts every live or fork-pinned immutable object referenced by `state` (`parts` + `.trkp`
+/// sidecars, `tables`, `blobs`, `artifact_versions` local blobs, `console_chunks`).
+fn expected_objects_from_state(state: &State) -> Result<Vec<ExpectedLocalObject>> {
+    let ops = state.dump();
+    let mut project_orgs: HashMap<ProjectId, String> = HashMap::new();
+    let mut fork_pins: HashMap<RunId, Option<i64>> = HashMap::new();
+    let mut runs_with_fork_children: HashSet<RunId> = HashSet::new();
+
+    for op in &ops {
+        match op {
+            Op::Project(p) => {
+                project_orgs.insert(p.id, p.org.clone());
+            }
+            Op::LineageRef(lr) => {
+                runs_with_fork_children.insert(lr.parent);
+                let slot = fork_pins.entry(lr.parent).or_insert(Some(lr.pinned_snapshot));
+                if let Some(cur) = slot {
+                    *cur = (*cur).max(lr.pinned_snapshot);
+                }
+            }
+            Op::Run(r) if r.deleted_at.is_none() => {
+                if let Some(hp) = r.history_parent {
+                    runs_with_fork_children.insert(hp.parent_run);
+                    let slot = fork_pins.entry(hp.parent_run).or_insert(Some(hp.pinned_snapshot));
+                    if let Some(cur) = slot {
+                        *cur = (*cur).max(hp.pinned_snapshot);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut required: BTreeMap<String, ExpectedLocalObject> = BTreeMap::new();
+    let mut add = |obj: ExpectedLocalObject| -> Result<()> {
+        validate_rel_path(&obj.path)?;
+        required.entry(obj.path.clone()).or_insert(obj);
+        Ok(())
+    };
+
+    for op in ops {
+        match op {
+            Op::Part(p) => {
+                let pinned = fork_pins.get(&p.run).is_some_and(|pin| pin.is_none_or(|snap| p.rev_lo <= snap));
+                if p.retired_at.is_none() || pinned {
+                    add(ExpectedLocalObject {
+                        path: p.path,
+                        kind: EntryKind::Segment,
+                        expected_bytes: Some(p.bytes.max(0) as u64),
+                        expected_blake3: None,
+                    })?;
+                    if let Some(sc) = p.sidecar {
+                        add(ExpectedLocalObject {
+                            path: sc,
+                            kind: EntryKind::Sidecar,
+                            expected_bytes: Some(p.sidecar_bytes.max(0) as u64),
+                            expected_blake3: None,
+                        })?;
+                    }
+                }
+            }
+            Op::Table(t) => {
+                if t.retired_at.is_none() || runs_with_fork_children.contains(&t.run) {
+                    add(ExpectedLocalObject {
+                        path: t.path,
+                        kind: EntryKind::Table,
+                        expected_bytes: Some(t.bytes.max(0) as u64),
+                        expected_blake3: None,
+                    })?;
+                }
+            }
+            Op::Blob(b) => {
+                let norm = trk_core::artifact::check_blake3(&b.blake3)?;
+                add(ExpectedLocalObject {
+                    path: crate::blobs::blob_path(&b.org, &norm),
+                    kind: EntryKind::Blob,
+                    expected_bytes: Some(b.size),
+                    expected_blake3: Some(norm),
+                })?;
+            }
+            Op::ArtifactVersion(v) => {
+                if let Some(org) = project_orgs.get(&v.project) {
+                    if let Some(mb) = v.manifest_blob
+                        && let Ok(norm) = trk_core::artifact::check_blake3(&mb)
+                    {
+                        add(ExpectedLocalObject {
+                            path: crate::blobs::blob_path(org, &norm),
+                            kind: EntryKind::Blob,
+                            expected_bytes: None,
+                            expected_blake3: Some(norm),
+                        })?;
+                    }
+                    for f in v.files {
+                        if f.uri.is_none()
+                            && let Some(h) = f.blake3
+                            && let Ok(norm) = trk_core::artifact::check_blake3(&h)
+                        {
+                            add(ExpectedLocalObject {
+                                path: crate::blobs::blob_path(org, &norm),
+                                kind: EntryKind::Blob,
+                                expected_bytes: Some(f.size),
+                                expected_blake3: Some(norm),
+                            })?;
+                        }
+                    }
+                }
+            }
+            Op::ConsoleChunk(c) => {
+                add(ExpectedLocalObject {
+                    path: c.path,
+                    kind: EntryKind::Log,
+                    expected_bytes: Some(c.bytes.max(0) as u64),
+                    expected_blake3: None,
+                })?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(required.into_values().collect())
+}
+
+/// Ensures every immutable file referenced by the snapshotted catalog `state` is present in `entries`
+/// (backfilling any newly sealed immutable file if needed) and matches catalog byte size / digest.
+fn verify_and_backfill_catalog_objects(
+    state: &State,
+    data: &Path,
+    output: &Path,
+    dry_run: bool,
+    entries: &mut Vec<BackupEntry>,
+) -> Result<()> {
+    let required = expected_objects_from_state(state)?;
+    let mut index_by_path: HashMap<String, usize> =
+        entries.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+
+    for req in required {
+        let idx = if let Some(&existing_idx) = index_by_path.get(&req.path) {
+            existing_idx
+        } else {
+            let src = data.join(&req.path);
+            let res = if dry_run {
+                stream_hash_file(&src)
+            } else {
+                let dst = create_rel_parent_dirs(output, &req.path)?;
+                stream_copy_and_hash(&src, &dst)
+            };
+            let (bytes, blake3) = res.map_err(|e| match e {
+                Error::NotFound(_) => {
+                    Error::Corrupt(format!("catalog references missing immutable file '{}'", req.path))
+                }
+                other => other,
+            })?;
+            let new_idx = entries.len();
+            entries.push(BackupEntry { path: req.path.clone(), bytes, blake3, kind: req.kind });
+            index_by_path.insert(req.path.clone(), new_idx);
+            new_idx
+        };
+
+        let got = &entries[idx];
+        if let Some(exp_bytes) = req.expected_bytes
+            && exp_bytes > 0
+            && got.bytes != exp_bytes
+        {
+            return Err(Error::Corrupt(format!(
+                "catalog expects {} bytes for '{}', found {} bytes on disk",
+                exp_bytes, req.path, got.bytes
+            )));
+        }
+        if let Some(exp_b3) = &req.expected_blake3
+            && &got.blake3 != exp_b3
+        {
+            return Err(Error::Corrupt(format!(
+                "catalog expects BLAKE3 {} for '{}', computed {}",
+                exp_b3, req.path, got.blake3
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Snapshots Mode 1 (`file`) `catalog/` using a `CURRENT` generation + `.log` length/mtime stability
+/// retry loop so concurrent commits or compactions never produce a torn or racing catalog snapshot.
+fn snapshot_file_catalog(data: &Path, output: &Path, dry_run: bool) -> Result<(i64, Vec<BackupEntry>, State)> {
     let cat_dir = data.join("catalog");
     let _ = lstat_dir(&cat_dir).map_err(|e| match e {
         Error::NotFound(_) => Error::Corrupt(format!("{} holds store.json, but catalog/ is missing", data.display())),
         other => other,
     })?;
-    // Ensure no symlinks sit inside `catalog/`.
     for entry in std::fs::read_dir(&cat_dir).map_err(io_err("list catalog directory"))? {
         let entry = entry.map_err(io_err("read catalog entry"))?;
         let meta = std::fs::symlink_metadata(entry.path()).map_err(io_err("stat catalog entry"))?;
@@ -663,6 +914,8 @@ fn snapshot_file_catalog(data: &Path, output: &Path, dry_run: bool) -> Result<(i
 
     for _attempt in 0..SNAPSHOT_MAX_RETRIES {
         let gen_before = file_catalog::generation(&cat_dir)?;
+        let log_path_for_gen = cat_dir.join(format!("catalog-{gen_before:06}.log"));
+        let log_stamp_before = if gen_before > 0 { regular_file_stamp(&log_path_for_gen)? } else { None };
         let found = file_catalog::load(&cat_dir)?;
         if found.is_new() && holds_local_data(data) {
             return Err(Error::Corrupt(format!("{} holds data files, but catalog/CURRENT is missing", data.display())));
@@ -728,20 +981,26 @@ fn snapshot_file_catalog(data: &Path, output: &Path, dry_run: bool) -> Result<(i
         }
 
         let gen_after = file_catalog::generation(&cat_dir)?;
-        if gen_after != gen_before {
+        let log_stamp_after = if gen_before > 0 { regular_file_stamp(&log_path_for_gen)? } else { None };
+        if gen_after != gen_before || log_stamp_after != log_stamp_before {
             continue;
         }
 
-        if !dry_run && gen_before > 0 {
+        let verified_state = if !dry_run && gen_before > 0 {
             let verified = file_catalog::load(&output.join("catalog"))?;
             if verified.generation != gen_before {
                 continue;
             }
-        }
-        return Ok((gen_before as i64, copied));
+            verified.state
+        } else {
+            found.state
+        };
+        return Ok((gen_before as i64, copied, verified_state));
     }
 
-    Err(Error::Conflict("catalog/CURRENT kept rotating during backup; retry after compaction settles".into()))
+    Err(Error::Conflict(
+        "catalog/CURRENT or journal kept mutating during backup; retry after active catalog commits settle".into(),
+    ))
 }
 
 #[cfg(feature = "sqlite")]
@@ -753,15 +1012,8 @@ fn sqlite_source_path(cfg: &StoreConfig) -> PathBuf {
 }
 
 #[cfg(feature = "sqlite")]
-fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-#[cfg(feature = "sqlite")]
 fn verify_sqlite_wal_page_size(db_path: &Path) -> Result<()> {
-    let wal_path = sqlite_sidecar_path(db_path, "-wal");
+    let wal_path = sidecar_path_os(db_path, "-wal");
     if !db_path.exists() || !wal_path.exists() {
         return Ok(());
     }
@@ -789,26 +1041,83 @@ fn verify_sqlite_wal_page_size(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Captures `(len, mtime_ns)`, the 100-byte SQLite database header (change counter + schema cookie),
+/// and the 32-byte WAL header (`ckpt_seq`, `salt1`, `salt2`, `page_size`) plus matching WAL frame
+/// count and last matching frame header so in-place checkpointing or coarse-mtime writes are caught.
 #[cfg(feature = "sqlite")]
-fn file_stamp(path: &Path) -> Result<Option<(u64, u128)>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(Error::Invalid(format!("refusing symlink SQLite file at {}", path.display())));
-            }
-            if !meta.file_type().is_file() {
-                return Err(Error::Invalid(format!("expected regular SQLite file at {}", path.display())));
-            }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            Ok(Some((meta.len(), mtime)))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_err("stat SQLite file")(e)),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SqliteSourceFingerprint {
+    db_stamp: Option<(u64, u128)>,
+    wal_stamp: Option<(u64, u128)>,
+    shm_stamp: Option<(u64, u128)>,
+    db_header: Vec<u8>,
+    wal_header: Vec<u8>,
+    wal_matching_frames: u64,
+    wal_last_frame_hdr: [u8; 24],
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_source_fingerprint(source_db: &Path) -> Result<SqliteSourceFingerprint> {
+    use std::io::{Seek, SeekFrom};
+    let wal_path = sidecar_path_os(source_db, "-wal");
+    let shm_path = sidecar_path_os(source_db, "-shm");
+    let db_stamp = regular_file_stamp(source_db)?;
+    let wal_stamp = regular_file_stamp(&wal_path)?;
+    let shm_stamp = regular_file_stamp(&shm_path)?;
+
+    let mut db_header = vec![0u8; 100];
+    if db_stamp.is_some() {
+        let mut f = File::open(source_db).map_err(io_err("read SQLite header"))?;
+        let n = f.read(&mut db_header).map_err(io_err("read SQLite header"))?;
+        db_header.truncate(n);
+    } else {
+        db_header.clear();
     }
+
+    let mut wal_header = vec![0u8; 32];
+    let mut wal_matching_frames = 0u64;
+    let mut wal_last_frame_hdr = [0u8; 24];
+    if let Some((wal_len, _)) = wal_stamp {
+        if let Ok(mut wf) = File::open(&wal_path) {
+            let n = wf.read(&mut wal_header).map_err(io_err("read SQLite WAL header"))?;
+            wal_header.truncate(n);
+            if wal_header.len() == 32 {
+                let page_size = u32::from_be_bytes([wal_header[8], wal_header[9], wal_header[10], wal_header[11]]);
+                let salt = &wal_header[16..24];
+                let frame_stride = 24u64 + u64::from(page_size);
+                if page_size >= 512 && frame_stride > 24 && wal_len >= 32 + frame_stride {
+                    let total_slots = (wal_len - 32) / frame_stride;
+                    let mut fhdr = [0u8; 24];
+                    for slot in 0..total_slots {
+                        let pos = 32 + slot * frame_stride;
+                        if wf.seek(SeekFrom::Start(pos)).is_err() || wf.read_exact(&mut fhdr).is_err() {
+                            break;
+                        }
+                        if &fhdr[8..16] == salt {
+                            wal_matching_frames += 1;
+                            wal_last_frame_hdr = fhdr;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            wal_header.clear();
+        }
+    } else {
+        wal_header.clear();
+    }
+
+    Ok(SqliteSourceFingerprint {
+        db_stamp,
+        wal_stamp,
+        shm_stamp,
+        db_header,
+        wal_header,
+        wal_matching_frames,
+        wal_last_frame_hdr,
+    })
 }
 
 #[cfg(feature = "sqlite")]
@@ -822,6 +1131,38 @@ fn dir_is_readonly_mode(dir: &Path) -> Result<bool> {
         }
     }
     Ok(meta.permissions().readonly())
+}
+
+#[cfg(feature = "sqlite")]
+async fn verify_sqlite_integrity_check(db_path: &Path, read_only_conn: bool) -> Result<()> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::time::Duration;
+
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(false)
+        .read_only(read_only_conn)
+        .busy_timeout(Duration::from_secs(10))
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(opts)
+        .await
+        .map_err(|e| Error::Corrupt(format!("failed to open staged SQLite catalog for integrity_check: {e}")))?;
+    let rows: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| Error::Corrupt(format!("SQLite PRAGMA integrity_check failed: {e}")))?;
+    pool.close().await;
+    if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
+        return Err(Error::Corrupt(format!(
+            "SQLite PRAGMA integrity_check reported corruption at {}: {}",
+            db_path.display(),
+            rows.join("; ")
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "sqlite")]
@@ -850,8 +1191,8 @@ async fn run_sqlite_vacuum_into(
 #[cfg(feature = "sqlite")]
 async fn vacuum_sqlite_via_tmpdir(source_db: &Path, dest_db: &Path) -> Result<()> {
     let stage = OutputDirGuard::new_temp_dir("trk-sqlite-ro-stage")?;
-    let wal_src = sqlite_sidecar_path(source_db, "-wal");
-    let shm_src = sqlite_sidecar_path(source_db, "-shm");
+    let wal_src = sidecar_path_os(source_db, "-wal");
+    let shm_src = sidecar_path_os(source_db, "-shm");
     let staged_db = stage.path.join("catalog.db");
     let staged_wal = stage.path.join("catalog.db-wal");
     let staged_shm = stage.path.join("catalog.db-shm");
@@ -861,35 +1202,51 @@ async fn vacuum_sqlite_via_tmpdir(source_db: &Path, dest_db: &Path) -> Result<()
         for p in [&staged_db, &staged_wal, &staged_shm] {
             let _ = std::fs::remove_file(p);
         }
-        let before = (file_stamp(source_db)?, file_stamp(&wal_src)?, file_stamp(&shm_src)?);
-        let _ = stream_copy_and_hash(source_db, &staged_db)?;
-        if before.1.is_some() {
-            match stream_copy_and_hash(&wal_src, &staged_wal) {
-                Ok(_) => {}
-                Err(Error::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+        let src_db = source_db.to_owned();
+        let w_src = wal_src.clone();
+        let s_src = shm_src.clone();
+        let s_db = staged_db.clone();
+        let s_wal = staged_wal.clone();
+        let s_shm = staged_shm.clone();
+
+        let copied_stable = blocking(move || {
+            let before = sqlite_source_fingerprint(&src_db)?;
+            let _ = stream_copy_and_hash(&src_db, &s_db)?;
+            if before.wal_stamp.is_some() {
+                match stream_copy_and_hash(&w_src, &s_wal) {
+                    Ok(_) => {}
+                    Err(Error::NotFound(_)) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        if before.2.is_some() {
-            match stream_copy_and_hash(&shm_src, &staged_shm) {
-                Ok(_) => {}
-                Err(Error::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            if before.shm_stamp.is_some() {
+                match stream_copy_and_hash(&s_src, &s_shm) {
+                    Ok(_) => {}
+                    Err(Error::NotFound(_)) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        let after = (file_stamp(source_db)?, file_stamp(&wal_src)?, file_stamp(&shm_src)?);
-        if before == after {
+            let after = sqlite_source_fingerprint(&src_db)?;
+            Ok(before == after)
+        })
+        .await?;
+
+        if copied_stable {
             stable = true;
             break;
         }
     }
     if !stable {
         return Err(Error::Conflict(
-            "SQLite catalog files shifted repeatedly on read-only source during snapshot; retry".into(),
+            "SQLite catalog or WAL header/frames kept mutating under read-only mount during snapshot; quiesce active \
+             writer or mount source writable so SQLite shared WAL locks can coordinate VACUUM INTO"
+                .into(),
         ));
     }
 
     verify_sqlite_wal_page_size(&staged_db)?;
+    // Validate B-tree and WAL replay integrity on the staged copy BEFORE `VACUUM INTO`.
+    verify_sqlite_integrity_check(&staged_db, false).await?;
     let _ = std::fs::remove_file(dest_db);
     run_sqlite_vacuum_into(&staged_db, dest_db, false).await.map_err(|e| {
         tracing::error!("sqlite staged VACUUM INTO failed: {e}");
@@ -906,15 +1263,15 @@ async fn snapshot_sqlite_catalog(
     expected_store_id: &str,
     output: &Path,
     dry_run: bool,
-) -> Result<(Option<i64>, BackupEntry)> {
+) -> Result<(Option<i64>, BackupEntry, State)> {
     let source_db = sqlite_source_path(cfg);
     let _ = lstat_regular_file(&source_db).map_err(|e| match e {
         Error::NotFound(_) => Error::NotFound(format!("no SQLite catalog at {}", source_db.display())),
         other => other,
     })?;
     for suffix in ["-wal", "-shm"] {
-        let sidecar = sqlite_sidecar_path(&source_db, suffix);
-        let _ = file_stamp(&sidecar)?;
+        let sidecar = sidecar_path_os(&source_db, suffix);
+        let _ = regular_file_stamp(&sidecar)?;
     }
     verify_sqlite_wal_page_size(&source_db)?;
 
@@ -935,17 +1292,14 @@ async fn snapshot_sqlite_catalog(
     if force_ro_stage {
         vacuum_sqlite_via_tmpdir(&source_db, &dest_db).await?;
     } else if let Err(direct_err) = run_sqlite_vacuum_into(&source_db, &dest_db, true).await {
-        // A Kubernetes `readOnly: true` PVC mount keeps `0755` inode permissions on `/var/lib/trk`
-        // while failing `-shm` creation with `EROFS`/`SQLITE_READONLY`/`SQLITE_CANTOPEN`; fall back
-        // cleanly to `TMPDIR` staging without ever writing to `/var/lib/trk`.
         tracing::debug!("direct read-only SQLite VACUUM INTO fell back to TMPDIR staging: {direct_err}");
         let _ = std::fs::remove_file(&dest_db);
         vacuum_sqlite_via_tmpdir(&source_db, &dest_db).await?;
     }
 
     File::open(&dest_db).and_then(|f| f.sync_all()).map_err(io_err("fsync snapshotted catalog.db"))?;
+    verify_sqlite_integrity_check(&dest_db, true).await?;
 
-    // Validate the resulting single-file snapshot and confirm `store_id` + epoch.
     let opened = crate::catalog::sqlite::load(&dest_db, true).await?;
     let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM trk_instance WHERE id = 1")
         .fetch_optional(&opened.pool)
@@ -965,7 +1319,7 @@ async fn snapshot_sqlite_catalog(
         move || stream_hash_file(&dest_db)
     })
     .await?;
-    Ok((epoch, BackupEntry { path: "catalog.db".into(), bytes, blake3, kind: EntryKind::Catalog }))
+    Ok((epoch, BackupEntry { path: "catalog.db".into(), bytes, blake3, kind: EntryKind::Catalog }, opened.state))
 }
 
 // ----------------------------------------------------------------------- PostgreSQL CLI sanitization
@@ -1058,6 +1412,16 @@ fn sanitize_pg_url(database_url: &str) -> Result<SanitizedPgConn> {
     Ok(SanitizedPgConn { uri_without_password: parsed.into(), password, force_verify_full })
 }
 
+fn validate_pg_snapshot_id(snapshot_id: &str) -> Result<()> {
+    if snapshot_id.is_empty()
+        || snapshot_id.len() > 128
+        || !snapshot_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return Err(Error::Corrupt(format!("unexpected pg_export_snapshot() format '{snapshot_id}'")));
+    }
+    Ok(())
+}
+
 fn check_pg_binary_installed(bin: &str) -> Result<()> {
     match Command::new(bin).arg("--version").output() {
         Ok(out) if out.status.success() => Ok(()),
@@ -1070,17 +1434,25 @@ fn check_pg_binary_installed(bin: &str) -> Result<()> {
     }
 }
 
-fn run_pg_dump(conn: &SanitizedPgConn, schema: &str, dest_file: &Path, wal_lsn: Option<String>) -> Result<PgDumpEntry> {
+fn run_pg_dump(
+    conn: &SanitizedPgConn,
+    schema: &str,
+    dest_file: &Path,
+    wal_lsn: Option<String>,
+    snapshot_id: Option<&str>,
+) -> Result<PgDumpEntry> {
     trk_core::check_slug("schema", schema)?;
+    if let Some(snap) = snapshot_id {
+        validate_pg_snapshot_id(snap)?;
+    }
     check_pg_binary_installed("pg_dump")?;
 
     let mut cmd = Command::new("pg_dump");
-    cmd.arg("--format=custom")
-        .arg("--no-owner")
-        .arg("--no-privileges")
-        .arg(format!("--schema={schema}"))
-        .arg(format!("--file={}", dest_file.display()))
-        .arg(format!("--dbname={}", conn.uri_without_password));
+    cmd.arg("--format=custom").arg("--no-owner").arg("--no-privileges").arg(format!("--schema={schema}"));
+    if let Some(snap) = snapshot_id {
+        cmd.arg(format!("--snapshot={snap}"));
+    }
+    cmd.arg(format!("--file={}", dest_file.display())).arg(format!("--dbname={}", conn.uri_without_password));
     if let Some(pw) = &conn.password {
         cmd.env("PGPASSWORD", pw);
     }
@@ -1162,6 +1534,47 @@ async fn query_pg_wal_lsn(conn: &mut sqlx::PgConnection) -> Option<String> {
     }
 }
 
+/// Checks whether a PostgreSQL schema exists and counts ALL objects inside it across `pg_class`
+/// (tables, partitioned/foreign tables, views, matviews, sequences, indexes), `pg_proc`, and `pg_type`.
+async fn inspect_pg_schema_emptiness(conn: &mut sqlx::PgConnection, schema: &str) -> Result<(bool, i64, i64, i64)> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+        .bind(schema)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(pg::db)?;
+    if !exists {
+        return Ok((false, 0, 0, 0));
+    }
+    let classes: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1",
+    )
+    .bind(schema)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::db)?;
+    let procs: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_proc p \
+         JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1",
+    )
+    .bind(schema)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::db)?;
+    let types: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_type t \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE n.nspname = $1",
+    )
+    .bind(schema)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(pg::db)?;
+    Ok((true, classes, procs, types))
+}
+
 fn s3_source_meta(cfg: &StoreConfig) -> Option<S3SourceMeta> {
     match cfg.resolved_blobs() {
         BlobBackend::Local => None,
@@ -1220,9 +1633,36 @@ async fn open_cluster_blobs_for_backup(
     }
 }
 
-/// Streams a remote object from `io` into `dst` in bounded range chunks, computing BLAKE3 on the fly.
-fn stream_download_object(io: &dyn BlobStore, remote_path: &str, dst: &Path) -> Result<(u64, String)> {
+/// Authoritative catalog metadata expectations for verifying downloaded cluster objects.
+#[derive(Clone, Debug, Default)]
+struct CatalogObjectExpectation {
+    expected_bytes: Option<u64>,
+    expected_crc32c: Option<u32>,
+    expected_blake3: Option<String>,
+    expected_plain_zstd_blake3: Option<String>,
+}
+
+struct ClusterInventoryItem {
+    entry: BackupEntry,
+    expect: CatalogObjectExpectation,
+}
+
+/// Streams a remote object from `io` into `dst` in bounded range chunks, computing BLAKE3 and CRC32C
+/// on the fly and validating against authoritative catalog metadata before recording in `manifest.json`.
+fn stream_download_and_verify_object(
+    io: &dyn BlobStore,
+    remote_path: &str,
+    dst: &Path,
+    expect: &CatalogObjectExpectation,
+) -> Result<(u64, String)> {
     let size = io.size(remote_path)?;
+    if let Some(exp_len) = expect.expected_bytes
+        && size != exp_len
+    {
+        return Err(Error::Corrupt(format!(
+            "remote object '{remote_path}' has size {size} bytes, catalog expects {exp_len} bytes"
+        )));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(dst) {
         if meta.file_type().is_symlink() {
             return Err(Error::Invalid(format!("refusing symlink destination {}", dst.display())));
@@ -1232,6 +1672,7 @@ fn stream_download_object(io: &dyn BlobStore, remote_path: &str, dst: &Path) -> 
     let mut writer =
         OpenOptions::new().write(true).create_new(true).open(dst).map_err(io_err("create downloaded object file"))?;
     let mut hasher = blake3::Hasher::new();
+    let mut crc = 0u32;
     let mut offset = 0u64;
     while offset < size {
         let end = (offset + OBJECT_STREAM_RANGE_BYTES).min(size);
@@ -1249,30 +1690,65 @@ fn stream_download_object(io: &dyn BlobStore, remote_path: &str, dst: &Path) -> 
         }
         for slice in data.chunks(STREAM_BUF_BYTES) {
             hasher.update(slice);
+            if expect.expected_crc32c.is_some() {
+                crc = crc32c(crc, slice);
+            }
             writer.write_all(slice).map_err(io_err("write downloaded object chunk"))?;
         }
         offset = end;
     }
     writer.sync_all().map_err(io_err("fsync downloaded object file"))?;
-    Ok((size, hasher.finalize().to_hex().to_string()))
+
+    let actual_blake3 = hasher.finalize().to_hex().to_string();
+    if let Some(exp_crc) = expect.expected_crc32c
+        && crc != exp_crc
+    {
+        return Err(Error::Corrupt(format!(
+            "downloaded segment '{remote_path}' failed CRC32C check: computed {crc:#010x}, catalog expects {exp_crc:#010x}"
+        )));
+    }
+    if let Some(exp_b3) = &expect.expected_blake3
+        && &actual_blake3 != exp_b3
+    {
+        return Err(Error::Corrupt(format!(
+            "downloaded object '{remote_path}' failed BLAKE3 check: computed {actual_blake3}, catalog expects {exp_b3}"
+        )));
+    }
+    if let Some(exp_plain_b3) = &expect.expected_plain_zstd_blake3 {
+        let raw = std::fs::read(dst).map_err(io_err("read downloaded console chunk"))?;
+        let plain = zstd::bulk::decompress(&raw, trk_core::console::MAX_CONSOLE_CHUNK_BYTES + 1)
+            .map_err(|e| Error::Corrupt(format!("corrupt console chunk '{remote_path}': {e}")))?;
+        let plain_b3 = blake3::hash(&plain).to_hex().to_string();
+        if &plain_b3 != exp_plain_b3 {
+            return Err(Error::Corrupt(format!(
+                "downloaded console chunk '{remote_path}' failed decompressed BLAKE3 check: computed {plain_b3}, \
+                 catalog expects {exp_plain_b3}"
+            )));
+        }
+    }
+
+    Ok((size, actual_blake3))
 }
 
 /// Inventories all live and fork-pinned objects referenced across PostgreSQL catalog tables plus `files/`.
 async fn inventory_cluster_objects(
-    tx: &mut sqlx::PgConnection,
+    conn: &mut sqlx::PgConnection,
     io: &std::sync::Arc<dyn BlobStore>,
     store_id: &str,
-) -> Result<Vec<BackupEntry>> {
-    let mut by_path: BTreeMap<String, BackupEntry> = BTreeMap::new();
-    let mut insert = |path: String, bytes: u64, blake3: String, kind: EntryKind| -> Result<()> {
-        validate_rel_path(&path)?;
-        by_path.entry(path.clone()).or_insert(BackupEntry { path, bytes, blake3, kind });
-        Ok(())
-    };
+) -> Result<Vec<ClusterInventoryItem>> {
+    let mut by_path: BTreeMap<String, ClusterInventoryItem> = BTreeMap::new();
+    let mut insert =
+        |path: String, bytes: u64, blake3: String, kind: EntryKind, expect: CatalogObjectExpectation| -> Result<()> {
+            validate_rel_path(&path)?;
+            by_path
+                .entry(path.clone())
+                .or_insert(ClusterInventoryItem { entry: BackupEntry { path, bytes, blake3, kind }, expect });
+            Ok(())
+        };
 
     // 1. Live and fork-pinned metric segments + `.trkp` pyramid sidecars.
     let part_rows = sqlx::query(
-        "SELECT p.path, p.bytes, p.sidecar, p.sidecar_bytes \
+        "SELECT p.path, p.bytes, p.crc32c, p.sidecar, p.sidecar_bytes \
          FROM trk_parts p \
          WHERE p.retired_at IS NULL \
             OR EXISTS ( \
@@ -1287,17 +1763,39 @@ async fn inventory_cluster_objects(
             ) \
          ORDER BY p.path",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await
     .map_err(pg::db)?;
     for row in &part_rows {
         let path: String = row.try_get("path").map_err(pg::db)?;
         let bytes: i64 = row.try_get("bytes").map_err(pg::db)?;
-        insert(path, bytes.max(0) as u64, String::new(), EntryKind::Segment)?;
+        let part_crc: i64 = row.try_get("crc32c").map_err(pg::db)?;
+        let len = bytes.max(0) as u64;
+        insert(
+            path,
+            len,
+            String::new(),
+            EntryKind::Segment,
+            CatalogObjectExpectation {
+                expected_bytes: Some(len),
+                expected_crc32c: Some(part_crc as u32),
+                ..CatalogObjectExpectation::default()
+            },
+        )?;
         let sidecar: Option<String> = row.try_get("sidecar").map_err(pg::db)?;
         if let Some(sc) = sidecar {
             let sc_bytes: i64 = row.try_get("sidecar_bytes").map_err(pg::db)?;
-            insert(sc, sc_bytes.max(0) as u64, String::new(), EntryKind::Sidecar)?;
+            let sc_len = sc_bytes.max(0) as u64;
+            insert(
+                sc,
+                sc_len,
+                String::new(),
+                EntryKind::Sidecar,
+                CatalogObjectExpectation {
+                    expected_bytes: (sc_len > 0).then_some(sc_len),
+                    ..CatalogObjectExpectation::default()
+                },
+            )?;
         }
     }
 
@@ -1310,18 +1808,25 @@ async fn inventory_cluster_objects(
             OR EXISTS (SELECT 1 FROM trk_runs r WHERE r.history_parent_id = t.run_id AND r.deleted_at IS NULL) \
          ORDER BY t.path",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await
     .map_err(pg::db)?;
     for row in &table_rows {
         let path: String = row.try_get("path").map_err(pg::db)?;
         let bytes: i64 = row.try_get("bytes").map_err(pg::db)?;
-        insert(path, bytes.max(0) as u64, String::new(), EntryKind::Table)?;
+        let len = bytes.max(0) as u64;
+        insert(
+            path,
+            len,
+            String::new(),
+            EntryKind::Table,
+            CatalogObjectExpectation { expected_bytes: Some(len), ..CatalogObjectExpectation::default() },
+        )?;
     }
 
     // 3. Content-addressed blobs (`trk_blobs` + local blob refs on `trk_artifact_versions`).
     let blob_rows = sqlx::query("SELECT org_id, blake3, size FROM trk_blobs ORDER BY org_id, blake3")
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await
         .map_err(pg::db)?;
     for row in &blob_rows {
@@ -1329,7 +1834,18 @@ async fn inventory_cluster_objects(
         let hash: String = row.try_get("blake3").map_err(pg::db)?;
         let size: i64 = row.try_get("size").map_err(pg::db)?;
         let norm = trk_core::artifact::check_blake3(&hash)?;
-        insert(crate::blobs::blob_path(&org, &norm), size.max(0) as u64, norm, EntryKind::Blob)?;
+        let len = size.max(0) as u64;
+        insert(
+            crate::blobs::blob_path(&org, &norm),
+            len,
+            norm.clone(),
+            EntryKind::Blob,
+            CatalogObjectExpectation {
+                expected_bytes: Some(len),
+                expected_blake3: Some(norm),
+                ..CatalogObjectExpectation::default()
+            },
+        )?;
     }
 
     let av_rows = sqlx::query(
@@ -1338,7 +1854,7 @@ async fn inventory_cluster_objects(
          JOIN trk_projects p ON p.project_id = v.project_id \
          ORDER BY v.version_id",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await
     .map_err(pg::db)?;
     for row in &av_rows {
@@ -1347,7 +1863,13 @@ async fn inventory_cluster_objects(
         if let Some(mb) = manifest_blob
             && let Ok(norm) = trk_core::artifact::check_blake3(&mb)
         {
-            insert(crate::blobs::blob_path(&org, &norm), 0, norm, EntryKind::Blob)?;
+            insert(
+                crate::blobs::blob_path(&org, &norm),
+                0,
+                norm.clone(),
+                EntryKind::Blob,
+                CatalogObjectExpectation { expected_blake3: Some(norm), ..CatalogObjectExpectation::default() },
+            )?;
         }
         let sqlx::types::Json(files): sqlx::types::Json<Vec<ArtifactFile>> = row.try_get("files").map_err(pg::db)?;
         for f in files {
@@ -1355,20 +1877,42 @@ async fn inventory_cluster_objects(
                 && let Some(h) = f.blake3
                 && let Ok(norm) = trk_core::artifact::check_blake3(&h)
             {
-                insert(crate::blobs::blob_path(&org, &norm), f.size, norm, EntryKind::Blob)?;
+                insert(
+                    crate::blobs::blob_path(&org, &norm),
+                    f.size,
+                    norm.clone(),
+                    EntryKind::Blob,
+                    CatalogObjectExpectation {
+                        expected_bytes: Some(f.size),
+                        expected_blake3: Some(norm),
+                        ..CatalogObjectExpectation::default()
+                    },
+                )?;
             }
         }
     }
 
     // 4. Compressed console log chunks (`trk_console_chunks`).
-    let log_rows = sqlx::query("SELECT DISTINCT path, bytes FROM trk_console_chunks ORDER BY path")
-        .fetch_all(&mut *tx)
+    let log_rows = sqlx::query("SELECT path, bytes, blake3 FROM trk_console_chunks ORDER BY path")
+        .fetch_all(&mut *conn)
         .await
         .map_err(pg::db)?;
     for row in &log_rows {
         let path: String = row.try_get("path").map_err(pg::db)?;
         let bytes: i64 = row.try_get("bytes").map_err(pg::db)?;
-        insert(path, bytes.max(0) as u64, String::new(), EntryKind::Log)?;
+        let plain_b3: String = row.try_get("blake3").map_err(pg::db)?;
+        let len = bytes.max(0) as u64;
+        insert(
+            path,
+            len,
+            String::new(),
+            EntryKind::Log,
+            CatalogObjectExpectation {
+                expected_bytes: (len > 0).then_some(len),
+                expected_plain_zstd_blake3: (!plain_b3.is_empty()).then_some(plain_b3),
+                ..CatalogObjectExpectation::default()
+            },
+        )?;
     }
 
     // 5. Run files (`files/`) and bucket `store.json` marker via list/exists (zero object GET egress).
@@ -1376,11 +1920,27 @@ async fn inventory_cluster_objects(
     let expected_marker_len = store_id.len() as u64;
     let (run_files, has_marker) = blocking(move || Ok((io_list.list("files")?, io_list.exists("store.json")?))).await?;
     for (path, bytes, _) in run_files {
-        insert(path, bytes, String::new(), EntryKind::File)?;
+        insert(
+            path,
+            bytes,
+            String::new(),
+            EntryKind::File,
+            CatalogObjectExpectation { expected_bytes: Some(bytes), ..CatalogObjectExpectation::default() },
+        )?;
     }
     if has_marker {
         let marker_hash = blake3::hash(store_id.as_bytes()).to_hex().to_string();
-        insert("store.json".into(), expected_marker_len, marker_hash, EntryKind::Marker)?;
+        insert(
+            "store.json".into(),
+            expected_marker_len,
+            marker_hash.clone(),
+            EntryKind::Marker,
+            CatalogObjectExpectation {
+                expected_bytes: Some(expected_marker_len),
+                expected_blake3: Some(marker_hash),
+                ..CatalogObjectExpectation::default()
+            },
+        )?;
     }
 
     Ok(by_path.into_values().collect())
@@ -1428,14 +1988,17 @@ pub async fn backup_store(cfg: &StoreConfig, opts: BackupOptions) -> Result<Back
             let data = cfg.data.clone();
             let (id, seq, items) = blocking(move || {
                 let id = read_local_identity(&data, Mode::File)?;
-                // Copy WAL before catalog and immutable dirs after catalog so a concurrent seal
-                // never leaves a gap between retired WAL files and newly committed segments.
+                // 1. Copy `wal/` BEFORE `catalog/` so concurrent seal retirement cannot leave a gap.
                 let mut all = snapshot_data_subdir(&data, "wal", &out_for_files, dry_run, true)?;
-                let (generation, cat_entries) = snapshot_file_catalog(&data, &out_for_files, dry_run)?;
+                // 2. Snapshot `catalog/` checking both `CURRENT` generation and `.log` size/mtime stability.
+                let (generation, cat_entries, cat_state) = snapshot_file_catalog(&data, &out_for_files, dry_run)?;
                 all.extend(cat_entries);
+                // 3. Copy immutable/data directories AFTER `catalog/`, then verify & backfill every
+                //    immutable object referenced by `cat_state`.
                 for dir in ["segments", "tables", "files", "blobs", "logs"] {
                     all.extend(snapshot_data_subdir(&data, dir, &out_for_files, dry_run, false)?);
                 }
+                verify_and_backfill_catalog_objects(&cat_state, &data, &out_for_files, dry_run, &mut all)?;
                 all.push(snapshot_marker_file(&data, &out_for_files, dry_run)?);
                 Ok((id.store_id, Some(generation), all))
             })
@@ -1453,20 +2016,20 @@ pub async fn backup_store(cfg: &StoreConfig, opts: BackupOptions) -> Result<Back
                     Ok((id, wal_entries))
                 })
                 .await?;
-                let (epoch, cat_entry) = snapshot_sqlite_catalog(cfg, &id.store_id, &output, dry_run).await?;
+                let (epoch, cat_entry, cat_state) =
+                    snapshot_sqlite_catalog(cfg, &id.store_id, &output, dry_run).await?;
                 all.push(cat_entry);
                 let data = cfg.data.clone();
                 let out_for_rest = output.clone();
-                let rest = blocking(move || {
-                    let mut items = vec![];
+                let all = blocking(move || {
                     for dir in ["segments", "tables", "files", "blobs", "logs"] {
-                        items.extend(snapshot_data_subdir(&data, dir, &out_for_rest, dry_run, false)?);
+                        all.extend(snapshot_data_subdir(&data, dir, &out_for_rest, dry_run, false)?);
                     }
-                    items.push(snapshot_marker_file(&data, &out_for_rest, dry_run)?);
-                    Ok(items)
+                    verify_and_backfill_catalog_objects(&cat_state, &data, &out_for_rest, dry_run, &mut all)?;
+                    all.push(snapshot_marker_file(&data, &out_for_rest, dry_run)?);
+                    Ok(all)
                 })
                 .await?;
-                all.extend(rest);
                 (id.store_id, epoch, None, None, None, all)
             }
             #[cfg(not(feature = "sqlite"))]
@@ -1489,6 +2052,15 @@ pub async fn backup_store(cfg: &StoreConfig, opts: BackupOptions) -> Result<Back
 
             let pool = pg::connect(&cfg.database_url, cfg.database_schema.as_deref(), false).await?;
             let mut conn = pool.acquire().await.map_err(pg::db)?;
+            sqlx::query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *conn)
+                .await
+                .map_err(pg::db)?;
+            let exported_snapshot: Option<String> = if dry_run {
+                None
+            } else {
+                Some(sqlx::query_scalar("SELECT pg_export_snapshot()").fetch_one(&mut *conn).await.map_err(pg::db)?)
+            };
             let effective_schema: String = match &cfg.database_schema {
                 Some(s) => s.clone(),
                 None => {
@@ -1504,6 +2076,7 @@ pub async fn backup_store(cfg: &StoreConfig, opts: BackupOptions) -> Result<Back
             let db_store_id: Option<String> = row.try_get("store_id").map_err(pg::db)?;
             let catalog_seq: i64 = row.try_get("catalog_seq").unwrap_or(0);
             if db_store_id.as_deref() != Some(id.store_id.as_str()) {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
                 return Err(Error::Conflict(format!(
                     "PostgreSQL trk_instance.store_id ({db_store_id:?}) does not match {}/store.json ('{}')",
                     cfg.data.display(),
@@ -1511,17 +2084,23 @@ pub async fn backup_store(cfg: &StoreConfig, opts: BackupOptions) -> Result<Back
                 )));
             }
             let lsn = query_pg_wal_lsn(&mut conn).await;
-            drop(conn);
-            pool.close().await;
 
-            let dump_entry = if dry_run {
-                None
+            // Keep the `REPEATABLE READ READ ONLY` transaction open while `pg_dump --snapshot=<id>` runs!
+            let dump_res = if dry_run {
+                Ok(None)
             } else {
                 let dump_dst = output.join(PG_DUMP_FILE);
                 let lsn_clone = lsn.clone();
                 let schema_clone = effective_schema.clone();
-                Some(blocking(move || run_pg_dump(&pg_conn, &schema_clone, &dump_dst, lsn_clone)).await?)
+                let snap = exported_snapshot.clone();
+                blocking(move || run_pg_dump(&pg_conn, &schema_clone, &dump_dst, lsn_clone, snap.as_deref()))
+                    .await
+                    .map(Some)
             };
+            let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
+            drop(conn);
+            pool.close().await;
+            let dump_entry = dump_res?;
 
             let data = cfg.data.clone();
             let out_for_rest = output.clone();
@@ -1545,65 +2124,98 @@ pub async fn backup_store(cfg: &StoreConfig, opts: BackupOptions) -> Result<Back
             let schema = cfg.database_schema.as_deref().unwrap_or(cluster::DEFAULT_SCHEMA).to_owned();
             trk_core::check_slug("schema", &schema)?;
 
+            // Open a single dedicated `REPEATABLE READ READ ONLY` transaction, export its MVCC snapshot ID,
+            // run ALL catalog metadata + inventory queries inside it, and keep it open while `pg_dump`
+            // attaches to `--snapshot=<id>` so the dump and object inventory share one exact MVCC snapshot!
             let pool = pg::connect(&cfg.database_url, Some(&schema), false).await?;
-            let mut tx = pg::begin(&pool).await?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                .execute(&mut *tx)
+            let mut conn = pool.acquire().await.map_err(pg::db)?;
+            sqlx::query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *conn)
                 .await
                 .map_err(pg::db)?;
-            let row = sqlx::query("SELECT store_id, catalog_seq FROM trk_instance WHERE id = 1")
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(pg::db)?
-                .ok_or_else(|| Error::NotFound(format!("no cluster store initialized in schema '{schema}'")))?;
-            let store_id: String = row
-                .try_get::<Option<String>, _>("store_id")
-                .map_err(pg::db)?
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::NotFound(format!("cluster schema '{schema}' has no store_id")))?;
-            let catalog_seq: i64 = row.try_get("catalog_seq").unwrap_or(0);
-
-            if cfg.data.join("store.json").exists() {
-                let local_id = read_local_identity(&cfg.data, Mode::Cluster)?;
-                if local_id.store_id != store_id {
-                    return Err(Error::Conflict(format!(
-                        "local {}/store.json ('{}') does not match cluster database store_id ('{store_id}')",
-                        cfg.data.display(),
-                        local_id.store_id
-                    )));
-                }
-            }
-
-            let lsn = query_pg_wal_lsn(&mut tx).await;
-            let scratch_guard = OutputDirGuard::new_temp_dir("trk-cluster-bkp")?;
-            let io = open_cluster_blobs_for_backup(cfg, &store_id, &scratch_guard.path).await?;
-            let mut inventoried = inventory_cluster_objects(&mut tx, &io, &store_id).await?;
-            drop(tx);
-            pool.close().await;
-
-            let dump_entry = if opts.skip_pg_dump || dry_run {
+            let exported_snapshot: Option<String> = if opts.skip_pg_dump || dry_run {
                 None
             } else {
-                let dump_dst = output.join(PG_DUMP_FILE);
-                let lsn_clone = lsn.clone();
-                let schema_clone = schema.clone();
-                Some(blocking(move || run_pg_dump(&pg_conn, &schema_clone, &dump_dst, lsn_clone)).await?)
+                Some(sqlx::query_scalar("SELECT pg_export_snapshot()").fetch_one(&mut *conn).await.map_err(pg::db)?)
             };
+
+            let tx_res: Result<(
+                String,
+                i64,
+                Option<String>,
+                Option<PgDumpEntry>,
+                std::sync::Arc<dyn BlobStore>,
+                OutputDirGuard,
+                Vec<ClusterInventoryItem>,
+            )> = async {
+                let row = sqlx::query("SELECT store_id, catalog_seq FROM trk_instance WHERE id = 1")
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(pg::db)?
+                    .ok_or_else(|| Error::NotFound(format!("no cluster store initialized in schema '{schema}'")))?;
+                let store_id: String = row
+                    .try_get::<Option<String>, _>("store_id")
+                    .map_err(pg::db)?
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::NotFound(format!("cluster schema '{schema}' has no store_id")))?;
+                let catalog_seq: i64 = row.try_get("catalog_seq").unwrap_or(0);
+
+                if cfg.data.join("store.json").exists() {
+                    let local_id = read_local_identity(&cfg.data, Mode::Cluster)?;
+                    if local_id.store_id != store_id {
+                        return Err(Error::Conflict(format!(
+                            "local {}/store.json ('{}') does not match cluster database store_id ('{store_id}')",
+                            cfg.data.display(),
+                            local_id.store_id
+                        )));
+                    }
+                }
+
+                let lsn = query_pg_wal_lsn(&mut conn).await;
+                let scratch_guard = OutputDirGuard::new_temp_dir("trk-cluster-bkp")?;
+                let io = open_cluster_blobs_for_backup(cfg, &store_id, &scratch_guard.path).await?;
+                let inventoried = inventory_cluster_objects(&mut conn, &io, &store_id).await?;
+
+                let dump_entry = if opts.skip_pg_dump || dry_run {
+                    None
+                } else {
+                    let dump_dst = output.join(PG_DUMP_FILE);
+                    let lsn_clone = lsn.clone();
+                    let schema_clone = schema.clone();
+                    let snap = exported_snapshot.clone();
+                    Some(
+                        blocking(move || run_pg_dump(&pg_conn, &schema_clone, &dump_dst, lsn_clone, snap.as_deref()))
+                            .await?,
+                    )
+                };
+                Ok((store_id, catalog_seq, lsn, dump_entry, io, scratch_guard, inventoried))
+            }
+            .await;
+
+            let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
+            drop(conn);
+            pool.close().await;
+
+            let (store_id, catalog_seq, lsn, dump_entry, io, _scratch_guard, mut inventoried) = tx_res?;
 
             if objects_mode == ObjectsMode::Download && !dry_run {
                 let out_objects_root = output.join("objects");
                 std::fs::create_dir_all(&out_objects_root).map_err(io_err("create backup objects directory"))?;
-                for entry in &mut inventoried {
-                    let remote_path = entry.path.clone();
+                for item in &mut inventoried {
+                    let remote_path = item.entry.path.clone();
+                    let expect = item.expect.clone();
                     let dst = create_rel_parent_dirs(&out_objects_root, &remote_path)?;
                     let io_dl = io.clone();
-                    let (bytes, blake3) = blocking(move || stream_download_object(&*io_dl, &remote_path, &dst)).await?;
-                    entry.bytes = bytes;
-                    entry.blake3 = blake3;
+                    let (bytes, blake3) =
+                        blocking(move || stream_download_and_verify_object(&*io_dl, &remote_path, &dst, &expect))
+                            .await?;
+                    item.entry.bytes = bytes;
+                    item.entry.blake3 = blake3;
                 }
             }
 
-            (store_id, Some(catalog_seq), lsn, dump_entry, s3_source_meta(cfg), inventoried)
+            let entries: Vec<BackupEntry> = inventoried.into_iter().map(|i| i.entry).collect();
+            (store_id, Some(catalog_seq), lsn, dump_entry, s3_source_meta(cfg), entries)
         }
     };
 
@@ -1995,23 +2607,22 @@ fn verify_empty_target_dir(target_data: &Path) -> Result<bool> {
     }
 }
 
-/// Atomically restores all embedded files from `backup_dir` into `target_data` (staging in a
-/// sibling directory + fsync + atomic rename when `target_data` does not exist yet, or staging
-/// with full RAII rollback inside an existing empty directory/mountpoint).
+/// Atomically restores all embedded files from `backup_dir` into `target.data` (plus any external
+/// `sqlite_path` guarded by `ExternalSqliteGuard`), syncing all data files and subdirectories
+/// BEFORE committing `store.json` as the final atomic marker.
 fn restore_embedded_files(
     backup_dir: &Path,
     target: &StoreConfig,
     manifest: &BackupManifest,
     existed_empty: bool,
-) -> Result<(OutputDirGuard, Option<PathBuf>)> {
+) -> Result<(OutputDirGuard, ExternalSqliteGuard)> {
     let custom_sqlite_target = match &target.backends.catalog {
         CatalogBackend::Sqlite { path: Some(p) } if p != &target.data.join("catalog.db") => Some(p.clone()),
         _ => None,
     };
+    let ext_sqlite_guard = ExternalSqliteGuard::new(custom_sqlite_target.clone());
 
-    if existed_empty {
-        let mut guard = OutputDirGuard { path: target.data.clone(), remove_root: false, committed: false };
-        // Write `store.json` last so an interrupted restore never looks initialized.
+    let copy_into_root = |root: &Path| -> Result<()> {
         let mut deferred_marker: Option<&BackupEntry> = None;
         for entry in &manifest.entries {
             if entry.path == "store.json" {
@@ -2022,33 +2633,48 @@ fn restore_embedded_files(
             let dst = if entry.path == "catalog.db"
                 && let Some(custom) = &custom_sqlite_target
             {
-                if let Some(parent) = custom.parent() {
+                if let Some(parent) = custom.parent().filter(|p| !p.as_os_str().is_empty()) {
                     ensure_no_symlink_ancestors(parent)?;
                     std::fs::create_dir_all(parent).map_err(io_err("create custom SQLite parent directory"))?;
                 }
                 custom.clone()
             } else {
-                create_rel_parent_dirs(&target.data, &entry.path)?
+                create_rel_parent_dirs(root, &entry.path)?
             };
             let (bytes, blake3) = stream_copy_and_hash(&src, &dst)?;
             if bytes != entry.bytes || blake3 != entry.blake3 {
                 return Err(Error::Corrupt(format!("concurrent corruption detected while restoring '{}'", entry.path)));
             }
+            if entry.path == "catalog.db"
+                && let Some(custom) = &custom_sqlite_target
+                && let Some(parent) = custom.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                log::sync_dir(parent)?;
+            }
         }
         for d in DATA_DIRS {
-            std::fs::create_dir_all(target.data.join(d)).map_err(io_err("create store subdirectory"))?;
+            std::fs::create_dir_all(root.join(d)).map_err(io_err("create store subdirectory"))?;
         }
+        // Sync all subdirectories and data files BEFORE writing `store.json` very last!
+        sync_tree_dirs(root)?;
         if let Some(marker) = deferred_marker {
             let raw = std::fs::read(backup_dir.join(&marker.path)).map_err(io_err("read backed-up store.json"))?;
             if raw.len() as u64 != marker.bytes || blake3::hash(&raw).to_hex().as_str() != marker.blake3 {
                 return Err(Error::Corrupt("store.json changed during restore".into()));
             }
-            log::replace(&target.data.join("store.json"), &raw)?;
+            // `log::replace` writes `store.json.tmp`, `sync_all`s it, atomically renames to
+            // `store.json`, and `sync_dir`s `root` as the final commit marker.
+            log::replace(&root.join("store.json"), &raw)?;
         }
-        sync_tree_dirs(&target.data)?;
+        Ok(())
+    };
+
+    if existed_empty {
+        let mut guard = OutputDirGuard { path: target.data.clone(), remove_root: false, committed: false };
+        copy_into_root(&target.data)?;
         guard.commit();
         let rollback_guard = OutputDirGuard { path: target.data.clone(), remove_root: false, committed: false };
-        Ok((rollback_guard, custom_sqlite_target))
+        Ok((rollback_guard, ext_sqlite_guard))
     } else {
         let parent = target.data.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         ensure_no_symlink_ancestors(parent)?;
@@ -2059,39 +2685,41 @@ fn restore_embedded_files(
         std::fs::create_dir(&stage_dir).map_err(io_err("create restore staging directory"))?;
         let mut stage_guard = OutputDirGuard { path: stage_dir.clone(), remove_root: true, committed: false };
 
-        for entry in &manifest.entries {
-            let src = backup_dir.join(&entry.path);
-            let dst = if entry.path == "catalog.db"
-                && let Some(custom) = &custom_sqlite_target
-            {
-                if let Some(p) = custom.parent() {
-                    ensure_no_symlink_ancestors(p)?;
-                    std::fs::create_dir_all(p).map_err(io_err("create custom SQLite parent directory"))?;
-                }
-                custom.clone()
-            } else {
-                create_rel_parent_dirs(&stage_dir, &entry.path)?
-            };
-            let (bytes, blake3) = stream_copy_and_hash(&src, &dst)?;
-            if bytes != entry.bytes || blake3 != entry.blake3 {
-                return Err(Error::Corrupt(format!("concurrent corruption detected while restoring '{}'", entry.path)));
-            }
-        }
-        for d in DATA_DIRS {
-            std::fs::create_dir_all(stage_dir.join(d)).map_err(io_err("create store subdirectory"))?;
-        }
-        sync_tree_dirs(&stage_dir)?;
+        copy_into_root(&stage_dir)?;
         std::fs::rename(&stage_dir, &target.data).map_err(io_err("promote staged restore directory"))?;
         log::sync_dir(parent)?;
         stage_guard.commit();
 
         let rollback_guard = OutputDirGuard { path: target.data.clone(), remove_root: true, committed: false };
-        Ok((rollback_guard, custom_sqlite_target))
+        Ok((rollback_guard, ext_sqlite_guard))
     }
 }
 
+struct PgRestorePlan {
+    pg_conn: SanitizedPgConn,
+    target_schema: String,
+    target_schema_existed_before: bool,
+    dump_entry: PgDumpEntry,
+}
+
+async fn rollback_pg_schema(database_url: &str, plan: &PgRestorePlan) {
+    let Ok(pool) = pg::connect(database_url, None, false).await else { return };
+    if plan.target_schema != plan.dump_entry.schema {
+        let drop_dump = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", plan.dump_entry.schema);
+        let _ = sqlx::query(&drop_dump).execute(&pool).await;
+    }
+    let drop_target = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", plan.target_schema);
+    let _ = sqlx::query(&drop_target).execute(&pool).await;
+    if plan.target_schema_existed_before {
+        let recreate = format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", plan.target_schema);
+        let _ = sqlx::query(&recreate).execute(&pool).await;
+    }
+    pool.close().await;
+}
+
 /// Verifies `backup_dir` offline, enforces mode and empty-target safety, restores files / objects /
-/// PostgreSQL catalog atomically, and runs `check::integrity` on the reopened store.
+/// PostgreSQL catalog atomically (with full rollback on post-commit or integrity failure), and runs
+/// `check::integrity` on the reopened store.
 pub async fn restore_backup(backup_dir: &Path, target: &StoreConfig, opts: RestoreOptions) -> Result<RestoreReport> {
     let dir_for_verify = backup_dir.to_owned();
     let verified = blocking(move || verify_backup(&dir_for_verify)).await?.into_result()?;
@@ -2127,11 +2755,13 @@ pub async fn restore_backup(backup_dir: &Path, target: &StoreConfig, opts: Resto
         let existed = verify_empty_target_dir(&target_data)?;
         if let Some(db_path) = custom_sqlite {
             ensure_no_symlink_ancestors(&db_path)?;
-            if std::fs::symlink_metadata(&db_path).is_ok() {
-                return Err(Error::Conflict(format!(
-                    "restore target SQLite path {} already exists",
-                    db_path.display()
-                )));
+            for candidate in [db_path.clone(), sidecar_path_os(&db_path, "-wal"), sidecar_path_os(&db_path, "-shm")] {
+                if std::fs::symlink_metadata(&candidate).is_ok() {
+                    return Err(Error::Conflict(format!(
+                        "restore target SQLite path {} already exists",
+                        candidate.display()
+                    )));
+                }
             }
         }
         Ok(existed)
@@ -2157,28 +2787,17 @@ pub async fn restore_backup(backup_dir: &Path, target: &StoreConfig, opts: Resto
         trk_core::check_slug("schema", &target_schema)?;
         trk_core::check_slug("dump schema", &dump_entry.schema)?;
 
-        let existing_tables: i64 = sqlx::query_scalar(
-            "SELECT count(*)::BIGINT FROM information_schema.tables \
-             WHERE table_schema = $1 AND table_type = 'BASE TABLE'",
-        )
-        .bind(&target_schema)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(pg::db)?;
-        if existing_tables > 0 {
+        let (target_schema_existed_before, classes, procs, types) =
+            inspect_pg_schema_emptiness(&mut conn, &target_schema).await?;
+        if classes + procs + types > 0 {
             return Err(Error::Conflict(format!(
-                "restore target PostgreSQL schema '{target_schema}' is not empty ({existing_tables} existing tables); \
-                 restore requires an empty schema or database"
+                "restore target PostgreSQL schema '{target_schema}' is not empty ({classes} relation(s), {procs} \
+                 routine(s), {types} type(s)); restore requires an empty schema or database"
             )));
         }
 
         if target_schema != dump_entry.schema {
-            let dump_schema_exists: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)")
-                    .bind(&dump_entry.schema)
-                    .fetch_one(&mut *conn)
-                    .await
-                    .map_err(pg::db)?;
+            let (dump_schema_exists, _, _, _) = inspect_pg_schema_emptiness(&mut conn, &dump_entry.schema).await?;
             if dump_schema_exists {
                 return Err(Error::Conflict(format!(
                     "backup catalog.pgdump was recorded from schema '{}', which already exists on the target \
@@ -2189,7 +2808,7 @@ pub async fn restore_backup(backup_dir: &Path, target: &StoreConfig, opts: Resto
         }
         drop(conn);
         pool.close().await;
-        Some((pg_conn, target_schema, dump_entry.clone()))
+        Some(PgRestorePlan { pg_conn, target_schema, target_schema_existed_before, dump_entry: dump_entry.clone() })
     } else {
         None
     };
@@ -2254,7 +2873,7 @@ pub async fn restore_backup(backup_dir: &Path, target: &StoreConfig, opts: Resto
             store_id: manifest.store_id,
             restored_files,
             restored_bytes,
-            pg_restored: pg_plan.is_some(),
+            pg_restored: false,
             integrity_checked: false,
             segments_verified: 0,
             rows_verified: 0,
@@ -2263,142 +2882,208 @@ pub async fn restore_backup(backup_dir: &Path, target: &StoreConfig, opts: Resto
         });
     }
 
-    // Execute physical file / object restoration.
-    let local_rollback: Option<(OutputDirGuard, Option<PathBuf>)> = if target.mode == Mode::Cluster {
-        let (_scratch, io) = cluster_io.expect("cluster_io prepared for Mode::Cluster");
-        if manifest.objects_mode == ObjectsMode::Download {
-            for entry in &manifest.entries {
-                let src = backup_dir.join("objects").join(&entry.path);
-                let remote_path = entry.path.clone();
-                let expected_bytes = entry.bytes;
-                let expected_hash = entry.blake3.clone();
-                let io_up = io.clone();
-                blocking(move || {
-                    let staged = io_up.staging(&remote_path)?;
-                    let copy_res = stream_copy_and_hash(&src, &staged);
-                    let (bytes, hash) = match copy_res {
-                        Ok(v) => v,
-                        Err(e) => {
+    // Track newly uploaded cluster objects and PostgreSQL schema mutations so ANY failure during
+    // upload, `pg_restore`, or post-restore `check::integrity()` rolls back cleanly for retries.
+    let mut uploaded_cluster_objects: Vec<String> = Vec::new();
+    let mut cluster_cleanup_io: Option<std::sync::Arc<dyn BlobStore>> = None;
+    let mut pg_schema_dirty = false;
+
+    let outcome: Result<(OutputDirGuard, ExternalSqliteGuard, bool, bool, usize, u64, usize)> = async {
+        let (local_dir_guard, ext_sqlite_guard) = if target.mode == Mode::Cluster {
+            let (_scratch, io) = cluster_io.expect("cluster_io prepared for Mode::Cluster");
+            cluster_cleanup_io = Some(io.clone());
+
+            if manifest.objects_mode == ObjectsMode::Download {
+                for entry in &manifest.entries {
+                    let src = backup_dir.join("objects").join(&entry.path);
+                    let remote_path = entry.path.clone();
+                    let expected_bytes = entry.bytes;
+                    let expected_hash = entry.blake3.clone();
+                    let io_up = io.clone();
+                    blocking(move || {
+                        let staged = io_up.staging(&remote_path)?;
+                        let copy_res = stream_copy_and_hash(&src, &staged);
+                        let (bytes, hash) = match copy_res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&staged);
+                                return Err(e);
+                            }
+                        };
+                        if bytes != expected_bytes || hash != expected_hash {
                             let _ = std::fs::remove_file(&staged);
-                            return Err(e);
+                            return Err(Error::Corrupt(format!(
+                                "concurrent corruption detected while uploading '{remote_path}'"
+                            )));
                         }
-                    };
-                    if bytes != expected_bytes || hash != expected_hash {
-                        let _ = std::fs::remove_file(&staged);
-                        return Err(Error::Corrupt(format!(
-                            "concurrent corruption detected while uploading '{remote_path}'"
-                        )));
-                    }
-                    io_up.publish(&staged, &remote_path)
-                })
-                .await?;
+                        io_up.publish(&staged, &remote_path)
+                    })
+                    .await?;
+                    uploaded_cluster_objects.push(entry.path.clone());
+                }
             }
-        }
-        let io_mark = io.clone();
-        let sid = manifest.store_id.clone();
-        blocking(move || {
-            if !io_mark.exists("store.json")? {
-                io_mark.put("store.json", sid.as_bytes())?;
+            let io_mark = io.clone();
+            let sid = manifest.store_id.clone();
+            let wrote_marker = blocking(move || {
+                if !io_mark.exists("store.json")? {
+                    io_mark.put("store.json", sid.as_bytes())?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })
+            .await?;
+            if wrote_marker {
+                uploaded_cluster_objects.push("store.json".into());
             }
-            Ok(())
-        })
-        .await?;
 
-        let mut dir_guard = if existed_empty {
-            OutputDirGuard { path: target.data.clone(), remove_root: false, committed: false }
+            let mut dir_guard = if existed_empty {
+                OutputDirGuard { path: target.data.clone(), remove_root: false, committed: false }
+            } else {
+                std::fs::create_dir_all(&target.data).map_err(io_err("create cluster target data directory"))?;
+                OutputDirGuard { path: target.data.clone(), remove_root: true, committed: false }
+            };
+            let marker_bytes = serde_json::to_vec(&Identity {
+                store_id: manifest.store_id.clone(),
+                mode: Mode::Cluster,
+                backends: Some(target.backends.tags()),
+            })
+            .unwrap_or_default();
+            let target_dir_clone = target.data.clone();
+            blocking(move || {
+                sync_tree_dirs(&target_dir_clone)?;
+                log::replace(&target_dir_clone.join("store.json"), &marker_bytes)
+            })
+            .await?;
+            dir_guard.commit();
+            (
+                OutputDirGuard { path: target.data.clone(), remove_root: !existed_empty, committed: false },
+                ExternalSqliteGuard::new(None),
+            )
         } else {
-            std::fs::create_dir_all(&target.data).map_err(io_err("create cluster target data directory"))?;
-            OutputDirGuard { path: target.data.clone(), remove_root: true, committed: false }
+            let bdir = backup_dir.to_owned();
+            let tgt = target.clone();
+            let mf = manifest.clone();
+            blocking(move || restore_embedded_files(&bdir, &tgt, &mf, existed_empty)).await?
         };
-        let marker_bytes = serde_json::to_vec(&Identity {
-            store_id: manifest.store_id.clone(),
-            mode: Mode::Cluster,
-            backends: Some(target.backends.tags()),
-        })
-        .unwrap_or_default();
-        let target_marker = target.data.join("store.json");
-        blocking(move || log::replace(&target_marker, &marker_bytes)).await?;
-        dir_guard.commit();
-        Some((OutputDirGuard { path: target.data.clone(), remove_root: !existed_empty, committed: false }, None))
-    } else {
-        let bdir = backup_dir.to_owned();
-        let tgt = target.clone();
-        let mf = manifest.clone();
-        Some(blocking(move || restore_embedded_files(&bdir, &tgt, &mf, existed_empty)).await?)
-    };
 
-    // Restore PostgreSQL catalog dump (`local` and `cluster`).
-    let pg_restored = if let Some((pg_conn, target_schema, dump_entry)) = pg_plan {
-        let pool = pg::connect(&target.database_url, None, false).await?;
-        let create_sql = format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", dump_entry.schema);
-        sqlx::query(&create_sql).execute(&pool).await.map_err(pg::db)?;
-
-        let dump_path = backup_dir.join(&dump_entry.file);
-        let dump_schema = dump_entry.schema.clone();
-        let restore_res = blocking(move || run_pg_restore(&pg_conn, &dump_schema, &dump_path)).await;
-        if let Err(e) = restore_res {
-            pool.close().await;
-            if let Some((_, Some(custom_db))) = &local_rollback {
-                let _ = std::fs::remove_file(custom_db);
+        // Restore PostgreSQL catalog dump (`local` and `cluster`).
+        let pg_restored = if let Some(plan) = &pg_plan {
+            let pool = pg::connect(&target.database_url, None, false).await?;
+            pg_schema_dirty = true;
+            let create_sql = format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", plan.dump_entry.schema);
+            if let Err(e) = sqlx::query(&create_sql).execute(&pool).await.map_err(pg::db) {
+                pool.close().await;
+                return Err(e);
             }
-            return Err(e);
+
+            let dump_path = backup_dir.join(&plan.dump_entry.file);
+            let dump_schema = plan.dump_entry.schema.clone();
+            let conn_copy = SanitizedPgConn {
+                uri_without_password: plan.pg_conn.uri_without_password.clone(),
+                password: plan.pg_conn.password.clone(),
+                force_verify_full: plan.pg_conn.force_verify_full,
+            };
+            if let Err(e) = blocking(move || run_pg_restore(&conn_copy, &dump_schema, &dump_path)).await {
+                pool.close().await;
+                return Err(e);
+            }
+
+            if plan.target_schema != plan.dump_entry.schema {
+                let drop_empty = format!("DROP SCHEMA IF EXISTS \"{}\"", plan.target_schema);
+                if let Err(e) = sqlx::query(&drop_empty).execute(&pool).await.map_err(pg::db) {
+                    pool.close().await;
+                    return Err(e);
+                }
+                let rename_sql =
+                    format!("ALTER SCHEMA \"{}\" RENAME TO \"{}\"", plan.dump_entry.schema, plan.target_schema);
+                if let Err(e) = sqlx::query(&rename_sql).execute(&pool).await.map_err(pg::db) {
+                    pool.close().await;
+                    return Err(e);
+                }
+            }
+            pool.close().await;
+            true
+        } else {
+            false
+        };
+
+        // Post-restore `check::integrity` on the reopened store.
+        let mut segments_verified = 0;
+        let mut rows_verified = 0;
+        let mut tables_verified = 0;
+        let integrity_checked = !opts.skip_integrity_check;
+        if integrity_checked {
+            let reopened = Store::open(StoreConfig { read_only: true, background: false, ..target.clone() }).await?;
+            if reopened.store_id != manifest.store_id {
+                return Err(Error::Corrupt(format!(
+                    "restored store opened with store_id '{}', expected '{}'",
+                    reopened.store_id, manifest.store_id
+                )));
+            }
+            let checked = check::integrity(&reopened).await?;
+            if !checked.problems.is_empty() {
+                return Err(Error::Corrupt(format!(
+                    "restored store failed post-restore segment integrity check: {}",
+                    checked.problems.join("; ")
+                )));
+            }
+            segments_verified = checked.segments;
+            rows_verified = checked.rows;
+            tables_verified = checked.tables;
         }
 
-        if target_schema != dump_entry.schema {
-            let drop_empty = format!("DROP SCHEMA IF EXISTS \"{target_schema}\"");
-            sqlx::query(&drop_empty).execute(&pool).await.map_err(pg::db)?;
-            let rename_sql = format!("ALTER SCHEMA \"{}\" RENAME TO \"{target_schema}\"", dump_entry.schema);
-            sqlx::query(&rename_sql).execute(&pool).await.map_err(pg::db)?;
-        }
-        pool.close().await;
-        true
-    } else {
-        false
-    };
-
-    // Post-restore `check::integrity` on the reopened store.
-    let mut segments_verified = 0;
-    let mut rows_verified = 0;
-    let mut tables_verified = 0;
-    let integrity_checked = !opts.skip_integrity_check;
-    if integrity_checked {
-        let reopened = Store::open(StoreConfig { read_only: true, background: false, ..target.clone() }).await?;
-        if reopened.store_id != manifest.store_id {
-            return Err(Error::Corrupt(format!(
-                "restored store opened with store_id '{}', expected '{}'",
-                reopened.store_id, manifest.store_id
-            )));
-        }
-        let checked = check::integrity(&reopened).await?;
-        if !checked.problems.is_empty() {
-            return Err(Error::Corrupt(format!(
-                "restored store failed post-restore segment integrity check: {}",
-                checked.problems.join("; ")
-            )));
-        }
-        segments_verified = checked.segments;
-        rows_verified = checked.rows;
-        tables_verified = checked.tables;
+        Ok((
+            local_dir_guard,
+            ext_sqlite_guard,
+            pg_restored,
+            integrity_checked,
+            segments_verified,
+            rows_verified,
+            tables_verified,
+        ))
     }
+    .await;
 
-    if let Some((mut guard, _)) = local_rollback {
-        guard.commit();
+    match outcome {
+        Ok((
+            mut local_dir_guard,
+            mut ext_sqlite_guard,
+            pg_restored,
+            integrity_checked,
+            segments_verified,
+            rows_verified,
+            tables_verified,
+        )) => {
+            local_dir_guard.commit();
+            ext_sqlite_guard.commit();
+            Ok(RestoreReport {
+                backup_dir: backup_dir.to_owned(),
+                target_data: target.data.clone(),
+                mode: manifest.mode,
+                store_id: manifest.store_id,
+                restored_files,
+                restored_bytes,
+                pg_restored,
+                integrity_checked,
+                segments_verified,
+                rows_verified,
+                tables_verified,
+                dry_run: false,
+            })
+        }
+        Err(err) => {
+            if let Some(io) = cluster_cleanup_io
+                && !uploaded_cluster_objects.is_empty()
+            {
+                let _ = blocking(move || io.remove(&uploaded_cluster_objects)).await;
+            }
+            if pg_schema_dirty && let Some(plan) = &pg_plan {
+                rollback_pg_schema(&target.database_url, plan).await;
+            }
+            Err(err)
+        }
     }
-
-    Ok(RestoreReport {
-        backup_dir: backup_dir.to_owned(),
-        target_data: target.data.clone(),
-        mode: manifest.mode,
-        store_id: manifest.store_id,
-        restored_files,
-        restored_bytes,
-        pg_restored,
-        integrity_checked,
-        segments_verified,
-        rows_verified,
-        tables_verified,
-        dry_run: false,
-    })
 }
 
 #[cfg(test)]
@@ -2407,7 +3092,13 @@ mod tests {
 
     #[test]
     fn validate_rel_path_rejects_traversals_and_windows_prefixes() {
-        for valid in ["store.json", "catalog/CURRENT", "segments/1/a_b-01.parquet", "blobs/local/ab/abcd"] {
+        for valid in [
+            "store.json",
+            "catalog/CURRENT",
+            "segments/1/a_b-01.parquet",
+            "blobs/local/ab/abcd",
+            "files/1/user_upload.tmp",
+        ] {
             assert!(validate_rel_path(valid).is_ok(), "expected valid: {valid}");
         }
         for invalid in [
@@ -2429,6 +3120,17 @@ mod tests {
         ] {
             assert!(validate_rel_path(invalid).is_err(), "expected invalid: {invalid:?}");
         }
+    }
+
+    #[test]
+    fn staging_tmp_filter_preserves_user_files_tmp() {
+        assert!(should_skip_staging_tmp("segments", "part.parquet.123.0.tmp"));
+        assert!(should_skip_staging_tmp("tables", "trace.parquet.tmp"));
+        assert!(should_skip_staging_tmp("blobs", "blob.tmp"));
+        assert!(should_skip_staging_tmp("logs", "chunk.log.zst.tmp"));
+        assert!(!should_skip_staging_tmp("files", "foo.tmp"));
+        assert!(!should_skip_staging_tmp("files", "scratch.123.tmp"));
+        assert!(!should_skip_staging_tmp("wal", "wal-000001.log"));
     }
 
     #[test]
