@@ -5,13 +5,19 @@ on:
     branches: [main]
     paths:
       - "deploy/terraform/**"
+      - "deploy/presets/**"
+      - "deploy/test_release_and_presets_contract.py"
       - "charts/experiment-tracker/**"
       - ".github/workflows/infra.yml"
+      - ".github/workflows/release.yml"
   pull_request:
     paths:
       - "deploy/terraform/**"
+      - "deploy/presets/**"
+      - "deploy/test_release_and_presets_contract.py"
       - "charts/experiment-tracker/**"
       - ".github/workflows/infra.yml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -48,6 +54,9 @@ jobs:
           if ! python3 -c 'import yaml, jsonschema' 2>/dev/null; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml python3-jsonschema
           fi
+
+      - name: Run release workflow and S3 preset contract tests
+        run: python3 -m unittest deploy/test_release_and_presets_contract.py -v
 
       - name: Check HCL formatting
         run: tofu fmt -check -recursive deploy/terraform

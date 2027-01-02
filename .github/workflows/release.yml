@@ -1,0 +1,497 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, test, scan, and package multi-arch images & OCI Helm chart without pushing to GHCR"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel an in-flight release build or GHCR publish midway.
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release gates & version metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      semver: ${{ steps.meta.outputs.semver }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      registry_owner: ${{ steps.meta.outputs.registry_owner }}
+      oci_chart_repo: ${{ steps.meta.outputs.oci_chart_repo }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure PyYAML and jsonschema are installed
+        run: |
+          if ! python3 -c 'import yaml, jsonschema' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml python3-jsonschema
+          fi
+
+      - name: Verify zero unsafe code and manifest forbid policy
+        run: |
+          python3 scripts/check_no_unsafe.py --self-test
+          python3 scripts/check_no_unsafe.py
+
+      - name: Run release workflow and S3 preset contract tests
+        run: python3 -m unittest deploy/test_release_and_presets_contract.py -v
+
+      - name: Resolve release SemVer and check Chart.yaml / Cargo.toml alignment
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          GIT_SHA: ${{ github.sha }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+          import yaml
+
+          event_name = os.environ["EVENT_NAME"]
+          git_ref = os.environ["GIT_REF"]
+          git_sha = os.environ["GIT_SHA"]
+          owner_lc = os.environ["REPO_OWNER"].lower()
+          dry_run_raw = os.environ.get("DRY_RUN_INPUT", "").strip().lower()
+          dry_run = dry_run_raw != "false" if event_name == "workflow_dispatch" else False
+
+          cargo_data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = str(cargo_data["workspace"]["package"]["version"])
+
+          chart_data = yaml.safe_load(
+              pathlib.Path("charts/experiment-tracker/Chart.yaml").read_text(encoding="utf-8")
+          )
+          chart_version = str(chart_data["version"])
+          app_version = str(chart_data["appVersion"])
+
+          semver_re = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$")
+
+          if git_ref.startswith("refs/tags/v"):
+              tag_name = git_ref[len("refs/tags/"):]
+              semver = tag_name[1:]
+              match = semver_re.match(semver)
+              if not match:
+                  print(f"::error::Tag {tag_name!r} is not valid vX.Y.Z SemVer", file=sys.stderr)
+                  sys.exit(1)
+              is_prerelease = match.group(4) is not None
+              # Only real tag pushes (or explicit non-dry-run recovery dispatches on a vX.Y.Z tag) publish.
+              publish = (event_name == "push") or (event_name == "workflow_dispatch" and not dry_run)
+
+              if semver != chart_version:
+                  print(
+                      f"::warning::Tag v{semver} differs from charts/experiment-tracker/Chart.yaml "
+                      f"version ({chart_version}); helm package will stamp --version {semver}."
+                  )
+              if semver != app_version:
+                  print(
+                      f"::warning::Tag v{semver} differs from charts/experiment-tracker/Chart.yaml "
+                      f"appVersion ({app_version}); helm package will stamp --app-version {semver}."
+                  )
+              if semver != cargo_version:
+                  print(
+                      f"::warning::Tag v{semver} differs from Cargo.toml [workspace.package].version "
+                      f"({cargo_version})."
+                  )
+          else:
+              if not dry_run:
+                  print(
+                      f"::error::Non-dry-run release requires a refs/tags/vX.Y.Z ref (got {git_ref!r}).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              semver = f"{cargo_version}-dryrun.{git_sha[:7]}"
+              is_prerelease = True
+              publish = False
+              print(f"Dry-run dispatch on {git_ref}: using synthetic SemVer {semver} (publish=false).")
+
+          oci_chart_repo = f"oci://ghcr.io/{owner_lc}/charts"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"semver={semver}\n")
+              out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              out.write(f"publish={'true' if publish else 'false'}\n")
+              out.write(f"registry_owner={owner_lc}\n")
+              out.write(f"oci_chart_repo={oci_chart_repo}\n")
+          PY
+
+  docker-dry-run:
+    name: Container image dry-run (${{ matrix.target }})
+    needs: verify
+    if: needs.verify.outputs.publish != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Strictly read-only token for dry-run builds and Trivy archive scans.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: runtime
+            image_suffix: ""
+          - target: runtime-api
+            image_suffix: "-api"
+          # Wave 5 (`feat/backup-restore-cli-and-dr`) adds the `runtime-ops` Dockerfile target
+          # (bundling `postgresql-client` / `pg_dump` for scheduled Kubernetes backup CronJobs).
+          # Once Wave 5 merges, plug `runtime-ops` into both docker matrices (`docker-dry-run`
+          # and `docker-publish`) here:
+          # - target: runtime-ops
+          #   image_suffix: "-ops"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute OCI image tags and labels
+        id: meta
+        shell: bash
+        env:
+          REGISTRY_OWNER: ${{ needs.verify.outputs.registry_owner }}
+          IMAGE_SUFFIX: ${{ matrix.image_suffix }}
+          SEMVER: ${{ needs.verify.outputs.semver }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image_name="ghcr.io/${REGISTRY_OWNER}/experiment-tracker${IMAGE_SUFFIX}"
+          echo "image_name=${image_name}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "tags<<EOF"
+            echo "${image_name}:${SEMVER}"
+            echo "EOF"
+
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.source=${SOURCE_URL}"
+            echo "org.opencontainers.image.version=${SEMVER}"
+            echo "org.opencontainers.image.revision=${GIT_SHA}"
+            echo "org.opencontainers.image.licenses=MIT"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build linux/amd64 OCI archive
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,dest=/tmp/image-${{ matrix.target }}-amd64.tar
+          cache-from: |
+            type=gha,scope=release-${{ matrix.target }}
+            type=gha,scope=docker
+
+      - name: Build linux/arm64 OCI archive
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/arm64
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,dest=/tmp/image-${{ matrix.target }}-arm64.tar
+          cache-from: |
+            type=gha,scope=release-${{ matrix.target }}
+            type=gha,scope=docker
+
+      - name: Install Trivy CLI
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.70.0
+          cache: "true"
+
+      - name: Scan linux/amd64 and linux/arm64 OCI archives with Trivy (HIGH,CRITICAL, non-blocking)
+        shell: bash
+        env:
+          TARGET_NAME: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            trivy image \
+              --input "/tmp/image-${TARGET_NAME}-${arch}.tar" \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 0 \
+              --format table \
+              --output "/tmp/trivy-${TARGET_NAME}-${arch}.txt"
+            {
+              echo "### Trivy Vulnerability Summary (\`${TARGET_NAME}\` \`linux/${arch}\` — HIGH/CRITICAL)"
+              echo '```text'
+              cat "/tmp/trivy-${TARGET_NAME}-${arch}.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            cat "/tmp/trivy-${TARGET_NAME}-${arch}.txt"
+          done
+
+  docker-publish:
+    name: Container image publish (${{ matrix.target }})
+    needs: verify
+    if: needs.verify.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Elevated GHCR/OIDC permissions strictly isolated to real vX.Y.Z tag publish runs.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: runtime
+            image_suffix: ""
+          - target: runtime-api
+            image_suffix: "-api"
+          # Wave 5 (`feat/backup-restore-cli-and-dr`) adds the `runtime-ops` Dockerfile target
+          # (bundling `postgresql-client` / `pg_dump` for scheduled Kubernetes backup CronJobs).
+          # Once Wave 5 merges, plug `runtime-ops` into both docker matrices (`docker-dry-run`
+          # and `docker-publish`) here:
+          # - target: runtime-ops
+          #   image_suffix: "-ops"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute OCI image tags and labels
+        id: meta
+        shell: bash
+        env:
+          REGISTRY_OWNER: ${{ needs.verify.outputs.registry_owner }}
+          IMAGE_SUFFIX: ${{ matrix.image_suffix }}
+          SEMVER: ${{ needs.verify.outputs.semver }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image_name="ghcr.io/${REGISTRY_OWNER}/experiment-tracker${IMAGE_SUFFIX}"
+          echo "image_name=${image_name}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "tags<<EOF"
+            echo "${image_name}:${SEMVER}"
+            if [ "$IS_PRERELEASE" = "false" ]; then
+              major_minor="${SEMVER%.*}"
+              echo "${image_name}:${major_minor}"
+              echo "${image_name}:latest"
+            fi
+            echo "EOF"
+
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.source=${SOURCE_URL}"
+            echo "org.opencontainers.image.version=${SEMVER}"
+            echo "org.opencontainers.image.revision=${GIT_SHA}"
+            echo "org.opencontainers.image.licenses=MIT"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch container image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: |
+            type=gha,scope=release-${{ matrix.target }}
+            type=gha,scope=docker
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.target }}
+
+      - name: Attest multi-arch image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Install Trivy CLI
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.70.0
+          cache: "true"
+
+      - name: Scan published digest across linux/amd64 and linux/arm64 with Trivy (HIGH,CRITICAL, non-blocking)
+        shell: bash
+        env:
+          TARGET_NAME: ${{ matrix.target }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          published_ref="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          for arch in amd64 arm64; do
+            trivy image \
+              --platform "linux/${arch}" \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 0 \
+              --format table \
+              --output "/tmp/trivy-${TARGET_NAME}-${arch}.txt" \
+              "$published_ref"
+            {
+              echo "### Trivy Vulnerability Summary (\`${published_ref}\` \`linux/${arch}\` — HIGH/CRITICAL)"
+              echo '```text'
+              cat "/tmp/trivy-${TARGET_NAME}-${arch}.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            cat "/tmp/trivy-${TARGET_NAME}-${arch}.txt"
+          done
+
+  helm-dry-run:
+    name: OCI Helm chart dry-run
+    needs: verify
+    if: needs.verify.outputs.publish != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Strictly read-only token for dry-run chart linting, rendering tests, and archive packaging.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+
+      - name: Ensure PyYAML and jsonschema are installed
+        run: |
+          if ! python3 -c 'import yaml, jsonschema' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml python3-jsonschema
+          fi
+
+      - name: Strict Helm chart lint
+        run: helm lint --strict charts/experiment-tracker
+
+      - name: Run Helm chart contract tests
+        run: python3 deploy/test_chart.py
+
+      - name: Package Helm chart archive (dry-run)
+        shell: bash
+        env:
+          SEMVER: ${{ needs.verify.outputs.semver }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/helm-dist
+          helm package charts/experiment-tracker \
+            --version "$SEMVER" \
+            --app-version "$SEMVER" \
+            --destination /tmp/helm-dist
+          ls -lh /tmp/helm-dist/*.tgz
+
+  helm-publish:
+    name: OCI Helm chart publish
+    needs: verify
+    if: needs.verify.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Elevated GHCR/OIDC permissions strictly isolated to real vX.Y.Z tag publish runs.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+
+      - name: Ensure PyYAML and jsonschema are installed
+        run: |
+          if ! python3 -c 'import yaml, jsonschema' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml python3-jsonschema
+          fi
+
+      - name: Strict Helm chart lint
+        run: helm lint --strict charts/experiment-tracker
+
+      - name: Run Helm chart contract tests
+        run: python3 deploy/test_chart.py
+
+      - name: Package Helm chart archive
+        shell: bash
+        env:
+          SEMVER: ${{ needs.verify.outputs.semver }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/helm-dist
+          helm package charts/experiment-tracker \
+            --version "$SEMVER" \
+            --app-version "$SEMVER" \
+            --destination /tmp/helm-dist
+          ls -lh /tmp/helm-dist/*.tgz
+
+      - name: Push OCI Helm chart to GHCR
+        shell: bash
+        env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OCI_CHART_REPO: ${{ needs.verify.outputs.oci_chart_repo }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GHCR_ACTOR" --password-stdin
+          for pkg in /tmp/helm-dist/*.tgz; do
+            helm push "$pkg" "$OCI_CHART_REPO"
+          done
+
+      - name: Attest packaged Helm chart provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: /tmp/helm-dist/*.tgz
