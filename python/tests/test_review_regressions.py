@@ -416,3 +416,123 @@ def test_aux_backlog_never_starves_final_metadata_patch(tmp_path: Path, trk_serv
     assert detail["run"]["state"] == "failed"
     assert detail["run"]["summary"]["final_metric"]["sum"] == pytest.approx(7.5)
 
+
+def test_histogram_then_exception_keeps_failed_state_and_bounds_finish_timeout(tmp_path: Path, trk_server) -> None:
+    """Regression: Histogram aux upload -> POST /attempts must NOT flip state='failed' back to 'running'."""
+    with pytest.raises(RuntimeError, match="boom after histogram"):
+        with trk_wandb.init(
+            project="hist-fail-proj",
+            id="hist-fail-run",
+            dir=tmp_path,
+            server=trk_server.url,
+            flush_interval=0.05,
+        ):
+            # Log ONLY a Histogram (no prior flushed scalars) and immediately raise!
+            trk_wandb.log({"grads": Histogram([0.1, 0.2, 0.5, 0.9], num_bins=4)})
+            trk_wandb.summary["last_note"] = 123.0
+            raise RuntimeError("boom after histogram")
+
+    client = trk.Client(trk_server.url)
+    detail = client.get_run("hist-fail-proj", "hist-fail-run")
+    assert detail["run"]["state"] == "failed"
+    assert detail["run"]["summary"]["last_note"]["sum"] == pytest.approx(123.0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Unix fork() not available")
+def test_fork_child_readonly_and_closed_calls_do_not_spawn_fork_spool(tmp_path: Path) -> None:
+    """Regression: repr(handle), handle.spool_dir, stats, flush, close in child must not create fork-<pid>/."""
+    spool = tmp_path / "parent-spool"
+    handle = RunHandle("http://127.0.0.1:1", "fork-ro-proj", "r1", spool, offline=True)
+    handle.log_point(0, "loss", 1.0)
+
+    # Case 1: Live handle forked; child only calls repr / spool_dir / stats / flush / close.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*multi-threaded.*")
+        pid1 = os.fork()
+    if pid1 == 0:
+        try:
+            _ = repr(handle)
+            _ = handle.spool_dir
+            _ = handle.stats()
+            _ = handle.flush(0.1)
+            _ = handle.close(0.1)
+            os._exit(0)
+        except BaseException:
+            os._exit(9)
+    _, st1 = os.waitpid(pid1, 0)
+    assert os.WIFEXITED(st1) and os.WEXITSTATUS(st1) == 0
+    assert not (spool / f"fork-{pid1}").exists()
+
+    # Case 2: Parent closes handle BEFORE fork(); child calls repr / stats / flush / finish.
+    handle.finish(0.1)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*multi-threaded.*")
+        pid2 = os.fork()
+    if pid2 == 0:
+        try:
+            assert handle.is_closed
+            _ = repr(handle)
+            _ = handle.spool_dir
+            _ = handle.stats()
+            _ = handle.flush(0.1)
+            _ = handle.finish(0.1)
+            os._exit(0)
+        except BaseException:
+            os._exit(9)
+    _, st2 = os.waitpid(pid2, 0)
+    assert os.WIFEXITED(st2) and os.WEXITSTATUS(st2) == 0
+    assert not (spool / f"fork-{pid2}").exists()
+
+
+def test_nits_summary_none_delete_step_metric_commit_false_cross_project_artifact_and_sync(
+    tmp_path: Path, trk_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. summary="none" and del summary[key] do not leak into to_trk_summary()
+    with trk_wandb.init(project="nit-proj", id="nit-run", dir=tmp_path, mode="offline") as run:
+        trk_wandb.define_metric("suppressed", summary="none")
+        trk_wandb.define_metric("eval/*", step_metric="eval/step")
+        trk_wandb.log({"suppressed": 1.0, "keep": 2.0, "drop_me": 3.0})
+        del run.summary["drop_me"]
+        wire = run.summary.to_trk_summary()
+        assert "suppressed" not in wire
+        assert "drop_me" not in wire
+        assert "keep" in wire
+
+        # Custom step_metric respects commit=False and out-of-order rejection
+        run.log({"eval/step": 50, "eval/acc": 0.9}, step=10, commit=False)
+        assert "eval/acc" not in run.summary  # not emitted yet until commit!
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            run.log({"eval/step": 10, "eval/acc": 0.1}, step=5)
+        assert len(caught) == 1
+        assert "eval/acc" not in run.summary  # out-of-order step did not leak custom metric!
+        run.log({"other": 1.0}, step=10, commit=True)
+        assert run.summary["eval/acc"] == pytest.approx(0.9)
+
+        # Log an artifact in project "nit-proj" and update config after init
+        f = tmp_path / "data.txt"
+        f.write_text("cross-project-payload", encoding="utf-8")
+        art = Artifact("shared-ds", type="dataset")
+        art.add_file(f)
+        run.log_artifact(art, aliases=["v-shared"])
+        run.config.update({"post_init_key": "synced-later"})
+        spool_dir = run.spool_dir
+
+    # 2. Cross-project `use_artifact("project/name:alias")`
+    with trk_wandb.init(project="consumer-proj", id="consumer-run", dir=tmp_path, mode="offline") as consumer:
+        used = consumer.use_artifact("nit-proj/shared-ds:v-shared")
+        dl = Path(used.download(root=tmp_path / "cross-dl"))
+        assert (dl / "data.txt").read_text(encoding="utf-8") == "cross-project-payload"
+
+    # 3. `trk.sync(spool_dir)` picks up TRK_SERVER override for offline spool & patches config/summary
+    monkeypatch.setenv("TRK_SERVER", trk_server.url)
+    synced = trk.sync(spool_dir, finish=True)
+    assert synced.is_drained and synced.run_finished
+    client = trk.Client(trk_server.url)
+    detail = client.get_run("nit-proj", "nit-run")
+    assert detail["run"]["config"]["post_init_key"] == "synced-later"
+    assert "suppressed" not in detail["run"]["summary"]
+    assert "drop_me" not in detail["run"]["summary"]
+    assert detail["run"]["summary"]["keep"]["lst"] == pytest.approx(2.0)
+
+

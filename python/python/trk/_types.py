@@ -251,6 +251,7 @@ class Summary(MutableMapping[str, Any]):
         object.__setattr__(self, "_data", {})
         object.__setattr__(self, "_stats", {})
         object.__setattr__(self, "_explicit_keys", set())
+        object.__setattr__(self, "_suppressed_keys", set())
         object.__setattr__(self, "_on_change", on_change)
 
     def _observe_scalar(
@@ -261,6 +262,15 @@ class Summary(MutableMapping[str, Any]):
         summary_rule: str | None = None,
         goal: str | None = None,
     ) -> None:
+        raw_rules = [r.strip().lower() for r in (summary_rule or "last").split(",") if r.strip()]
+        suppressed: set[str] = object.__getattribute__(self, "_suppressed_keys")
+        explicit_keys: set[str] = object.__getattribute__(self, "_explicit_keys")
+        if not raw_rules or "none" in raw_rules:
+            if key not in explicit_keys:
+                suppressed.add(key)
+            return
+        suppressed.discard(key)
+
         stats_map: dict[str, _MetricSummaryStats] = object.__getattribute__(self, "_stats")
         st = stats_map.get(key)
         if st is None:
@@ -268,14 +278,10 @@ class Summary(MutableMapping[str, Any]):
             stats_map[key] = st
         st.observe(value)
 
-        explicit_keys: set[str] = object.__getattribute__(self, "_explicit_keys")
         if key in explicit_keys:
             return
 
         data: dict[str, Any] = object.__getattribute__(self, "_data")
-        raw_rules = [r.strip().lower() for r in (summary_rule or "last").split(",") if r.strip()]
-        if not raw_rules or "none" in raw_rules:
-            return
         primary = raw_rules[0]
         if primary == "min":
             data[key] = st.minimum if st.minimum is not None else value
@@ -313,9 +319,11 @@ class Summary(MutableMapping[str, Any]):
     def __setitem__(self, key: str, value: Any) -> None:
         data: dict[str, Any] = object.__getattribute__(self, "_data")
         explicit_keys: set[str] = object.__getattribute__(self, "_explicit_keys")
+        suppressed: set[str] = object.__getattribute__(self, "_suppressed_keys")
         stats_map: dict[str, _MetricSummaryStats] = object.__getattribute__(self, "_stats")
         data[key] = value
         explicit_keys.add(key)
+        suppressed.discard(key)
         num = coerce_scalar(value)
         st = stats_map.get(key)
         if num is not None:
@@ -332,10 +340,7 @@ class Summary(MutableMapping[str, Any]):
     def __delitem__(self, key: str) -> None:
         del object.__getattribute__(self, "_data")[key]
         object.__getattribute__(self, "_explicit_keys").discard(key)
-        stats_map: dict[str, _MetricSummaryStats] = object.__getattribute__(self, "_stats")
-        st = stats_map.get(key)
-        if st is not None:
-            st.explicit = None
+        object.__getattribute__(self, "_stats").pop(key, None)
         cb = object.__getattribute__(self, "_on_change")
         if cb is not None:
             cb()
@@ -417,7 +422,8 @@ class Summary(MutableMapping[str, Any]):
             _flatten(str(k), v)
 
         out: dict[str, dict[str, float | str]] = {}
-        all_keys = set(stats_map.keys()) | set(flat_data.keys())
+        suppressed: set[str] = object.__getattribute__(self, "_suppressed_keys")
+        all_keys = (set(stats_map.keys()) | set(flat_data.keys())) - suppressed
         for key in sorted(all_keys):
             entry: dict[str, float | str] = {}
             st = stats_map.get(key)

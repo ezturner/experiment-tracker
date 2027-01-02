@@ -321,4 +321,21 @@ mod tests {
         drop(unowned);
         assert_eq!(drops.load(AOrd::SeqCst), 1);
     }
+
+    #[test]
+    fn get_if_owned_returns_none_after_pid_change_without_reinit() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut slot = ForkSlot::new(Tracked { id: 7, drops: Arc::clone(&drops) }, 100);
+        assert_eq!(slot.get_if_owned(100).map(|t| t.id), Some(7));
+
+        slot.set_owner_pid_for_test(99);
+        assert!(slot.get_if_owned(200).is_none());
+        assert_eq!(slot.owner_pid(), 99);
+        let (dropped, unowned) = slot.partition_on_drop(200);
+        assert!(!dropped);
+        assert_eq!(drops.load(AOrd::SeqCst), 0);
+
+        drop(unowned);
+        assert_eq!(drops.load(AOrd::SeqCst), 1);
+    }
 }

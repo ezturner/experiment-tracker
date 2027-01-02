@@ -23,15 +23,18 @@ RUN cargo chef prepare --recipe-path recipe.json
 # layer to keep dependency fingerprints and mtimes intact in `build-server`.
 FROM chef AS cook-server
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --package trk-cli --bin trk --recipe-path recipe.json
+RUN cargo chef cook --release --locked --package trk-cli --bin trk --recipe-path recipe.json && \
+    rm -rf /usr/local/cargo/registry/cache
 
-# Build the native `trk` server/CLI binary.
+# Build the native `trk` server/CLI binary. Clean /src/target at the end so mode=max GHA cache
+# does not export ~500 MB of per-commit workspace artifacts on every main push.
 FROM cook-server AS build-server
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
 RUN cargo build --locked --release -p trk-cli --bin trk && \
-    install -s target/release/trk /usr/local/bin/trk
+    install -s target/release/trk /usr/local/bin/trk && \
+    rm -rf /src/target
 
 # Install wasm32 target and pinned trunk in a dedicated layer cached across source changes.
 FROM build-base AS web-toolchain
@@ -47,7 +50,8 @@ RUN --mount=type=cache,id=experiment-tracker-cargo-registry,target=/usr/local/ca
 # Pre-compile WebAssembly UI dependencies into a cacheable layer.
 FROM web-toolchain AS cook-web
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --profile web-release --locked --target wasm32-unknown-unknown --package trk-ui --bin trk-ui --recipe-path recipe.json
+RUN cargo chef cook --profile web-release --locked --target wasm32-unknown-unknown --package trk-ui --bin trk-ui --recipe-path recipe.json && \
+    rm -rf /usr/local/cargo/registry/cache
 
 # Build the WebAssembly browser UI bundle with trunk.
 FROM cook-web AS build-web
@@ -55,7 +59,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
 RUN --mount=type=cache,id=experiment-tracker-trunk,target=/root/.cache/trunk \
-    cd crates/trk-ui && trunk build --release --locked --cargo-profile web-release --dist /usr/share/trk/web
+    cd crates/trk-ui && trunk build --release --locked --cargo-profile web-release --dist /usr/share/trk/web && \
+    rm -rf /src/target
 
 # Minimal API-only runtime image (build with `--target runtime-api`).
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime-api
