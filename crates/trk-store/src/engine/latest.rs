@@ -71,6 +71,9 @@ impl Engine {
         out: &mut LiveSummary,
         all: bool,
     ) -> Result<()> {
+        // Capture lease ownership before async reads so any resulting seal is fenced to the epoch
+        // active when `view` was observed (followers without a lease stay read-only).
+        let epoch = self.lease_epoch(hot.run);
         let lineage = Lineage::at(&*self.runs, self, hot.run, view.head).await?;
         let scope = lineage.scope(ViewMode::Lineage)?;
         let mut shown = scope.pieces.clone();
@@ -102,7 +105,6 @@ impl Engine {
                 None => out.gone.push(name),
             }
         }
-        let epoch = self.lease_epoch(hot.run);
         let holds = self.node.is_none() || epoch.is_some();
         if !same && holds && out.last_visible_ms.is_none() && !(out.latest.is_empty() && out.gone.is_empty()) {
             // The tail is empty, so no seal is coming that would also record this.

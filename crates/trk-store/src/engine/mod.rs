@@ -1576,7 +1576,10 @@ impl MetricStoreV4 for Engine {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
         let epoch = self.lease_epoch(run);
-        self.lost_for(&hot, epoch, self.runs.delete_attempt(run, attempt).await)?;
+        if self.node.is_some() && epoch.is_none() {
+            return self.lost_for(&hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
+        self.lost_for(&hot, epoch, self.runs.delete_attempt_fenced(run, attempt, epoch).await)?;
         self.changed(&hot).await;
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());

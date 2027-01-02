@@ -436,6 +436,15 @@ pub trait RunStoreV4: Send + Sync {
     async fn create_or_join_attempt(&self, run: RunId, new: &NewAttempt) -> Result<AttemptRecord>;
     async fn find_attempt(&self, run: RunId, token: &str) -> Result<Option<AttemptRecord>>;
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()>;
+    /// Like [`Self::delete_attempt`], enforcing `expected_epoch` atomically inside cluster commits.
+    async fn delete_attempt_fenced(
+        &self,
+        run: RunId,
+        attempt: GlobalAttemptId,
+        _expected_epoch: Option<i64>,
+    ) -> Result<()> {
+        self.delete_attempt(run, attempt).await
+    }
     async fn register_writer(&self, run: RunId, spec: &WriterSpec) -> Result<WriterRecord>;
     async fn heartbeat(&self, run: RunId, writer: WriterId, step_finalized: Option<i64>) -> Result<()>;
     async fn intern_metrics(&self, project: ProjectId, specs: &[MetricSpec]) -> Result<Vec<Arc<MetricDef>>>;

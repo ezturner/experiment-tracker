@@ -392,7 +392,24 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
-        self.edit(run, |s| Ok(((), s.plan_delete_attempt(run, attempt)?))).await
+        self.delete_attempt_fenced(run, attempt, None).await
+    }
+
+    async fn delete_attempt_fenced(
+        &self,
+        run: RunId,
+        attempt: GlobalAttemptId,
+        expected_epoch: Option<i64>,
+    ) -> Result<()> {
+        let fence = expected_epoch.map(|e| (run, e));
+        self.write_fenced(fence, |s| {
+            let mut ops = s.plan_delete_attempt(run, attempt)?;
+            if !ops.is_empty() {
+                ops.extend(s.plan_claim(run));
+            }
+            Ok(((), ops))
+        })
+        .await
     }
 
     async fn register_writer(&self, run: RunId, spec: &WriterSpec) -> Result<WriterRecord> {
