@@ -3,9 +3,12 @@
 // Reads take lists of ranges, and a list may well hold one.
 #![allow(clippy::single_range_in_vec_init, clippy::type_complexity)]
 
+pub mod cache_io;
 pub mod catalog;
 pub mod check;
 pub mod cluster;
+pub mod config;
+pub mod copy;
 pub mod engine;
 pub mod events;
 mod health;
@@ -20,9 +23,15 @@ pub mod testing;
 pub mod traits;
 pub mod wire;
 
+pub use cache_io::{CachedBlobStore, NvmeCacheConfig};
+pub use config::{
+    BackendConfig, BackendTags, BlobBackend, CatalogBackend, MetricBackend, Mode, StoreConfig, TableBackend,
+    TraceBackend,
+};
+pub use copy::{CopyReport, copy_store};
 pub use engine::EngineOptions;
 pub use events::{EventBus, StoreEvent};
-pub use store::{Garbage, Mode, Resolved, Store, StoreConfig};
+pub use store::{Garbage, Resolved, Store};
 pub use traits::*;
 
 use trk_core::Error;

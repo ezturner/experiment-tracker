@@ -11,8 +11,11 @@
 //! time even if one operator should compute for longer than that; until it ends it keeps its slot.
 
 mod deadline;
+pub mod engine;
 pub mod guard;
 pub mod tables;
+
+pub use engine::{SqlBackend, SqlCapabilities, SqlConfig, SqlEngine, open};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema};
@@ -164,7 +167,14 @@ impl Sql {
             let names = tables::NAMES.join(", ");
             return Err(Error::Invalid(format!("table '{t}' not found; there are {names}")));
         }
-        let found = self.tables.load(&self.store, request, &checked.tables).await?;
+        let started = Instant::now();
+        let found = tokio::time::timeout(self.limits.time, self.tables.load(&self.store, request, &checked.tables))
+            .await
+            .map_err(|_| late(&self.limits))??;
+        let remaining = self.limits.time.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(late(&self.limits));
+        }
         let (base, limits) = (self.base.clone()?, self.limits);
         let snapshot = found.snapshot;
         let work = apart(move || {
@@ -172,15 +182,30 @@ impl Sql {
             let _slot = slot;
             let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build();
             let runtime = runtime.map_err(|e| Error::Unavailable(format!("cannot start a query: {e}")))?;
-            let deadline = Instant::now() + limits.time;
+            let deadline = Instant::now() + remaining;
             runtime.block_on(async {
                 let run = execute(base, checked.statement, found.tables, limits, deadline);
-                tokio::time::timeout(limits.time, run).await.unwrap_or_else(|_| Err(late(&limits)))
+                tokio::time::timeout(remaining, run).await.unwrap_or_else(|_| Err(late(&limits)))
             })
         });
-        let done = tokio::time::timeout(limits.time + GRACE, work).await;
+        let done = tokio::time::timeout(remaining + GRACE, work).await;
         let (batch, truncated) = done.unwrap_or_else(|_| Err(late(&limits)))?;
         Ok(Answer { batch, snapshot, truncated })
+    }
+}
+
+#[async_trait::async_trait]
+impl SqlEngine for Sql {
+    fn name(&self) -> &'static str {
+        "datafusion"
+    }
+
+    fn capabilities(&self) -> SqlCapabilities {
+        SqlCapabilities { raw_scalars: false, cross_run: false, traces: false, exact_pinned_snapshot: true }
+    }
+
+    async fn query(&self, request: &SqlRequest) -> Result<Answer> {
+        Sql::query(self, request).await
     }
 }
 

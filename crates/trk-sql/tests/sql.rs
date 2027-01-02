@@ -201,3 +201,14 @@ async fn a_runaway_query_ends() {
         assert_eq!(one.await.unwrap().unwrap(), 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_engine_trait_dispatches_to_datafusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path()).await;
+    let engine = trk_sql::open(store, trk_sql::SqlConfig::default()).unwrap();
+    assert_eq!(engine.name(), "datafusion");
+    assert!(engine.capabilities().exact_pinned_snapshot);
+    let ans = engine.query(&ask("SELECT count(*) AS n FROM runs")).await.unwrap();
+    assert_eq!(number(&ans.batch, "n", 0), (RUNS + 6) as f64);
+}

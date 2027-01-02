@@ -352,9 +352,9 @@ async fn the_sample_project_reads_the_same_from_s3() {
     }
     assert!(trk_store::check::integrity(&remote).await.unwrap().problems.is_empty());
     // Seeding again replaces the objects too.
-    let objects = remote.engine().io().list("segments").unwrap().len();
+    let objects = remote.blobs().list("segments").unwrap().len();
     seed::marin(&remote, cfg).await.unwrap();
-    assert_eq!(remote.engine().io().list("segments").unwrap().len(), objects);
+    assert_eq!(remote.blobs().list("segments").unwrap().len(), objects);
     drop(remote);
     c.close().await;
 }
@@ -391,5 +391,35 @@ async fn nodes_share_one_catalog() {
     let late = c.node().await;
     assert_eq!(late.runs.all_runs(ProjectId(1)).await.unwrap().len(), 25);
     drop((nodes, late));
+    c.close().await;
+}
+
+/// P0 regression test: a follower pod that polled a run less than 100 ms ago must still satisfy an
+/// immediate pinned-snapshot read (`?snapshot=<receipt.snapshot>`) without failing with a stale head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_bypasses_follow_throttle_for_explicit_snapshot() {
+    let Some(c) = Cluster::new("follow_snap").await else { return };
+    let writer = c.node().await;
+    let follower = c.node().await;
+    let t = target(&writer, "fast-ryw").await;
+    let snap1 = log(&writer, t, 1, 1.0).await.unwrap().snapshot;
+
+    // Warm the follower's cache (setting its `followed` timestamp to now, inside FOLLOW_MS = 100 ms).
+    let q1 = QueryRequest {
+        metrics: vec![MetricRef::Id(t.loss)],
+        snapshot: Some(snap1),
+        ..QueryRequest::new(QueryKind::Scan)
+    };
+    assert_eq!(follower.query(t.run, &q1).await.unwrap().1.batch.num_rows(), 10);
+
+    // Immediately write batch 2 on the writer and query snapshot 2 on the follower (< 5 ms later).
+    let snap2 = log(&writer, t, 2, 2.0).await.unwrap().snapshot;
+    let q2 = QueryRequest {
+        metrics: vec![MetricRef::Id(t.loss)],
+        snapshot: Some(snap2),
+        ..QueryRequest::new(QueryKind::Scan)
+    };
+    assert_eq!(follower.query(t.run, &q2).await.unwrap().1.batch.num_rows(), 20);
+    drop((writer, follower));
     c.close().await;
 }

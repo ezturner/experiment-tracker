@@ -40,9 +40,15 @@ pub struct Integrity {
 
 /// Rereads every live segment and rebuilds its index and pyramid for comparison.
 pub async fn integrity(store: &Store) -> Result<Integrity> {
+    store.metrics.verify_integrity().await
+}
+
+pub(crate) async fn verify_segments(
+    runs: &std::sync::Arc<dyn RunStoreV4>,
+    io: &std::sync::Arc<dyn BlobStore>,
+) -> Result<Integrity> {
     let mut out = Integrity::default();
-    let io = store.engine().io().clone();
-    for part in store.runs.all_parts().await? {
+    for part in runs.all_parts().await? {
         if part.retired_at.is_some() {
             continue;
         }

@@ -49,7 +49,8 @@ pub async fn run(q: Query) -> Result<bool> {
     }
     let request = SqlRequest { sql: q.what, project: q.project, run: q.run, snapshot: q.snap };
     let start = Instant::now();
-    let a = trk_sql::Sql::new(store).query(&request).await?;
+    let engine = trk_sql::open(store, q.store.sql_config())?;
+    let a = engine.query(&request).await?;
     let took = start.elapsed().as_secs_f64() * 1e3;
     match q.format {
         Format::Tsv => say!("{}", table::tsv(&a.batch).trim_end_matches('\n')),

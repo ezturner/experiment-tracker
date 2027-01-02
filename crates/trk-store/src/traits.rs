@@ -4,15 +4,24 @@
 use crate::catalog::{Op, RunGraph, RunHead};
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use trk_core::{
-    AttemptRecord, BatchV4, Event, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4, ProjectId, ProjectRecord,
-    Receipt, Result, RunId, RunRecordV4, SchemaOrPlacementSpec, Version, ViewMode, Watermarks, WriterId, WriterRecord,
-    WriterSpec,
+    AttemptRecord, BatchV4, Event, FixedCountsSeries, GlobalAttemptId, MetricDef, MetricId, MetricSpec, PieceV4,
+    ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, SchemaOrPlacementSpec, Version, ViewMode,
+    Watermarks, WriterId, WriterRecord, WriterSpec,
     api::{MetricInfo, RunsTableQuery, Test},
+    rollout::{Healthy, Rollout, RolloutInfo, RolloutPage, RolloutQuery, RolloutUpload},
     schema::PrecisionMode,
+    trace::{Flame, Pick, RankTrace, TraceInfo, TraceSummary, TraceUpload},
 };
 
 // ------------------------------------------------------------------------------------- queries
@@ -189,6 +198,118 @@ pub trait MetricStoreV4: Send + Sync {
     /// Publishes finished segments that never went through the WAL (seeders, importers).
     async fn import_segments(&self, seal: SealCommit) -> Result<()>;
     fn stats(&self) -> EngineStats;
+
+    /// Like [`Self::head`], bypassing follower tail-refresh throttling when `min_snapshot` is
+    /// ahead of the locally cached head (guaranteeing read-your-writes across replicas).
+    async fn head_at_least(&self, run: RunId, _min_snapshot: Option<i64>) -> Result<i64> {
+        self.head(run).await
+    }
+
+    /// Streams raw deduplicated `FixedCounts` series in `scope`, paired with canonical writer IDs
+    /// (used by `copy_store` and analytical mirrors).
+    async fn scan_fixed_counts(&self, _scope: &QueryScope) -> Result<Vec<(WriterId, FixedCountsSeries)>> {
+        Ok(vec![])
+    }
+
+    // ---- Optional lifecycle, integrity & live-streaming hooks (default no-op) ----
+
+    fn unsealed(&self) -> Vec<RunId> {
+        vec![]
+    }
+    fn due(&self) -> Vec<RunId> {
+        vec![]
+    }
+    fn needs_compaction(&self, _min_parts: usize) -> Vec<RunId> {
+        vec![]
+    }
+    async fn refresh_live(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn refresh_live_throttled(&self, _min_interval_ms: i64) -> Result<()> {
+        self.refresh_live().await
+    }
+    fn evict_run(&self, _run: RunId) {}
+    async fn renew_leases(&self) -> Result<()> {
+        Ok(())
+    }
+    fn pressure(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+    async fn leave(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn forget(&self, _runs: &[RunId], _files: Vec<String>) -> Result<()> {
+        Ok(())
+    }
+    async fn verify_integrity(&self) -> Result<crate::check::Integrity> {
+        Ok(crate::check::Integrity::default())
+    }
+    fn events(&self) -> Option<Arc<crate::events::EventBus>> {
+        None
+    }
+    async fn notify_remote(&self, _runs: &[RunId]) {}
+    fn initial_wal_offsets(&self) -> BTreeMap<u64, u64> {
+        BTreeMap::new()
+    }
+    async fn tail_wal(
+        &self,
+        _wal_dir: PathBuf,
+        _offsets: &mut BTreeMap<u64, u64>,
+        _evicted: &rustc_hash::FxHashSet<RunId>,
+        _evict_all: bool,
+    ) -> Result<Vec<crate::events::StoreEvent>> {
+        Ok(vec![])
+    }
+}
+
+// -------------------------------------------------------------------------------------- blobs
+
+/// Byte-range access to immutable segment, table, and uploaded run files.
+///
+/// Implemented by local disk (`LocalIo`), cloud object storage (`ObjectIo`: S3/GCS/Azure), and
+/// persistent NVMe caching decorators (`CachedBlobStore`).
+pub trait BlobStore: Send + Sync {
+    /// Reads several ranges, coalescing neighbours into one request each.
+    fn get_ranges(&self, path: &str, ranges: &[Range<u64>]) -> Result<Vec<Bytes>>;
+    fn size(&self, path: &str) -> Result<u64>;
+    /// Local file to stream a large object into. [`BlobStore::publish`] makes it visible.
+    fn staging(&self, path: &str) -> Result<PathBuf>;
+    /// Moves a finished object into place; readers never see it half written.
+    fn publish(&self, staged: &Path, path: &str) -> Result<()>;
+    fn put(&self, path: &str, data: &[u8]) -> Result<()>;
+    /// Returns once these published objects would survive a power cut. Call before committing them
+    /// to the manifest.
+    fn sync(&self, paths: &[&str]) -> Result<()>;
+    /// Deletes objects the manifest no longer mentions. Missing ones are fine.
+    fn remove(&self, paths: &[String]) -> Result<()>;
+    /// Every object below `prefix` with its size and modification time.
+    fn list(&self, prefix: &str) -> Result<Vec<(String, u64, i64)>>;
+    /// `(requests, bytes)` so far.
+    fn counters(&self) -> (u64, u64);
+}
+
+// ----------------------------------------------------------------------------- traces & tables
+
+/// GPU profiler traces (`TraceStoreV4`), decoupled from file formats.
+#[async_trait]
+pub trait TraceStoreV4: Send + Sync {
+    async fn put_trace(&self, run: RunId, upload: TraceUpload) -> Result<TraceInfo>;
+    async fn traces(&self, run: RunId) -> Result<Vec<TraceInfo>>;
+    async fn trace_summary(&self, run: RunId, step: Option<i64>) -> Result<TraceSummary>;
+    async fn trace_flame(&self, run: RunId, step: Option<i64>, target: Pick, reference: Pick) -> Result<Flame>;
+    async fn rank_trace(&self, run: RunId, step: Option<i64>, pick: Pick) -> Result<(String, i64, RankTrace)>;
+}
+
+/// Columnar auxiliary tables & RL rollouts (`TableStoreV4`), decoupled from file formats.
+#[async_trait]
+pub trait TableStoreV4: Send + Sync {
+    async fn put_rollouts(&self, run: RunId, upload: RolloutUpload) -> Result<usize>;
+    async fn rollout_steps(&self, run: RunId) -> Result<Vec<RolloutInfo>>;
+    async fn rollouts(&self, run: RunId, q: &RolloutQuery) -> Result<RolloutPage>;
+    async fn healthy_rollout(&self, run: RunId, step: i64, episode_id: i64) -> Result<Healthy>;
+    async fn export_rollouts(&self, run: RunId, q: &RolloutQuery) -> Result<(i64, Vec<u8>)>;
+    async fn rollout_index(&self, run: RunId) -> Result<Vec<(i64, Rollout)>>;
+    async fn rollout_version(&self, run: RunId) -> Result<i64>;
 }
 
 // ------------------------------------------------------------------------------------- catalog

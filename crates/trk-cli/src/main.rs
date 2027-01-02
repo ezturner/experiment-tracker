@@ -3,7 +3,11 @@
 use clap::{Args, Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 use trk_core::Result;
-use trk_store::{Mode, Store, StoreConfig, check, cluster::S3Config, seed};
+use trk_store::{
+    BlobBackend, CatalogBackend, Mode, NvmeCacheConfig, Store, StoreConfig, check,
+    cluster::{AzureConfig, GcsConfig, S3Config},
+    seed,
+};
 
 /// `println!` that does not panic when the reader, such as `head`, has seen enough.
 macro_rules! say {
@@ -130,12 +134,31 @@ enum StoreCommand {
         #[arg(long, default_value_t = 3600)]
         grace: u64,
     },
+    /// Copy projects, runs, metrics, MoE counts, events, traces and rollouts between two stores.
+    Copy {
+        #[arg(long, value_parser = parse_mode)]
+        from_mode: Mode,
+        #[arg(long)]
+        from_data: PathBuf,
+        #[arg(long, default_value = trk_store::DEFAULT_DATABASE_URL)]
+        from_database_url: String,
+        #[arg(long)]
+        from_database_schema: Option<String>,
+        #[arg(long, value_parser = parse_mode)]
+        to_mode: Mode,
+        #[arg(long)]
+        to_data: PathBuf,
+        #[arg(long, default_value = trk_store::DEFAULT_DATABASE_URL)]
+        to_database_url: String,
+        #[arg(long)]
+        to_database_schema: Option<String>,
+    },
 }
 
 #[derive(Args)]
 struct StoreArgs {
-    /// `file` needs nothing else; `local` keeps the catalog in Postgres; `cluster` also keeps the
-    /// data in S3, so that any number of nodes can serve it.
+    /// `file` needs nothing else; `sqlite` uses embedded SQLite WAL; `local` keeps the catalog in
+    /// Postgres; `cluster` also keeps the data in S3/GCS/Azure, so that any number of nodes can serve it.
     #[arg(long, env = "TRK_MODE", default_value = "local", value_parser = parse_mode)]
     mode: Mode,
     /// Data directory [default: ./data/<mode>].
@@ -143,6 +166,21 @@ struct StoreArgs {
     data: Option<PathBuf>,
     #[arg(long, env = "TRK_DATABASE_URL", default_value = trk_store::DEFAULT_DATABASE_URL, hide_env_values = true)]
     database_url: String,
+    /// Override catalog backend (`file`, `sqlite`, `postgres`, `postgres-cluster`).
+    #[arg(long, env = "TRK_CATALOG_BACKEND", hide_short_help = true)]
+    catalog: Option<String>,
+    /// Explicit path for the SQLite catalog file [default: <data>/catalog.db].
+    #[arg(long, env = "TRK_SQLITE_PATH", hide_short_help = true)]
+    sqlite_path: Option<PathBuf>,
+    /// Override blob backend (`local`, `s3`, `gcs`, `azure`).
+    #[arg(long, env = "TRK_BLOB_BACKEND", hide_short_help = true)]
+    blobs: Option<String>,
+    /// Persistent local NVMe/disk block cache directory for remote object storage.
+    #[arg(long, env = "TRK_NVME_CACHE_DIR", hide_short_help = true)]
+    nvme_cache_dir: Option<PathBuf>,
+    /// Size cap for the persistent NVMe block cache, in MiB [default: 4096].
+    #[arg(long, env = "TRK_NVME_CACHE_MIB", default_value_t = 4096, hide_short_help = true)]
+    nvme_cache_mib: u64,
     /// S3 endpoint of a cluster [default: http://127.0.0.1:9000]. The keys come from TRK_S3_ACCESS_KEY
     /// and TRK_S3_SECRET_KEY.
     #[arg(long, env = "TRK_S3_ENDPOINT")]
@@ -159,15 +197,13 @@ struct StoreArgs {
     /// Memory for decoded tiles, in MiB.
     #[arg(long, env = "TRK_CACHE_MIB", default_value_t = 512, hide_short_help = true)]
     cache_mib: u64,
+    /// SQL query engine (`datafusion`).
+    #[arg(long, env = "TRK_SQL_BACKEND", hide_short_help = true)]
+    sql_backend: Option<String>,
 }
 
 fn parse_mode(s: &str) -> Result<Mode, String> {
-    match s {
-        "file" => Ok(Mode::File),
-        "local" => Ok(Mode::Local),
-        "cluster" => Ok(Mode::Cluster),
-        _ => Err("expected file, local or cluster".into()),
-    }
+    Mode::parse(s).ok_or_else(|| "expected file, sqlite, local or cluster".into())
 }
 
 impl StoreArgs {
@@ -176,14 +212,47 @@ impl StoreArgs {
         let mut cfg = StoreConfig { database_url: self.database_url.clone(), ..StoreConfig::new(self.mode, data) };
         cfg.database_schema = self.database_schema.clone();
         let env = S3Config::from_env();
-        cfg.s3 = S3Config {
+        let s3 = S3Config {
             endpoint: self.s3_endpoint.clone().unwrap_or(env.endpoint),
             bucket: self.s3_bucket.clone().unwrap_or(env.bucket),
             ..env
         };
+        cfg.s3 = s3.clone();
+        if let Some(cat) = &self.catalog {
+            cfg.backends.catalog = match cat.as_str() {
+                "file" => CatalogBackend::File,
+                "sqlite" => CatalogBackend::Sqlite { path: self.sqlite_path.clone() },
+                "postgres" => CatalogBackend::Postgres,
+                "postgres-cluster" | "cluster" => CatalogBackend::PostgresCluster,
+                _ => cfg.backends.catalog,
+            };
+        } else if let Some(path) = &self.sqlite_path
+            && matches!(cfg.backends.catalog, CatalogBackend::Sqlite { .. })
+        {
+            cfg.backends.catalog = CatalogBackend::Sqlite { path: Some(path.clone()) };
+        }
+        if let Some(blobs) = &self.blobs {
+            cfg.backends.blobs = match blobs.as_str() {
+                "local" => BlobBackend::Local,
+                "s3" => BlobBackend::S3(s3),
+                "gcs" => BlobBackend::Gcs(GcsConfig::from_env()),
+                "azure" => BlobBackend::Azure(AzureConfig::from_env()),
+                _ => cfg.backends.blobs,
+            };
+        } else if matches!(cfg.backends.blobs, BlobBackend::S3(_)) {
+            cfg.backends.blobs = BlobBackend::S3(s3);
+        }
+        if let Some(dir) = &self.nvme_cache_dir {
+            cfg.backends.nvme_cache = Some(NvmeCacheConfig { dir: dir.clone(), max_bytes: self.nvme_cache_mib << 20 });
+        }
         cfg.engine.live_ring_bytes = self.live_ring_mib << 20;
         cfg.engine.tile_cache_bytes = self.cache_mib << 20;
         cfg
+    }
+
+    pub(crate) fn sql_config(&self) -> trk_sql::SqlConfig {
+        let _ = &self.sql_backend;
+        trk_sql::SqlConfig::default()
     }
 }
 
@@ -196,8 +265,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve { store, listen, token, web_dir, cors_origin, perfetto_url } => {
             let perfetto = perfetto_url.trim_end_matches('/').to_owned();
-            let options =
-                trk_server::Options { listen, token, web_dir, cors_origin, perfetto, ..trk_server::Options::default() };
+            let options = trk_server::Options {
+                listen,
+                token,
+                web_dir,
+                cors_origin,
+                perfetto,
+                sql: store.sql_config(),
+                ..trk_server::Options::default()
+            };
             trk_server::serve(store.config(), options).await?;
         }
         Command::Query(q) => {
@@ -208,7 +284,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 eprintln!("trk mcp talks JSON-RPC to an agent, not to a terminal; Ctrl-D ends it");
             }
-            let done = trk_mcp::serve(store.config(), project, tokio::io::stdin(), tokio::io::stdout()).await;
+            let done = trk_mcp::serve_with_sql(
+                store.config(),
+                store.sql_config(),
+                project,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            )
+            .await;
             done.map_err(|e| trk_core::Error::Unavailable(format!("the agent is gone: {e}")))?;
         }
         Command::Bench { what: Bench::SeedMarin { store, runs, steps } } => {
@@ -250,6 +333,48 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 mib(bytes),
                 g.in_grace,
                 mib(g.live_bytes)
+            );
+        }
+        Command::Store {
+            what:
+                StoreCommand::Copy {
+                    from_mode,
+                    from_data,
+                    from_database_url,
+                    from_database_schema,
+                    to_mode,
+                    to_data,
+                    to_database_url,
+                    to_database_schema,
+                },
+        } => {
+            let mut src_cfg = StoreConfig {
+                read_only: true,
+                background: false,
+                database_url: from_database_url,
+                database_schema: from_database_schema,
+                ..StoreConfig::new(from_mode, from_data)
+            };
+            let dst_cfg = StoreConfig {
+                background: false,
+                database_url: to_database_url,
+                database_schema: to_database_schema,
+                ..StoreConfig::new(to_mode, to_data)
+            };
+            src_cfg.read_only = true;
+            let src = Store::open(src_cfg).await?;
+            let dst = Store::open(dst_cfg).await?;
+            let report = trk_store::copy_store(&src, &dst).await?;
+            dst.close().await?;
+            say!(
+                "copied {} projects, {} runs, {} scalar points, {} fixed-count rows, {} events, {} traces, {} rollout steps",
+                report.projects,
+                report.runs,
+                report.scalar_points,
+                report.fixed_count_rows,
+                report.events,
+                report.traces,
+                report.rollout_steps
             );
         }
         Command::Sync { spool_dir, server, token, finish, retry_rejected } => {

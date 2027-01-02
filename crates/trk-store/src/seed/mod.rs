@@ -562,7 +562,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let first_writer = store.runs.reserve(IdKind::Writer, 5 * RANKS + small + 1).await? as i32;
     let bigs = Arc::new(bigs(&cfg, runs, first_attempt, first_writer, routing, metrics, names));
 
-    let io = store.engine().io().clone();
+    let io = store.blobs().clone();
     let source = bigs.clone();
     let light = light::Plan {
         project,
@@ -616,7 +616,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     .await?;
 
     let known: HashSet<RunId> = old.iter().copied().collect();
-    for run in store.engine().unsealed().into_iter().filter(|r| known.contains(r)) {
+    for run in store.metrics.unsealed().into_iter().filter(|r| known.contains(r)) {
         // Whatever was logged to the old runs leaves the WAL before they go.
         store.seal(run).await?;
     }
@@ -659,7 +659,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let from = Instant::now();
     let forget = async {
         // The new sample is in place whatever happens here.
-        match store.engine().forget(&old, files).await {
+        match store.metrics.forget(&old, files).await {
             Ok(()) => tracing::debug!("deleting the old files took {:.2?}", from.elapsed()),
             Err(e) => tracing::warn!("files of the old sample are left for `trk store gc`: {e}"),
         }

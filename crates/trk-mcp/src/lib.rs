@@ -26,7 +26,18 @@ pub async fn serve(
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin + Send + 'static,
 ) -> std::io::Result<()> {
-    let tools = Arc::new(tools::Tools::new(source::Source::new(store), project));
+    serve_with_sql(store, trk_sql::SqlConfig::default(), project, input, output).await
+}
+
+/// Like [`serve`], configuring the [`trk_sql::SqlEngine`] backend.
+pub async fn serve_with_sql(
+    store: StoreConfig,
+    sql: trk_sql::SqlConfig,
+    project: Option<String>,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin + Send + 'static,
+) -> std::io::Result<()> {
+    let tools = Arc::new(tools::Tools::new(source::Source::new(store).with_sql(sql), project));
     // The first question need not wait for the store, and a client gets its greeting at once.
     let early = tools.clone();
     let warm = tokio::spawn(async move {

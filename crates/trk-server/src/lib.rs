@@ -46,6 +46,8 @@ pub struct Options {
     pub result_cache_bytes: u64,
     /// Origin of the Perfetto that opens profiles: the public one, or one of your own.
     pub perfetto: String,
+    /// Pluggable SQL engine configuration (defaults to embedded DataFusion).
+    pub sql: trk_sql::SqlConfig,
 }
 
 /// The public Perfetto.
@@ -60,6 +62,7 @@ impl Default for Options {
             cors_origin: vec![],
             result_cache_bytes: 128 << 20,
             perfetto: PERFETTO.into(),
+            sql: trk_sql::SqlConfig::default(),
         }
     }
 }
@@ -68,7 +71,7 @@ pub(crate) struct App {
     pub store: Arc<Store>,
     pub options: Options,
     pub queries: query::Queries,
-    pub sql: trk_sql::Sql,
+    pub sql: Arc<dyn trk_sql::SqlEngine>,
     /// Ingest has its own admission pool, so slow queries never hold up a training job.
     pub ingest: Semaphore,
     /// Long-lived SSE control-plane watch streams have their own bounded pool.
@@ -91,9 +94,13 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let web = options.web_dir.clone();
     let cors = cors(&options);
+    let sql_engine = trk_sql::open(store.clone(), options.sql.clone()).unwrap_or_else(|e| {
+        tracing::error!("falling back to DataFusion SQL engine: {e}");
+        Arc::new(trk_sql::Sql::new(store.clone()))
+    });
     let state: Shared = Arc::new(App {
         queries: query::Queries::new(options.result_cache_bytes, cores.max(4)),
-        sql: trk_sql::Sql::new(store.clone()),
+        sql: sql_engine,
         ingest: Semaphore::new(1024),
         watch_slots: Arc::new(Semaphore::new(2048)),
         watch_clients: parking_lot::Mutex::default(),

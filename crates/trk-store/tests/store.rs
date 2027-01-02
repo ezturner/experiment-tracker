@@ -50,7 +50,8 @@ impl Env {
     }
 }
 
-/// Runs a scenario in file mode, with Postgres at hand in local mode, and with S3 in cluster mode.
+/// Runs a scenario in file, sqlite (when built with `--features sqlite`), local (Postgres), and
+/// cluster (Postgres+S3) modes.
 macro_rules! every_mode {
     ($name:ident, $env:ident, $body:block) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -61,6 +62,8 @@ macro_rules! every_mode {
             }
             let dir = || tempfile::tempdir().unwrap();
             scenario(Env { dir: dir(), pg: None, mode: Mode::File }).await;
+            #[cfg(feature = "sqlite")]
+            scenario(Env { dir: dir(), pg: None, mode: Mode::Sqlite }).await;
             if let Some(pg) = PgSchema::new(stringify!($name)).await {
                 let env = scenario(Env { dir: dir(), pg: Some(pg), mode: Mode::Local }).await;
                 env.pg.unwrap().close().await;
@@ -387,7 +390,7 @@ every_mode!(opening_a_segment_never_waits_for_itself, env, {
     }
     lab.store.seal(lab.run).await.unwrap();
     let part = lab.store.runs.list_parts(lab.run).await.unwrap().remove(0);
-    let io = lab.store.engine().io().clone();
+    let io = lab.store.blobs().clone();
     // Without its pyramid, opening the segment computes it again.
     io.remove(part.sidecar.as_slice()).unwrap();
     let (done, opened) = std::sync::mpsc::channel();
@@ -422,7 +425,7 @@ every_mode!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
     let side = part.sidecar.unwrap();
     let (mut lab, run) = (lab, 0);
     for damage in ["missing", "torn", "flipped"] {
-        let io = lab.store.engine().io().clone();
+        let io = lab.store.blobs().clone();
         let good = io
             .size(&side)
             .and_then(|n| io.get_ranges(&side, std::slice::from_ref(&(0..n))))
@@ -450,7 +453,7 @@ every_mode!(a_missing_or_damaged_pyramid_is_rebuilt, env, {
         let got = lab.ask(lab.run, bands(&lab)).await;
         assert_eq!(got.batch, want.batch, "{damage} {run}");
         if !good.is_empty() {
-            lab.store.engine().io().put(&side, &good).unwrap();
+            lab.store.blobs().put(&side, &good).unwrap();
         }
     }
 });
@@ -523,7 +526,7 @@ every_mode!(a_read_only_store_neither_locks_nor_writes, env, {
     drop(ro);
     let Lab { store, .. } = lab;
     drop(store);
-    let other = if env.pg.is_some() { Mode::File } else { Mode::Local };
+    let other = if env.mode == Mode::File { Mode::Local } else { Mode::File };
     assert!(Store::open(StoreConfig { mode: other, ..env.config() }).await.is_err());
 });
 
@@ -879,4 +882,217 @@ async fn read_only_sync_tail_preserves_all_points_across_unsealed_resumed_attemp
     assert_eq!(health.nans.count, 1, "NaN in unsealed attempt 1 must be detected by reader");
 
     writer.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_store_preserves_scalars_fixed_counts_events_forks_traces_and_rollouts() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src_cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, src_dir.path()) };
+    #[cfg(feature = "sqlite")]
+    let dst_mode = Mode::Sqlite;
+    #[cfg(not(feature = "sqlite"))]
+    let dst_mode = Mode::File;
+    let dst_cfg = StoreConfig { background: false, ..StoreConfig::new(dst_mode, dst_dir.path()) };
+
+    let src = Store::open(src_cfg).await.unwrap();
+    let lab = Lab::new(src.clone(), 2).await;
+    let moe = src.runs.intern_metrics(lab.project, &[MetricSpec::fixed_counts("moe/0/counts")]).await.unwrap()[0].id.0;
+    let schema = src.runs.register_schema(lab.run, &SchemaOrPlacementSpec::Routing { experts: 4 }).await.unwrap();
+    let moved = src
+        .runs
+        .register_schema(lab.run, &SchemaOrPlacementSpec::Placement { logical: vec![2, 0, 3, 1] })
+        .await
+        .unwrap();
+
+    lab.log(lab.key(0, 1), line(0..50, 1.25)).await.unwrap();
+    lab.log(lab.key(1, 1), line(0..50, 2.5)).await.unwrap();
+    let fc = FixedCountsBatch {
+        series: vec![FixedCountsSeries {
+            metric: moe,
+            schema_id: schema,
+            placement_id: moved,
+            width: 4,
+            steps: vec![0, 1],
+            times_ms: vec![NULL, NULL],
+            counts: Counts::U32(vec![10, 20, 30, 40, 1, 2, 3, 4]),
+        }],
+    };
+    src.append_columns(lab.project, lab.run, lab.key(0, 2), ScalarColumns::default(), fc).await.unwrap();
+    src.runs
+        .add_event(
+            lab.run,
+            &trk_core::Event {
+                id: 0,
+                attempt: Some(GlobalAttemptId(lab.attempt)),
+                time_ms: 1234,
+                step: Some(25),
+                kind: "checkpoint".into(),
+                detail: serde_json::json!({"path": "ckpt-25"}),
+            },
+        )
+        .await
+        .unwrap();
+    let child = lab.child("forked", Some(("base", 25))).await;
+    let ca = lab.attempt(child, None).await;
+    let cw = lab.writers(child, 1).await[0];
+    lab.log_to(child, Key { attempt: ca, writer: cw, seq: 1 }, line(26..35, 3.0)).await.unwrap();
+    src.seal(lab.run).await.unwrap();
+    src.seal(child).await.unwrap();
+    src.put_trace(lab.run, profile(25, 3, 4)).await.unwrap();
+    src.put_rollouts(
+        lab.run,
+        RolloutUpload {
+            step: 30,
+            max_tokens: Some(64),
+            episodes: vec![Rollout {
+                episode_id: 1,
+                prompt: "P1".into(),
+                env_id: "math".into(),
+                reward: 1.0,
+                tokens: 12,
+                completion: "answer".into(),
+                verifier: "ok".into(),
+                ..Rollout::default()
+            }],
+        },
+    )
+    .await
+    .unwrap();
+
+    let expected_parent = lab.lineage(lab.run).await;
+    let expected_child = lab.lineage(child).await;
+    let expected_routing = lab
+        .ask(lab.run, QueryRequest { metrics: vec![MetricRef::Id(moe)], ..QueryRequest::new(QueryKind::RoutingSum) })
+        .await
+        .batch;
+
+    let dst = Store::open(dst_cfg).await.unwrap();
+    let report = trk_store::copy_store(&src, &dst).await.unwrap();
+    assert_eq!(report.projects, 1);
+    assert_eq!(report.runs, 2);
+    assert_eq!(report.scalar_points, 109);
+    assert_eq!(report.fixed_count_rows, 2);
+    assert!(report.events >= 1);
+    assert_eq!(report.traces, 1);
+    assert_eq!(report.rollout_steps, 1);
+    src.close().await.unwrap();
+
+    let dst_parent = dst.run("lab", "base").await.unwrap().id;
+    let dst_child = dst.run("lab", "forked").await.unwrap().id;
+    let dst_proj = dst.project("lab").await.unwrap().id;
+    let dst_dict = dst.runs.metrics(dst_proj).await.unwrap();
+    let dst_loss = dst_dict.by_name["loss"].0;
+    let dst_moe = dst_dict.by_name["moe/0/counts"].0;
+
+    let read_line = async |r: RunId| {
+        let q = QueryRequest { metrics: vec![MetricRef::Id(dst_loss)], ..QueryRequest::new(QueryKind::Scan) };
+        let b = dst.query(r, &q).await.unwrap().1.batch;
+        let step = b.column_by_name("step").unwrap().as_primitive::<Int64Type>();
+        let value = b.column_by_name("value").unwrap().as_primitive::<Float64Type>();
+        (0..b.num_rows()).map(|i| (step.value(i), value.value(i))).collect::<Vec<_>>()
+    };
+    assert_eq!(read_line(dst_parent).await, expected_parent);
+    assert_eq!(read_line(dst_child).await, expected_child);
+
+    let got_routing = dst
+        .query(
+            dst_parent,
+            &QueryRequest { metrics: vec![MetricRef::Id(dst_moe)], ..QueryRequest::new(QueryKind::RoutingSum) },
+        )
+        .await
+        .unwrap()
+        .1
+        .batch;
+    assert_eq!(got_routing, expected_routing);
+    assert!(dst.runs.events(dst_parent).await.unwrap().iter().any(|e| e.kind == "checkpoint"));
+    assert_eq!(dst.traces(dst_parent).await.unwrap().len(), 1);
+    assert_eq!(dst.rollouts(dst_parent, &RolloutQuery::default()).await.unwrap().episodes.len(), 1);
+    dst.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nvme_cache_serves_sealed_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.backends.nvme_cache = Some(trk_store::NvmeCacheConfig { dir: cache.path().to_path_buf(), max_bytes: 16 << 20 });
+
+    let lab = Lab::new(Store::open(cfg).await.unwrap(), 2).await;
+    lab.log(lab.key(0, 1), line(0..500, 1.5)).await.unwrap();
+    lab.log(lab.key(1, 1), line(0..500, 3.5)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let first = lab.lineage(lab.run).await;
+    let second = lab.lineage(lab.run).await;
+    assert_eq!(first.len(), 1000);
+    assert_eq!(first, second);
+    assert!(std::fs::read_dir(cache.path()).unwrap().count() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_json_rejects_mismatched_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let store = Store::open(cfg).await.unwrap();
+    store.close().await.unwrap();
+    drop(store);
+
+    let mut mismatch = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    mismatch.backends.catalog = trk_store::CatalogBackend::Sqlite { path: None };
+    let err = Store::open(mismatch).await.err().expect("mismatched backend must fail");
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_read_only_opens_in_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dir.path()) };
+    {
+        let lab = Lab::new(Store::open(cfg.clone()).await.unwrap(), 1).await;
+        lab.log(lab.key(0, 1), line(0..20, 2.0)).await.unwrap();
+        lab.store.close().await.unwrap();
+    }
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_res = Store::open(StoreConfig { read_only: true, ..cfg }).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ro = ro_res.expect("read-only SQLite store must open even when directory is read-only");
+    let run = ro.run("lab", "base").await.unwrap().id;
+    let q = QueryRequest { metrics: vec![MetricRef::Id(1)], ..QueryRequest::new(QueryKind::Scan) };
+    assert_eq!(ro.query(run, &q).await.unwrap().1.batch.num_rows(), 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_honors_snapshot_retention_and_rejects_straddling_fork_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    let lab = Lab::new(Store::open(cfg).await.unwrap(), 1).await;
+    for seq in 1..=4 {
+        lab.log(lab.key(0, seq), line(0..10, seq as f64)).await.unwrap();
+        lab.store.seal(lab.run).await.unwrap();
+    }
+    assert!(lab.store.metrics.needs_compaction(3).is_empty());
+    assert_eq!(lab.store.metrics.compact(lab.run, 3).await.unwrap(), 0);
+
+    let parts = lab.store.runs.list_parts(lab.run).await.unwrap();
+    assert_eq!(parts.len(), 4);
+    let _child = lab.child("pinned-child", Some(("base", 5))).await;
+    let child_id = lab.store.run("lab", "pinned-child").await.unwrap().id;
+    lab.store.runs.pin_fork_lineage(lab.run, child_id, parts[1].rev_hi).await.unwrap();
+    let bad_swap = trk_store::CompactionSwap {
+        add: vec![trk_store::SegmentPart {
+            path: "segments/fake-straddle.parquet".into(),
+            run: lab.run,
+            attempt: GlobalAttemptId(lab.attempt),
+            rev_lo: parts[0].rev_lo,
+            rev_hi: parts[3].rev_hi,
+            ..parts[0].clone()
+        }],
+        retire: parts.iter().map(|p| p.path.clone()).collect(),
+        snapshot_floor: parts[3].rev_hi,
+    };
+    let err = lab.store.runs.commit_compaction(lab.run, &bad_swap).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    lab.store.close().await.unwrap();
 }

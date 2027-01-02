@@ -61,11 +61,19 @@ pub struct EngineOptions {
     /// Seal a run once its live tail reaches this size or age.
     pub seal_bytes: usize,
     pub seal_age_ms: i64,
+    /// Minimum age before background compaction may drop superseded rows and advance `snapshot_floor`.
+    pub snapshot_retention: std::time::Duration,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { live_ring_bytes: 1 << 30, tile_cache_bytes: 512 << 20, seal_bytes: 64 << 20, seal_age_ms: 5 * 60_000 }
+        Self {
+            live_ring_bytes: 1 << 30,
+            tile_cache_bytes: 512 << 20,
+            seal_bytes: 64 << 20,
+            seal_age_ms: 5 * 60_000,
+            snapshot_retention: std::time::Duration::from_secs(3600),
+        }
     }
 }
 
@@ -231,7 +239,7 @@ pub struct Engine {
     /// Distinguishes files written in the same millisecond.
     serial: AtomicU64,
     /// Signalled when the live ring passes its soft limit.
-    pub pressure: Notify,
+    pub pressure: Arc<Notify>,
     events: Arc<EventBus>,
     /// Initial valid byte offsets of WAL files replayed at startup (used by read-only tailing).
     initial_wal_offsets: RwLock<BTreeMap<u64, u64>>,
@@ -273,7 +281,7 @@ impl Engine {
             seals: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
             serial: AtomicU64::new(0),
-            pressure: Notify::new(),
+            pressure: Arc::new(Notify::new()),
             events: Arc::new(EventBus::new()),
             initial_wal_offsets: RwLock::default(),
             last_live_refresh_ms: AtomicI64::new(0),
@@ -384,7 +392,7 @@ impl Engine {
             let before = h.head();
             // Force immediate follow instead of waiting FOLLOW_MS.
             *h.followed.lock().await = 0;
-            match self.follow(node, &h).await {
+            match self.follow(node, &h, true).await {
                 Ok(true) => {
                     let after = h.head();
                     if after > before {
@@ -538,11 +546,17 @@ impl Engine {
 
     /// The in-memory state of a run, loaded from the catalog on first use.
     pub async fn hot(&self, run: RunId) -> Result<Arc<Hot>> {
-        if let Some(h) = self.current(run).await? {
+        self.hot_at_least(run, None).await
+    }
+
+    /// Like [`Self::hot`], bypassing the follower `FOLLOW_MS` throttle if the locally cached
+    /// `head()` is behind `min_snapshot` (ensuring read-your-writes across cluster replicas).
+    pub async fn hot_at_least(&self, run: RunId, min_snapshot: Option<i64>) -> Result<Arc<Hot>> {
+        if let Some(h) = self.current(run, min_snapshot).await? {
             return Ok(h);
         }
         let _guard = self.loading.lock().await;
-        if let Some(h) = self.current(run).await? {
+        if let Some(h) = self.current(run, min_snapshot).await? {
             return Ok(h);
         }
         self.evict(run);
@@ -554,7 +568,7 @@ impl Engine {
             };
             // Between the catalog and the log another node may have sealed. Then neither has the
             // batches that moved, and both must be read again.
-            if self.follow(node, &hot).await? {
+            if self.follow(node, &hot, true).await? {
                 self.keep(&hot);
                 return Ok(hot);
             }
@@ -564,7 +578,7 @@ impl Engine {
     }
 
     /// What is in memory, if it is up to date.
-    async fn current(&self, run: RunId) -> Result<Option<Arc<Hot>>> {
+    async fn current(&self, run: RunId, min_snapshot: Option<i64>) -> Result<Option<Arc<Hot>>> {
         let Some(hot) = self.hot.read().get(&run).cloned() else { return Ok(None) };
         hot.used.store(crate::now_ms(), Relaxed);
         let Some(node) = &self.node else { return Ok(Some(hot)) };
@@ -575,16 +589,21 @@ impl Engine {
         if node.holds(run) {
             return Ok(Some(hot));
         }
+        let force = min_snapshot.is_some_and(|want| hot.head() < want);
+        if force {
+            // Sync remote catalog first in case a seal or attempt creation advanced the manifest.
+            self.runs.sync().await?;
+        }
         if hot.version != self.runs.manifest_version(run).await? {
             return Ok(None);
         }
-        Ok(self.follow(node, &hot).await?.then_some(hot))
+        Ok(self.follow(node, &hot, force).await?.then_some(hot))
     }
 
     /// Adds the batches other nodes committed. `false` if some of them have moved into segments.
-    async fn follow(&self, node: &Node, hot: &Hot) -> Result<bool> {
+    async fn follow(&self, node: &Node, hot: &Hot, force: bool) -> Result<bool> {
         let mut followed = hot.followed.lock().await;
-        if crate::now_ms() - *followed < FOLLOW_MS {
+        if !force && crate::now_ms() - *followed < FOLLOW_MS {
             return Ok(true);
         }
         let (applied, covered) = {
@@ -1263,6 +1282,13 @@ impl MetricStoreV4 for Engine {
     async fn head(&self, run: RunId) -> Result<i64> {
         Ok(self.hot(run).await?.head())
     }
+    async fn head_at_least(&self, run: RunId, min_snapshot: Option<i64>) -> Result<i64> {
+        Ok(self.hot_at_least(run, min_snapshot).await?.head())
+    }
+    async fn scan_fixed_counts(&self, scope: &QueryScope) -> Result<Vec<(WriterId, trk_core::FixedCountsSeries)>> {
+        let plan = self.plan(scope).await?;
+        blocking(move || plan.scan_fixed_counts()).await
+    }
     async fn watermarks(&self, run: RunId) -> Result<Watermarks> {
         Ok(self.hot(run).await?.watermarks())
     }
@@ -1341,5 +1367,57 @@ impl MetricStoreV4 for Engine {
             range_bytes,
             tile_cache_bytes: self.cache.weighted_size(),
         }
+    }
+
+    fn unsealed(&self) -> Vec<RunId> {
+        Engine::unsealed(self)
+    }
+    fn due(&self) -> Vec<RunId> {
+        Engine::due(self)
+    }
+    fn needs_compaction(&self, min_parts: usize) -> Vec<RunId> {
+        Engine::needs_compaction(self, min_parts)
+    }
+    async fn refresh_live(&self) -> Result<()> {
+        Engine::refresh_live(self).await
+    }
+    async fn refresh_live_throttled(&self, min_interval_ms: i64) -> Result<()> {
+        Engine::refresh_live_throttled(self, min_interval_ms).await
+    }
+    fn evict_run(&self, run: RunId) {
+        Engine::evict_run(self, run)
+    }
+    async fn renew_leases(&self) -> Result<()> {
+        Engine::renew(self).await
+    }
+    fn pressure(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.pressure.clone())
+    }
+    async fn leave(&self) -> Result<()> {
+        Engine::leave(self).await
+    }
+    async fn forget(&self, runs: &[RunId], files: Vec<String>) -> Result<()> {
+        Engine::forget(self, runs, files).await
+    }
+    async fn verify_integrity(&self) -> Result<crate::check::Integrity> {
+        crate::check::verify_segments(&self.runs, &self.io).await
+    }
+    fn events(&self) -> Option<Arc<EventBus>> {
+        Some(self.events.clone())
+    }
+    async fn notify_remote(&self, runs: &[RunId]) {
+        Engine::notify_remote(self, runs).await
+    }
+    fn initial_wal_offsets(&self) -> BTreeMap<u64, u64> {
+        Engine::initial_wal_offsets(self)
+    }
+    async fn tail_wal(
+        &self,
+        wal_dir: PathBuf,
+        offsets: &mut BTreeMap<u64, u64>,
+        evicted: &FxHashSet<RunId>,
+        evict_all: bool,
+    ) -> Result<Vec<StoreEvent>> {
+        Engine::tail_wal(self, wal_dir, offsets, evicted, evict_all).await
     }
 }

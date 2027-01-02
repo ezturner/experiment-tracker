@@ -1,4 +1,4 @@
-//! Segments in S3 or anything that speaks its protocol.
+//! Segments in S3, Google Cloud Storage, Azure Blob Storage, or any compatible object store.
 
 use crate::engine::io::SegmentIo;
 use bytes::Bytes;
@@ -10,6 +10,8 @@ use object_store::{
     path::Path as Key,
     signer::Signer,
 };
+#[cfg(feature = "cloud-storage")]
+use object_store::{azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder};
 use std::{
     fs::File,
     future::Future,
@@ -122,6 +124,105 @@ impl S3Config {
     }
 }
 
+/// Google Cloud Storage bucket configuration.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct GcsConfig {
+    pub bucket: String,
+    pub service_account: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for GcsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GcsConfig(gs://{})", self.bucket)
+    }
+}
+
+impl GcsConfig {
+    pub fn from_env() -> Self {
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self {
+            bucket: get("TRK_GCS_BUCKET").unwrap_or_default(),
+            service_account: get("TRK_GCS_SERVICE_ACCOUNT").or_else(|| get("GOOGLE_APPLICATION_CREDENTIALS")),
+            endpoint: get("TRK_GCS_ENDPOINT"),
+        }
+    }
+
+    #[cfg(feature = "cloud-storage")]
+    fn client(&self) -> Result<Arc<dyn ObjectStore>> {
+        if self.bucket.is_empty() {
+            return Err(Error::Invalid("GCS bucket name (TRK_GCS_BUCKET) is required".into()));
+        }
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let retry = RetryConfig { max_retries: 5, retry_timeout: Duration::from_secs(30), ..RetryConfig::default() };
+        let mut b = GoogleCloudStorageBuilder::from_env().with_bucket_name(&self.bucket).with_retry(retry);
+        if let Some(sa) = &self.service_account {
+            b = b.with_service_account_path(sa);
+        }
+        if let Some(ep) = &self.endpoint {
+            let plain = ep.starts_with("http://");
+            b = b.with_url(ep).with_client_options(
+                ClientOptions::new().with_allow_http(plain).with_connect_timeout(Duration::from_secs(5)),
+            );
+        }
+        let store = b.build().map_err(|e| Error::Invalid(format!("GCS settings: {e}")))?;
+        Ok(Arc::new(store))
+    }
+}
+
+/// Azure Blob Storage container configuration.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AzureConfig {
+    pub account: String,
+    pub container: String,
+    pub access_key: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for AzureConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AzureConfig({}/{})", self.account, self.container)
+    }
+}
+
+impl AzureConfig {
+    pub fn from_env() -> Self {
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self {
+            account: get("TRK_AZURE_ACCOUNT").or_else(|| get("AZURE_STORAGE_ACCOUNT_NAME")).unwrap_or_default(),
+            container: get("TRK_AZURE_CONTAINER").unwrap_or_default(),
+            access_key: get("TRK_AZURE_ACCESS_KEY").or_else(|| get("AZURE_STORAGE_ACCOUNT_KEY")),
+            endpoint: get("TRK_AZURE_ENDPOINT"),
+        }
+    }
+
+    #[cfg(feature = "cloud-storage")]
+    fn client(&self) -> Result<Arc<dyn ObjectStore>> {
+        if self.container.is_empty() {
+            return Err(Error::Invalid("Azure container name (TRK_AZURE_CONTAINER) is required".into()));
+        }
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let retry = RetryConfig { max_retries: 5, retry_timeout: Duration::from_secs(30), ..RetryConfig::default() };
+        let mut b = MicrosoftAzureBuilder::from_env().with_container_name(&self.container).with_retry(retry);
+        if !self.account.is_empty() {
+            b = b.with_account(&self.account);
+        }
+        if let Some(key) = &self.access_key {
+            b = b.with_access_key(key);
+        }
+        if let Some(ep) = &self.endpoint {
+            let plain = ep.starts_with("http://");
+            b = b.with_endpoint(ep.clone()).with_client_options(
+                ClientOptions::new().with_allow_http(plain).with_connect_timeout(Duration::from_secs(5)),
+            );
+        }
+        let store = b.build().map_err(|e| Error::Invalid(format!("Azure settings: {e}")))?;
+        Ok(Arc::new(store))
+    }
+}
+
 fn s3_err(what: &'static str) -> impl Fn(object_store::Error) -> Error {
     crate::io_err(what)
 }
@@ -129,7 +230,7 @@ fn s3_err(what: &'static str) -> impl Fn(object_store::Error) -> Error {
 /// The bucket, and what was read from it so far.
 #[derive(Clone)]
 struct Bucket {
-    store: Arc<AmazonS3>,
+    store: Arc<dyn ObjectStore>,
     requests: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
 }
@@ -174,26 +275,15 @@ impl ObjectIo {
     /// Connects and creates the bucket if there is none. `scratch` holds files until they are uploaded,
     /// `cache` is the memory for blocks read.
     pub fn open(cfg: &S3Config, prefix: &str, scratch: &Path, cache: u64) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .thread_name("trk-s3")
-            .enable_all()
-            .build()
-            .map_err(crate::io_err("start the S3 threads"))?;
-        let io = Self {
-            bucket: Bucket { store: Arc::new(cfg.client()?), requests: Arc::default(), bytes: Arc::default() },
-            prefix: prefix.into(),
-            runtime: Some(runtime),
-            scratch: Scratch::new(scratch)?,
-            blocks: Cache::builder().max_capacity(cache).weigher(|_, b: &Bytes| b.len() as u32 + 64).build(),
-        };
-        let (store, endpoint, bucket) = (io.store(), cfg.endpoint.clone(), cfg.bucket.clone());
+        let s3 = Arc::new(cfg.client()?);
+        let io = Self::from_store(s3.clone(), prefix, scratch, cache)?;
+        let (endpoint, bucket) = (cfg.endpoint.clone(), cfg.bucket.clone());
         io.wait(async move {
-            let first = store.list(Some(&Key::from("trk-probe"))).next().await;
+            let first = s3.list(Some(&Key::from("trk-probe"))).next().await;
             let Some(Err(e)) = first else { return Ok(()) };
             // Whatever the reason, creating the bucket gives the clearest answer.
             tracing::debug!("listing bucket '{bucket}': {e}");
-            create(&store, &bucket).await.map_err(|why| {
+            create(&s3, &bucket).await.map_err(|why| {
                 tracing::error!("S3 at {endpoint}: {why}");
                 Error::Unavailable(format!(
                     "cannot use bucket '{bucket}' at {endpoint}; start one with `docker compose --profile cluster up \
@@ -204,7 +294,35 @@ impl ObjectIo {
         Ok(io)
     }
 
-    fn store(&self) -> Arc<AmazonS3> {
+    #[cfg(feature = "cloud-storage")]
+    pub fn open_gcs(cfg: &GcsConfig, prefix: &str, scratch: &Path, cache: u64) -> Result<Self> {
+        let store = cfg.client()?;
+        Self::from_store(store, prefix, scratch, cache)
+    }
+
+    #[cfg(feature = "cloud-storage")]
+    pub fn open_azure(cfg: &AzureConfig, prefix: &str, scratch: &Path, cache: u64) -> Result<Self> {
+        let store = cfg.client()?;
+        Self::from_store(store, prefix, scratch, cache)
+    }
+
+    fn from_store(store: Arc<dyn ObjectStore>, prefix: &str, scratch: &Path, cache: u64) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("trk-obj")
+            .enable_all()
+            .build()
+            .map_err(crate::io_err("start the object-store threads"))?;
+        Ok(Self {
+            bucket: Bucket { store, requests: Arc::default(), bytes: Arc::default() },
+            prefix: prefix.into(),
+            runtime: Some(runtime),
+            scratch: Scratch::new(scratch)?,
+            blocks: Cache::builder().max_capacity(cache).weigher(|_, b: &Bytes| b.len() as u32 + 64).build(),
+        })
+    }
+
+    fn store(&self) -> Arc<dyn ObjectStore> {
         self.bucket.store.clone()
     }
 

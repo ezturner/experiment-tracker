@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+sqlite = ["sqlx/sqlite"]
+cloud-storage = ["object_store/gcp-base", "object_store/azure-base"]
+
 [dependencies]
 trk-core = { workspace = true, features = ["zstd"] }
 arrow-array.workspace = true

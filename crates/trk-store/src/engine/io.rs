@@ -1,6 +1,7 @@
 //! Byte-range access to immutable segment files.
 
 use crate::io_err;
+pub use crate::traits::BlobStore as SegmentIo;
 use bytes::Bytes;
 use parquet::file::reader::{ChunkReader, Length};
 use rayon::prelude::*;
@@ -13,27 +14,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 use trk_core::Result;
-
-/// Where segments live. Modes 1 and 2 use the local disk; Mode 3 plugs in object storage here.
-pub trait SegmentIo: Send + Sync {
-    /// Reads several ranges, coalescing neighbours into one request each.
-    fn get_ranges(&self, path: &str, ranges: &[Range<u64>]) -> Result<Vec<Bytes>>;
-    fn size(&self, path: &str) -> Result<u64>;
-    /// Local file to stream a large object into. [`SegmentIo::publish`] makes it visible.
-    fn staging(&self, path: &str) -> Result<PathBuf>;
-    /// Moves a finished object into place; readers never see it half written.
-    fn publish(&self, staged: &Path, path: &str) -> Result<()>;
-    fn put(&self, path: &str, data: &[u8]) -> Result<()>;
-    /// Returns once these published objects would survive a power cut. Call before committing them
-    /// to the manifest.
-    fn sync(&self, paths: &[&str]) -> Result<()>;
-    /// Deletes objects the manifest no longer mentions. Missing ones are fine.
-    fn remove(&self, paths: &[String]) -> Result<()>;
-    /// Every object below `prefix` with its size and modification time.
-    fn list(&self, prefix: &str) -> Result<Vec<(String, u64, i64)>>;
-    /// `(requests, bytes)` so far.
-    fn counters(&self) -> (u64, u64);
-}
 
 /// Ranges closer than this are fetched together: a skipped gap costs less than a round trip.
 const GAP: u64 = 64 << 10;

@@ -199,7 +199,7 @@ pub struct State {
 }
 
 /// Next free ids. Either one process owns the store, or nodes plan one at a time and record this.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Next {
     pub project: i64,
     pub run: i64,
@@ -855,6 +855,7 @@ impl State {
 
     pub fn plan_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<Vec<Op>> {
         let entry = self.entry(run)?;
+        let pins = self.fork_pins(run)?;
         let mut ops: Vec<Op> = swap.add.iter().cloned().map(Op::Part).collect();
         let now = now_ms();
         for path in &swap.retire {
@@ -866,7 +867,17 @@ impl State {
                 _ => return Err(Error::Conflict("a segment being compacted is already retired".into())),
             }
         }
+        // Validate atomically that no live fork pin was added after compaction started that
+        // straddles any merged output segment. (Segments strictly after a pin may compact
+        // independently because `query.rs` preserves pinned snapshots across earlier segments.)
         let floor = entry.head.snapshot_floor.max(swap.snapshot_floor);
+        for &pin in &pins {
+            for added in &swap.add {
+                if added.rev_lo <= pin && pin < added.rev_hi {
+                    return Err(Error::Conflict(format!("compaction output straddles fork pin at snapshot {pin}")));
+                }
+            }
+        }
         ops.push(Op::Head { run, head: RunHead { snapshot_floor: floor, ..entry.head } });
         Ok(ops)
     }

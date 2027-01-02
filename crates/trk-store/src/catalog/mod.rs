@@ -6,6 +6,8 @@
 
 pub mod file;
 pub mod pg;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod state;
 
 use crate::traits::*;
@@ -26,20 +28,37 @@ pub enum Missed {
     Everything(Box<State>),
 }
 
-/// The right to commit next. Other nodes wait until this is committed or dropped.
+/// Optimistic turn token for a shared catalog write.
+///
+/// Reading missed commits happens without holding the global `trk_instance` lock; the commit
+/// verifies `expected_seq` under lock and asks [`Catalog::write`] to re-plan if another node
+/// committed in between.
 pub struct Turn {
-    pub tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub expected_seq: i64,
     pub missed: Missed,
+}
+
+/// Result of a journal commit attempt.
+pub enum CommitOutcome {
+    Committed,
+    /// Another node advanced the shared catalog before we acquired the commit lock; apply these
+    /// missed changes and re-plan.
+    Retry(Missed),
 }
 
 /// Commits a list of upserts atomically. Returning `Ok` means they survive a crash.
 #[async_trait]
 pub trait Journal: Send + Sync {
-    /// Waits for this node's turn to write. `None` when nobody else can.
+    /// Reads any missed remote changes before planning a write. `None` when nobody else can write.
     async fn turn(&self) -> Result<Option<Turn>> {
         Ok(None)
     }
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()>;
+    /// Optimistic commit hook; shared journals override this to verify `expected_seq` under lock.
+    async fn try_commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<CommitOutcome> {
+        self.commit(turn, ops).await?;
+        Ok(CommitOutcome::Committed)
+    }
     /// Whether other nodes write to the same catalog.
     fn shared(&self) -> bool {
         false
@@ -212,39 +231,64 @@ impl Catalog {
 
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes
     /// away mid-commit, memory still ends up matching what the journal accepted.
-    async fn write<T: Send + 'static>(&self, plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
-        let guard = self.writer.clone().lock_owned().await;
-        let mut turn = self.inner.journal.turn().await?;
-        if let Some(t) = &mut turn {
-            self.inner.take(std::mem::replace(&mut t.missed, Missed::Nothing));
+    async fn write<T: Send + 'static>(&self, mut plan: impl FnMut(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
+        let mut guard = self.writer.clone().lock_owned().await;
+        for _ in 0..32 {
+            let mut turn = self.inner.journal.turn().await?;
+            if let Some(t) = &mut turn {
+                self.inner.take(std::mem::replace(&mut t.missed, Missed::Nothing));
+            }
+            let (out, ops, next_before) = {
+                let mut state = self.inner.state.write();
+                let next_before = state.next;
+                let (out, mut ops) = plan(&mut state)?;
+                if turn.is_some() && !ops.is_empty() && state.next != next_before {
+                    ops.push(Op::Next(state.next));
+                }
+                (out, ops, next_before)
+            };
+            if ops.is_empty() {
+                return Ok(out);
+            }
+            let inner = self.inner.clone();
+            let task = tokio::spawn(async move {
+                let ops = Arc::new(ops);
+                match inner.journal.try_commit(turn, ops.clone()).await {
+                    Ok(CommitOutcome::Committed) => {
+                        {
+                            let mut state = inner.state.write();
+                            Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
+                        }
+                        if let Err(e) = inner.journal.applied(&inner.state).await {
+                            tracing::warn!("catalog compaction failed and will be retried: {e}");
+                        }
+                        Ok((guard, None))
+                    }
+                    Ok(CommitOutcome::Retry(missed)) => {
+                        {
+                            let mut state = inner.state.write();
+                            state.next = next_before;
+                        }
+                        inner.take(missed);
+                        Ok((guard, Some(())))
+                    }
+                    Err(e) => {
+                        {
+                            let mut state = inner.state.write();
+                            state.next = next_before;
+                        }
+                        Err(e)
+                    }
+                }
+            });
+            let (returned_guard, retry) =
+                task.await.map_err(|_| Error::Unavailable("catalog commit was interrupted".into()))??;
+            guard = returned_guard;
+            if retry.is_none() {
+                return Ok(out);
+            }
         }
-        let (out, ops) = {
-            let mut state = self.inner.state.write();
-            let (out, mut ops) = plan(&mut state)?;
-            if turn.is_some() && !ops.is_empty() {
-                ops.push(Op::Next(state.next));
-            }
-            (out, ops)
-        };
-        if ops.is_empty() {
-            return Ok(out);
-        }
-        let inner = self.inner.clone();
-        let task = tokio::spawn(async move {
-            let _guard = guard;
-            let ops = Arc::new(ops);
-            inner.journal.commit(turn, ops.clone()).await?;
-            {
-                let mut state = inner.state.write();
-                Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
-            }
-            if let Err(e) = inner.journal.applied(&inner.state).await {
-                tracing::warn!("catalog compaction failed and will be retried: {e}");
-            }
-            Ok::<_, Error>(())
-        });
-        task.await.map_err(|_| Error::Unavailable("catalog commit was interrupted".into()))??;
-        Ok(out)
+        Err(Error::Conflict("shared catalog kept changing; retry shortly".into()))
     }
 
     fn read<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
@@ -346,7 +390,7 @@ impl RunStoreV4 for Catalog {
     async fn heartbeat(&self, run: RunId, writer: WriterId, step_finalized: Option<i64>) -> Result<()> {
         let op = self.inner.state.write().heartbeat(run, writer, step_finalized)?;
         match op {
-            Some(op) => self.write(|_| Ok(((), vec![op]))).await,
+            Some(op) => self.write(|_| Ok(((), vec![op.clone()]))).await,
             None => Ok(()),
         }
     }
@@ -496,7 +540,7 @@ impl RunStoreV4 for Catalog {
 
     async fn import(&self, ops: Vec<Op>) -> Result<()> {
         self.write(|s| {
-            let mut ops = ops;
+            let mut ops = ops.clone();
             for op in &mut ops {
                 if let Op::Event { event, .. } = op {
                     event.id = s.next.event;

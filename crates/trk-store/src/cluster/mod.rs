@@ -17,17 +17,14 @@
 
 mod objects;
 
-pub use objects::{ObjectIo, S3Config};
+pub use objects::{AzureConfig, GcsConfig, ObjectIo, S3Config};
 
 use crate::{
-    catalog::{Journal, Missed, Op, RunHead, State, Turn, pg},
-    engine::{
-        Engine,
-        wal::{self, Body, Counters, Job, Outcome},
-    },
+    catalog::{CommitOutcome, Journal, Missed, Op, RunHead, State, Turn, pg},
+    engine::wal::{self, Body, Counters, Job, Outcome},
     events::EventBus,
     now_ms,
-    traits::{LiveSummary, RunStoreV4, SegmentPart},
+    traits::{LiveSummary, MetricStoreV4, RunStoreV4, SegmentPart},
 };
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -489,16 +486,41 @@ impl Journal for Shared {
         if self.read_only {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
-        let mut tx = self.node.pool.begin().await.map_err(db)?;
-        let newest = newest(&mut tx, "FOR UPDATE").await?;
-        let missed = self.fetch(&mut tx, newest).await?;
-        Ok(Some(Turn { tx, missed }))
+        // Read missed commits without locking `trk_instance` globally so planning and no-op
+        // idempotent checks never contend with other nodes.
+        let mut conn = self.node.pool.acquire().await.map_err(db)?;
+        let expected_seq = newest(&mut conn, "").await?;
+        let missed = if expected_seq == self.seen.load(Relaxed) {
+            Missed::Nothing
+        } else {
+            drop(conn);
+            let mut tx = self.node.pool.begin().await.map_err(db)?;
+            snapshot(&mut tx).await?;
+            let newest = newest(&mut tx, "").await?;
+            let missed = self.fetch(&mut tx, newest).await?;
+            return Ok(Some(Turn { expected_seq: newest, missed }));
+        };
+        Ok(Some(Turn { expected_seq, missed }))
     }
 
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
-        let Some(Turn { mut tx, .. }) = turn else {
+        match self.try_commit(turn, ops).await? {
+            CommitOutcome::Committed => Ok(()),
+            CommitOutcome::Retry(_) => Err(Error::Conflict("shared catalog changed during commit".into())),
+        }
+    }
+
+    async fn try_commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<CommitOutcome> {
+        let Some(Turn { expected_seq, .. }) = turn else {
             return Err(Error::Unavailable("a shared catalog commits in turns".into()));
         };
+        let mut tx = self.node.pool.begin().await.map_err(db)?;
+        let current = newest(&mut tx, "FOR UPDATE").await?;
+        if current != expected_seq {
+            let missed = self.fetch(&mut tx, current).await?;
+            drop(tx);
+            return Ok(CommitOutcome::Retry(missed));
+        }
         self.node.check(&mut tx, &ops).await?;
         pg::write_ops(&mut tx, &ops).await?;
         let heads = ops.iter().filter_map(|op| match op {
@@ -519,11 +541,13 @@ impl Journal for Shared {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        sqlx::query("DELETE FROM trk_catalog_log WHERE seq <= $1")
-            .bind(seq - LOG_ENTRIES)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        if seq % 64 == 0 {
+            sqlx::query("DELETE FROM trk_catalog_log WHERE seq <= $1")
+                .bind(seq - LOG_ENTRIES)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
         sqlx::query("SELECT pg_notify(current_schema(), $1)")
             .bind(&self.node.id)
             .execute(&mut *tx)
@@ -532,7 +556,7 @@ impl Journal for Shared {
         tx.commit().await.map_err(db)?;
         // Had the answer got lost, this commit would come back as one that was missed.
         self.seen.store(seq, Relaxed);
-        Ok(())
+        Ok(CommitOutcome::Committed)
     }
 
     async fn missed(&self) -> Result<Missed> {
@@ -610,7 +634,7 @@ pub(crate) async fn notify_live_loop(node: Weak<Node>) {
 
 /// Applies the commits of other nodes as they are announced, and asks every other second in case an
 /// announcement got lost.
-pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, engine: Weak<Engine>, pool: PgPool) {
+pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, metrics: Weak<dyn MetricStoreV4>, pool: PgPool) {
     let mut listener = None;
     loop {
         if listener.is_none() {
@@ -635,13 +659,13 @@ pub(crate) async fn listen(runs: Weak<dyn RunStoreV4>, engine: Weak<Engine>, poo
         }
         let Some(runs) = runs.upgrade() else { return };
         if let Some(payload) = live_payload {
-            if let Some(engine) = engine.upgrade() {
+            if let Some(metrics) = metrics.upgrade() {
                 let ids: Vec<RunId> = if payload == "*" {
                     vec![]
                 } else {
                     payload.split(',').filter_map(|s| s.parse::<i64>().ok().map(RunId)).collect()
                 };
-                engine.notify_remote(&ids).await;
+                metrics.notify_remote(&ids).await;
             }
             continue;
         }

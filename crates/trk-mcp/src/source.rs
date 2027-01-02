@@ -7,7 +7,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 use trk_core::Result;
-use trk_sql::Sql;
+use trk_sql::{Sql, SqlConfig, SqlEngine};
 use trk_store::{Mode, Store, StoreConfig};
 
 /// Opening costs about as much as a slow query, so what was read this recently still counts as new.
@@ -20,13 +20,14 @@ type Stamp = Vec<(std::ffi::OsString, u64, Option<SystemTime>)>;
 
 pub struct Opened {
     pub store: Arc<Store>,
-    pub sql: Sql,
+    pub sql: Arc<dyn SqlEngine>,
     at: Instant,
     stamp: Stamp,
 }
 
 pub struct Source {
     cfg: StoreConfig,
+    sql: SqlConfig,
     open: Mutex<Option<Arc<Opened>>>,
 }
 
@@ -34,13 +35,31 @@ fn stamp(data: &Path) -> Stamp {
     let files = ["catalog", "wal"].iter().filter_map(|d| std::fs::read_dir(data.join(d)).ok()).flatten().flatten();
     let mut out: Stamp =
         files.filter_map(|f| f.metadata().ok().map(|m| (f.file_name(), m.len(), m.modified().ok()))).collect();
+    for name in ["catalog.db", "catalog.db-wal"] {
+        if let Ok(m) = std::fs::metadata(data.join(name)) {
+            out.push((name.into(), m.len(), m.modified().ok()));
+        }
+    }
     out.sort();
     out
 }
 
 impl Source {
     pub fn new(cfg: StoreConfig) -> Self {
-        Self { cfg: StoreConfig { read_only: true, background: false, ..cfg }, open: Mutex::default() }
+        Self {
+            cfg: StoreConfig { read_only: true, background: false, ..cfg },
+            sql: SqlConfig::default(),
+            open: Mutex::default(),
+        }
+    }
+
+    pub fn with_sql(mut self, sql: SqlConfig) -> Self {
+        self.sql = sql;
+        self
+    }
+
+    fn make_sql(&self, store: Arc<Store>) -> Arc<dyn SqlEngine> {
+        trk_sql::open(store.clone(), self.sql.clone()).unwrap_or_else(|_| Arc::new(Sql::new(store)))
     }
 
     /// The store as of now. With `pinned`, one that was opened earlier does: a snapshot never changes.
@@ -59,7 +78,7 @@ impl Source {
                 if o.store.sync_tail().await.is_ok() {
                     o.store.runs.touch_samples().await;
                     let refreshed = Arc::new(Opened {
-                        sql: Sql::new(o.store.clone()),
+                        sql: self.make_sql(o.store.clone()),
                         store: o.store.clone(),
                         at: Instant::now(),
                         stamp: next_stamp,
@@ -74,7 +93,7 @@ impl Source {
         let store = Store::open(self.cfg.clone()).await?;
         store.runs.touch_samples().await;
         tracing::debug!("opened the store in {:?}", at.elapsed());
-        let new = Arc::new(Opened { sql: Sql::new(store.clone()), store, at: Instant::now(), stamp });
+        let new = Arc::new(Opened { sql: self.make_sql(store.clone()), store, at: Instant::now(), stamp });
         *open = Some(new.clone());
         Ok(new)
     }
