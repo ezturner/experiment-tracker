@@ -38,6 +38,17 @@ enum Command {
         /// Anything but a loopback address needs --token.
         #[arg(long, env = "TRK_LISTEN", default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
+        /// Dedicated internal Prometheus scrape listener (serves only `GET /metrics`).
+        #[arg(long, env = "TRK_METRICS_LISTEN")]
+        metrics_listen: Option<std::net::SocketAddr>,
+        /// Also expose `GET /metrics` on the main `--listen` port (protected by `--token` when set).
+        #[arg(
+            long,
+            env = "TRK_METRICS",
+            action = clap::ArgAction::SetTrue,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        expose_metrics: bool,
         /// Require the given token in the HTTP Authorization header.
         #[arg(long, env = "TRK_TOKEN", hide_env_values = true)]
         token: Option<String>,
@@ -312,10 +323,12 @@ fn mib(bytes: u64) -> String {
 /// Returns the process exit code (`ExitCode::FAILURE` for completed checks that found problems).
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Serve { store, listen, token, web_dir, cors_origin, perfetto_url } => {
+        Command::Serve { store, listen, metrics_listen, expose_metrics, token, web_dir, cors_origin, perfetto_url } => {
             let perfetto = perfetto_url.trim_end_matches('/').to_owned();
             let mut options = trk_server::Options {
                 listen,
+                metrics_listen,
+                expose_metrics_on_main: expose_metrics,
                 token,
                 web_dir,
                 cors_origin,
@@ -584,14 +597,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
-    use clap::{Args, Command, CommandFactory, Parser};
+    use super::*;
+    use clap::builder::TypedValueParser as _;
+    use clap::{Args, Command as ClapCommand, CommandFactory, Parser};
     use std::collections::HashSet;
 
     /// Unconditional CLI conflict check that runs even when `clap_builder` is built
     /// with `debug-assertions = false` (e.g. `--profile ci` or `--release`).
     fn assert_no_clap_conflicts(
-        cmd: &Command,
+        cmd: &ClapCommand,
         path: &str,
         inherited_ids: &HashSet<String>,
         inherited_longs: &HashSet<String>,
@@ -675,5 +689,45 @@ mod tests {
         let cmd = Colliding::command();
         let empty = HashSet::new();
         assert_no_clap_conflicts(&cmd, cmd.get_name(), &empty, &empty, &HashSet::new());
+    }
+
+    #[test]
+    fn serve_parses_metrics_listen_and_boolish_expose_metrics() {
+        let cli = Cli::try_parse_from([
+            "trk",
+            "serve",
+            "--mode",
+            "file",
+            "--metrics-listen",
+            "127.0.0.1:9090",
+            "--expose-metrics",
+        ])
+        .expect("parse serve flags");
+        match cli.command {
+            Command::Serve { metrics_listen, expose_metrics, .. } => {
+                assert_eq!(metrics_listen, Some("127.0.0.1:9090".parse().unwrap()));
+                assert!(expose_metrics);
+            }
+            _ => panic!("expected Command::Serve"),
+        }
+
+        let default_cli = Cli::try_parse_from(["trk", "serve", "--mode", "file"]).expect("parse defaults");
+        match default_cli.command {
+            Command::Serve { metrics_listen, expose_metrics, .. } => {
+                assert_eq!(metrics_listen, None);
+                assert!(!expose_metrics);
+            }
+            _ => panic!("expected Command::Serve"),
+        }
+
+        // Verify BoolishValueParser accepts TRK_METRICS=1 / true / 0 / false conventions.
+        let cmd = ClapCommand::new("trk");
+        let parser = clap::builder::BoolishValueParser::new();
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(parser.parse_ref(&cmd, None, std::ffi::OsStr::new(truthy)).unwrap(), "{truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", "no", "off"] {
+            assert!(!parser.parse_ref(&cmd, None, std::ffi::OsStr::new(falsy)).unwrap(), "{falsy}");
+        }
     }
 }

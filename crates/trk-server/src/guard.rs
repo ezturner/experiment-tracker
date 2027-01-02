@@ -54,8 +54,10 @@ pub async fn check(State(app): State<Shared>, request: Request, next: Next) -> R
     let api = path.starts_with("/v1/");
     #[cfg(feature = "compat")]
     let api = api || trk_compat::is_api_path(path);
+    let metrics_guarded = app.options.expose_metrics_on_main && path == "/metrics";
     let signed_blob_upload = request.method() == Method::PUT && path.starts_with("/v1/blobs/upload/");
-    let open = !api || path == "/v1/stats" || signed_blob_upload || request.method() == Method::OPTIONS;
+    let open =
+        (!api && !metrics_guarded) || path == "/v1/stats" || signed_blob_upload || request.method() == Method::OPTIONS;
     let headers = request.headers();
     let refused = match &app.options.token {
         Some(token) if !open && !secret(headers).is_some_and(|s| same(&s, token)) => Some(ApiError::Unauthorized),

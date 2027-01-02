@@ -39,12 +39,14 @@ use trk_core::{
     trace::{self, Pick, TraceInfo, TraceUpload},
 };
 
-pub fn router() -> Router<Shared> {
+pub fn router(expose_metrics_on_main: bool) -> Router<Shared> {
     const RUN: &str = "/v1/projects/{project}/runs/{run}";
     let run = |tail: &str| format!("{RUN}{tail}");
+    let metrics_route = if expose_metrics_on_main { get(crate::metrics::scrape) } else { any(not_found) };
     Router::new()
         .route("/livez", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
+        .route("/metrics", metrics_route)
         .route("/v1/stats", get(stats))
         .route("/v1/projects", get(projects))
         .route("/v1/projects/{project}/metrics:intern", post(intern))
@@ -95,7 +97,7 @@ pub fn router() -> Router<Shared> {
 pub async fn not_found() -> ApiError {
     ApiError::Request(StatusCode::NOT_FOUND, "no such route".into())
 }
-async fn wrong_method() -> ApiError {
+pub(crate) async fn wrong_method() -> ApiError {
     ApiError::Request(StatusCode::METHOD_NOT_ALLOWED, "this route does not support the method".into())
 }
 

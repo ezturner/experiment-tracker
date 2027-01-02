@@ -1,0 +1,139 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: experiment-tracker-alerts
+  labels:
+    app.kubernetes.io/name: experiment-tracker
+    role: alert-rules
+spec:
+  groups:
+    - name: trk.availability
+      interval: 30s
+      rules:
+        - alert: TrkDown
+          expr: up{job=~".*trk.*|.*experiment-tracker.*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+            service: experiment-tracker
+          annotations:
+            summary: "Experiment Tracker instance {{ $labels.instance }} is down"
+            description: >-
+              Prometheus failed to scrape {{ $labels.instance }} (job {{ $labels.job }}) for more than 2 minutes.
+              Check pod status, container logs, and NetworkPolicy rules on the metrics scrape port.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkdown"
+
+        - alert: TrkHigh5xxRate
+          expr: >-
+            (
+              sum by (job, instance) (rate(trk_http_requests_total{status=~"5.."}[5m]))
+              /
+              clamp_min(sum by (job, instance) (rate(trk_http_requests_total[5m])), 1e-9)
+            ) > 0.05
+            and
+            sum by (job, instance) (rate(trk_http_requests_total[5m])) > 0.5
+          for: 5m
+          labels:
+            severity: critical
+            service: experiment-tracker
+          annotations:
+            summary: "High HTTP 5xx error ratio on {{ $labels.instance }} ({{ $value | humanizePercentage }})"
+            description: >-
+              More than 5% of HTTP requests on {{ $labels.instance }} returned 5xx responses over the last 5 minutes.
+              Verify PostgreSQL catalog connectivity, S3/object storage availability, and cluster run-lease handoffs.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkhigh5xxrate"
+
+    - name: trk.storage_and_performance
+      interval: 30s
+      rules:
+        - alert: TrkHighQueryLatencyP99
+          expr: >-
+            histogram_quantile(
+              0.99,
+              sum by (job, instance, le) (
+                rate(trk_http_request_duration_seconds_bucket{
+                  route=~"/v1/query/sql|/v1/projects/\\{project\\}/runs/columns|/v1/projects/\\{project\\}/runs/\\{run\\}/(query|tables/\\{table\\}/query|traces/\\{trace\\}/query)"
+                }[5m])
+              )
+            ) > 2.5
+          for: 10m
+          labels:
+            severity: warning
+            service: experiment-tracker
+          annotations:
+            summary: "Query p99 latency exceeds 2.5s on {{ $labels.instance }} ({{ $value | humanizeDuration }})"
+            description: >-
+              99th-percentile query latency on {{ $labels.instance }} has remained above 2.5s for 10 minutes.
+              Inspect S3/range-read latency, tile cache sizing (--cache-mib), and uncompacted segment fan-in.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkhighquerylatencyp99"
+
+        - alert: TrkIngestBackpressure
+          expr: >-
+            trk_ingest_permits_available < 64
+            or
+            sum by (job, instance) (
+              rate(trk_http_requests_total{
+                route="/v1/projects/{project}/runs/{run}/batches",
+                status=~"429|503"
+              }[5m])
+            ) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+            service: experiment-tracker
+          annotations:
+            summary: "Batch ingest backpressure active on {{ $labels.instance }}"
+            description: >-
+              Available ingest admission permits dropped below 64 (of 1024) or clients are receiving sustained
+              HTTP 429/503 responses on /batches. Check WAL disk fsync latency, --wal-queue-mib, and --live-ring-mib.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkingestbackpressure"
+
+        - alert: TrkWatchLaggedSpike
+          expr: increase(trk_watch_lagged_total[5m]) > 10
+          for: 5m
+          labels:
+            severity: warning
+            service: experiment-tracker
+          annotations:
+            summary: "SSE watch broadcast lag spike on {{ $labels.instance }}"
+            description: >-
+              SSE control-plane watch streams on {{ $labels.instance }} experienced more than 10 internal broadcast
+              lag recoveries in 5 minutes (triggering full Dirty::ALL / fleet resync refreshes). Check CPU saturation
+              and concurrent viewer fan-out.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkwatchlaggedspike"
+
+        - alert: TrkLiveRingNearCapacity
+          expr: >-
+            trk_engine_live_ring_capacity_bytes > 0
+            and
+            (trk_engine_live_bytes / trk_engine_live_ring_capacity_bytes) > 0.85
+          for: 5m
+          labels:
+            severity: warning
+            service: experiment-tracker
+          annotations:
+            summary: "Unsealed live ring on {{ $labels.instance }} is above 85% capacity ({{ $value | humanizePercentage }})"
+            description: >-
+              Unsealed in-memory live ring usage has exceeded 85% of --live-ring-mib for 5 minutes. If background
+              segment sealing cannot keep up (for example due to object storage write throttling or outage), ingest
+              will begin returning HTTP 429 Busy with Retry-After: 1.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkliveringnearcapacity"
+
+    - name: trk.router
+      interval: 30s
+      rules:
+        - alert: TrkRouterBackendDown
+          expr: >-
+            haproxy_backend_active_servers{proxy=~"trackers|trackers_watch"} == 0
+            or
+            haproxy_backend_up{proxy=~"trackers|trackers_watch"} == 0
+          for: 2m
+          labels:
+            severity: critical
+            service: experiment-tracker-router
+          annotations:
+            summary: "HAProxy backend {{ $labels.proxy }} on {{ $labels.instance }} has no healthy tracker pods"
+            description: >-
+              The cluster router reports zero active backend servers for pool {{ $labels.proxy }}.
+              Verify StatefulSet pod readiness (/readyz), PostgreSQL primary availability, and headless peer DNS.
+            runbook_url: "https://github.com/ezturner/experiment-tracker/blob/main/docs/observability.md#trkrouterbackenddown"
