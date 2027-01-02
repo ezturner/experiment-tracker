@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
@@ -168,14 +167,14 @@ pub struct Resolved {
 fn lock(data: &Path) -> Result<File> {
     let path = data.join("writer.lock");
     let file = File::options().create(true).append(true).open(path).map_err(io_err("open writer.lock"))?;
-    // SAFETY: the descriptor belongs to `file`, which is open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Conflict(format!(
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Conflict(format!(
             "another trk process is using {}, or this one still holds on to a store it opened there",
             data.display()
-        )));
+        ))),
+        Err(std::fs::TryLockError::Error(err)) => Err(io_err("lock writer.lock")(err)),
     }
-    Ok(file)
 }
 
 fn identity(data: &Path) -> Result<Option<Identity>> {

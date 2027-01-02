@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -246,7 +246,28 @@ struct HandleInner {
     #[cfg(feature = "hardware")]
     hw_sampler: Mutex<Option<hardware::HardwareSampler>>,
     progress: Arc<SharedProgress>,
-    _lock: SpoolLock,
+    /// Advisory `spool.lock` guard. Never locked by the owning process while alive so a forked
+    /// child can safely take and close its inherited duplicate FD via non-blocking `try_lock()`
+    /// (on reinit) or `get_mut()` (on `Drop`) without touching parent mutexes or unlocking the
+    /// parent's `flock`.
+    lock: Mutex<Option<SpoolLock>>,
+}
+
+impl HandleInner {
+    /// Closes this process's inherited duplicate `spool.lock` FD without touching parent state.
+    fn release_inherited_lock(&self) {
+        if let Ok(mut guard) = self.lock.try_lock() {
+            drop(guard.take());
+        }
+    }
+
+    /// Drops only the inherited `SpoolLock` (closing this child's duplicate FD without unlocking
+    /// the parent) and forgets the remaining pre-fork mutex/thread fields.
+    fn release_lock_and_forget(mut self) {
+        let lock = self.lock.get_mut().ok().and_then(Option::take);
+        std::mem::forget(self);
+        drop(lock);
+    }
 }
 
 impl Drop for HandleInner {
@@ -444,7 +465,7 @@ impl HandleInner {
             #[cfg(feature = "hardware")]
             hw_sampler: Mutex::new(hw_sampler),
             progress,
-            _lock: lock,
+            lock: Mutex::new(Some(lock)),
         })
     }
 }
@@ -461,7 +482,6 @@ pub struct RunHandle {
     /// forked child without locks so forked children stay on the parent's attempt).
     active_attempt_token: String,
     inner: ForkSlot<HandleInner>,
-    lock_fd: AtomicI32,
 }
 
 impl RunHandle {
@@ -471,28 +491,13 @@ impl RunHandle {
         let base_config = cfg.clone();
         let inner = HandleInner::open(cfg, false)?;
         let active_attempt_token = inner.active_attempt_token.clone();
-        let lock_fd = {
-            #[cfg(unix)]
-            {
-                inner._lock.raw_fd()
-            }
-            #[cfg(not(unix))]
-            {
-                -1
-            }
-        };
         let pid = current_pid();
-        Ok(Self {
-            base_config,
-            active_attempt_token,
-            inner: ForkSlot::new(inner, pid),
-            lock_fd: AtomicI32::new(lock_fd),
-        })
+        Ok(Self { base_config, active_attempt_token, inner: ForkSlot::new(inner, pid) })
     }
 
     fn current_inner(&self) -> Result<&HandleInner> {
         let now_pid = current_pid();
-        self.inner.get_or_reinit(now_pid, || {
+        self.inner.get_or_reinit(now_pid, |prev| {
             // Deliberately do NOT emit `tracing::*` events here: a subscriber using a mutex-protected
             // log writer could have been held by another parent thread at `fork()` time.
             let mut child_cfg = self.base_config.clone();
@@ -509,26 +514,7 @@ impl RunHandle {
             // Always force adoption of the parent's active attempt token even when a container restart
             // reuses an existing `fork-<pid>` directory from an earlier run.
             let child_inner = HandleInner::open(child_cfg, true)?;
-            let new_lock_fd = {
-                #[cfg(unix)]
-                {
-                    child_inner._lock.raw_fd()
-                }
-                #[cfg(not(unix))]
-                {
-                    -1
-                }
-            };
-            let old_fd = self.lock_fd.swap(new_lock_fd, Ordering::AcqRel);
-            #[cfg(unix)]
-            if old_fd >= 0 {
-                // SAFETY: closing only this child's duplicate descriptor leaves the parent's lock intact.
-                unsafe {
-                    libc::close(old_fd);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = old_fd;
+            prev.release_inherited_lock();
             Ok(child_inner)
         })
     }
@@ -647,7 +633,10 @@ impl RunHandle {
 
     /// Spools a profiler [`TraceUpload`] to WAL v2 for background upload, auto-attaching the
     /// latest local device thermal/clock/throttle state onto ranks missing those fields.
-    pub fn log_trace(&self, mut upload: TraceUpload) -> Result<u64> {
+    pub fn log_trace(
+        &self,
+        #[cfg_attr(not(feature = "hardware"), allow(unused_mut))] mut upload: TraceUpload,
+    ) -> Result<u64> {
         trk_core::check_step(upload.step)?;
         #[cfg(feature = "hardware")]
         {
@@ -844,19 +833,7 @@ impl RunHandle {
 
 impl Drop for RunHandle {
     fn drop(&mut self) {
-        let now_pid = current_pid();
-        if !self.inner.drop_if_owned(now_pid) {
-            #[cfg(unix)]
-            {
-                let old_fd = self.lock_fd.swap(-1, Ordering::AcqRel);
-                if old_fd >= 0 {
-                    // SAFETY: closes only this child's duplicate descriptor.
-                    unsafe {
-                        libc::close(old_fd);
-                    }
-                }
-            }
-        }
+        let _ = self.inner.drop_if_owned_with(current_pid(), HandleInner::release_lock_and_forget);
     }
 }
 
@@ -986,13 +963,6 @@ fn fresh_attempt_token() -> String {
     format!("{AUTO_TOKEN_PREFIX}{}-{}-{nonce}", current_pid(), now_ms())
 }
 
-#[cfg(unix)]
-fn current_pid() -> u32 {
-    // SAFETY: `libc::getpid()` is always safe and async-signal-safe on Unix.
-    unsafe { libc::getpid() as u32 }
-}
-
-#[cfg(not(unix))]
 fn current_pid() -> u32 {
     std::process::id()
 }
@@ -1047,8 +1017,7 @@ mod tests {
         assert_eq!(handle.log_point(0, "loss", 1.0).unwrap(), 1);
 
         let fake_parent_pid = current_pid().wrapping_add(1).max(1);
-        let _old_parent_ptr = handle.inner.set_owner_pid_for_test(fake_parent_pid);
-        handle.lock_fd.store(-1, Ordering::Release);
+        handle.inner.set_owner_pid_for_test(fake_parent_pid);
 
         assert_eq!(handle.log_point(1, "loss", 0.5).unwrap(), 1);
         assert_eq!(handle.inner.owner_pid(), current_pid());
@@ -1056,5 +1025,41 @@ mod tests {
 
         let stats = handle.finish(Duration::from_millis(50)).unwrap();
         assert_eq!(stats.latest_seq, 1);
+    }
+
+    #[test]
+    fn reused_fork_dir_adopts_new_attempt_token_after_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = current_pid();
+        let fake_parent_pid = pid.wrapping_add(1).max(1);
+
+        // First run: simulate child writing into `fork-<pid>/` under attempt 1.
+        let h1 = RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "proj", "reused-fork", dir.path())).unwrap();
+        let token1 = h1.active_attempt_token.clone();
+        h1.inner.set_owner_pid_for_test(fake_parent_pid);
+        assert_eq!(h1.log_point(0, "child", 1.0).unwrap(), 1);
+        let child_dir = dir.path().join(format!("fork-{pid}"));
+        let meta1 = load_meta(&child_dir).unwrap();
+        assert_eq!(meta1.active_attempt_token(), token1);
+        drop(h1);
+
+        // Second run on a fresh parent spool (new auto attempt token) with the same pre-existing
+        // `fork-<pid>/` child directory: child reinit must force-adopt attempt 2's token.
+        let dir2 = tempfile::tempdir().unwrap();
+        let reused_child_dir = dir2.path().join(format!("fork-{pid}"));
+        std::fs::create_dir_all(&reused_child_dir).unwrap();
+        for f in ["meta.json", "cursor.json", "spool.wal"] {
+            if child_dir.join(f).exists() {
+                std::fs::copy(child_dir.join(f), reused_child_dir.join(f)).unwrap();
+            }
+        }
+        let h2 = RunHandle::open(ClientConfig::new("http://127.0.0.1:1", "proj", "reused-fork", dir2.path())).unwrap();
+        let token2 = h2.active_attempt_token.clone();
+        assert_ne!(token1, token2);
+        h2.inner.set_owner_pid_for_test(fake_parent_pid);
+        assert_eq!(h2.log_point(1, "child", 2.0).unwrap(), 2);
+        let meta2 = load_meta(&reused_child_dir).unwrap();
+        assert_eq!(meta2.active_attempt_token(), token2);
+        drop(h2);
     }
 }

@@ -223,10 +223,25 @@ impl SharedProgress {
 /// Messages sent from [`crate::RunHandle`] (or its off-thread hardware sampler) to its background uploader thread.
 pub enum WorkerCommand {
     Wake,
-    Flush { target_seq: u64, deadline: Instant, reply: mpsc::SyncSender<SyncStats> },
-    Finish { target_seq: u64, deadline: Instant, mark_finished: bool, reply: mpsc::SyncSender<SyncStats> },
-    HardwareSamples { time_ms: i64, points: Vec<(String, f64)> },
-    PollStop { reply: mpsc::SyncSender<bool> },
+    Flush {
+        target_seq: u64,
+        deadline: Instant,
+        reply: mpsc::SyncSender<SyncStats>,
+    },
+    Finish {
+        target_seq: u64,
+        deadline: Instant,
+        mark_finished: bool,
+        reply: mpsc::SyncSender<SyncStats>,
+    },
+    #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+    HardwareSamples {
+        time_ms: i64,
+        points: Vec<(String, f64)>,
+    },
+    PollStop {
+        reply: mpsc::SyncSender<bool>,
+    },
     Stop,
 }
 

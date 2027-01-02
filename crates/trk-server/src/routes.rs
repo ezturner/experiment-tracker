@@ -386,13 +386,17 @@ async fn request_stop(
     data: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<trk_core::RunRecordV4>> {
     let (_, run) = find(&app, &path).await?;
-    let kind = content_type(&headers);
-    if kind != "application/json" {
-        let message = format!("expected content type application/json, not '{kind}'");
-        return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
-    }
     let data = body(data, MAX_BODY)?;
-    let req = if data.is_empty() { StopRequest::default() } else { parse::<StopRequest>(&data)? };
+    let req = if data.is_empty() {
+        StopRequest::default()
+    } else {
+        let kind = content_type(&headers);
+        if kind != "application/json" {
+            let message = format!("expected content type application/json, not '{kind}'");
+            return Err(ApiError::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+        }
+        parse::<StopRequest>(&data)?
+    };
     Ok(Json(app.store.request_stop(run, req.reason).await?))
 }
 

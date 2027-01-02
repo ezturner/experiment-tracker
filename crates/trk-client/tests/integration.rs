@@ -2595,12 +2595,15 @@ async fn wal_v2_counts_trace_rollouts_console_repro_fork_and_hw_telemetry() {
         trace::{Category, RankTrace, Span, TraceUpload},
     };
 
-    struct MockGpuProbe;
+    struct MockGpuProbe {
+        samples: Arc<std::sync::atomic::AtomicUsize>,
+    }
     impl HardwareProbe for MockGpuProbe {
         fn name(&self) -> &'static str {
             "mock_gpu"
         }
         fn sample(&mut self) -> Vec<(String, f64)> {
+            self.samples.fetch_add(1, std::sync::atomic::Ordering::Release);
             vec![("sys/gpu.0.util_pct".into(), 97.5), ("sys/gpu.0.temp_c".into(), 82.0)]
         }
         fn device_thermals(&self) -> Option<DeviceThermals> {
@@ -2620,6 +2623,7 @@ async fn wal_v2_counts_trace_rollouts_console_repro_fork_and_hw_telemetry() {
 
     // 2. Open child run with fork_from, checkpoint_inputs, auto-repro + hardware telemetry + mock probe.
     let child_sp = tempfile::tempdir().unwrap();
+    let hw_samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut cfg = ClientConfig::new(&url, "iter2", "child", child_sp.path())
         .with_fork_from("parent", 5)
         .with_checkpoint_input(CheckpointInput {
@@ -2629,13 +2633,17 @@ async fn wal_v2_counts_trace_rollouts_console_repro_fork_and_hw_telemetry() {
             source_step: Some(5),
         })
         .with_hardware_telemetry(Duration::from_millis(50))
-        .with_probe(MockGpuProbe);
+        .with_probe(MockGpuProbe { samples: Arc::clone(&hw_samples) });
     cfg.flush_interval = Duration::from_millis(50);
     cfg.command = Some("python train.py --api-key sk-supersecret-1234567890".into());
 
     let handle = RunHandle::open(cfg).unwrap();
-    // Wait briefly so the off-thread hardware sampler produces at least one sample & thermal reading.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Poll until the off-thread hardware sampler produces at least 2 sample & thermal cycles.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hw_samples.load(std::sync::atomic::Ordering::Acquire) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hw_samples.load(std::sync::atomic::Ordering::Acquire) >= 2, "hardware sampler did not run");
 
     // Log explicit MetricSpec, scalars, histogram, MoE routing with placement, trace (missing thermals -> auto-attached),
     // rollouts, and console log lines (with secret).

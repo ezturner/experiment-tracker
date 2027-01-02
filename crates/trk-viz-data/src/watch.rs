@@ -456,7 +456,9 @@ mod wasm {
     use super::*;
     use js_sys::{Promise, Reflect, Uint8Array};
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::rc::Rc;
+    use std::sync::atomic::AtomicU64;
     use trk_core::watch::SseParser;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -490,19 +492,33 @@ mod wasm {
         }
     }
 
+    static NEXT_WATCHER_ID: AtomicU64 = AtomicU64::new(1);
+
+    thread_local! {
+        static WATCHERS: RefCell<HashMap<u64, Rc<RefCell<Inner>>>> = RefCell::new(HashMap::new());
+    }
+
+    fn lookup_watcher(id: u64) -> Option<Rc<RefCell<Inner>>> {
+        WATCHERS.with(|map| map.borrow().get(&id).cloned())
+    }
+
     pub(crate) struct HttpWatcher {
-        inner: Rc<RefCell<Inner>>,
+        id: u64,
         status: Arc<SharedStatus>,
     }
 
-    // SAFETY: guarded above against `target_feature = "atomics"`; without wasm threads,
-    // wasm32 executes on a single thread and `HttpWatcher` cannot cross OS threads.
-    #[cfg(not(target_feature = "atomics"))]
-    unsafe impl Send for HttpWatcher {}
-    // SAFETY: guarded above against `target_feature = "atomics"`; without wasm threads,
-    // wasm32 executes on a single thread and `HttpWatcher` cannot be accessed concurrently.
-    #[cfg(not(target_feature = "atomics"))]
-    unsafe impl Sync for HttpWatcher {}
+    impl Drop for HttpWatcher {
+        fn drop(&mut self) {
+            if let Ok(Some(state)) = WATCHERS.try_with(|map| map.borrow_mut().remove(&self.id)) {
+                let mut inner = state.borrow_mut();
+                inner.generation = inner.generation.wrapping_add(1);
+                if let Some(ctrl) = inner.abort.take() {
+                    ctrl.abort();
+                }
+                inner.desired = None;
+            }
+        }
+    }
 
     impl HttpWatcher {
         pub fn new(
@@ -522,12 +538,19 @@ mod wasm {
                 generation: 0,
                 abort: None,
             }));
-            Self { inner, status }
+            let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
+            WATCHERS.with(|map| {
+                map.borrow_mut().insert(id, inner);
+            });
+            Self { id, status }
         }
 
         pub fn set_desired(&self, req: Option<WatchRequest>) {
+            let Some(state) = lookup_watcher(self.id) else {
+                return;
+            };
             let effective = if self.status.is_disabled() || self.status.is_paused() { None } else { req };
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = state.borrow_mut();
             if inner.desired == effective {
                 return;
             }
@@ -539,7 +562,6 @@ mod wasm {
             let gen_id = inner.generation;
             drop(inner);
             if let Some(watch_req) = effective {
-                let state = self.inner.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     stream_loop(state, gen_id, watch_req).await;
                 });
@@ -550,8 +572,8 @@ mod wasm {
 
         pub fn set_paused(&self, paused: bool) {
             self.status.paused.store(paused, Ordering::Relaxed);
-            if paused {
-                let mut inner = self.inner.borrow_mut();
+            if paused && let Some(state) = lookup_watcher(self.id) {
+                let mut inner = state.borrow_mut();
                 inner.generation = inner.generation.wrapping_add(1);
                 if let Some(ctrl) = inner.abort.take() {
                     ctrl.abort();
@@ -563,10 +585,13 @@ mod wasm {
 
         pub fn pauser(&self) -> Rc<dyn Fn(bool)> {
             let status = self.status.clone();
-            let inner = self.inner.clone();
+            let id = self.id;
             Rc::new(move |paused: bool| {
                 status.paused.store(paused, Ordering::Relaxed);
-                let mut inner = inner.borrow_mut();
+                let Some(state) = lookup_watcher(id) else {
+                    return;
+                };
+                let mut inner = state.borrow_mut();
                 if paused {
                     inner.generation = inner.generation.wrapping_add(1);
                     if let Some(ctrl) = inner.abort.take() {
@@ -575,7 +600,9 @@ mod wasm {
                     inner.desired = None;
                     status.set(LiveStatus::Inactive);
                 } else {
-                    (inner.wake)();
+                    let wake = Arc::clone(&inner.wake);
+                    drop(inner);
+                    wake();
                 }
             })
         }

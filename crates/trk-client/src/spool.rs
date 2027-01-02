@@ -335,21 +335,17 @@ impl SpoolLock {
 
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            // SAFETY: `file` is an open file descriptor owned by this struct.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::WouldBlock {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
                     return Err(ClientError::Locked(format!(
                         "spool directory {} is already open by another trk writer or sync process",
                         spool_dir.display()
                     )));
                 }
-                return Err(err.into());
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
             }
-            // SAFETY: `libc::getpid()` is always safe on Unix.
-            let owner_pid = unsafe { libc::getpid() as u32 };
-            Ok(Self { file, owner_pid })
+            Ok(Self { file, owner_pid: std::process::id() })
         }
 
         #[cfg(not(unix))]
@@ -365,29 +361,17 @@ impl SpoolLock {
             Ok(Self { file, key })
         }
     }
-
-    #[cfg(unix)]
-    pub fn raw_fd(&self) -> i32 {
-        use std::os::fd::AsRawFd;
-        self.file.as_raw_fd()
-    }
 }
 
 impl Drop for SpoolLock {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
             // Explicitly unlock in the owning process so a forked child that inherited this open
             // file description (and never touched `RunHandle`) does not keep the spool locked
             // after the parent drops or finishes its handle.
-            // SAFETY: `libc::getpid()` is always safe and async-signal-safe on Unix.
-            let now_pid = unsafe { libc::getpid() as u32 };
-            if now_pid == self.owner_pid {
-                // SAFETY: `self.file` is open and owned by this process; unlocking its fd is safe.
-                unsafe {
-                    libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-                }
+            if std::process::id() == self.owner_pid {
+                let _ = self.file.unlock();
             }
         }
         #[cfg(not(unix))]

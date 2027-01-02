@@ -203,7 +203,7 @@ pub struct ConsoleLogQuery {
     pub writer: Option<String>,
     #[serde(default)]
     pub stream: Option<String>,
-    /// Return only chunks with `chunk_seq > after_seq`.
+    /// Return only chunks with monotonic `ingest_seq > after_seq`.
     #[serde(default)]
     pub after_seq: Option<i64>,
     /// Return at most the last `tail` matching lines (default 200, max 5000).

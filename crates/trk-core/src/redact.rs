@@ -45,10 +45,13 @@ fn is_secret_value(word: &str) -> bool {
     versioned || PREFIXES.iter().any(|(p, n)| word.len() >= *n && word.starts_with(p))
 }
 
-/// `--api-key`, but also `"--api-key",` in a JSON list and `api_key:` in YAML.
+/// `--api-key`, but also `"--api-key",` in a JSON list and `api_key:` / `+api_key:` in YAML/diffs.
 fn names_secret(word: &str) -> bool {
     let bare = word.trim_matches(['"', '\'', ',']);
-    match bare.strip_prefix("--").or_else(|| bare.strip_suffix(':').map(|k| k.trim_matches(['"', '\'']))) {
+    match bare
+        .strip_prefix("--")
+        .or_else(|| bare.strip_suffix(':').map(|k| k.trim_start_matches(['+', '-']).trim_matches(['"', '\''])))
+    {
         Some(key) => is_secret_key(key),
         None => bare.eq_ignore_ascii_case("bearer"),
     }

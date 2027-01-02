@@ -50,7 +50,6 @@ eframe = { version = "0.38.1", default-features = false, features = ["clipboard"
 egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] }
 flate2 = "1"
 futures = "0.3"
-libc = "0.2"
 memchr = "2"
 moka = { version = "0.12", features = ["future", "sync"] }
 # With `ring` for the same reason; its own `aws` feature would bring in `aws-lc`.

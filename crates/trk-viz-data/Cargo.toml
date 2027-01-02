@@ -7,9 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Uses targeted `unsafe impl Send/Sync` for single-threaded wasm32 HttpWatcher (guarded against atomics).
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true
 
 [features]
 default = ["http"]

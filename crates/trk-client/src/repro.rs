@@ -205,22 +205,47 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn detect_hostname(env: &[(String, String)]) -> Option<String> {
-    if let Some((_, h)) = env.iter().find(|(k, v)| k == "HOSTNAME" && !v.is_empty()) {
-        return Some(h.clone());
+    for key in ["HOSTNAME", "HOST", "COMPUTERNAME"] {
+        if let Some((_, h)) = env.iter().find(|(k, v)| k == key && !v.is_empty()) {
+            return Some(h.clone());
+        }
     }
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: `buf` is valid writable memory of length `buf.len()`.
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-        if rc == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            if end > 0 {
-                return Some(String::from_utf8_lossy(&buf[..end]).into_owned());
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
             }
         }
     }
-    None
+    // Cross-platform fallback (macOS / BSD) via bounded `hostname` subprocess.
+    let mut child =
+        Command::new("hostname").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    }?;
+    if !status.success() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let mut limited = child.stdout.take()?.take(512);
+    let _ = limited.read_to_end(&mut buf);
+    let trimmed = String::from_utf8_lossy(&buf).trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {

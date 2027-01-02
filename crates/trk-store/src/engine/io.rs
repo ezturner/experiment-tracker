@@ -4,8 +4,6 @@ use crate::io_err;
 use bytes::Bytes;
 use parquet::file::reader::{ChunkReader, Length};
 use rayon::prelude::*;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 use std::{
     fs::File,
     io::Write,
@@ -91,16 +89,6 @@ impl SegmentIo for LocalIo {
     }
 
     fn sync(&self, paths: &[&str]) -> Result<()> {
-        // Many small files: one filesystem-wide flush beats thousands of individual ones.
-        #[cfg(target_os = "linux")]
-        if paths.len() > 256 {
-            let root = File::open(&self.root).map_err(io_err("open data directory"))?;
-            // SAFETY: the descriptor is open for the duration of the call.
-            return match unsafe { libc::syncfs(root.as_raw_fd()) } {
-                0 => Ok(()),
-                _ => Err(io_err("sync segments")(std::io::Error::last_os_error())),
-            };
-        }
         let sync = |path: &std::path::Path| File::open(path)?.sync_all();
         paths.par_iter().try_for_each(|p| sync(&self.root.join(p))).map_err(io_err("sync segments"))?;
         // The files' names live in their directories, up to the data directory itself.

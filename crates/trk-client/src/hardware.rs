@@ -1,5 +1,5 @@
 //! Pluggable, off-GIL hardware telemetry (`HardwareProbe`), container-aware cgroup v2 + `/proc`
-//! host probing, and dynamic `libnvidia-ml.so` (NVML) GPU/PCIe/NVLink/thermal probing.
+//! host probing, and safe `nvidia-smi` GPU utilization/memory/power/thermal probing.
 
 use std::{
     path::{Path, PathBuf},
@@ -352,9 +352,9 @@ pub fn parse_proc_net_dev(text: &str) -> Option<(u64, u64)> {
     found.then_some((rx_total, tx_total))
 }
 
-// ------------------------------------------------------------------------------- NVIDIA NVML (dynamic dlopen)
+// ------------------------------------------------------------------------------- NVIDIA GPU (safe nvidia-smi probe)
 
-/// NVML throttle-reason bitmask flags (NVIDIA NVML C API).
+/// NVML throttle-reason bitmask flags (NVIDIA NVML C API, also reported by `nvidia-smi`).
 pub const NVML_THROTTLE_SW_THERMAL_SLOWDOWN: u64 = 0x0000_0000_0000_0020;
 pub const NVML_THROTTLE_HW_THERMAL_SLOWDOWN: u64 = 0x0000_0000_0000_0040;
 pub const NVML_THROTTLE_HW_POWER_BRAKE_SLOWDOWN: u64 = 0x0000_0000_0000_0080;
@@ -368,367 +368,206 @@ pub fn is_nvml_throttled(reasons: u64) -> bool {
         != 0
 }
 
-#[cfg(target_os = "linux")]
-mod nvml_dyn {
+mod nvidia_smi {
     use super::*;
-    use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        sync::mpsc,
+    };
 
-    type NvmlReturn = c_int;
-    type NvmlDevice = *mut c_void;
+    const MAX_SMI_STDOUT_BYTES: usize = 256 * 1024;
+    const SMI_TIMEOUT: Duration = Duration::from_secs(2);
 
-    const NVML_SUCCESS: NvmlReturn = 0;
-    const NVML_TEMPERATURE_GPU: c_uint = 0;
-    const NVML_CLOCK_SM: c_uint = 1;
-    const NVML_PCIE_UTIL_TX_BYTES: c_uint = 0;
-    const NVML_PCIE_UTIL_RX_BYTES: c_uint = 1;
-    const NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX: c_uint = 138;
-    const NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX: c_uint = 139;
-    const NVML_VALUE_TYPE_UNSIGNED_LONG_LONG: c_uint = 3;
-    const NVML_VALUE_TYPE_UNSIGNED_LONG: c_uint = 2;
-    const NVML_VALUE_TYPE_UNSIGNED_INT: c_uint = 1;
+    const QUERY_VARIANTS: &[&str] = &[
+        "index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,clocks.current.sm,clocks_event_reasons.active",
+        "index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,clocks.current.sm,clocks_throttle_reasons.active",
+        "index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,clocks.current.sm",
+    ];
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct NvmlUtilization {
-        gpu: c_uint,
-        memory: c_uint,
+    enum SmiError {
+        /// `nvidia-smi` is unavailable, timed out, or failed to spawn: do not retry other variants.
+        Abort,
+        /// `nvidia-smi` exited non-zero (e.g. unsupported query field on an older driver): try fallback.
+        NonZeroExit,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct NvmlMemory {
-        total: u64,
-        free: u64,
-        used: u64,
-    }
+    fn run_nvidia_smi(fields: &str) -> std::result::Result<String, SmiError> {
+        let mut child = Command::new("nvidia-smi")
+            .args([format!("--query-gpu={fields}"), "--format=csv,noheader,nounits".to_owned()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| SmiError::Abort)?;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    union NvmlValue {
-        d_val: f64,
-        ui_val: c_uint,
-        ul_val: libc::c_ulong,
-        ull_val: u64,
-        sll_val: i64,
-    }
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SmiError::Abort);
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reader = std::thread::Builder::new().name("trk-smi-read".into()).spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = (&mut stdout).take((MAX_SMI_STDOUT_BYTES + 1) as u64);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        let Ok(reader) = reader else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SmiError::Abort);
+        };
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NvmlFieldValue {
-        field_id: c_uint,
-        scope_id: c_uint,
-        timestamp: i64,
-        latency_usec: i64,
-        value_type: c_uint,
-        nvml_return: NvmlReturn,
-        value: NvmlValue,
-    }
-
-    impl Default for NvmlFieldValue {
-        fn default() -> Self {
-            Self {
-                field_id: 0,
-                scope_id: 0,
-                timestamp: 0,
-                latency_usec: 0,
-                value_type: 0,
-                nvml_return: -1,
-                value: NvmlValue { ull_val: 0 },
+        let deadline = Instant::now() + SMI_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
             }
+        };
+        let Some(st) = status else {
+            drop(reader);
+            return Err(SmiError::Abort);
+        };
+        if !st.success() {
+            drop(reader);
+            return Err(SmiError::NonZeroExit);
+        }
+        let buf = rx.recv_timeout(Duration::from_millis(200)).map_err(|_| SmiError::Abort)?;
+        let _ = reader.join();
+        if buf.len() > MAX_SMI_STDOUT_BYTES {
+            return Err(SmiError::Abort);
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    fn parse_f64_cell(cell: &str) -> Option<f64> {
+        let t = cell.trim();
+        if t.is_empty() || t.starts_with('[') {
+            return None;
+        }
+        let v = t.parse::<f64>().ok()?;
+        v.is_finite().then_some(v)
+    }
+
+    fn parse_u64_cell(cell: &str) -> Option<u64> {
+        let t = cell.trim();
+        if t.is_empty() || t.starts_with('[') {
+            return None;
+        }
+        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            t.parse::<u64>().ok()
         }
     }
 
-    type FnInit = unsafe extern "C" fn() -> NvmlReturn;
-    type FnShutdown = unsafe extern "C" fn() -> NvmlReturn;
-    type FnDeviceCount = unsafe extern "C" fn(*mut c_uint) -> NvmlReturn;
-    type FnDeviceHandle = unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn;
-    type FnUtil = unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn;
-    type FnMem = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn;
-    type FnPower = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
-    type FnTemp = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
-    type FnClock = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
-    type FnThrottle = unsafe extern "C" fn(NvmlDevice, *mut u64) -> NvmlReturn;
-    type FnPcie = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
-    type FnFieldValues = unsafe extern "C" fn(NvmlDevice, c_int, *mut NvmlFieldValue) -> NvmlReturn;
+    /// Parses `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output into `(metrics, thermals)`.
+    pub fn parse_nvidia_smi_csv(csv: &str, local_gpu_idx: u32) -> (Vec<(String, f64)>, Option<DeviceThermals>) {
+        let mut out = Vec::new();
+        let mut latest_thermals = None;
+        for line in csv.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let Ok(idx) = cols[0].trim().parse::<u32>() else {
+                continue;
+            };
+            let prefix = format!("sys/gpu.{idx}");
+            if let Some(util) = parse_f64_cell(cols[1]) {
+                out.push((format!("{prefix}.util_pct"), util));
+            }
+            let mem_used = parse_f64_cell(cols[2]);
+            let mem_total = parse_f64_cell(cols[3]);
+            if let Some(used_mib) = mem_used {
+                out.push((format!("{prefix}.mem_used_gib"), used_mib / 1024.0));
+                if let Some(total_mib) = mem_total
+                    && total_mib > 0.0
+                {
+                    out.push((format!("{prefix}.mem_util_pct"), (used_mib / total_mib) * 100.0));
+                }
+            }
+            if let Some(power_w) = parse_f64_cell(cols[4]) {
+                out.push((format!("{prefix}.power_w"), power_w));
+            }
+            let temp_c = parse_f64_cell(cols[5]).map(|v| {
+                out.push((format!("{prefix}.temp_c"), v));
+                v as f32
+            });
+            let clock_mhz = parse_f64_cell(cols[6]).map(|v| {
+                out.push((format!("{prefix}.sm_clock_mhz"), v));
+                v as f32
+            });
+            let mut throttled = false;
+            if let Some(cell) = cols.get(7)
+                && let Some(reasons) = parse_u64_cell(cell)
+            {
+                throttled = is_nvml_throttled(reasons);
+                out.push((format!("{prefix}.throttled"), if throttled { 1.0 } else { 0.0 }));
+            }
+            if idx == local_gpu_idx || (idx == 0 && latest_thermals.is_none()) {
+                latest_thermals = Some(DeviceThermals { temp_c, clock_mhz, throttled });
+            }
+        }
+        (out, latest_thermals)
+    }
 
-    pub struct NvmlProbe {
-        lib: *mut c_void,
-        shutdown: FnShutdown,
-        device_count: FnDeviceCount,
-        device_handle: FnDeviceHandle,
-        utilization: Option<FnUtil>,
-        memory: Option<FnMem>,
-        power: Option<FnPower>,
-        temperature: Option<FnTemp>,
-        clock: Option<FnClock>,
-        throttle: Option<FnThrottle>,
-        pcie: Option<FnPcie>,
-        field_values: Option<FnFieldValues>,
+    /// Safe, zero-`unsafe` NVIDIA GPU probe backed by bounded `nvidia-smi` CSV queries.
+    pub struct NvidiaSmiProbe {
+        query_fields: &'static str,
         local_gpu_idx: u32,
-        prev_nvlink: Vec<Option<(u64, u64)>>,
-        prev_at: Option<Instant>,
         latest_thermals: Option<DeviceThermals>,
     }
 
-    // SAFETY: NVML library handle and function pointers are process-wide and thread-safe per NVIDIA docs.
-    unsafe impl Send for NvmlProbe {}
-    // SAFETY: NVML APIs are documented thread-safe and `&NvmlProbe` only exposes read-only thermals.
-    unsafe impl Sync for NvmlProbe {}
-
-    unsafe fn sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
-        // SAFETY: `lib` is a valid dlopen handle and `name` is NUL-terminated.
-        let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: caller guarantees `T` is the exact C function-pointer ABI matching `name` in `libnvidia-ml`.
-            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
-        }
-    }
-
-    impl NvmlProbe {
-        /// Attempts to load `libnvidia-ml.so.1` dynamically. Returns `None` if unavailable.
+    impl NvidiaSmiProbe {
+        /// Probes whether `nvidia-smi` is available and reports at least one GPU.
         pub fn try_open(local_gpu_idx: u32) -> Option<Self> {
-            let candidates = [c"libnvidia-ml.so.1", c"libnvidia-ml.so"];
-            let mut lib = std::ptr::null_mut();
-            for cand in candidates {
-                // SAFETY: `cand` is a valid static NUL-terminated string. `RTLD_NODELETE` prevents
-                // unloading `libnvidia-ml` while CUDA/PyTorch may share process-wide driver state.
-                lib = unsafe {
-                    libc::dlopen(
-                        cand.as_ptr() as *const c_char,
-                        libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
-                    )
-                };
-                if !lib.is_null() {
-                    break;
+            for &fields in QUERY_VARIANTS {
+                match run_nvidia_smi(fields) {
+                    Ok(csv) => {
+                        let (metrics, thermals) = parse_nvidia_smi_csv(&csv, local_gpu_idx);
+                        if !metrics.is_empty() {
+                            return Some(Self { query_fields: fields, local_gpu_idx, latest_thermals: thermals });
+                        }
+                    }
+                    Err(SmiError::NonZeroExit) => continue,
+                    Err(SmiError::Abort) => return None,
                 }
             }
-            if lib.is_null() {
-                return None;
-            }
-            // SAFETY: `lib` is a valid `libnvidia-ml` handle and every symbol name matches NVIDIA's C ABI.
-            let (
-                init,
-                shutdown,
-                device_count,
-                device_handle,
-                utilization,
-                memory,
-                power,
-                temperature,
-                clock,
-                throttle,
-                pcie,
-                field_values,
-            ) = unsafe {
-                (
-                    sym::<FnInit>(lib, c"nvmlInit_v2").or_else(|| sym(lib, c"nvmlInit")),
-                    sym::<FnShutdown>(lib, c"nvmlShutdown"),
-                    sym::<FnDeviceCount>(lib, c"nvmlDeviceGetCount_v2").or_else(|| sym(lib, c"nvmlDeviceGetCount")),
-                    sym::<FnDeviceHandle>(lib, c"nvmlDeviceGetHandleByIndex_v2")
-                        .or_else(|| sym(lib, c"nvmlDeviceGetHandleByIndex")),
-                    sym::<FnUtil>(lib, c"nvmlDeviceGetUtilizationRates"),
-                    sym::<FnMem>(lib, c"nvmlDeviceGetMemoryInfo"),
-                    sym::<FnPower>(lib, c"nvmlDeviceGetPowerUsage"),
-                    sym::<FnTemp>(lib, c"nvmlDeviceGetTemperature"),
-                    sym::<FnClock>(lib, c"nvmlDeviceGetClockInfo"),
-                    sym::<FnThrottle>(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons"),
-                    sym::<FnPcie>(lib, c"nvmlDeviceGetPcieThroughput"),
-                    sym::<FnFieldValues>(lib, c"nvmlDeviceGetFieldValues"),
-                )
-            };
-            let (Some(init), Some(shutdown), Some(device_count), Some(device_handle)) =
-                (init, shutdown, device_count, device_handle)
-            else {
-                return None;
-            };
-            // SAFETY: `init` was resolved from `libnvidia-ml` with matching `nvmlInit_v2` C ABI.
-            if unsafe { init() } != NVML_SUCCESS {
-                return None;
-            }
-            let mut count = 0u32;
-            // SAFETY: NVML is initialized and `&mut count` is a valid writable `u32` pointer.
-            if unsafe { device_count(&mut count) } != NVML_SUCCESS || count == 0 {
-                // SAFETY: balances the successful `init()` call above before returning `None`.
-                unsafe {
-                    shutdown();
-                }
-                return None;
-            }
-            Some(Self {
-                lib,
-                shutdown,
-                device_count,
-                device_handle,
-                utilization,
-                memory,
-                power,
-                temperature,
-                clock,
-                throttle,
-                pcie,
-                field_values,
-                local_gpu_idx,
-                prev_nvlink: vec![None; count as usize],
-                prev_at: None,
-                latest_thermals: None,
-            })
+            None
         }
     }
 
-    impl Drop for NvmlProbe {
-        fn drop(&mut self) {
-            let _ = self.lib;
-            // SAFETY: initialized in `try_open`; `lib` was opened with `RTLD_NODELETE` so we only
-            // pair `nvmlInit` with `nvmlShutdown` without unloading the driver DSO.
-            unsafe {
-                (self.shutdown)();
-            }
-        }
-    }
-
-    impl HardwareProbe for NvmlProbe {
+    impl HardwareProbe for NvidiaSmiProbe {
         fn name(&self) -> &'static str {
-            "nvidia_nvml"
+            "nvidia_smi"
         }
 
         fn sample(&mut self) -> Vec<(String, f64)> {
-            let now = Instant::now();
-            let dt = self.prev_at.map(|p| now.saturating_duration_since(p).as_secs_f64());
-            self.prev_at = Some(now);
-
-            let mut count = 0u32;
-            // SAFETY: NVML is initialized for the lifetime of `self` and `&mut count` is valid.
-            if unsafe { (self.device_count)(&mut count) } != NVML_SUCCESS || count == 0 {
+            let Ok(csv) = run_nvidia_smi(self.query_fields) else {
                 return Vec::new();
+            };
+            let (metrics, thermals) = parse_nvidia_smi_csv(&csv, self.local_gpu_idx);
+            if thermals.is_some() {
+                self.latest_thermals = thermals;
             }
-            if self.prev_nvlink.len() < count as usize {
-                self.prev_nvlink.resize(count as usize, None);
-            }
-            let mut out = Vec::with_capacity(count as usize * 10);
-            for i in 0..count {
-                let mut dev: NvmlDevice = std::ptr::null_mut();
-                // SAFETY: `i < count` and `&mut dev` is a valid out-pointer for `nvmlDeviceGetHandleByIndex`.
-                if unsafe { (self.device_handle)(i, &mut dev) } != NVML_SUCCESS || dev.is_null() {
-                    continue;
-                }
-                let prefix = format!("sys/gpu.{i}");
-                if let Some(f) = self.utilization {
-                    let mut u = NvmlUtilization::default();
-                    // SAFETY: `dev` is a valid NVML device handle and `u` is a `#[repr(C)]` out-struct.
-                    if unsafe { f(dev, &mut u) } == NVML_SUCCESS {
-                        out.push((format!("{prefix}.util_pct"), f64::from(u.gpu)));
-                    }
-                }
-                if let Some(f) = self.memory {
-                    let mut m = NvmlMemory::default();
-                    // SAFETY: `dev` is a valid NVML device handle and `m` is a `#[repr(C)]` out-struct.
-                    if unsafe { f(dev, &mut m) } == NVML_SUCCESS {
-                        out.push((format!("{prefix}.mem_used_gib"), m.used as f64 / (1024.0 * 1024.0 * 1024.0)));
-                        if m.total > 0 {
-                            out.push((format!("{prefix}.mem_util_pct"), (m.used as f64 / m.total as f64) * 100.0));
-                        }
-                    }
-                }
-                if let Some(f) = self.power {
-                    let mut mw = 0u32;
-                    // SAFETY: `dev` is a valid NVML device handle and `&mut mw` is a valid out-pointer.
-                    if unsafe { f(dev, &mut mw) } == NVML_SUCCESS {
-                        out.push((format!("{prefix}.power_w"), f64::from(mw) / 1000.0));
-                    }
-                }
-                let mut temp_c = None;
-                if let Some(f) = self.temperature {
-                    let mut t = 0u32;
-                    // SAFETY: `dev` is a valid NVML device handle and `&mut t` is a valid out-pointer.
-                    if unsafe { f(dev, NVML_TEMPERATURE_GPU, &mut t) } == NVML_SUCCESS {
-                        temp_c = Some(t as f32);
-                        out.push((format!("{prefix}.temp_c"), f64::from(t)));
-                    }
-                }
-                let mut clock_mhz = None;
-                if let Some(f) = self.clock {
-                    let mut mhz = 0u32;
-                    // SAFETY: `dev` is a valid NVML device handle and `&mut mhz` is a valid out-pointer.
-                    if unsafe { f(dev, NVML_CLOCK_SM, &mut mhz) } == NVML_SUCCESS {
-                        clock_mhz = Some(mhz as f32);
-                        out.push((format!("{prefix}.sm_clock_mhz"), f64::from(mhz)));
-                    }
-                }
-                let mut throttled = false;
-                if let Some(f) = self.throttle {
-                    let mut reasons = 0u64;
-                    // SAFETY: `dev` is a valid NVML device handle and `&mut reasons` is a valid out-pointer.
-                    if unsafe { f(dev, &mut reasons) } == NVML_SUCCESS {
-                        throttled = is_nvml_throttled(reasons);
-                        out.push((format!("{prefix}.throttled"), if throttled { 1.0 } else { 0.0 }));
-                    }
-                }
-                if let Some(f) = self.pcie {
-                    let mut kb = 0u32;
-                    // SAFETY: `dev` is a valid NVML device handle and `&mut kb` is a valid out-pointer.
-                    if unsafe { f(dev, NVML_PCIE_UTIL_TX_BYTES, &mut kb) } == NVML_SUCCESS {
-                        out.push((format!("{prefix}.pcie_tx_mb_s"), f64::from(kb) / 1024.0));
-                    }
-                    let mut kb = 0u32;
-                    // SAFETY: `dev` is a valid NVML device handle and `&mut kb` is a valid out-pointer.
-                    if unsafe { f(dev, NVML_PCIE_UTIL_RX_BYTES, &mut kb) } == NVML_SUCCESS {
-                        out.push((format!("{prefix}.pcie_rx_mb_s"), f64::from(kb) / 1024.0));
-                    }
-                }
-                if let Some(f) = self.field_values {
-                    let mut fields = [
-                        NvmlFieldValue {
-                            field_id: NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX,
-                            scope_id: u32::MAX,
-                            ..Default::default()
-                        },
-                        NvmlFieldValue {
-                            field_id: NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX,
-                            scope_id: u32::MAX,
-                            ..Default::default()
-                        },
-                    ];
-                    // SAFETY: `fields` is a 2-element `#[repr(C)]` array matching `valuesCount = 2`.
-                    if unsafe { f(dev, 2, fields.as_mut_ptr()) } == NVML_SUCCESS {
-                        let read_u64 = |fv: &NvmlFieldValue| -> Option<u64> {
-                            if fv.nvml_return != NVML_SUCCESS {
-                                return None;
-                            }
-                            // SAFETY: read the exact union arm matching `fv.value_type` set by NVML.
-                            unsafe {
-                                match fv.value_type {
-                                    NVML_VALUE_TYPE_UNSIGNED_LONG_LONG => Some(fv.value.ull_val),
-                                    #[allow(clippy::unnecessary_cast)]
-                                    NVML_VALUE_TYPE_UNSIGNED_LONG => Some(fv.value.ul_val as u64),
-                                    NVML_VALUE_TYPE_UNSIGNED_INT => Some(u64::from(fv.value.ui_val)),
-                                    _ => None,
-                                }
-                            }
-                        };
-                        if let (Some(tx_kib), Some(rx_kib)) = (read_u64(&fields[0]), read_u64(&fields[1])) {
-                            if let (Some((ptx, prx)), Some(dt)) = (self.prev_nvlink[i as usize], dt)
-                                && dt > 1e-6
-                            {
-                                out.push((
-                                    format!("{prefix}.nvlink_tx_mb_s"),
-                                    tx_kib.saturating_sub(ptx) as f64 / (dt * 1024.0),
-                                ));
-                                out.push((
-                                    format!("{prefix}.nvlink_rx_mb_s"),
-                                    rx_kib.saturating_sub(prx) as f64 / (dt * 1024.0),
-                                ));
-                            }
-                            self.prev_nvlink[i as usize] = Some((tx_kib, rx_kib));
-                        }
-                    }
-                }
-                if i == self.local_gpu_idx || (i == 0 && self.latest_thermals.is_none()) {
-                    self.latest_thermals = Some(DeviceThermals { temp_c, clock_mhz, throttled });
-                }
-            }
-            out
+            metrics
         }
 
         fn device_thermals(&self) -> Option<DeviceThermals> {
@@ -737,18 +576,16 @@ mod nvml_dyn {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use nvml_dyn::NvmlProbe;
+pub use nvidia_smi::{NvidiaSmiProbe, parse_nvidia_smi_csv};
+/// Backwards-compatible alias for [`NvidiaSmiProbe`].
+pub type NvmlProbe = NvidiaSmiProbe;
 
-/// Builds the default platform probes: container-aware `HostProbe` + dynamic `NvmlProbe` (when available).
+/// Builds the default platform probes: container-aware `HostProbe` + safe `NvidiaSmiProbe` (when available).
 pub fn default_probes(local_gpu_idx: u32) -> Vec<Box<dyn HardwareProbe>> {
     let mut probes: Vec<Box<dyn HardwareProbe>> = vec![Box::new(HostProbe::default())];
-    #[cfg(target_os = "linux")]
-    if let Some(nvml) = NvmlProbe::try_open(local_gpu_idx) {
-        probes.push(Box::new(nvml));
+    if let Some(gpu) = NvidiaSmiProbe::try_open(local_gpu_idx) {
+        probes.push(Box::new(gpu));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = local_gpu_idx;
     probes
 }
 
@@ -930,6 +767,32 @@ mod tests {
         assert!(is_nvml_throttled(NVML_THROTTLE_HW_THERMAL_SLOWDOWN));
         assert!(is_nvml_throttled(NVML_THROTTLE_SW_THERMAL_SLOWDOWN));
         assert!(is_nvml_throttled(NVML_THROTTLE_HW_POWER_BRAKE_SLOWDOWN));
+    }
+
+    #[test]
+    fn parses_nvidia_smi_csv_deterministically() {
+        let csv = "\
+0, 88, 20480, 81920, 350.5, 67, 1980, 0x0000000000000001
+1, 95, 40960, 81920, [N/A], 84, 1650, 0x0000000000000040
+";
+        let (metrics, thermals) = parse_nvidia_smi_csv(csv, 1);
+        let find = |k: &str| metrics.iter().find(|(n, _)| n == k).map(|(_, v)| *v).unwrap();
+        assert!((find("sys/gpu.0.util_pct") - 88.0).abs() < 1e-6);
+        assert!((find("sys/gpu.0.mem_used_gib") - 20.0).abs() < 1e-6);
+        assert!((find("sys/gpu.0.mem_util_pct") - 25.0).abs() < 1e-6);
+        assert!((find("sys/gpu.0.power_w") - 350.5).abs() < 1e-6);
+        assert!((find("sys/gpu.0.throttled") - 0.0).abs() < 1e-6);
+
+        assert!((find("sys/gpu.1.util_pct") - 95.0).abs() < 1e-6);
+        assert!((find("sys/gpu.1.mem_used_gib") - 40.0).abs() < 1e-6);
+        assert!((find("sys/gpu.1.mem_util_pct") - 50.0).abs() < 1e-6);
+        assert!(!metrics.iter().any(|(n, _)| n == "sys/gpu.1.power_w"));
+        assert!((find("sys/gpu.1.throttled") - 1.0).abs() < 1e-6);
+
+        let t = thermals.expect("local_gpu_idx=1 thermals");
+        assert_eq!(t.temp_c, Some(84.0));
+        assert_eq!(t.clock_mhz, Some(1650.0));
+        assert!(t.throttled);
     }
 
     #[test]

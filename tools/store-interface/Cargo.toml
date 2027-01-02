@@ -6,6 +6,9 @@ license = "MIT"
 name = "store-interface"
 version = "0.0.0"
 edition = "2021"
+
+[lints.rust]
+unsafe_code = "forbid"
 [dependencies]
 async-trait = "0.1"
 futures = "0.3"

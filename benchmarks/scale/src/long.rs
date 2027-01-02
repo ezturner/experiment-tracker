@@ -9,15 +9,23 @@ const ODD: (usize, usize, usize, usize) = (7, 333, 250_000, 250_600); // metric 
     let s = if m == ODD.0 && r == ODD.1 && t >= ODD.2 && t < ODD.3 { 2.0 } else { 0.0 }; 1.0 + (x >> 8) as f32 * (0.3 / 16_777_216.0) + s
 }
 fn mm(it: impl Iterator<Item = [f32; 2]>) -> [f32; 2] { it.fold([f32::MAX, f32::MIN], |a, x| [a[0].min(x[0]), a[1].max(x[1])]) }
-fn raw(b: &[[f32; 2]]) -> &[u8] { unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len() * 8) } }
+fn raw(b: &[[f32; 2]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 8);
+    for &[a, c] in b {
+        out.extend_from_slice(&a.to_ne_bytes());
+        out.extend_from_slice(&c.to_ne_bytes());
+    }
+    out
+}
 fn band(rows: &[[f32; 2]], nb: usize) -> Vec<[f32; 3]> { // rows: GPU x bucket
     let mut c = vec![0f32; N]; (0..nb).map(|b| { let (mut lo, mut hi) = (f32::MAX, f32::MIN); for r in 0..N { let x = rows[r * nb + b]; lo = lo.min(x[0]); hi = hi.max(x[1]); c[r] = x[1]; } [lo, *c.select_nth_unstable_by(N / 2, |a, b| a.total_cmp(b)).1, hi] }).collect() }
 fn par(n: usize, th: usize, f: impl Fn(usize) + Sync) { let k = AtomicUsize::new(0); thread::scope(|s| for _ in 0..th { s.spawn(|| loop { let i = k.fetch_add(1, SeqCst); if i >= n { break; } f(i) }); }) }
 struct Long { f: Vec<Vec<fs::File>>, bands: Vec<Vec<Vec<Vec<[f32; 3]>>>> } // [level][seg]; bands[level][metric][seg]
 impl Long {
     fn level(from: usize, to: usize) -> usize { (0..3).rev().find(|&l| (to - from) / LV[l] >= 1000).unwrap_or(0) }
-    fn rows(&self, m: usize, l: usize, g: usize) -> Vec<[f32; 2]> { let nb = MS / LV[l]; let mut o = vec![[0f32; 2]; N * nb]; let n = o.len() * 8;
-        self.f[l][g].read_exact_at(unsafe { std::slice::from_raw_parts_mut(o.as_mut_ptr() as *mut u8, n) }, (m * n) as u64).unwrap(); o }
+    fn rows(&self, m: usize, l: usize, g: usize) -> Vec<[f32; 2]> { let nb = MS / LV[l]; let n = N * nb * 8; let mut buf = vec![0u8; n];
+        self.f[l][g].read_exact_at(&mut buf, (m * n) as u64).unwrap();
+        buf.chunks_exact(8).map(|c| [f32::from_ne_bytes(c[0..4].try_into().unwrap()), f32::from_ne_bytes(c[4..8].try_into().unwrap())]).collect() }
     fn read(&self, m: usize, from: usize, to: usize, ready: bool) -> Vec<[f32; 3]> { let l = Self::level(from, to); let mut o = vec![];
         for g in from / MS..=(to - 1) / MS { let nb = MS / LV[l]; let (a, b) = (from.max(g * MS) - g * MS, to.min((g + 1) * MS) - g * MS); let (a, b) = (a / LV[l], b.div_ceil(LV[l]));
             if ready { o.extend_from_slice(&self.bands[l][m][g][a..b]); } else { o.extend_from_slice(&band(&self.rows(m, l, g), nb)[a..b]); } } o }
@@ -29,7 +37,7 @@ pub fn run(dir: &str) -> R<()> {
     let out: Vec<std::sync::Mutex<Vec<Vec<[f32; 3]>>>> = (0..MM * SG).map(|_| Default::default()).collect();
     par(MM * SG, 16, |i| { let (m, g) = (i % MM, i / MM); let mut a: Vec<[f32; 2]> = Vec::with_capacity(N * MS / 64);
         for r in 0..N { for b in 0..MS / 64 { let t0 = g * MS + b * 64; let (mut lo, mut hi) = (f32::MAX, f32::MIN); for t in t0..t0 + 64 { let x = v(m, r, t); lo = lo.min(x); hi = hi.max(x); } a.push([lo, hi]); } }
-        let mut bs = vec![]; for l in 0..3 { if l > 0 { a = a.chunks_exact(4).map(|c| mm(c.iter().copied())).collect(); } f[l][g].write_all_at(raw(&a), (m * a.len() * 8) as u64).unwrap(); bs.push(band(&a, MS / LV[l])); } *out[i].lock().unwrap() = bs; });
+        let mut bs = vec![]; for l in 0..3 { if l > 0 { a = a.chunks_exact(4).map(|c| mm(c.iter().copied())).collect(); } f[l][g].write_all_at(&raw(&a), (m * a.len() * 8) as u64).unwrap(); bs.push(band(&a, MS / LV[l])); } *out[i].lock().unwrap() = bs; });
     let bands = (0..3).map(|l| (0..MM).map(|m| (0..SG).map(|g| out[g * MM + m].lock().unwrap()[l].clone()).collect()).collect()).collect(); let st = Long { f, bands };
     let sz: u64 = st.f.iter().flatten().map(|f| f.metadata().unwrap().len()).sum(); println!("built {:.1} s\t{:.1} G values\tchart files {:.2} GB = {:.3} B/value", t.elapsed().as_secs_f64(), (MM * N * LT) as f64 / 1e9, sz as f64 / 1e9, sz as f64 / (MM * N * LT) as f64);
     // answers checked against the generator

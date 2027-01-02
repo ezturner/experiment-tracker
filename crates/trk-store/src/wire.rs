@@ -65,8 +65,8 @@ impl<'a> Get<'a> {
     get! { u8: u8, u32: u32, i32: i32, u64: u64, i64: i64, f64: f64 }
 }
 
-const TABLE: [u32; 256] = {
-    let mut table = [0; 256];
+const TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -75,36 +75,54 @@ const TABLE: [u32; 256] = {
             crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
+#[cfg(test)]
 fn crc_table(mut crc: u32, data: &[u8]) -> u32 {
     for b in data {
-        crc = (crc >> 8) ^ TABLE[((crc ^ u32::from(*b)) & 0xff) as usize];
+        crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(*b)) & 0xff) as usize];
     }
     crc
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
-fn crc_sse42(crc: u32, data: &[u8]) -> u32 {
-    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
-    let (words, rest) = data.as_chunks::<8>();
-    let wide = words.iter().fold(u64::from(crc), |crc, w| _mm_crc32_u64(crc, u64::from_le_bytes(*w)));
-    rest.iter().fold(wide as u32, |crc, b| _mm_crc32_u8(crc, *b))
+/// Pure-safe slicing-by-8 CRC32C (Castagnoli).
+fn crc_slice8(mut crc: u32, data: &[u8]) -> u32 {
+    let (chunks, rest) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = TABLES[7][(lo & 0xff) as usize]
+            ^ TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ TABLES[4][((lo >> 24) & 0xff) as usize]
+            ^ TABLES[3][(hi & 0xff) as usize]
+            ^ TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ TABLES[0][((hi >> 24) & 0xff) as usize];
+    }
+    for b in rest {
+        crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(*b)) & 0xff) as usize];
+    }
+    crc
 }
 
 /// CRC32C (Castagnoli). Start with `0`; feed the result back in to continue over more data.
 pub fn crc32c(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sse4.2") {
-        // SAFETY: the feature was just detected.
-        return !unsafe { crc_sse42(!crc, data) };
-    }
-    !crc_table(!crc, data)
+    !crc_slice8(!crc, data)
 }
 
 #[cfg(test)]
