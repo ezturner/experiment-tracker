@@ -228,12 +228,14 @@ pub struct WorkerHandle {
 
 impl WorkerHandle {
     /// Signals the worker to stop and waits briefly for exit without blocking indefinitely.
-    pub fn stop_and_wait(&mut self, grace: Duration) {
+    /// Returns `true` if the worker thread was confirmed to exit and join.
+    pub fn stop_and_wait(&mut self, grace: Duration) -> bool {
         let _ = self.tx.send(WorkerCommand::Stop);
-        let exited = self.done_rx.recv_timeout(grace).is_ok();
+        let exited = self.done_rx.recv_timeout(grace).is_ok() || self.join.is_none();
         if exited && let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        exited
     }
 }
 
@@ -427,6 +429,8 @@ impl TrkHttp {
         if meta.run_id.is_none() {
             let create_run = CreateRun {
                 name: meta.run_name.clone(),
+                display_name: meta.display_name.clone(),
+                notes: meta.notes.clone(),
                 group: meta.group.clone(),
                 tags: meta.tags.clone(),
                 config: meta.config.clone(),
