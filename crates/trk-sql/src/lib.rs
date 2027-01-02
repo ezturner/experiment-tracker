@@ -149,7 +149,8 @@ impl Sql {
 
     pub fn with_limits(store: Arc<Store>, limits: Limits) -> Self {
         let slots = Arc::new(Semaphore::new(limits.slots));
-        Self { store, limits, base: session(&limits), tables: tables::Tables::default(), slots }
+        let tables = tables::Tables::new(store.cache_enabled());
+        Self { store, limits, base: session(&limits), tables, slots }
     }
 
     /// Runs one read-only query.

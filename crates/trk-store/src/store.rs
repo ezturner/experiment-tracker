@@ -352,6 +352,11 @@ impl Store {
         self.read_only
     }
 
+    /// Whether in-memory caches are enabled for this store.
+    pub fn cache_enabled(&self) -> bool {
+        self.cache
+    }
+
     /// This process as a member of a cluster.
     pub fn node(&self) -> Option<&Arc<Node>> {
         self.node.as_ref()
