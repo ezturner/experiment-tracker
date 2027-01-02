@@ -178,6 +178,15 @@ run "full_wave2_typed_contract_and_secret_isolation" {
       image_tag          = "0.2.0"
       concurrency_policy = "Forbid"
       existing_claim     = "trk-backups-pvc"
+      pod_labels = {
+        "azure.workload.identity/use" = "true"
+      }
+      extra_env = [
+        {
+          name  = "TRK_BACKUP_ENV"
+          value = "production"
+        },
+      ]
     }
 
     extra_env = [
@@ -188,7 +197,7 @@ run "full_wave2_typed_contract_and_secret_isolation" {
     ]
 
     sensitive_set = {
-      "extraSecretValue" = "SUPER_SECRET_NEVER_IN_YAML_789"
+      "podAnnotations.checksum/external-secret" = "SUPER_SECRET_NEVER_IN_YAML_789"
     }
   }
 
@@ -223,13 +232,21 @@ run "full_wave2_typed_contract_and_secret_isolation" {
   }
 
   assert {
-    condition     = yamldecode(output.helm_values_yaml).backup.enabled == true
-    error_message = "Expected backup.enabled to be true."
+    condition     = yamldecode(output.helm_values_yaml).backup.enabled == true && yamldecode(output.helm_values_yaml).backup.podLabels["azure.workload.identity/use"] == "true" && yamldecode(output.helm_values_yaml).backup.extraEnv[0].name == "TRK_BACKUP_ENV"
+    error_message = "Expected backup.enabled, backup.podLabels, and backup.extraEnv to render in helm_values_yaml."
   }
 
   assert {
-    condition     = !strcontains(output.helm_values_yaml, "SUPER_SECRET_NEVER_IN_YAML_789")
-    error_message = "sensitive_set values must never leak into helm_values_yaml."
+    condition = contains(
+      [for s in nonsensitive(helm_release.experiment_tracker.set_sensitive) : "${s.name}=${s.value}"],
+      "podAnnotations.checksum/external-secret=SUPER_SECRET_NEVER_IN_YAML_789",
+    )
+    error_message = "Expected helm_release.experiment_tracker.set_sensitive to contain the valid chart key path and secret value."
+  }
+
+  assert {
+    condition     = !strcontains(output.helm_values_yaml, "SUPER_SECRET_NEVER_IN_YAML_789") && !strcontains(output.helm_values_yaml, "checksum/external-secret")
+    error_message = "sensitive_set entries must never leak into helm_values_yaml."
   }
 }
 
@@ -416,5 +433,20 @@ run "reject_router_autoscaling_outside_cluster" {
 
   expect_failures = [
     helm_release.experiment_tracker,
+  ]
+}
+
+run "reject_scalar_network_policy_peers" {
+  command = plan
+
+  variables {
+    network_policy = {
+      enabled     = true
+      postgres_to = ["10.0.0.0/8"]
+    }
+  }
+
+  expect_failures = [
+    var.network_policy,
   ]
 }

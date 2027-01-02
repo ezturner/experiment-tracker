@@ -67,6 +67,34 @@ locals {
     )
   ]
 
+  backup_extra_env_rendered = [
+    for item in var.backup.extra_env : merge(
+      { name = item.name },
+      item.value != null ? { value = item.value } : {},
+      item.secret_key_ref != null ? {
+        valueFrom = {
+          secretKeyRef = merge(
+            {
+              name = item.secret_key_ref.name
+              key  = item.secret_key_ref.key
+            },
+            item.secret_key_ref.optional != null ? { optional = item.secret_key_ref.optional } : {},
+          )
+        }
+      } : {},
+      item.config_map_key_ref != null ? {
+        valueFrom = {
+          configMapKeyRef = merge(
+            {
+              name = item.config_map_key_ref.name
+              key  = item.config_map_key_ref.key
+            },
+            item.config_map_key_ref.optional != null ? { optional = item.config_map_key_ref.optional } : {},
+          )
+        }
+      } : {},
+    )
+  ]
   ingress_hosts_rendered = [
     for h in var.ingress.hosts : {
       host = h.host
@@ -269,6 +297,9 @@ locals {
         existingClaim = var.backup.existing_claim
         mountPath     = var.backup.mount_path
       }
+      podAnnotations = var.backup.pod_annotations
+      podLabels      = var.backup.pod_labels
+      extraEnv       = local.backup_extra_env_rendered
     }
   }
 

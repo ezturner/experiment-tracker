@@ -521,9 +521,15 @@ variable "network_policy" {
           var.network_policy.egress_postgres_port <= 65535 &&
           floor(var.network_policy.egress_postgres_port) == var.network_policy.egress_postgres_port
         )
-      )
+      ) &&
+      alltrue([for elem in var.network_policy.postgres_to : (elem == null ? false : can(keys(elem)))]) &&
+      alltrue([for elem in var.network_policy.s3_to : (elem == null ? false : can(keys(elem)))]) &&
+      alltrue([for elem in var.network_policy.extra_egress : (elem == null ? false : can(keys(elem)))]) &&
+      alltrue([for elem in var.network_policy.ingress_from : (elem == null ? false : can(keys(elem)))]) &&
+      alltrue([for elem in var.network_policy.metrics_from : (elem == null ? false : can(keys(elem)))]) &&
+      alltrue([for elem in var.network_policy.dns_to : (elem == null ? false : can(keys(elem)))])
     )
-    error_message = "network_policy.egress_s3_ports and egress_postgres_port must be valid TCP port integers between 1 and 65535."
+    error_message = "network_policy.egress_s3_ports and egress_postgres_port must be valid TCP port integers (1-65535), and every entry in postgres_to, s3_to, extra_egress, ingress_from, metrics_from, and dns_to must be a Kubernetes NetworkPolicy peer/rule object (not null or a scalar)."
   }
 }
 
@@ -689,6 +695,22 @@ variable "backup" {
     concurrency_policy   = optional(string, "Forbid")
     existing_claim       = optional(string, "")
     mount_path           = optional(string, "/backup")
+    pod_annotations      = optional(map(string), {})
+    pod_labels           = optional(map(string), {})
+    extra_env = optional(list(object({
+      name  = string
+      value = optional(string)
+      secret_key_ref = optional(object({
+        name     = string
+        key      = string
+        optional = optional(bool)
+      }))
+      config_map_key_ref = optional(object({
+        name     = string
+        key      = string
+        optional = optional(bool)
+      }))
+    })), [])
   })
   default = {}
 
@@ -697,9 +719,19 @@ variable "backup" {
       contains(["Forbid", "Allow", "Replace"], var.backup.concurrency_policy) &&
       contains(["", "Always", "IfNotPresent", "Never"], var.backup.image_pull_policy) &&
       length(trimspace(var.backup.mount_path)) > 0 &&
-      alltrue([for c in var.backup.command : length(trimspace(c)) > 0])
+      alltrue([for c in var.backup.command : length(trimspace(c)) > 0]) &&
+      alltrue([
+        for item in var.backup.extra_env : (
+          length(trimspace(item.name)) > 0 &&
+          length(compact([
+            item.value != null ? "value" : "",
+            item.secret_key_ref != null ? "secret" : "",
+            item.config_map_key_ref != null ? "configmap" : "",
+          ])) == 1
+        )
+      ])
     )
-    error_message = "backup.concurrency_policy must be 'Forbid', 'Allow', or 'Replace'; image_pull_policy in ['', 'Always', 'IfNotPresent', 'Never']; mount_path non-empty; and command entries non-empty."
+    error_message = "backup.concurrency_policy must be 'Forbid', 'Allow', or 'Replace'; image_pull_policy in ['', 'Always', 'IfNotPresent', 'Never']; mount_path non-empty; command entries non-empty; and each backup.extra_env entry must have a non-empty name and set exactly one of value, secret_key_ref, or config_map_key_ref."
   }
 }
 

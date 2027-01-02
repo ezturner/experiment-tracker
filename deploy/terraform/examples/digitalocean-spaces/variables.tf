@@ -37,6 +37,15 @@ variable "database_url" {
   description = "DigitalOcean Managed PostgreSQL 17 (or external PostgreSQL 17) TLS connection URL (supply via TF_VAR_database_url)."
   type        = string
   sensitive   = true
+
+  validation {
+    condition = (
+      can(regex("^postgres(?:ql)?://", var.database_url)) &&
+      can(regex("[?&]sslmode=(?:require|verify-ca|verify-full)(?:&|$)", var.database_url)) &&
+      !can(regex("[?&]sslmode=(?:disable|allow|prefer)(?:&|$)", lower(var.database_url)))
+    )
+    error_message = "database_url must be a PostgreSQL URL enforcing TLS via sslmode=require, sslmode=verify-ca, or sslmode=verify-full (sslmode=disable, allow, and prefer are forbidden)."
+  }
 }
 
 variable "database_schema" {

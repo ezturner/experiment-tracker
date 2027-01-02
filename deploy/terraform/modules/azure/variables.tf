@@ -31,9 +31,26 @@ variable "create_resource_group" {
 }
 
 variable "tags" {
-  description = "Common Azure tags applied to all taggable resources."
+  description = "Common Azure tags applied to all taggable resources (Azure forbids '<', '>', '%', '&', '\\', '?', and '/' in tag names)."
   type        = map(string)
   default     = {}
+
+  validation {
+    condition = alltrue([
+      for k in keys(var.tags) : (
+        length(trimspace(k)) > 0 &&
+        length(k) <= 512 &&
+        !can(regex("[<>%&\\\\?/]", k))
+      )
+    ])
+    error_message = "Azure tag names must be non-empty (<= 512 chars) and cannot contain '<', '>', '%', '&', '\\', '?', or '/'."
+  }
+}
+
+variable "deletion_protection" {
+  description = "Create Azure Resource Manager CanNotDelete management locks on the PostgreSQL Flexible Server and Storage Account."
+  type        = bool
+  default     = true
 }
 
 # ------------------------------------------------------------------------------

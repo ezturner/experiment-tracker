@@ -64,7 +64,7 @@ deploy/terraform/
 | **OpenTofu** / **Terraform** | `>= 1.6.0` (`>= 1.7.0` for `tofu test` `mock_provider`) | OpenTofu `1.13.x` / Terraform `1.7+` |
 | `hashicorp/aws` | `>= 5.80` | `~> 5.80` |
 | `hashicorp/google` | `>= 6.20` | `~> 6.20` |
-| `hashicorp/azurerm` | `>= 4.14` | `~> 4.14` |
+| `hashicorp/azurerm` | `>= 4.65` | `~> 4.65` |
 | `cloudflare/cloudflare` | `>= 5.30` | `~> 5.30` |
 | `hashicorp/kubernetes` | `>= 2.35` | `~> 2.35` |
 | `hashicorp/helm` | `>= 2.16` | `~> 2.16` |

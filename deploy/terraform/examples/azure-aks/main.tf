@@ -37,8 +37,22 @@ module "azure" {
   kubernetes_namespace            = var.namespace
   kubernetes_service_account_name = var.service_account_name
   key_vault_id                    = var.key_vault_id
+  deletion_protection             = var.deletion_protection
   trk_token                       = var.trk_token
   tags                            = var.tags
+}
+
+locals {
+  azure_blob_env = [
+    {
+      name  = "TRK_AZURE_ACCOUNT"
+      value = module.azure.storage_account_name
+    },
+    {
+      name  = "TRK_AZURE_CONTAINER"
+      value = module.azure.storage_container_name
+    },
+  ]
 }
 
 resource "kubernetes_namespace_v1" "tracker" {
@@ -95,21 +109,22 @@ module "helm" {
   }
 
   pod_labels = module.azure.helm_values.podLabels
-
-  extra_env = [
-    {
-      name  = "TRK_AZURE_ACCOUNT"
-      value = module.azure.storage_account_name
-    },
-    {
-      name  = "TRK_AZURE_CONTAINER"
-      value = module.azure.storage_container_name
-    },
-  ]
+  extra_env  = local.azure_blob_env
 
   metrics         = { enabled = var.enable_metrics }
   router_metrics  = { enabled = var.enable_metrics }
   service_monitor = { enabled = var.enable_service_monitor }
   network_policy  = { enabled = var.enable_network_policy }
-  backup          = var.backup
+
+  backup = {
+    enabled          = var.backup.enabled
+    schedule         = var.backup.schedule
+    command          = var.backup.command
+    args             = var.backup.args
+    image_repository = var.backup.image_repository
+    image_tag        = var.backup.image_tag
+    existing_claim   = var.backup.existing_claim
+    pod_labels       = module.azure.helm_values.podLabels
+    extra_env        = local.azure_blob_env
+  }
 }

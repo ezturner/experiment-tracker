@@ -39,7 +39,21 @@ variables {
 }
 
 run "azure_pg17_blob_hardening_and_workload_identity" {
-  command = plan
+  command = apply
+
+  assert {
+    condition = (
+      azurerm_storage_account.objects.tags["part-of"] == "experiment-tracker" &&
+      azurerm_storage_account.objects.tags["managed-by"] == "opentofu" &&
+      alltrue([for k in keys(azurerm_storage_account.objects.tags) : !strcontains(k, "/")])
+    )
+    error_message = "Default Azure tags must use ARM-safe tag names without '/'."
+  }
+
+  assert {
+    condition     = azurerm_management_lock.postgres[0].lock_level == "CanNotDelete" && azurerm_management_lock.storage[0].lock_level == "CanNotDelete"
+    error_message = "Expected CanNotDelete management locks on PostgreSQL Flexible Server and Storage Account by default."
+  }
 
   assert {
     condition     = azurerm_postgresql_flexible_server.postgres.version == "17"
@@ -82,8 +96,13 @@ run "azure_pg17_blob_hardening_and_workload_identity" {
   }
 
   assert {
-    condition     = azurerm_role_assignment.blob_contributor[0].role_definition_name == "Storage Blob Data Contributor"
-    error_message = "User-Assigned Managed Identity must receive Storage Blob Data Contributor RBAC."
+    condition = (
+      azurerm_role_assignment.blob_contributor[0].role_definition_name == "Storage Blob Data Contributor" &&
+      azurerm_role_assignment.blob_contributor[0].scope == azurerm_storage_container.objects.id &&
+      azurerm_role_assignment.blob_contributor[0].scope != azurerm_storage_account.objects.id &&
+      endswith(azurerm_role_assignment.blob_contributor[0].scope, "/blobServices/default/containers/trk-objects")
+    )
+    error_message = "Storage Blob Data Contributor RBAC must be scoped strictly to the blob container (not account, resource group, or subscription)."
   }
 
   assert {
@@ -139,5 +158,19 @@ run "reject_non_pg17_version" {
 
   expect_failures = [
     var.postgres_version,
+  ]
+}
+
+run "reject_invalid_azure_tag_key_with_slash" {
+  command = plan
+
+  variables {
+    tags = {
+      "app.kubernetes.io/name" = "experiment-tracker"
+    }
+  }
+
+  expect_failures = [
+    var.tags,
   ]
 }

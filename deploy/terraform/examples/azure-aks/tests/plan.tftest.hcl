@@ -75,6 +75,29 @@ run "aks_workload_identity_native_azure_blob_helm_values" {
     condition     = contains([for e in yamldecode(output.helm_values_yaml).extraEnv : "${e.name}=${e.value}"], "TRK_AZURE_CONTAINER=trk-objects")
     error_message = "Expected TRK_AZURE_CONTAINER env var wired from Azure Blob Container."
   }
+
+  assert {
+    condition = (
+      yamldecode(output.helm_values_yaml).backup.podLabels["azure.workload.identity/use"] == "true" &&
+      contains([for e in yamldecode(output.helm_values_yaml).backup.extraEnv : "${e.name}=${e.value}"], "TRK_AZURE_ACCOUNT=trkprodtrkobjects") &&
+      contains([for e in yamldecode(output.helm_values_yaml).backup.extraEnv : "${e.name}=${e.value}"], "TRK_AZURE_CONTAINER=trk-objects")
+    )
+    error_message = "Expected backup CronJob values to inherit AKS Workload Identity pod label and TRK_AZURE_* environment variables."
+  }
+}
+
+run "reject_invalid_azure_tag_key_with_slash" {
+  command = plan
+
+  variables {
+    tags = {
+      "app.kubernetes.io/name" = "experiment-tracker"
+    }
+  }
+
+  expect_failures = [
+    var.tags,
+  ]
 }
 
 run "reject_backup_enabled_without_command" {

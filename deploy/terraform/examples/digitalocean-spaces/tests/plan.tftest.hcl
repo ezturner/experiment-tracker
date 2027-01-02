@@ -67,3 +67,27 @@ run "reject_backup_without_command" {
     var.backup,
   ]
 }
+
+run "reject_database_url_sslmode_disable" {
+  command = plan
+
+  variables {
+    database_url = "postgresql://trk:secret@private-db.db.ondigitalocean.com:25060/trk?sslmode=disable"
+  }
+
+  expect_failures = [
+    var.database_url,
+  ]
+}
+
+run "reject_database_url_sslmode_prefer" {
+  command = plan
+
+  variables {
+    database_url = "postgresql://trk:secret@private-db.db.ondigitalocean.com:25060/trk?sslmode=prefer"
+  }
+
+  expect_failures = [
+    var.database_url,
+  ]
+}

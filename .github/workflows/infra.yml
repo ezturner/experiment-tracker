@@ -84,12 +84,14 @@ jobs:
           for dir in "${targets[@]}"; do
             [ -d "$dir" ] || continue
             echo "::group::Validate & test ${dir}"
+            if ! compgen -G "${dir}/tests/*.tftest.hcl" > /dev/null; then
+              echo "::error::Missing required tests/*.tftest.hcl suite in ${dir}"
+              exit 1
+            fi
             tofu -chdir="$dir" init -backend=false -input=false
             tofu -chdir="$dir" validate
-            if compgen -G "${dir}/tests/*.tftest.hcl" > /dev/null; then
-              tofu -chdir="$dir" test
-              tested=$((tested + 1))
-            fi
+            tofu -chdir="$dir" test
+            tested=$((tested + 1))
             echo "::endgroup::"
           done
 

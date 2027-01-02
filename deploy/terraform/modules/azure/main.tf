@@ -41,8 +41,8 @@ locals {
 
   common_tags = merge(
     {
-      "app.kubernetes.io/name"       = "experiment-tracker"
-      "app.kubernetes.io/managed-by" = "opentofu"
+      "part-of"    = "experiment-tracker"
+      "managed-by" = "opentofu"
     },
     var.tags,
   )
@@ -116,6 +116,14 @@ resource "azurerm_postgresql_flexible_server_database" "trk" {
   collation = "en_US.utf8"
 }
 
+resource "azurerm_management_lock" "postgres" {
+  count      = var.deletion_protection ? 1 : 0
+  name       = "${var.name_prefix}-pg17-cannot-delete"
+  scope      = azurerm_postgresql_flexible_server.postgres.id
+  lock_level = "CanNotDelete"
+  notes      = "Protects experiment-tracker PostgreSQL 17 catalog from accidental deletion."
+}
+
 # ------------------------------------------------------------------------------
 # Azure Storage Account & Private Blob Container (TLS 1.2+, Versioning, Lifecycle)
 # ------------------------------------------------------------------------------
@@ -181,6 +189,14 @@ resource "azurerm_storage_management_policy" "objects" {
       }
     }
   }
+}
+
+resource "azurerm_management_lock" "storage" {
+  count      = var.deletion_protection ? 1 : 0
+  name       = "${var.name_prefix}-storage-cannot-delete"
+  scope      = azurerm_storage_account.objects.id
+  lock_level = "CanNotDelete"
+  notes      = "Protects experiment-tracker Azure Storage Account from accidental deletion."
 }
 
 # ------------------------------------------------------------------------------

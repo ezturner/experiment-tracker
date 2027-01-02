@@ -176,11 +176,28 @@ variable "trk_token" {
   sensitive   = true
 }
 
+variable "deletion_protection" {
+  description = "Create Azure Resource Manager CanNotDelete management locks on PostgreSQL Flexible Server and the Storage Account."
+  type        = bool
+  default     = true
+}
+
 variable "tags" {
-  description = "Common Azure resource tags."
+  description = "Common Azure resource tags (Azure forbids '<', '>', '%', '&', '\\', '?', and '/' in tag names)."
   type        = map(string)
   default = {
     Environment = "production"
     Service     = "experiment-tracker"
+  }
+
+  validation {
+    condition = alltrue([
+      for k in keys(var.tags) : (
+        length(trimspace(k)) > 0 &&
+        length(k) <= 512 &&
+        !can(regex("[<>%&\\\\?/]", k))
+      )
+    ])
+    error_message = "Azure tag names must be non-empty (<= 512 chars) and cannot contain '<', '>', '%', '&', '\\', '?', or '/'."
   }
 }

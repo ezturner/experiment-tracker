@@ -92,5 +92,20 @@ output "helm_values" {
         value = azurerm_storage_container.objects.name
       },
     ]
+    backup = {
+      podLabels = var.enable_workload_identity ? {
+        "azure.workload.identity/use" = "true"
+      } : {}
+      extraEnv = [
+        {
+          name  = "TRK_AZURE_ACCOUNT"
+          value = azurerm_storage_account.objects.name
+        },
+        {
+          name  = "TRK_AZURE_CONTAINER"
+          value = azurerm_storage_container.objects.name
+        },
+      ]
+    }
   }
 }
