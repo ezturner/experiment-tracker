@@ -1,6 +1,11 @@
 {{- $cluster := eq .Values.mode "cluster" -}}
+{{- $catalog := "" -}}
+{{- if .Values.backends -}}
+  {{- $catalog = default "" .Values.backends.catalog -}}
+{{- end -}}
+{{- $needsPg := or (eq $catalog "postgres") (eq $catalog "postgres-cluster") (and (eq $catalog "") (or (eq .Values.mode "local") $cluster)) -}}
 {{- $keys := list "TRK_TOKEN" -}}
-{{- if ne .Values.mode "file" -}}
+{{- if $needsPg -}}
   {{- $keys = append $keys "TRK_DATABASE_URL" -}}
 {{- end -}}
 {{- if $cluster -}}
@@ -51,9 +56,25 @@ spec:
               value: {{ .Values.liveRingMiB | quote }}
             - name: TRK_CACHE_MIB
               value: {{ .Values.cacheMiB | quote }}
-            {{- if and (ne .Values.mode "file") .Values.databaseSchema }}
+            {{- if and $needsPg .Values.databaseSchema }}
             - name: TRK_DATABASE_SCHEMA
               value: {{ .Values.databaseSchema | quote }}
+            {{- end }}
+            {{- with .Values.backends }}
+            {{- if .catalog }}
+            - name: TRK_CATALOG_BACKEND
+              value: {{ .catalog | quote }}
+            {{- end }}
+            {{- if .blobs }}
+            - name: TRK_BLOB_BACKEND
+              value: {{ .blobs | quote }}
+            {{- end }}
+            {{- if gt (int (default 0 .nvmeCacheMiB)) 0 }}
+            - name: TRK_NVME_CACHE_DIR
+              value: /var/lib/trk/nvme-cache
+            - name: TRK_NVME_CACHE_MIB
+              value: {{ .nvmeCacheMiB | quote }}
+            {{- end }}
             {{- end }}
             {{- range $keys }}
             - name: {{ . }}

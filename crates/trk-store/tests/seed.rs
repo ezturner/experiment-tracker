@@ -294,12 +294,12 @@ async fn check(store: Arc<Store>, cfg: SeedConfig) {
     check_tables(&store, cfg).await;
 
     // Seeding again replaces the runs and their files, and nothing else.
-    let files = store.engine().io().list("segments").unwrap().len();
-    assert_eq!(store.engine().io().list("tables").unwrap().len(), 6);
+    let files = store.blobs().list("segments").unwrap().len();
+    assert_eq!(store.blobs().list("tables").unwrap().len(), 6);
     let again = seed::marin(&store, cfg).await.unwrap();
     assert_eq!((again.runs, again.replaced), (cfg.runs + 6, cfg.runs + 6));
-    assert_eq!(store.engine().io().list("segments").unwrap().len(), files);
-    assert_eq!(store.engine().io().list("tables").unwrap().len(), 6);
+    assert_eq!(store.blobs().list("segments").unwrap().len(), files);
+    assert_eq!(store.blobs().list("tables").unwrap().len(), 6);
     let fresh = store.run(PROJECT, HERO).await.unwrap();
     assert!(fresh.id > hero.id && (fresh.spike_count, fresh.nan_count) == (3, 14));
     assert!(store.runs.get_run_by_id(hero.id).await.is_err());
@@ -327,7 +327,7 @@ async fn seeding_again_never_deletes_what_somebody_added() {
         let store = open().await.unwrap();
         assert_eq!(seed::marin(&store, cfg).await.unwrap().replaced, 7);
         let hero = store.run(PROJECT, HERO).await.unwrap();
-        let files = |store: &Store| store.engine().io().list("").unwrap().len();
+        let files = |store: &Store| store.blobs().list("").unwrap().len();
         let before = files(&store);
 
         let create = async |new| RunId(store.create_run(hero.project, new).await.unwrap().run_id);

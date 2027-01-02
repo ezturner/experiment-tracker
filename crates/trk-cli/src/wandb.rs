@@ -75,7 +75,7 @@ pub async fn run(args: WandbParquet) -> Result<bool> {
         return Err(Error::invalid("pass either --history (single run) or --marin-dir (directory), not both"));
     }
 
-    let cfg = StoreConfig { background: false, ..args.store.config() };
+    let cfg = StoreConfig { background: false, ..args.store.config()? };
     let store = Store::open(cfg).await?;
     let recount = !args.skip_recount;
 

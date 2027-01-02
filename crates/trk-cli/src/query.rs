@@ -41,7 +41,7 @@ enum Format {
 /// `false` if the run's health shows an anomaly.
 pub async fn run(q: Query) -> Result<bool> {
     // Neither takes the lock nor changes anything, so a server may have the store open.
-    let store = Store::open(StoreConfig { read_only: true, background: false, ..q.store.config() }).await?;
+    let store = Store::open(StoreConfig { read_only: true, background: false, ..q.store.config()? }).await?;
     // As a server does, so both say the same about the sample.
     store.runs.touch_samples().await;
     if q.what.eq_ignore_ascii_case("health") {
@@ -49,7 +49,8 @@ pub async fn run(q: Query) -> Result<bool> {
     }
     let request = SqlRequest { sql: q.what, project: q.project, run: q.run, snapshot: q.snap };
     let start = Instant::now();
-    let a = trk_sql::Sql::new(store).query(&request).await?;
+    let engine = trk_sql::open(store, q.store.sql_config()?)?;
+    let a = engine.query(&request).await?;
     let took = start.elapsed().as_secs_f64() * 1e3;
     match q.format {
         Format::Tsv => {

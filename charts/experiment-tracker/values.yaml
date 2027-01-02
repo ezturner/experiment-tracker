@@ -1,4 +1,4 @@
-# file and local require a single writer and a persistent volume.
+# file, sqlite, and local require a single writer and a persistent volume.
 mode: file
 replicaCount: 1
 
@@ -18,6 +18,11 @@ persistence:
 
 liveRingMiB: 128
 cacheMiB: 64
+# Optional DAL backend overrides (empty uses the mode default).
+backends:
+  catalog: ""
+  blobs: ""
+  nvmeCacheMiB: 0
 resources:
   requests:
     cpu: 250m

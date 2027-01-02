@@ -114,6 +114,108 @@ impl Plan {
         Ok(Answer { batch: out.into_batch()?, path, width: 1, metadata })
     }
 
+    /// Streams raw deduplicated `FixedCounts` series across all `FixedCounts` metrics in `scope`
+    /// (preserving `schema_id`, `placement_id`, `width`, `steps`, `times_ms`, and physical counts).
+    pub fn scan_fixed_counts(&self) -> Result<Vec<(trk_core::WriterId, trk_core::FixedCountsSeries)>> {
+        let mut fc_metrics: Vec<i32> = match &self.scope.metrics {
+            Some(ms) => ms
+                .iter()
+                .filter(|m| self.dict.by_id.get(m).is_some_and(|d| d.spec.kind == MetricKind::FixedCounts))
+                .map(|m| m.0)
+                .collect(),
+            None => {
+                self.dict.by_id.values().filter(|d| d.spec.kind == MetricKind::FixedCounts).map(|d| d.id.0).collect()
+            }
+        };
+        fc_metrics.sort_unstable();
+        fc_metrics.dedup();
+
+        let mut out = vec![];
+        for metric in fc_metrics {
+            let mut by_writer: FxHashMap<(usize, i32), Vec<CountRow>> = FxHashMap::default();
+            for s in &self.counts {
+                let clip = self.clip(s.piece, Clock::Step);
+                let Some(m) = s.open.index.metric(metric) else { continue };
+                let snap = self.pieces[s.piece].piece.snapshot;
+                for (k, x) in s.open.index.series_of(m).iter().enumerate() {
+                    let writer = self.pieces[s.piece].writers.get(x.writer);
+                    let (lo, hi) = (x.first.max(clip.start), (x.last + 1).min(clip.end));
+                    if lo < hi && self.keeps(writer) {
+                        let ordinal = m.series.start + k as u32;
+                        let mut rows = self.count_rows(
+                            self.counts.iter().position(|c| std::ptr::eq(c, s)).unwrap(),
+                            ordinal,
+                            &[(lo, hi)],
+                        )?;
+                        let since = self.scope.since_snapshot;
+                        rows.retain(|r| r.rev <= snap && since.is_none_or(|s| r.rev > s));
+                        by_writer.entry((s.piece, writer)).or_default().extend(rows);
+                    }
+                }
+            }
+            for (i, p) in self.pieces.iter().enumerate() {
+                let clip = self.clip(i, Clock::Step);
+                for t in &p.view.tables {
+                    let t = t.read();
+                    let Some(writers) = t.counts.get(&(p.piece.attempt.0, metric)) else { continue };
+                    for (raw, rows) in writers {
+                        let writer = p.writers.get(*raw);
+                        if !self.keeps(writer) {
+                            continue;
+                        }
+                        let since = self.scope.since_snapshot;
+                        let kept = rows
+                            .iter()
+                            .filter(|r| {
+                                r.rev <= p.piece.snapshot && since.is_none_or(|s| r.rev > s) && clip.contains(&r.at)
+                            })
+                            .cloned();
+                        by_writer.entry((i, writer)).or_default().extend(kept);
+                    }
+                }
+            }
+            for ((_piece, writer), mut rows) in by_writer {
+                if rows.is_empty() {
+                    continue;
+                }
+                rows.sort_by_key(|r| (r.at, r.seq));
+                keep_winners(&mut rows);
+                // Group consecutive rows sharing (schema_id, placement_id, width) into FixedCountsSeries.
+                let mut grouped: std::collections::BTreeMap<(u32, u32, u32), Vec<CountRow>> =
+                    std::collections::BTreeMap::new();
+                for r in rows {
+                    grouped.entry((r.schema_id, r.placement_id, r.width)).or_default().push(r);
+                }
+                for ((schema_id, placement_id, width), group) in grouped {
+                    let mut steps = Vec::with_capacity(group.len());
+                    let mut times_ms = Vec::with_capacity(group.len());
+                    let mut flat: Vec<u64> = Vec::with_capacity(group.len() * width as usize);
+                    for r in group {
+                        let n = r.width as usize;
+                        let mut vals = vec![0u64; n];
+                        r.add_to(&mut vals)?;
+                        steps.push(r.at);
+                        times_ms.push(r.time_ms);
+                        flat.extend_from_slice(&vals);
+                    }
+                    out.push((
+                        trk_core::WriterId(writer),
+                        trk_core::FixedCountsSeries {
+                            metric,
+                            schema_id,
+                            placement_id,
+                            width,
+                            steps,
+                            times_ms,
+                            counts: trk_core::Counts::U64(flat),
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn layer_sum(&self, metric: i32) -> Result<(Sums, Spans, i64)> {
         let mut by_writer: FxHashMap<(usize, i32), Vec<Source>> = FxHashMap::default();
         for (i, s) in self.counts.iter().enumerate() {

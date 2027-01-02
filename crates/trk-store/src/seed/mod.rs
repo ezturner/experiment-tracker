@@ -553,7 +553,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let first_writer = store.runs.reserve(IdKind::Writer, 5 * RANKS + small + 1).await? as i32;
     let bigs = Arc::new(bigs(&cfg, runs, first_attempt, first_writer, routing, metrics, names));
 
-    let io = store.engine().io().clone();
+    let io = store.blobs().clone();
     let source = bigs.clone();
     let light = light::Plan {
         project,
@@ -632,7 +632,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
         Err(e) => {
             // After any other error the commit may have gone through, and then they are in use.
             if matches!(e, Error::Conflict(_))
-                && let Err(e) = store.engine().forget(&[], staged).await
+                && let Err(e) = store.metrics.forget(&[], staged).await
             {
                 tracing::warn!("files of the new sample are left for `trk store gc`: {e}");
             }
@@ -644,7 +644,7 @@ pub async fn marin(store: &Arc<Store>, cfg: SeedConfig) -> Result<Seeded> {
     let from = Instant::now();
     let forget = async {
         // The new sample is in place whatever happens here.
-        match store.engine().forget(&old.runs, old.files).await {
+        match store.metrics.forget(&old.runs, old.files).await {
             Ok(()) => tracing::debug!("deleting the old files took {:.2?}", from.elapsed()),
             Err(e) => tracing::warn!("files of the old sample are left for `trk store gc`: {e}"),
         }

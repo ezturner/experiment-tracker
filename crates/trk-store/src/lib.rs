@@ -4,10 +4,13 @@
 #![allow(clippy::single_range_in_vec_init, clippy::type_complexity)]
 
 pub mod blobs;
+pub mod cache_io;
 pub mod catalog;
 pub mod check;
 pub mod cluster;
+pub mod config;
 mod console;
+pub mod copy;
 pub mod engine;
 pub mod events;
 mod health;
@@ -23,9 +26,15 @@ pub mod traits;
 pub mod wandb_import;
 pub mod wire;
 
+pub use cache_io::{CachedBlobStore, NvmeCacheConfig};
+pub use config::{
+    BackendConfig, BackendTags, BlobBackend, CatalogBackend, MetricBackend, Mode, StoreConfig, TableBackend,
+    TraceBackend,
+};
+pub use copy::{CopyReport, copy_store};
 pub use engine::EngineOptions;
 pub use events::{EventBus, StoreEvent};
-pub use store::{Garbage, Mode, Resolved, Store, StoreConfig};
+pub use store::{Garbage, Resolved, Store};
 pub use tables::{TableQueryAnswer, TraceQueryAnswer, json_table_to_batch};
 pub use traits::*;
 

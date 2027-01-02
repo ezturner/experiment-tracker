@@ -1,16 +1,22 @@
 //! The façade the server, CLI and adapters use. It opens the right backends, resolves requests into
 //! scopes, and keeps sealing and compaction going in the background.
 
+#[cfg(feature = "sqlite")]
+use crate::catalog::sqlite;
+pub use crate::config::{Mode, StoreConfig};
 use crate::{
     blocking,
+    cache_io::CachedBlobStore,
     catalog::{Catalog, Op, ReadOnly, file, pg},
-    cluster::{self, Node, ObjectIo, S3Config},
-    engine::{Engine, EngineOptions, Unsealed, io::LocalIo, io::SegmentIo},
+    cluster::{self, Node, ObjectIo},
+    config::{BackendTags, BlobBackend, CatalogBackend, MetricBackend, TableBackend, TraceBackend},
+    engine::{Engine, Unsealed, io::LocalIo},
     events::{EventBus, StoreEvent},
     io_err,
     lineage::Lineage,
     log, now_ms,
     summary::headline_metrics,
+    tables::{ParquetTableStore, ParquetTraceStore},
     traits::*,
 };
 use arrow_array::{
@@ -32,7 +38,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Notify;
 use trk_core::{
     AttemptSpec, BatchV4, Error, Event, FixedCountsBatch, GlobalAttemptId, HistoryParent, MetricId, MetricKind,
     MetricSpec, ProjectId, ProjectRecord, Receipt, Result, RunId, RunRecordV4, ScalarColumns, ViewMode, WriterId,
@@ -43,73 +48,16 @@ use trk_core::{
     watch::{Dirty, FleetPatch, RunTick},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// In-memory catalog journalled to flat files; no other process needed.
-    File,
-    /// Catalog in PostgreSQL 17.
-    #[default]
-    Local,
-    /// Many nodes over PostgreSQL and S3.
-    Cluster,
-}
-
-impl Mode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Local => "local",
-            Self::Cluster => "cluster",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct StoreConfig {
-    pub mode: Mode,
-    pub data: PathBuf,
-    pub database_url: String,
-    /// Postgres schema to live in; tests give each store its own.
-    pub database_schema: Option<String>,
-    pub engine: EngineOptions,
-    /// Bucket of a cluster; the other modes ignore it.
-    pub s3: S3Config,
-    /// How long a cluster waits for a silent node before another may write its runs.
-    pub lease_ttl: Duration,
-    /// Inspect without taking the lock or changing anything.
-    pub read_only: bool,
-    /// Seal, compact and refresh the runs table in the background.
-    pub background: bool,
-    /// Enable in-memory tile, metric-listing, health, fold and table caches.
-    pub cache: bool,
-}
-
-impl StoreConfig {
-    pub fn new(mode: Mode, data: impl Into<PathBuf>) -> Self {
-        Self {
-            mode,
-            data: data.into(),
-            database_url: crate::DEFAULT_DATABASE_URL.into(),
-            database_schema: None,
-            engine: EngineOptions::default(),
-            s3: S3Config::from_env(),
-            lease_ttl: cluster::LEASE_TTL,
-            read_only: false,
-            background: true,
-            cache: true,
-        }
-    }
-}
-
 /// Object that shows a bucket and a database belong together.
 const MARKER: &str = "store.json";
 
-/// `store.json`: ties a data directory to the catalog that describes it.
+/// `store.json`: ties a data directory to the catalog and backend composition that describe it.
 #[derive(Serialize, Deserialize)]
 struct Identity {
     store_id: String,
     mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backends: Option<BackendTags>,
 }
 
 /// Cursor for incremental read-only file tailing (`--dir` mode and `trk-mcp`).
@@ -128,8 +76,10 @@ pub struct Store {
     pub data: PathBuf,
     pub runs: Arc<dyn RunStoreV4>,
     pub metrics: Arc<dyn MetricStoreV4>,
+    pub traces: Arc<dyn TraceStoreV4>,
+    pub tables: Arc<dyn TableStoreV4>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
     pub events: Arc<EventBus>,
-    engine: Arc<Engine>,
     /// Serializes attempt creation per run, so 64 ranks with one token create one attempt.
     creating: Mutex<HashMap<RunId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes live console log merges per run.
@@ -137,13 +87,13 @@ pub struct Store {
     folds: Mutex<HashMap<RunId, (blake3::Hash, Arc<Vec<Group>>)>>,
     contents: moka::sync::Cache<ContentsKey, Arc<Contents>>,
     pub(crate) healths: moka::sync::Cache<ContentsKey, Arc<Health>>,
-    pub(crate) tables: crate::tables::TableCache,
     /// How often a run's metrics had to be listed because [`Self::contents`] did not hold them.
     pub listed: AtomicU64,
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     node: Option<Arc<Node>>,
-    pub(crate) cache: bool,
+    pub(crate) table_cache: crate::tables::TableCache,
     tail: Option<Arc<tokio::sync::Mutex<TailState>>>,
+    pub(crate) cache: bool,
     read_only: bool,
 }
 
@@ -205,7 +155,7 @@ impl Store {
         if !cfg.cache {
             cfg.engine.tile_cache_bytes = 0;
         }
-        if cfg.mode == Mode::Cluster {
+        if cfg.backends.catalog == CatalogBackend::PostgresCluster {
             return Self::join(cfg).await;
         }
         let data = cfg.data.clone();
@@ -215,22 +165,33 @@ impl Store {
         std::fs::create_dir_all(&data).map_err(io_err("create data directory"))?;
         let guard = if cfg.read_only { None } else { Some(lock(&data)?) };
         let known = identity(&data)?;
-        if let Some(i) = &known
-            && i.mode != cfg.mode
-        {
-            let (have, want) = (i.mode.as_str(), cfg.mode.as_str());
-            return Err(Error::Conflict(format!(
-                "{} holds a --mode {have} store, not --mode {want}; pass another --data",
-                data.display()
-            )));
+        let want_tags = cfg.backends.tags();
+        if let Some(i) = &known {
+            if i.mode != cfg.mode {
+                let (have, want) = (i.mode.as_str(), cfg.mode.as_str());
+                return Err(Error::Conflict(format!(
+                    "{} holds a --mode {have} store, not --mode {want}; pass another --data",
+                    data.display()
+                )));
+            }
+            if let Some(have_tags) = &i.backends
+                && have_tags != &want_tags
+            {
+                return Err(Error::Conflict(format!(
+                    "{} was created with backends {:?}, not {:?}; pass another --data",
+                    data.display(),
+                    have_tags,
+                    want_tags
+                )));
+            }
         }
         let id = known.as_ref().map_or_else(|| new_store_id(&data), |i| i.store_id.clone());
         let wal = data.join("wal");
         let mut catalog_cursor = (0u64, 0u64);
         // Everything is read and checked before anything is written, so a start that is refused
         // leaves the files as they were.
-        let (runs, unsealed): (Arc<dyn RunStoreV4>, _) = match cfg.mode {
-            Mode::File => {
+        let (runs, unsealed): (Arc<dyn RunStoreV4>, _) = match &cfg.backends.catalog {
+            CatalogBackend::File => {
                 let dir = data.join("catalog");
                 let found = file::load(&dir)?;
                 // `store.json` is written after the catalog, so the first start never gets here.
@@ -241,7 +202,9 @@ impl Store {
                         data.display()
                     )));
                 }
-                catalog_cursor = (found.generation(), found.log_valid());
+                if cfg.read_only {
+                    catalog_cursor = (found.generation, found.log.as_ref().map_or(0, |l| l.valid));
+                }
                 let unsealed = Unsealed::read(wal.clone(), found.state.heads()).await?;
                 let runs = if cfg.read_only {
                     Catalog::new(found.state, Box::new(ReadOnly))
@@ -251,31 +214,30 @@ impl Store {
                 };
                 (Arc::new(runs), unsealed)
             }
-            _ => {
-                let o = pg::load(&cfg.database_url, cfg.database_schema.as_deref(), !cfg.read_only).await?;
-                match (&o.store_id, &known) {
-                    (Some(db), Some(dir)) if *db != dir.store_id => {
-                        return Err(Error::Conflict(format!(
-                            "the database describes another data directory than {}",
-                            data.display()
-                        )));
-                    }
-                    (Some(_), None) if !o.state.heads().is_empty() => {
-                        return Err(Error::Conflict(format!(
-                            "the database already describes a store whose files are not in {}; pass its --data, or \
-                             start over with `docker compose down -v`",
-                            data.display()
-                        )));
-                    }
-                    // Run ids would restart at 1 and collide with what the directory already holds.
-                    (None, _) | (_, None) if holds_data(&data) => {
-                        return Err(Error::Conflict(format!(
-                            "{} belongs to a database that no longer exists; pass another --data",
-                            data.display()
-                        )));
-                    }
-                    _ => {}
+            CatalogBackend::Sqlite { path } => {
+                #[cfg(feature = "sqlite")]
+                {
+                    let db_path = path.clone().unwrap_or_else(|| data.join("catalog.db"));
+                    let o = sqlite::load(&db_path, cfg.read_only).await?;
+                    check_db_identity(&o.store_id, &known, !o.state.heads().is_empty(), &data)?;
+                    let unsealed = Unsealed::read(wal.clone(), o.state.heads()).await?;
+                    let runs = if cfg.read_only {
+                        Catalog::new(o.state, Box::new(ReadOnly))
+                    } else {
+                        let journal = sqlite::SqliteJournal::take_over(o.pool, &id).await?;
+                        Catalog::locked(o.state, Box::new(journal), guard)
+                    };
+                    (Arc::new(runs), unsealed)
                 }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    let _ = path;
+                    return Err(Error::Unsupported("trk-store was built without the `sqlite` feature".into()));
+                }
+            }
+            CatalogBackend::Postgres | CatalogBackend::PostgresCluster => {
+                let o = pg::load(&cfg.database_url, cfg.database_schema.as_deref(), !cfg.read_only).await?;
+                check_db_identity(&o.store_id, &known, !o.state.heads().is_empty(), &data)?;
                 let unsealed = Unsealed::read(wal.clone(), o.state.heads()).await?;
                 let runs = if cfg.read_only {
                     Catalog::new(o.state, Box::new(ReadOnly))
@@ -287,34 +249,47 @@ impl Store {
             }
         };
         if known.is_none() {
-            let text = serde_json::to_vec(&Identity { store_id: id.clone(), mode: cfg.mode }).unwrap_or_default();
+            let text =
+                serde_json::to_vec(&Identity { store_id: id.clone(), mode: cfg.mode, backends: Some(want_tags) })
+                    .unwrap_or_default();
             log::replace(&data.join("store.json"), &text)?;
         }
-        let io: Arc<dyn SegmentIo> = Arc::new(LocalIo::new(data.clone()));
-        let engine = Engine::open(runs.clone(), io, wal, unsealed, cfg.engine.clone(), cfg.read_only).await?;
+        let blobs = open_blobs(&cfg, &id, false, true, true).await?;
+        let metrics = open_metrics(&cfg, runs.clone(), blobs.clone(), None, Some(unsealed)).await?;
         let tail = cfg.read_only.then(|| {
             Arc::new(tokio::sync::Mutex::new(TailState {
                 catalog_gen: catalog_cursor.0,
                 catalog_offset: catalog_cursor.1,
-                wal_offsets: engine.initial_wal_offsets(),
+                wal_offsets: metrics.initial_wal_offsets(),
                 pending_evicted: rustc_hash::FxHashSet::default(),
                 pending_evict_all: false,
             }))
         });
-        Ok(Self::start(cfg, id, runs, engine, None, tail))
+        Ok(Self::start(cfg, id, runs, metrics, blobs, None, tail))
     }
 
     /// One node of a cluster. Its data directory only holds files on their way to the bucket, so it
     /// can start empty and needs no lock.
     async fn join(cfg: StoreConfig) -> Result<Arc<Self>> {
-        if let Some(i) = identity(&cfg.data)?
-            && i.mode != Mode::Cluster
-        {
-            let have = i.mode.as_str();
-            return Err(Error::Conflict(format!(
-                "{} holds a --mode {have} store, not --mode cluster; pass another --data",
-                cfg.data.display()
-            )));
+        let want_tags = cfg.backends.tags();
+        if let Some(i) = identity(&cfg.data)? {
+            if i.mode != cfg.mode || i.mode != Mode::Cluster {
+                let (have, want) = (i.mode.as_str(), cfg.mode.as_str());
+                return Err(Error::Conflict(format!(
+                    "{} holds a --mode {have} store, not --mode {want}; pass another --data",
+                    cfg.data.display()
+                )));
+            }
+            if let Some(have_tags) = &i.backends
+                && have_tags != &want_tags
+            {
+                return Err(Error::Conflict(format!(
+                    "{} was created with backends {:?}, not {:?}; pass another --data",
+                    cfg.data.display(),
+                    have_tags,
+                    want_tags
+                )));
+            }
         }
         std::fs::create_dir_all(&cfg.data).map_err(io_err("create data directory"))?;
         let schema = cfg.database_schema.as_deref().unwrap_or(cluster::DEFAULT_SCHEMA);
@@ -324,14 +299,13 @@ impl Store {
         let node = Arc::new(Node::new(pool.clone(), cfg.lease_ttl));
         let (journal, state) = cluster::Shared::load(node.clone(), cfg.read_only).await?;
         let bound = cfg.read_only || cluster::bound(&pool).await?;
+        let holds_segments = !state.all_parts().is_empty() || !state.all_tables().is_empty();
         // Only the first start makes a bucket its own. A reader never does, nor a node that should find
         // objects there.
-        let new = !bound && state.all_parts().is_empty() && state.all_tables().is_empty();
-        let (s3, scratch, prefix) = (cfg.s3.clone(), cfg.data.join("staging"), id.clone());
-        let cache = cfg.engine.tile_cache_bytes / 2;
-        let io = blocking(move || ObjectIo::open(&s3, &prefix, &scratch, cache, new).map(Arc::new)).await?;
+        let new = !bound && !holds_segments;
+        let blobs = open_blobs(&cfg, &id, holds_segments, new, false).await?;
         let mark = |free: bool| {
-            let (io, text) = (io.clone(), id.clone());
+            let (io, text) = (blobs.clone(), id.clone());
             blocking(move || {
                 let marked = io.exists(MARKER)?;
                 if !marked && free && new {
@@ -350,44 +324,61 @@ impl Store {
         }
         if !cfg.read_only {
             // So that no other mode mistakes the directory for one of its own.
-            let text = serde_json::to_vec(&Identity { store_id: id.clone(), mode: Mode::Cluster }).unwrap_or_default();
+            let text =
+                serde_json::to_vec(&Identity { store_id: id.clone(), mode: Mode::Cluster, backends: Some(want_tags) })
+                    .unwrap_or_default();
             log::replace(&cfg.data.join("store.json"), &text)?;
         }
         let runs: Arc<dyn RunStoreV4> = Arc::new(Catalog::new(state, Box::new(journal)));
-        let engine = Engine::join(runs.clone(), io, node.clone(), cfg.engine.clone(), cfg.read_only);
+        let metrics = open_metrics(&cfg, runs.clone(), blobs.clone(), Some(node.clone()), None).await?;
         let listen = cfg.background || cfg.read_only;
         let start_notifier = !cfg.read_only;
         let node_weak = Arc::downgrade(&node);
-        let store = Self::start(cfg, id, runs, engine, Some(node), None);
+        let store = Self::start(cfg, id, runs, metrics, blobs, Some(node), None);
         if start_notifier {
             store.background.lock().push(tokio::spawn(cluster::notify_live_loop(node_weak)));
         }
         if listen {
             let runs = Arc::downgrade(&store.runs);
-            let engine = Arc::downgrade(&store.engine);
-            store.background.lock().push(tokio::spawn(cluster::listen(runs, engine, pool)));
+            let metrics = Arc::downgrade(&store.metrics);
+            store.background.lock().push(tokio::spawn(cluster::listen(runs, metrics, pool)));
         }
         Ok(store)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         cfg: StoreConfig,
         store_id: String,
         runs: Arc<dyn RunStoreV4>,
-        engine: Arc<Engine>,
+        metrics: Arc<dyn MetricStoreV4>,
+        blobs: Arc<dyn BlobStore>,
         node: Option<Arc<Node>>,
         tail: Option<Arc<tokio::sync::Mutex<TailState>>>,
     ) -> Arc<Self> {
-        let events = engine.events().clone();
+        let events = metrics.events().unwrap_or_else(|| Arc::new(EventBus::new()));
         runs.attach_events(events.clone());
+        let table_cache = crate::tables::cache(if cfg.cache { crate::tables::CACHE_BYTES } else { 0 });
+        let traces: Arc<dyn TraceStoreV4> = match &cfg.backends.traces {
+            TraceBackend::Parquet => {
+                Arc::new(ParquetTraceStore::new(runs.clone(), blobs.clone(), table_cache.clone(), cfg.read_only))
+            }
+        };
+        let tables: Arc<dyn TableStoreV4> = match &cfg.backends.tables {
+            TableBackend::Parquet => {
+                Arc::new(ParquetTableStore::new(runs.clone(), blobs.clone(), table_cache.clone(), cfg.read_only))
+            }
+        };
         let store = Arc::new(Self {
             mode: cfg.mode,
             store_id,
             data: cfg.data,
             runs,
-            metrics: engine.clone(),
+            metrics,
+            traces,
+            tables,
+            blobs,
             events,
-            engine,
             creating: Mutex::default(),
             log_locks: Mutex::default(),
             folds: Mutex::default(),
@@ -396,19 +387,22 @@ impl Store {
                 .weigher(|_, c: &Arc<Contents>| c.metrics.len() as u32 + 1)
                 .build(),
             healths: moka::sync::Cache::new(if cfg.cache { 1024 } else { 0 }),
-            tables: crate::tables::cache(if cfg.cache { crate::tables::CACHE_BYTES } else { 0 }),
+            table_cache,
             listed: AtomicU64::new(0),
             background: Mutex::default(),
             node,
-            cache: cfg.cache,
             tail,
+            cache: cfg.cache,
             read_only: cfg.read_only,
         });
         if cfg.background && !cfg.read_only {
             let ttl = cfg.lease_ttl;
-            let task = tokio::spawn(maintain(Arc::downgrade(&store), store.engine.pressure.clone(), ttl));
-            let counts = tokio::spawn(recount(Arc::downgrade(&store)));
-            store.background.lock().extend([task, counts]);
+            let mut bg = store.background.lock();
+            // Decouple lease renewal from sealing/compaction so slow I/O never drops a node's lease.
+            // Hold only `Weak<Store>` so background tasks never keep the directory lock alive after drop.
+            bg.push(tokio::spawn(renew_leases_loop(Arc::downgrade(&store), ttl)));
+            bg.push(tokio::spawn(maintain(Arc::downgrade(&store), store.metrics.pressure())));
+            bg.push(tokio::spawn(recount(Arc::downgrade(&store))));
         }
         store
     }
@@ -420,19 +414,18 @@ impl Store {
     pub(crate) fn log_lock(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
         self.log_locks.lock().entry(run).or_default().clone()
     }
-
     /// Whether in-memory caches are enabled for this store.
     pub fn cache_enabled(&self) -> bool {
         self.cache
     }
-
     /// This process as a member of a cluster.
     pub fn node(&self) -> Option<&Arc<Node>> {
         self.node.as_ref()
     }
 
-    pub fn engine(&self) -> &Arc<Engine> {
-        &self.engine
+    /// The underlying byte-range [`BlobStore`] (local disk, S3, GCS, Azure, optionally NVMe-cached).
+    pub fn blobs(&self) -> &Arc<dyn BlobStore> {
+        &self.blobs
     }
 
     /// True when [`Self::sync_tail`] observes both catalog and WAL changes incrementally on disk.
@@ -445,11 +438,11 @@ impl Store {
         let tasks = std::mem::take(&mut *self.background.lock());
         for task in tasks {
             task.abort();
-            // An aborted task still holds the engine until it next yields.
+            // An aborted task still holds the store until it next yields.
             let _ = task.await;
         }
         let mut first_err = None;
-        for run in self.engine.unsealed() {
+        for run in self.metrics.unsealed() {
             if let Err(e) = self.seal(run).await {
                 tracing::warn!("sealing run {run} on close failed: {e}");
                 first_err.get_or_insert(e);
@@ -457,12 +450,12 @@ impl Store {
         }
         // What no seal has recorded, such as the newest values once an attempt is deleted.
         if !self.read_only
-            && let Err(e) = self.engine.refresh_live().await
+            && let Err(e) = self.metrics.refresh_live().await
         {
             tracing::warn!("could not refresh live summaries: {e}");
         }
         // Always release leases even if sealing failed so another pod can take over immediately.
-        let left = self.engine.leave().await;
+        let left = self.metrics.leave().await;
         match (first_err, left) {
             (Some(e), Err(leave_err)) => {
                 tracing::warn!("leaving cluster after seal failure also failed: {leave_err}");
@@ -496,7 +489,7 @@ impl Store {
             None => None,
             Some(f) => {
                 let (parent, _) = self.runs.get_run(project, &f.parent_run).await?;
-                let head = self.metrics.head(parent.id).await?;
+                let head = self.metrics.head_at_least(parent.id, f.pinned_snapshot).await?;
                 let pinned_snapshot = f.pinned_snapshot.unwrap_or(head);
                 if !(0..=head).contains(&pinned_snapshot) {
                     return Err(Error::Invalid(format!("the parent is at snapshot {head}, not {pinned_snapshot}")));
@@ -558,7 +551,7 @@ impl Store {
             run,
             lineage_changed: false,
             state: new.state,
-            deleted: false,
+            deleted: new.deleted_at.is_some(),
         });
         Ok(new)
     }
@@ -627,7 +620,7 @@ impl Store {
         let created_rev = self.metrics.bump_revision(run).await?;
         let new = NewAttempt { spec, created_rev, previous_last_step: last };
         let a = self.runs.create_or_join_attempt(run, &new).await?;
-        self.engine.lineage_changed(run);
+        self.metrics.lineage_changed(run);
         let state = self.runs.get_run_by_id(run).await.map_or(trk_core::RunState::Running, |r| r.state);
         self.events.emit(StoreEvent::RunDetail {
             project: graph.project,
@@ -709,7 +702,7 @@ impl Store {
         }
         if !runs.is_empty() {
             // Rate-limited across concurrent fleet viewers so 100 watchers share one live summary pass.
-            let _ = self.engine.refresh_live_throttled(100).await;
+            let _ = self.metrics.refresh_live_throttled(100).await;
         }
         let mut upserts = Vec::with_capacity(runs.len());
         for &run in runs {
@@ -738,11 +731,9 @@ impl Store {
             .await?;
             if generation != cursor.catalog_gen {
                 let found = blocking(move || file::load(&dir)).await?;
-                let new_gen = found.generation();
-                let new_off = found.log_valid();
                 self.runs.replace_catalog_state(found.state).await?;
-                cursor.catalog_gen = new_gen;
-                cursor.catalog_offset = new_off;
+                cursor.catalog_gen = found.generation;
+                cursor.catalog_offset = found.log.as_ref().map_or(0, |l| l.valid);
                 cursor.pending_evict_all = true;
                 cursor.pending_evicted.clear();
                 if let Ok(projects) = self.runs.list_projects().await {
@@ -779,7 +770,7 @@ impl Store {
                     sealed_runs.sort_unstable();
                     sealed_runs.dedup();
                     for run in sealed_runs {
-                        self.engine.evict_run(run);
+                        self.metrics.evict_run(run);
                         cursor.pending_evicted.insert(run);
                         touched_runs.push((run, false, false));
                     }
@@ -831,7 +822,7 @@ impl Store {
         let evicted = cursor.pending_evicted.clone();
         let evict_all = cursor.pending_evict_all;
         let wal_events =
-            self.engine.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets, &evicted, evict_all).await?;
+            self.metrics.tail_wal(self.data.join("wal"), &mut cursor.wal_offsets, &evicted, evict_all).await?;
         cursor.pending_evicted.clear();
         cursor.pending_evict_all = false;
         events.extend(wal_events);
@@ -1178,7 +1169,7 @@ impl Store {
                 // Another node may have done it by now.
                 if self.runs.run_head(run).await?.recount { self.recount(run).await } else { Ok(()) }
             };
-            if let Err(e) = self.engine.borrow(run, count).await {
+            if let Err(e) = self.metrics.borrow(run, Box::pin(count)).await {
                 tracing::warn!("counting run {run} failed and will be retried: {e}");
             }
         }
@@ -1187,7 +1178,7 @@ impl Store {
 
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
-        let (epoch, counted_rev) = self.engine.recount_head(run).await?;
+        let (epoch, counted_rev) = self.metrics.recount_head(run).await?;
         let all = self.tally(run, Some(counted_rev)).await?;
         let counts = [all.spikes, all.nans].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
         let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;
@@ -1225,7 +1216,7 @@ impl Store {
             if let (Error::Conflict(m), Some(e_epoch)) = (&e, epoch)
                 && m == crate::cluster::FENCED
             {
-                self.engine.forget_lease(run, e_epoch);
+                self.metrics.forget_lease(run, e_epoch);
             }
             return Err(e);
         }
@@ -1257,26 +1248,10 @@ impl Store {
         }
         self.runs.get_run_by_id(run).await?;
         self.runs.claim(run).await?;
-        if self.mode == Mode::Cluster {
-            let (io, path) = (self.engine.io().clone(), format!("files/{run}/{name}"));
-            return blocking(move || {
-                let clean = std::str::from_utf8(&data).ok().map(trk_core::redact::document);
-                io.put(&path, clean.as_ref().map_or(&data[..], |t| t.as_bytes()))
-            })
-            .await;
-        }
-        let path = self.data.join("files").join(run.to_string()).join(name);
-        static UPLOADS: AtomicU64 = AtomicU64::new(0);
-        let tmp =
-            self.data.join("files").join(format!("{}.{}.part", std::process::id(), UPLOADS.fetch_add(1, Relaxed)));
+        let (io, path) = (self.blobs.clone(), format!("files/{run}/{name}"));
         blocking(move || {
             let clean = std::str::from_utf8(&data).ok().map(trk_core::redact::document);
-            let bytes = clean.as_ref().map_or(&data[..], |t| t.as_bytes());
-            std::fs::create_dir_all(path.parent().unwrap_or(&path))
-                .and_then(|()| std::fs::write(&tmp, bytes))
-                .and_then(|()| std::fs::rename(&tmp, &path))
-                .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
-                .map_err(io_err("save an uploaded file"))
+            io.put(&path, clean.as_ref().map_or(&data[..], |t| t.as_bytes()))
         })
         .await
     }
@@ -1284,7 +1259,7 @@ impl Store {
     /// Deletes every object of the store. For scratch stores; the catalog goes separately.
     #[doc(hidden)]
     pub async fn wipe(&self) -> Result<()> {
-        let io = self.engine.io().clone();
+        let io = self.blobs.clone();
         blocking(move || {
             let all: Vec<String> = io.list("")?.into_iter().map(|f| f.0).collect();
             io.remove(&all)
@@ -1299,7 +1274,7 @@ impl Store {
         let tables = self.runs.all_tables().await?;
         let blobs = self.runs.blob_gc_status(now).await?;
         let logs = self.runs.all_console_chunks().await?;
-        let io = self.engine.io().clone();
+        let io = self.blobs.clone();
         let cutoff = now - grace.as_millis() as i64;
         let files = blocking(move || {
             Ok([io.list("segments")?, io.list("tables")?, io.list("blobs")?, io.list("logs")?].concat())
@@ -1379,17 +1354,29 @@ pub fn concat(batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     }
 }
 
+/// Renews cluster run leases on an independent loop so slow sealing or compaction never stalls
+/// lease renewal.
+async fn renew_leases_loop(store: Weak<Store>, ttl: Duration) {
+    // Two renewals may fail before a lease runs out.
+    let mut leases = tokio::time::interval(ttl / 3);
+    leases.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        leases.tick().await;
+        let Some(store) = store.upgrade() else { return };
+        if let Err(e) = store.metrics.renew_leases().await {
+            tracing::warn!("could not renew leases: {e}");
+        }
+    }
+}
+
 /// Seals due runs, merges small segments and keeps the runs table current. Between rounds it holds
 /// nothing of the store, which would keep the data directory locked after everybody else let go.
-async fn maintain(store: Weak<Store>, pressure: Arc<Notify>, ttl: Duration) {
+async fn maintain(store: Weak<Store>, pressure: Option<Arc<tokio::sync::Notify>>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     // Well inside the 30 s after which a run counts as silent.
     let mut samples = tokio::time::interval(Duration::from_secs(5));
     samples.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Two renewals may fail before a lease runs out.
-    let mut leases = tokio::time::interval(ttl / 3);
-    leases.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -1398,31 +1385,173 @@ async fn maintain(store: Weak<Store>, pressure: Arc<Notify>, ttl: Duration) {
                 store.runs.touch_samples().await;
                 continue;
             }
-            _ = leases.tick() => {
-                let Some(store) = store.upgrade() else { return };
-                if let Err(e) = store.engine.renew().await {
-                    tracing::warn!("could not renew leases: {e}");
+            _ = async {
+                match &pressure {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending::<()>().await,
                 }
-                continue;
-            }
-            () = pressure.notified() => {}
+            } => {}
         }
         let Some(store) = store.upgrade() else { return };
-        let engine = &store.engine;
-        if let Err(e) = engine.refresh_live().await {
+        if let Err(e) = store.metrics.refresh_live().await {
             tracing::warn!("could not refresh live summaries: {e}");
         }
-        engine.relieve();
-        for run in engine.due() {
+        store.metrics.relieve();
+        for run in store.metrics.due() {
             if let Err(e) = store.seal(run).await {
                 tracing::error!("sealing run {run} failed and will be retried: {e}");
             }
         }
-        for run in engine.needs_compaction(8) {
+        for run in store.metrics.needs_compaction(8) {
             if let Err(e) = store.metrics.compact(run, 8).await {
                 tracing::error!("compacting run {run} failed and will be retried: {e}");
             }
         }
+    }
+}
+
+fn check_db_identity(
+    db_store_id: &Option<String>,
+    known: &Option<Identity>,
+    has_heads: bool,
+    data: &Path,
+) -> Result<()> {
+    match (db_store_id, known) {
+        (Some(db), Some(dir)) if *db != dir.store_id => {
+            Err(Error::Conflict(format!("the database describes another data directory than {}", data.display())))
+        }
+        (Some(_), None) if has_heads => Err(Error::Conflict(format!(
+            "the database already describes a store whose files are not in {}; pass its --data, or \
+             start over with `docker compose down -v`",
+            data.display()
+        ))),
+        // Run ids would restart at 1 and collide with what the directory already holds.
+        (None, _) | (_, None) if holds_data(data) => Err(Error::Conflict(format!(
+            "{} belongs to a database that no longer exists; pass another --data",
+            data.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+async fn open_metrics(
+    cfg: &StoreConfig,
+    runs: Arc<dyn RunStoreV4>,
+    blobs: Arc<dyn BlobStore>,
+    node: Option<Arc<Node>>,
+    unsealed: Option<Unsealed>,
+) -> Result<Arc<dyn MetricStoreV4>> {
+    match &cfg.backends.metrics {
+        MetricBackend::NativeParquet => {
+            let engine = match node {
+                Some(node) => Engine::join(runs, blobs, node, cfg.engine.clone(), cfg.read_only),
+                None => {
+                    let unsealed = unsealed.ok_or_else(|| Error::Unavailable("missing unsealed WAL state".into()))?;
+                    Engine::open(runs, blobs, cfg.data.join("wal"), unsealed, cfg.engine.clone(), cfg.read_only).await?
+                }
+            };
+            Ok(engine)
+        }
+    }
+}
+
+async fn open_blobs(
+    cfg: &StoreConfig,
+    prefix: &str,
+    holds_segments: bool,
+    new: bool,
+    check_marker: bool,
+) -> Result<Arc<dyn BlobStore>> {
+    let read_only = cfg.read_only;
+    let base: Arc<dyn BlobStore> = match cfg.resolved_blobs() {
+        BlobBackend::Local => Arc::new(LocalIo::new(cfg.data.clone())),
+        BlobBackend::S3(s3) => {
+            let (scratch, prefix) = (cfg.data.join("staging"), prefix.to_owned());
+            let cache = cfg.engine.tile_cache_bytes / 2;
+            let io = blocking(move || {
+                let io = ObjectIo::open(&s3, &prefix, &scratch, cache, new)?;
+                if check_marker && !io.exists(MARKER)? {
+                    if holds_segments {
+                        return Err(Error::Conflict(format!(
+                            "the database describes a cluster whose objects are not in bucket '{}'; point \
+                             TRK_S3_ENDPOINT and TRK_S3_BUCKET at them, or start over with an empty database",
+                            s3.bucket
+                        )));
+                    }
+                    if !read_only {
+                        io.put(MARKER, prefix.as_bytes())?;
+                    }
+                }
+                Ok(io)
+            })
+            .await?;
+            Arc::new(io)
+        }
+        BlobBackend::Gcs(gcs) => {
+            #[cfg(feature = "cloud-storage")]
+            {
+                let (scratch, prefix) = (cfg.data.join("staging"), prefix.to_owned());
+                let cache = cfg.engine.tile_cache_bytes / 2;
+                let io = blocking(move || {
+                    let io = ObjectIo::open_gcs(&gcs, &prefix, &scratch, cache)?;
+                    if check_marker && !io.exists(MARKER)? {
+                        if holds_segments {
+                            return Err(Error::Conflict(format!(
+                                "the database describes a cluster whose objects are not in GCS bucket '{}'",
+                                gcs.bucket
+                            )));
+                        }
+                        if !read_only {
+                            io.put(MARKER, prefix.as_bytes())?;
+                        }
+                    }
+                    Ok(io)
+                })
+                .await?;
+                Arc::new(io)
+            }
+            #[cfg(not(feature = "cloud-storage"))]
+            {
+                let _ = gcs;
+                return Err(Error::Unsupported("trk-store was built without the `cloud-storage` feature".into()));
+            }
+        }
+        BlobBackend::Azure(azure) => {
+            #[cfg(feature = "cloud-storage")]
+            {
+                let (scratch, prefix) = (cfg.data.join("staging"), prefix.to_owned());
+                let cache = cfg.engine.tile_cache_bytes / 2;
+                let io = blocking(move || {
+                    let io = ObjectIo::open_azure(&azure, &prefix, &scratch, cache)?;
+                    if check_marker && !io.exists(MARKER)? {
+                        if holds_segments {
+                            return Err(Error::Conflict(format!(
+                                "the database describes a cluster whose objects are not in Azure container '{}'",
+                                azure.container
+                            )));
+                        }
+                        if !read_only {
+                            io.put(MARKER, prefix.as_bytes())?;
+                        }
+                    }
+                    Ok(io)
+                })
+                .await?;
+                Arc::new(io)
+            }
+            #[cfg(not(feature = "cloud-storage"))]
+            {
+                let _ = azure;
+                return Err(Error::Unsupported("trk-store was built without the `cloud-storage` feature".into()));
+            }
+        }
+    };
+    if let Some(nvme) = &cfg.backends.nvme_cache {
+        let nvme = nvme.clone();
+        let wrapped = blocking(move || CachedBlobStore::open(base, &nvme)).await?;
+        Ok(Arc::new(wrapped))
+    } else {
+        Ok(base)
     }
 }
 

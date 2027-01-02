@@ -63,22 +63,14 @@ impl Log {
 pub struct Found {
     pub state: State,
     /// What `CURRENT` names; 0 if the directory shows no sign of a commit.
-    generation: u64,
+    pub(crate) generation: u64,
     /// `None` if an older version stopped before creating the log.
-    log: Option<log::Extent>,
+    pub(crate) log: Option<log::Extent>,
 }
 
 impl Found {
     pub fn is_new(&self) -> bool {
         self.generation == 0
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn log_valid(&self) -> u64 {
-        self.log.as_ref().map_or(0, |e| e.valid)
     }
 }
 
@@ -112,18 +104,6 @@ fn replay(path: &Path, state: &mut State) -> Result<(usize, log::Extent)> {
     Ok((commits, extent))
 }
 
-/// The generation `CURRENT` names, or 0 if there is no such file.
-fn current(dir: &Path) -> Result<u64> {
-    match std::fs::read(dir.join("CURRENT")) {
-        Ok(text) => {
-            let current = serde_json::from_slice(&text).map(|c: Current| c.generation);
-            current.map_err(|_| Error::Corrupt("CURRENT is unreadable".into()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(io_err("read CURRENT")(e)),
-    }
-}
-
 /// Reads the current catalog generation from `CURRENT` (0 if none exists yet).
 pub fn generation(dir: &Path) -> Result<u64> {
     current(dir)
@@ -143,6 +123,18 @@ pub fn tail_ops(dir: &Path, generation: u64, offset: u64) -> Result<(Vec<Op>, u6
         Ok(())
     })?;
     Ok((ops, extent.valid))
+}
+
+/// The generation `CURRENT` names, or 0 if there is no such file.
+fn current(dir: &Path) -> Result<u64> {
+    match std::fs::read(dir.join("CURRENT")) {
+        Ok(text) => {
+            let current = serde_json::from_slice(&text).map(|c: Current| c.generation);
+            current.map_err(|_| Error::Corrupt("CURRENT is unreadable".into()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io_err("read CURRENT")(e)),
+    }
 }
 
 /// Loads the catalog without changing anything on disk.

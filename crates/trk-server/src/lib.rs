@@ -47,6 +47,8 @@ pub struct Options {
     pub result_cache_bytes: u64,
     /// Origin of the Perfetto that opens profiles: the public one, or one of your own.
     pub perfetto: String,
+    /// Pluggable SQL engine configuration (defaults to embedded DataFusion).
+    pub sql: trk_sql::SqlConfig,
 }
 
 /// The public Perfetto.
@@ -61,6 +63,7 @@ impl Default for Options {
             cors_origin: vec![],
             result_cache_bytes: 128 << 20,
             perfetto: PERFETTO.into(),
+            sql: trk_sql::SqlConfig::default(),
         }
     }
 }
@@ -69,7 +72,7 @@ pub(crate) struct App {
     pub store: Arc<Store>,
     pub options: Options,
     pub queries: query::Queries,
-    pub sql: trk_sql::Sql,
+    pub sql: Arc<dyn trk_sql::SqlEngine>,
     pub mcp: trk_mcp::HttpMcp,
     /// Ingest has its own admission pool, so slow queries never hold up a training job.
     pub ingest: Semaphore,
@@ -94,10 +97,14 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
     let web = options.web_dir.clone();
     let cors = cors(&options);
     let result_cache_bytes = if store.cache_enabled() { options.result_cache_bytes } else { 0 };
+    let sql_engine = trk_sql::open(store.clone(), options.sql.clone()).unwrap_or_else(|e| {
+        tracing::error!("falling back to DataFusion SQL engine: {e}");
+        Arc::new(trk_sql::Sql::new(store.clone()))
+    });
     let state: Shared = Arc::new(App {
         queries: query::Queries::new(result_cache_bytes, cores.max(4)),
-        sql: trk_sql::Sql::new(store.clone()),
-        mcp: trk_mcp::HttpMcp::from_store(store.clone(), None),
+        sql: sql_engine.clone(),
+        mcp: trk_mcp::HttpMcp::from_store_with_sql(store.clone(), sql_engine, None),
         ingest: Semaphore::new(1024),
         watch_slots: Arc::new(Semaphore::new(2048)),
         watch_clients: parking_lot::Mutex::default(),
@@ -170,6 +177,7 @@ impl Running {
         // Tell open SSE watch streams to emit `draining` and close cleanly before shutdown.
         let _ = draining.send(true);
         let _ = stop.send(());
+        // Idle keep-alive connections would hold a graceful shutdown open forever.
         let late = tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err();
         if late {
             cut.cut();

@@ -23,7 +23,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 # layer to keep dependency fingerprints and mtimes intact in `build-server`.
 FROM chef AS cook-server
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --package trk-cli --bin trk --recipe-path recipe.json && \
+RUN cargo chef cook --release --locked --package trk-cli --bin trk --features sqlite,cloud-storage --recipe-path recipe.json && \
     rm -rf /usr/local/cargo/registry/cache
 
 # Build the native `trk` server/CLI binary. Clean /src/target at the end so mode=max GHA cache
@@ -32,7 +32,7 @@ FROM cook-server AS build-server
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY compat/ compat/
-RUN cargo build --locked --release -p trk-cli --bin trk && \
+RUN cargo build --locked --release -p trk-cli --bin trk --features sqlite,cloud-storage && \
     install -s target/release/trk /usr/local/bin/trk && \
     rm -rf /src/target
 

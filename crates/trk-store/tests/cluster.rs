@@ -323,7 +323,7 @@ async fn rows_of_other_nodes_never_hold_up_a_write() {
     };
     assert!(matches!(full, Error::Busy(_)), "{full:?}");
     assert_eq!(values(&b, ours).await.len() as i64, (seq - 1) * 10);
-    assert_eq!(b.engine().due(), [ours.run]);
+    assert_eq!(b.metrics.due(), [ours.run]);
     b.seal(ours.run).await.unwrap();
     log(&b, ours, seq, 2.0).await.unwrap();
 
@@ -352,7 +352,7 @@ async fn an_idle_run_moves_on_while_it_is_read() {
     let (a, b) = (Store::open(cfg).await.unwrap(), c.node().await);
     // Its attempt is a revision without rows, which has to be sealed like any other.
     let t = target(&a, "watched").await;
-    a.engine().renew().await.unwrap();
+    a.metrics.renew_leases().await.unwrap();
     let refused = log(&b, t, 1, 1.0).await;
     assert!(matches!(&refused, Err(Error::Unavailable(m)) if m.contains("another node")), "{refused:?}");
 
@@ -362,10 +362,10 @@ async fn an_idle_run_moves_on_while_it_is_read() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // What the maintenance loop does.
-    for run in a.engine().due() {
+    for run in a.metrics.due() {
         a.seal(run).await.unwrap();
     }
-    a.engine().renew().await.unwrap();
+    a.metrics.renew_leases().await.unwrap();
     log(&b, t, 1, 1.0).await.unwrap();
     assert_eq!((values(&a, t).await, values(&b, t).await), (tens(&[1.0]), tens(&[1.0])));
     drop((a, b));
@@ -779,9 +779,9 @@ async fn the_sample_project_reads_the_same_from_s3() {
     }
     assert!(trk_store::check::integrity(&remote).await.unwrap().problems.is_empty());
     // Seeding again replaces the objects too.
-    let objects = remote.engine().io().list("segments").unwrap().len();
+    let objects = remote.blobs().list("segments").unwrap().len();
     seed::marin(&remote, cfg).await.unwrap();
-    assert_eq!(remote.engine().io().list("segments").unwrap().len(), objects);
+    assert_eq!(remote.blobs().list("segments").unwrap().len(), objects);
     drop(remote);
     c.close().await;
 }
@@ -893,12 +893,12 @@ async fn direct_lease_reacquisition_invalidates_stale_hot_for_recount_and_refres
     // memory), and releases its lease without evicting `Hot`.
     log(&a, t, 1, 1.0).await.unwrap();
     a.seal(t.run).await.unwrap();
-    a.engine().leave().await.unwrap();
+    a.metrics.leave().await.unwrap();
     // Node B takes over (epoch 2), writes a NaN batch + a higher step value, and seals.
     log(&b, t, 2, f64::NAN).await.unwrap();
     log(&b, t, 3, 99.0).await.unwrap();
     b.seal(t.run).await.unwrap();
-    b.engine().leave().await.unwrap();
+    b.metrics.leave().await.unwrap();
     // Sync A's catalog so A sees B's newer summary, then reacquire epoch 3 directly via
     // `Shared::lease` (bypassing `Engine::own` so stale `Hot(lease_epoch=1)` stays cached).
     a.runs.sync().await.unwrap();
@@ -908,7 +908,7 @@ async fn direct_lease_reacquisition_invalidates_stale_hot_for_recount_and_refres
     let e3 = a.runs.acquire_or_renew_lease(t.run, "direct-a", Duration::from_secs(30)).await.unwrap();
     assert_eq!(e3, 3);
     // `refresh_live` must not overwrite B's summary with dirty stale `Hot(lease_epoch=1)` values.
-    a.engine().refresh_live().await.unwrap();
+    a.metrics.refresh_live().await.unwrap();
     let after_live = a.runs.get_run_by_id(t.run).await.unwrap();
     assert_eq!(after_live.summary["loss"].lst, Some(99.0));
     assert_eq!(after_live.nan_count, 10);
@@ -935,13 +935,13 @@ async fn stale_exchange_cannot_overwrite_trk_live_after_takeover() {
     tokio::time::sleep(EXPIRED).await;
     // Node B takes over (epoch 2), logs a newer value, and publishes it to `trk_live`.
     log(&b, t, 2, 99.0).await.unwrap();
-    b.engine().refresh_live().await.unwrap();
+    b.metrics.refresh_live().await.unwrap();
     // Node A still believes it holds epoch 1, so `refresh_live` reaches `Node::exchange` SQL with
     // `(run, epoch=1, loss=1.0)`. PostgreSQL's `FOR SHARE` epoch join must drop the stale upsert.
-    a.engine().refresh_live().await.unwrap();
+    a.metrics.refresh_live().await.unwrap();
     // A fresh reader node fetches `trk_live` and must observe B's 99.0, never A's stale 1.0.
     let reader = c.node().await;
-    reader.engine().refresh_live().await.unwrap();
+    reader.metrics.refresh_live().await.unwrap();
     let seen = reader.runs.get_run_by_id(t.run).await.unwrap();
     assert_eq!(seen.summary["loss"].lst, Some(99.0));
     // Node A was overtaken while holding unsealed data, so its final seal on close is fenced.
@@ -949,5 +949,35 @@ async fn stale_exchange_cannot_overwrite_trk_live_after_takeover() {
     b.close().await.unwrap();
     reader.close().await.unwrap();
     drop((a, b, reader));
+    c.close().await;
+}
+
+/// P0 regression test: a follower pod that polled a run less than 100 ms ago must still satisfy an
+/// immediate pinned-snapshot read (`?snapshot=<receipt.snapshot>`) without failing with a stale head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_bypasses_follow_throttle_for_explicit_snapshot() {
+    let Some(c) = Cluster::new("follow_snap").await else { return };
+    let writer = c.node().await;
+    let follower = c.node().await;
+    let t = target(&writer, "fast-ryw").await;
+    let snap1 = log(&writer, t, 1, 1.0).await.unwrap().snapshot;
+
+    // Warm the follower's cache (setting its `followed` timestamp to now, inside FOLLOW_MS = 100 ms).
+    let q1 = QueryRequest {
+        metrics: vec![MetricRef::Id(t.loss)],
+        snapshot: Some(snap1),
+        ..QueryRequest::new(QueryKind::Scan)
+    };
+    assert_eq!(follower.query(t.run, &q1).await.unwrap().1.batch.num_rows(), 10);
+
+    // Immediately write batch 2 on the writer and query snapshot 2 on the follower (< 5 ms later).
+    let snap2 = log(&writer, t, 2, 2.0).await.unwrap().snapshot;
+    let q2 = QueryRequest {
+        metrics: vec![MetricRef::Id(t.loss)],
+        snapshot: Some(snap2),
+        ..QueryRequest::new(QueryKind::Scan)
+    };
+    assert_eq!(follower.query(t.run, &q2).await.unwrap().1.batch.num_rows(), 20);
+    drop((writer, follower));
     c.close().await;
 }

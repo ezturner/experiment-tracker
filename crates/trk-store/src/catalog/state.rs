@@ -1201,6 +1201,7 @@ impl State {
 
     pub fn plan_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<Vec<Op>> {
         let entry = self.entry(run)?;
+        let pins = self.fork_pins(run)?;
         let mut ops: Vec<Op> = swap.add.iter().cloned().map(Op::Part).collect();
         let now = now_ms();
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
@@ -1218,7 +1219,17 @@ impl State {
         if self.live_children(run)?.any(|c| (lo..hi).contains(&c.pinned_snapshot)) {
             return Err(Error::Conflict("a fork reads what this merge would replace".into()));
         }
+        // Validate atomically that no live fork pin straddles any merged output segment.
+        // (Segments strictly after a pin may compact independently because `query.rs` preserves
+        // pinned snapshots across earlier segments.)
         let floor = entry.head.snapshot_floor.max(swap.snapshot_floor);
+        for &pin in &pins {
+            for added in &swap.add {
+                if added.rev_lo <= pin && pin < added.rev_hi {
+                    return Err(Error::Conflict(format!("compaction output straddles fork pin at snapshot {pin}")));
+                }
+            }
+        }
         ops.push(Op::Head { run, head: RunHead { snapshot_floor: floor, ..entry.head } });
         Ok(ops)
     }

@@ -1,10 +1,9 @@
 //! Content-addressed blobs, artifacts facade, and run file / console-log helpers.
 
-use crate::{blocking, io_err, now_ms, store::Mode, store::Store};
+use crate::{blocking, now_ms, store::Store};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use trk_core::{
     Error, ProjectRecord, Result, RunId,
     artifact::{
@@ -108,7 +107,7 @@ impl Store {
         // Also check storage directly in case an out-of-band upload already placed the object,
         // verifying both byte length and BLAKE3 digest before registering in the catalog.
         let path = blob_path(&project.org, &blake3);
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let expected_size = req.size;
         let expected_hash = blake3.clone();
         let verified_on_disk = blocking(move || {
@@ -185,7 +184,7 @@ impl Store {
             return Err(Error::Invalid(format!("blob blake3 mismatch: expected {}, got {actual}", payload.blake3)));
         }
         let path = blob_path(&payload.org, &payload.blake3);
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let data = body.clone();
         blocking(move || {
             io.put(&path, &data)?;
@@ -217,7 +216,7 @@ impl Store {
         let for_hash = data.clone();
         let blake3 = blocking(move || Ok(blake3::hash(&for_hash).to_hex().to_string())).await?;
         let path = blob_path(org, &blake3);
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         blocking(move || {
             io.put(&path, &data)?;
             io.sync(&[&path])
@@ -247,7 +246,7 @@ impl Store {
         }
         let path = blob_path(&project.org, &blake3);
         let size = rec.size;
-        let io = self.engine().io().clone();
+        let io = self.blobs.clone();
         let data = blocking(move || {
             let mut ranges = io.get_ranges(&path, &[0..size])?;
             Ok(ranges.pop().unwrap_or_default())
@@ -315,26 +314,22 @@ impl Store {
     pub async fn read_file(&self, run: RunId, name: &str) -> Result<Bytes> {
         check_rel_path("file name", name)?;
         self.runs.get_run_by_id(run).await?;
-        if self.mode == Mode::Cluster {
-            let (io, path, name) = (self.engine().io().clone(), format!("files/{run}/{name}"), name.to_owned());
-            return blocking(move || {
-                let size = io.size(&path).map_err(|_| Error::NotFound(format!("file '{name}' not found")))?;
-                if size == 0 {
-                    return Ok(Bytes::new());
+        let (io, path, name) = (self.blobs.clone(), format!("files/{run}/{name}"), name.to_owned());
+        blocking(move || {
+            let size = match io.size(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    if !io.exists(&path)? {
+                        return Err(Error::NotFound(format!("file '{name}' not found")));
+                    }
+                    return Err(e);
                 }
-                let mut chunks = io.get_ranges(&path, &[0..size])?;
-                Ok(chunks.pop().unwrap_or_default())
-            })
-            .await;
-        }
-        let path = self.data.join("files").join(run.to_string()).join(name);
-        let name = name.to_owned();
-        blocking(move || match std::fs::read(&path) {
-            Ok(bytes) => Ok(Bytes::from(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(Error::NotFound(format!("file '{name}' not found")))
+            };
+            if size == 0 {
+                return Ok(Bytes::new());
             }
-            Err(e) => Err(io_err("read run file")(e)),
+            let mut chunks = io.get_ranges(&path, &[0..size])?;
+            Ok(chunks.pop().unwrap_or_default())
         })
         .await
     }
@@ -400,23 +395,8 @@ impl Store {
             rendered.push('\n');
         }
         let bytes = Bytes::from(rendered);
-        if self.mode == Mode::Cluster {
-            let (io, path) = (self.engine().io().clone(), format!("files/{run}/output.log"));
-            blocking(move || io.put(&path, &bytes)).await?;
-            return Ok(count);
-        }
-        let path = self.data.join("files").join(run.to_string()).join("output.log");
-        static LOG_TMP: AtomicU64 = AtomicU64::new(0);
-        let tmp =
-            self.data.join("files").join(format!("{}.{}.log.part", std::process::id(), LOG_TMP.fetch_add(1, Relaxed)));
-        blocking(move || {
-            std::fs::create_dir_all(path.parent().unwrap_or(&path))
-                .and_then(|()| std::fs::write(&tmp, &bytes))
-                .and_then(|()| std::fs::rename(&tmp, &path))
-                .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
-                .map_err(io_err("write console log"))
-        })
-        .await?;
+        let (io, path) = (self.blobs.clone(), format!("files/{run}/output.log"));
+        blocking(move || io.put(&path, &bytes)).await?;
         Ok(count)
     }
 

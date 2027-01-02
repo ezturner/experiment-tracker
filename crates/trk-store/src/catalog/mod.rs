@@ -6,6 +6,8 @@
 
 pub mod file;
 pub mod pg;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod state;
 
 use crate::traits::*;
@@ -30,33 +32,46 @@ pub enum Missed {
     Everything(Box<State>),
 }
 
-/// The right to commit next. Other nodes wait until this is committed or dropped.
+/// Optimistic turn token for a shared catalog write.
+///
+/// Reading missed commits happens without holding the global `trk_instance` lock; the commit
+/// verifies `expected_seq` under lock and asks [`Catalog::write`] to re-plan if another node
+/// committed in between.
 pub struct Turn {
-    pub tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub expected_seq: i64,
     pub missed: Missed,
+}
+
+/// Result of a journal commit attempt.
+pub enum CommitOutcome {
+    Committed,
+    /// Another node advanced the shared catalog before we acquired the commit lock; apply these
+    /// missed changes and re-plan.
+    Retry(Missed),
 }
 
 /// Commits a list of upserts atomically. Returning `Ok` means they survive a crash.
 #[async_trait]
 pub trait Journal: Send + Sync {
-    /// Waits for this node's turn to write. `None` when nobody else can.
+    /// Reads any missed remote changes before planning a write. `None` when nobody else can write.
     async fn turn(&self) -> Result<Option<Turn>> {
         Ok(None)
     }
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()>;
-    /// Like [`Self::commit`], asserting that `fence` `(run, expected_epoch)` matches PostgreSQL's
-    /// lease state inside the same database transaction (`Some(e)` requires epoch `e`; `None`
-    /// requires the run to have never been leased). Non-cluster journals ignore `fence`.
-    async fn commit_fenced(
+    /// Optimistic fenced commit hook; shared journals verify `expected_seq` under lock and enforce
+    /// `fence` `(run, expected_epoch)` inside the same database transaction (`Some(e)` requires epoch
+    /// `e`; `None` requires the run to have never been leased). Non-cluster journals ignore `fence`.
+    async fn try_commit_fenced(
         &self,
         turn: Option<Turn>,
         ops: Arc<Vec<Op>>,
         _fence: Option<(RunId, Option<i64>)>,
-    ) -> Result<()> {
-        self.commit(turn, ops).await
+    ) -> Result<CommitOutcome> {
+        self.commit(turn, ops).await?;
+        Ok(CommitOutcome::Committed)
     }
     /// Asserts that `fence` `(run, expected_epoch)` still matches PostgreSQL's lease state when
-    /// planning produced no catalog operations. Non-cluster journals ignore `fence`.
+    /// planning produced no catalog operations. Non-cluster journals may verify instance fencing.
     async fn verify_fence(&self, _turn: Option<Turn>, _fence: (RunId, Option<i64>)) -> Result<()> {
         Ok(())
     }
@@ -102,10 +117,10 @@ impl Journal for ReadOnly {
 struct Inner {
     state: RwLock<State>,
     journal: Box<dyn Journal>,
+    events: RwLock<Option<Arc<crate::events::EventBus>>>,
     /// Keeps other writers out of the data directory for as long as anything here can still commit:
     /// a handle somebody kept after the store was dropped, or a commit whose caller went away.
     _lock: Option<File>,
-    events: RwLock<Option<Arc<crate::events::EventBus>>>,
 }
 
 impl Inner {
@@ -233,57 +248,83 @@ impl Catalog {
     /// The writer of a data directory. `lock` is let go with the last handle to the catalog.
     pub fn locked(state: State, journal: Box<dyn Journal>, lock: Option<File>) -> Self {
         Self {
-            inner: Arc::new(Inner { state: RwLock::new(state), journal, _lock: lock, events: RwLock::new(None) }),
+            inner: Arc::new(Inner { state: RwLock::new(state), journal, events: RwLock::new(None), _lock: lock }),
             writer: Arc::default(),
         }
     }
 
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes
     /// away mid-commit, memory still ends up matching what the journal accepted.
-    async fn write<T: Send + 'static>(&self, plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
+    async fn write<T: Send + 'static>(&self, plan: impl FnMut(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
         self.write_fenced(None, plan).await
     }
 
     async fn write_fenced<T: Send + 'static>(
         &self,
         fence: Option<(RunId, Option<i64>)>,
-        plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>,
+        mut plan: impl FnMut(&mut State) -> Result<(T, Vec<Op>)>,
     ) -> Result<T> {
-        let guard = self.writer.clone().lock_owned().await;
-        let mut turn = self.inner.journal.turn().await?;
-        if let Some(t) = &mut turn {
-            self.inner.take(std::mem::replace(&mut t.missed, Missed::Nothing));
+        let mut guard = self.writer.clone().lock_owned().await;
+        for _ in 0..32 {
+            let mut turn = self.inner.journal.turn().await?;
+            if let Some(t) = &mut turn {
+                self.inner.take(std::mem::replace(&mut t.missed, Missed::Nothing));
+            }
+            let (out, ops, next_before) = {
+                let mut state = self.inner.state.write();
+                let next_before = state.next;
+                let (out, mut ops) = plan(&mut state)?;
+                if !ops.is_empty() && (state.next != next_before || ops.iter().any(|op| matches!(op, Op::Purge { .. })))
+                {
+                    ops.push(Op::Next(state.next));
+                }
+                (out, ops, next_before)
+            };
+            if ops.is_empty() {
+                if let Some(fence) = fence {
+                    self.inner.journal.verify_fence(turn, fence).await?;
+                }
+                return Ok(out);
+            }
+            let inner = self.inner.clone();
+            let task = tokio::spawn(async move {
+                let ops = Arc::new(ops);
+                match inner.journal.try_commit_fenced(turn, ops.clone(), fence).await {
+                    Ok(CommitOutcome::Committed) => {
+                        {
+                            let mut state = inner.state.write();
+                            Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
+                        }
+                        if let Err(e) = inner.journal.applied(&inner.state).await {
+                            tracing::warn!("catalog compaction failed and will be retried: {e}");
+                        }
+                        Ok((guard, None))
+                    }
+                    Ok(CommitOutcome::Retry(missed)) => {
+                        {
+                            let mut state = inner.state.write();
+                            state.next = next_before;
+                        }
+                        inner.take(missed);
+                        Ok((guard, Some(())))
+                    }
+                    Err(e) => {
+                        {
+                            let mut state = inner.state.write();
+                            state.next = next_before;
+                        }
+                        Err(e)
+                    }
+                }
+            });
+            let (returned_guard, retry) =
+                task.await.map_err(|_| Error::Unavailable("catalog commit was interrupted".into()))??;
+            guard = returned_guard;
+            if retry.is_none() {
+                return Ok(out);
+            }
         }
-        let (out, ops) = {
-            let mut state = self.inner.state.write();
-            let (out, mut ops) = plan(&mut state)?;
-            if turn.is_some() && !ops.is_empty() {
-                ops.push(Op::Next(state.next));
-            }
-            (out, ops)
-        };
-        if ops.is_empty() {
-            if let Some(fence) = fence {
-                self.inner.journal.verify_fence(turn, fence).await?;
-            }
-            return Ok(out);
-        }
-        let inner = self.inner.clone();
-        let task = tokio::spawn(async move {
-            let _guard = guard;
-            let ops = Arc::new(ops);
-            inner.journal.commit_fenced(turn, ops.clone(), fence).await?;
-            {
-                let mut state = inner.state.write();
-                Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
-            }
-            if let Err(e) = inner.journal.applied(&inner.state).await {
-                tracing::warn!("catalog compaction failed and will be retried: {e}");
-            }
-            Ok::<_, Error>(())
-        });
-        task.await.map_err(|_| Error::Unavailable("catalog commit was interrupted".into()))??;
-        Ok(out)
+        Err(Error::Conflict("shared catalog kept changing; retry shortly".into()))
     }
 
     /// Like [`Self::write`], for a change that somebody makes to a run. If that is a sample, the same
@@ -291,7 +332,7 @@ impl Catalog {
     async fn edit<T: Send + 'static>(
         &self,
         run: RunId,
-        plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>,
+        mut plan: impl FnMut(&mut State) -> Result<(T, Vec<Op>)>,
     ) -> Result<T> {
         self.write(|s| {
             let (out, mut ops) = plan(s)?;
@@ -443,7 +484,7 @@ impl RunStoreV4 for Catalog {
     async fn heartbeat(&self, run: RunId, writer: WriterId, step_finalized: Option<i64>) -> Result<()> {
         let op = self.inner.state.write().heartbeat(run, writer, step_finalized)?;
         match op {
-            Some(op) => self.write(|_| Ok(((), vec![op]))).await,
+            Some(op) => self.write(|_| Ok(((), vec![op.clone()]))).await,
             None => Ok(()),
         }
     }
@@ -612,7 +653,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn import(&self, ops: Vec<Op>) -> Result<()> {
-        self.write(|s| Ok(((), s.number_events(ops)))).await
+        self.write(|s| Ok(((), s.number_events(ops.clone())))).await
     }
 
     async fn sample(&self, project: ProjectId) -> Result<Vec<RunId>> {
@@ -620,7 +661,7 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn replace_sample(&self, project: ProjectId, new: Vec<Op>) -> Result<Replaced> {
-        self.write(|s| s.plan_sample(project, new)).await
+        self.write(|s| s.plan_sample(project, new.clone())).await
     }
 
     async fn claim(&self, run: RunId) -> Result<()> {
@@ -711,7 +752,10 @@ impl RunStoreV4 for Catalog {
         state: Option<String>,
     ) -> Result<SweepRecord> {
         let name = name.map(str::to_owned);
-        self.write(|s| s.plan_upsert_sweep(project, name.as_deref(), config, description, state)).await
+        self.write(|s| {
+            s.plan_upsert_sweep(project, name.as_deref(), config.clone(), description.clone(), state.clone())
+        })
+        .await
     }
 
     async fn get_sweep(&self, project: ProjectId, name: &str) -> Result<SweepRecord> {

@@ -66,8 +66,44 @@ class ChartTest(unittest.TestCase):
 
         self.assertNotEqual(routing(2), routing(4))
 
+    def test_sqlite_and_nvme_overrides(self):
+        objects = yaml.safe_load_all(subprocess.check_output([
+            *RENDER,
+            "--set", "mode=sqlite",
+            "--set", "backends.nvmeCacheMiB=1024",
+        ]))
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in objects if d}
+        server = by_key["StatefulSet", "tracker"]["spec"]
+        env = {item["name"]: item for item in server["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["TRK_MODE"]["value"], "sqlite")
+        self.assertNotIn("TRK_DATABASE_URL", env)
+        self.assertEqual(env["TRK_NVME_CACHE_MIB"]["value"], "1024")
+        self.assertIn("volumeClaimTemplates", server)
+
+    def test_catalog_backend_override_controls_database_url(self):
+        # mode=file with explicit backends.catalog=postgres must wire TRK_DATABASE_URL
+        pg_objs = yaml.safe_load_all(subprocess.check_output([
+            *RENDER,
+            "--set", "mode=file",
+            "--set", "backends.catalog=postgres",
+        ]))
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in pg_objs if d}
+        env = {item["name"]: item for item in by_key["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertIn("TRK_DATABASE_URL", env)
+
+        # mode=local with explicit backends.catalog=sqlite must omit TRK_DATABASE_URL
+        sq_objs = yaml.safe_load_all(subprocess.check_output([
+            *RENDER,
+            "--set", "mode=local",
+            "--set", "backends.catalog=sqlite",
+        ]))
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in sq_objs if d}
+        env = {item["name"]: item for item in by_key["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertNotIn("TRK_DATABASE_URL", env)
+
     def test_unsafe_settings_are_rejected(self):
-        for settings in ("mode=file,replicaCount=2", "mode=local,replicaCount=2",
+        for settings in ("mode=file,replicaCount=2", "mode=sqlite,replicaCount=2",
+                         "mode=local,replicaCount=2",
                          "mode=cluster,replicaCount=0", "mode=cluster,router.replicaCount=0",
                          "mode=unknown", "existingSecret="):
             with self.subTest(settings=settings):

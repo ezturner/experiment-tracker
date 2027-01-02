@@ -429,21 +429,36 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "snapshot_floor": "bigint" => |h| h.1.snapshot_floor,
         "recount": "boolean" => |h| h.1.recount,
     });
-    for b in pick!(ops, Receipts) {
-        upsert!(tx, latest(b.entries.iter(), |e| e.seq), "trk_receipts", "attempt_id, writer_id, seq", {
-            "attempt_id": "integer" => |_| b.attempt.0,
-            "writer_id": "integer" => |_| b.writer.0,
-            "seq": "bigint" => |e| e.seq,
-            "snapshot": "bigint" => |e| e.snapshot,
-            "digest": "bytea" => |e| &e.digest[..],
-        });
-        sqlx::query("DELETE FROM trk_receipts WHERE attempt_id = $1 AND writer_id = $2 AND seq < $3")
-            .bind(b.attempt.0)
-            .bind(b.writer.0)
-            .bind(b.min_retained_seq)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+    // Batch all receipt upserts and trims across every writer into 2 queries instead of 2*N.
+    let flat_receipts: Vec<(i32, i32, i64, i64, &[u8])> = pick!(ops, Receipts)
+        .flat_map(|b| b.entries.iter().map(move |e| (b.attempt.0, b.writer.0, e.seq, e.snapshot, &e.digest[..])))
+        .collect();
+    upsert!(tx, latest(flat_receipts.iter(), |r| (r.0, r.1, r.2)), "trk_receipts", "attempt_id, writer_id, seq", {
+        "attempt_id": "integer" => |r| r.0,
+        "writer_id": "integer" => |r| r.1,
+        "seq": "bigint" => |r| r.2,
+        "snapshot": "bigint" => |r| r.3,
+        "digest": "bytea" => |r| r.4,
+    });
+    let trims: Vec<&ReceiptBlock> = latest(pick!(ops, Receipts), |b| (b.attempt, b.writer))
+        .into_iter()
+        .filter(|b| b.min_retained_seq > 0)
+        .collect();
+    if !trims.is_empty() {
+        let attempts: Vec<i32> = trims.iter().map(|b| b.attempt.0).collect();
+        let writers: Vec<i32> = trims.iter().map(|b| b.writer.0).collect();
+        let mins: Vec<i64> = trims.iter().map(|b| b.min_retained_seq).collect();
+        sqlx::query(
+            "DELETE FROM trk_receipts r \
+             USING unnest($1::integer[], $2::integer[], $3::bigint[]) AS m(attempt_id, writer_id, min_seq) \
+             WHERE r.attempt_id = m.attempt_id AND r.writer_id = m.writer_id AND r.seq < m.min_seq",
+        )
+        .bind(attempts)
+        .bind(writers)
+        .bind(mins)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
     }
     upsert!(tx, latest(pick!(ops, Receipts), |b| (b.attempt, b.writer)), "trk_receipt_marks", "attempt_id, writer_id", {
         "attempt_id": "integer" => |b| b.attempt.0,
