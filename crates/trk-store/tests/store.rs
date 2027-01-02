@@ -1930,3 +1930,70 @@ every_mode!(small_scalar_segments_emit_sidecar_and_skip_rebuild, env, {
     let lab = lab.reopen(&env).await;
     assert_eq!(lab.lineage(lab.run).await, line(0..100, 2.5));
 });
+
+#[tokio::test]
+async fn deterministic_l0_seal_paths_and_wal_queue_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    cfg.engine.wal_queue_bytes = 4096;
+    let store = Store::open(cfg).await.unwrap();
+    let lab = Lab::new(store.clone(), 1).await;
+    let r1 = lab.log(lab.key(0, 1), line(0..16, 1.0)).await.unwrap();
+    lab.store.seal(lab.run).await.unwrap();
+    let parts = lab.store.runs.list_parts(lab.run).await.unwrap();
+    assert_eq!(parts.len(), 1);
+    let expected = format!("segments/{}/a{}-l0-r0-{r1}-e0.scalars.parquet", lab.run, lab.attempt);
+    assert_eq!(parts[0].path, expected, "L0 seal paths must be deterministic per (attempt, from, covered, epoch)");
+    // Repeated seal with the same covered_rev, parts, and receipts is an idempotent no-op.
+    let v_before = lab.store.runs.manifest_version(lab.run).await.unwrap();
+    let receipts = lab.store.runs.receipts(lab.run).await.unwrap();
+    assert!(!receipts.is_empty());
+    let retry = trk_store::SealCommit {
+        run: lab.run,
+        from_rev: Some(0),
+        covered_rev: r1,
+        parts: parts.clone(),
+        receipts,
+        ..trk_store::SealCommit::default()
+    };
+    lab.store.runs.commit_seal(&retry).await.unwrap();
+    assert_eq!(lab.store.runs.list_parts(lab.run).await.unwrap().len(), 1);
+    assert_eq!(lab.store.runs.manifest_version(lab.run).await.unwrap(), v_before);
+
+    // Regression: an in-memory `update_live` followed by a seal with matching live data must still
+    // journal `Op::Run` so the live summary survives reopen.
+    let live = trk_store::LiveSummary {
+        last_step: Some(99),
+        latest: vec![("loss".into(), 42.0)],
+        ..trk_store::LiveSummary::default()
+    };
+    lab.store.runs.update_live(lab.run, &live).await.unwrap();
+    let persist = trk_store::SealCommit { run: lab.run, covered_rev: r1, live, ..trk_store::SealCommit::default() };
+    lab.store.runs.commit_seal(&persist).await.unwrap();
+    let run = lab.run;
+    lab.store.close().await.unwrap();
+    drop((lab, store));
+    let reopened =
+        Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+    let r = reopened.runs.get_run_by_id(run).await.unwrap();
+    assert_eq!(r.last_step, Some(99));
+    assert_eq!(r.summary["loss"].lst, Some(42.0));
+}
+
+#[tokio::test]
+async fn append_returns_busy_when_wal_queue_is_saturated_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) };
+    // 1 KiB queue allows only a single in-flight batch at a time.
+    cfg.engine.wal_queue_bytes = 1024;
+    let store = Store::open(cfg).await.unwrap();
+    let lab = Lab::new(store.clone(), 1).await;
+    let results = futures::future::join_all((1..=8).map(|seq| lab.log(lab.key(0, seq), line(seq..seq + 1, 1.0)))).await;
+    let busy = results.iter().filter(|r| matches!(r, Err(Error::Busy(_)))).count();
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    assert!(ok >= 1, "at least one batch must proceed: {results:?}");
+    assert!(busy >= 1, "concurrent bursts exceeding wal_queue_bytes must return Busy: {results:?}");
+    // Once in-flight batches settle, the WAL budget recovers completely.
+    lab.log(lab.key(0, 100), line(100..101, 2.0)).await.unwrap();
+    lab.store.close().await.unwrap();
+}

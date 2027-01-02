@@ -173,8 +173,12 @@ async fn a_stale_epoch_commits_nothing() {
 
     let fenced = |r: trk_core::Result<()>| matches!(r, Err(Error::Conflict(m)) if m == FENCED);
     assert!(fenced(a.runs.commit_seal(&seal("stale")).await));
-    let swap =
-        trk_store::CompactionSwap { add: vec![part("merged")], retire: vec![part("a1").path], snapshot_floor: 0 };
+    let swap = trk_store::CompactionSwap {
+        add: vec![part("merged")],
+        retire: vec![part("a1").path],
+        snapshot_floor: 0,
+        ..trk_store::CompactionSwap::default()
+    };
     assert!(fenced(a.runs.commit_compaction(run, &swap).await));
     b.runs.commit_seal(&seal("b1")).await.unwrap();
     // Both nodes, and one that starts now, agree on what was committed.
@@ -825,5 +829,125 @@ async fn nodes_share_one_catalog() {
     assert_eq!(late.runs.get_run(ProjectId(1), "x").await.unwrap().0.external_name, owners[0].1);
     assert_eq!(late.runs.all_runs(ProjectId(1)).await.unwrap().len(), 26);
     drop((nodes, late));
+    c.close().await;
+}
+
+/// Closing a node releases all its leases in one batch, and another node takes them over in
+/// parallel without colliding on a global acquisition mutex.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batched_release_and_parallel_takeover_across_many_runs() {
+    let Some(c) = Cluster::new("batch_takeover").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let mut targets = vec![];
+    for i in 0..8 {
+        let t = target(&a, &format!("parallel-{i}")).await;
+        log(&a, t, 1, 1.0 + i as f64).await.unwrap();
+        targets.push(t);
+    }
+    // Node A closes cleanly, batch-releasing all 8 leases.
+    a.close().await.unwrap();
+    // Node B takes over all 8 runs concurrently.
+    let res = futures::future::try_join_all(targets.iter().map(|&t| log(&b, t, 2, 10.0))).await.unwrap();
+    assert_eq!(res.len(), 8);
+    for (i, t) in targets.iter().enumerate() {
+        assert_eq!(values(&b, *t).await, tens(&[1.0 + i as f64, 10.0]));
+    }
+    b.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
+
+/// Unleased runs (e.g. freshly seeded sample runs) can be recounted under `LeaseFence::Exact(None)`,
+/// and the same recount is fenced once any node acquires a lease on the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unleased_recount_succeeds_and_fences_once_leased() {
+    let Some(c) = Cluster::new("unleased_recount").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    // `create_run` creates catalog metadata without acquiring a run lease (like `seed::marin`).
+    let project = a.runs.ensure_project("local", "lab").await.unwrap().id;
+    let run = RunId(
+        a.create_run(project, CreateRun { name: "seeded-like".into(), ..CreateRun::default() }).await.unwrap().run_id,
+    );
+    // Never leased: `recount` succeeds under `LeaseFence::Exact(None)`.
+    a.recount(run).await.unwrap();
+    // Another node acquires a lease (`lease_epoch = 1`): node A's unleased recount must be fenced.
+    let epoch = b.runs.acquire_or_renew_lease(run, "other-node", Duration::from_secs(30)).await.unwrap();
+    assert_eq!(epoch, 1);
+    let err = a.recount(run).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref m) if m == trk_store::cluster::FENCED), "got {err:?}");
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
+
+/// Direct lease reacquisition (`Shared::lease`) without going through `Engine::own` must neither
+/// let `refresh_live` overwrite newer summaries with a stale `Hot` nor let `recount` pair a stale
+/// `Hot` with the replacement lease epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_lease_reacquisition_invalidates_stale_hot_for_recount_and_refresh_live() {
+    let Some(c) = Cluster::new("aba_recount_live").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let t = target(&a, "aba-run").await;
+    // Node A acquires epoch 1 via normal write, seals (leaving `Hot(lease_epoch=1)` dirty in
+    // memory), and releases its lease without evicting `Hot`.
+    log(&a, t, 1, 1.0).await.unwrap();
+    a.seal(t.run).await.unwrap();
+    a.engine().leave().await.unwrap();
+    // Node B takes over (epoch 2), writes a NaN batch + a higher step value, and seals.
+    log(&b, t, 2, f64::NAN).await.unwrap();
+    log(&b, t, 3, 99.0).await.unwrap();
+    b.seal(t.run).await.unwrap();
+    b.engine().leave().await.unwrap();
+    // Sync A's catalog so A sees B's newer summary, then reacquire epoch 3 directly via
+    // `Shared::lease` (bypassing `Engine::own` so stale `Hot(lease_epoch=1)` stays cached).
+    a.runs.sync().await.unwrap();
+    let before = a.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(before.nan_count, 10);
+    assert_eq!(before.summary["loss"].lst, Some(99.0));
+    let e3 = a.runs.acquire_or_renew_lease(t.run, "direct-a", Duration::from_secs(30)).await.unwrap();
+    assert_eq!(e3, 3);
+    // `refresh_live` must not overwrite B's summary with dirty stale `Hot(lease_epoch=1)` values.
+    a.engine().refresh_live().await.unwrap();
+    let after_live = a.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(after_live.summary["loss"].lst, Some(99.0));
+    assert_eq!(after_live.nan_count, 10);
+    // `recount` must reload a fresh `Hot(lease_epoch=3)` rather than pairing stale `Hot(1)` with e3.
+    a.recount(t.run).await.unwrap();
+    let after_recount = a.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(after_recount.nan_count, 10);
+    assert_eq!(after_recount.summary["loss"].lst, Some(99.0));
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
+
+/// A stale node that still believes it holds an expired lease cannot overwrite `trk_live` via
+/// `refresh_live` -> `Node::exchange` after another node has taken over the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_exchange_cannot_overwrite_trk_live_after_takeover() {
+    let Some(c) = Cluster::new("stale_exchange").await else { return };
+    let (a, b) = (c.frail_node().await, c.node().await);
+    let t = target(&a, "live-fenced").await;
+    // Node A logs under epoch 1 (leaving `Hot(lease_epoch=1)` dirty and `node.held` at epoch 1).
+    log(&a, t, 1, 1.0).await.unwrap();
+    tokio::time::sleep(EXPIRED).await;
+    // Node B takes over (epoch 2), logs a newer value, and publishes it to `trk_live`.
+    log(&b, t, 2, 99.0).await.unwrap();
+    b.engine().refresh_live().await.unwrap();
+    // Node A still believes it holds epoch 1, so `refresh_live` reaches `Node::exchange` SQL with
+    // `(run, epoch=1, loss=1.0)`. PostgreSQL's `FOR SHARE` epoch join must drop the stale upsert.
+    a.engine().refresh_live().await.unwrap();
+    // A fresh reader node fetches `trk_live` and must observe B's 99.0, never A's stale 1.0.
+    let reader = c.node().await;
+    reader.engine().refresh_live().await.unwrap();
+    let seen = reader.runs.get_run_by_id(t.run).await.unwrap();
+    assert_eq!(seen.summary["loss"].lst, Some(99.0));
+    // Node A was overtaken while holding unsealed data, so its final seal on close is fenced.
+    let _ = a.close().await;
+    b.close().await.unwrap();
+    reader.close().await.unwrap();
+    drop((a, b, reader));
     c.close().await;
 }

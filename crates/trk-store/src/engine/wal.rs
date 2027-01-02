@@ -108,6 +108,10 @@ pub enum Body {
 pub struct Job {
     pub hot: Arc<Hot>,
     pub body: Body,
+    /// Lease epoch captured when the job was submitted (used by cluster fencing).
+    pub epoch: Option<i64>,
+    /// In-flight byte budget permit released automatically once the job settles or drops.
+    pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     pub reply: oneshot::Sender<Result<Receipt>>,
 }
 
@@ -328,7 +332,7 @@ pub(crate) fn settle(
     written: impl Fn(RunId) -> Result<()>,
 ) {
     let mut advanced: FxHashMap<RunId, (trk_core::ProjectId, i64, trk_core::Watermarks)> = FxHashMap::default();
-    for (job, outcome) in group.into_iter().zip(outcomes) {
+    for (mut job, outcome) in group.into_iter().zip(outcomes) {
         let result = match (outcome, written(job.hot.run)) {
             (Outcome::Refused(e), _) | (_, Err(e)) => Err(e),
             (Outcome::Duplicate(rev), Ok(())) => Ok(job.hot.receipt_for(rev, true)),
@@ -354,6 +358,9 @@ pub(crate) fn settle(
                 Ok(receipt)
             }
         };
+        // Release the queue budget before waking the caller so an immediate retry never observes
+        // its own just-completed batch still holding permits.
+        drop(job._permit.take());
         // The caller may have gone away; the batch is durable regardless.
         let _ = job.reply.send(result);
     }

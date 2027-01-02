@@ -38,7 +38,10 @@ use sqlx::{PgConnection, PgPool, postgres::PgListener};
 use std::{
     sync::{
         Arc, Weak,
-        atomic::{AtomicI64, Ordering::Relaxed},
+        atomic::{
+            AtomicI64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     time::Duration,
 };
@@ -78,8 +81,9 @@ pub struct Node {
     pub id: String,
     ttl: Duration,
     held: RwLock<FxHashMap<RunId, Held>>,
-    /// One acquisition at a time: the state of a run is loaded before its lease counts.
-    pub(crate) acquiring: tokio::sync::Mutex<()>,
+    /// Per-run acquisition locks so concurrent takeovers of distinct runs proceed in parallel while
+    /// callers racing on the same run serialize until its state is loaded.
+    acquiring: Mutex<FxHashMap<RunId, Weak<tokio::sync::Mutex<()>>>>,
     /// Newest entry of `trk_live` this node has read, by the clock of the database.
     live_ms: AtomicI64,
     exchanged_ms: AtomicI64,
@@ -124,7 +128,7 @@ impl Node {
             id,
             ttl,
             held: RwLock::default(),
-            acquiring: tokio::sync::Mutex::default(),
+            acquiring: Mutex::default(),
             live_ms: AtomicI64::new(0),
             exchanged_ms: AtomicI64::new(0),
             live_pending: Mutex::default(),
@@ -142,13 +146,26 @@ impl Node {
         }
     }
 
+    pub(crate) fn acquire_lock(&self, run: RunId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.acquiring.lock();
+        if let Some(lock) = map.get(&run).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if map.len() > 1024 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(run, Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn holds(&self, run: RunId) -> bool {
         self.held.read().contains_key(&run)
     }
     pub fn held(&self) -> Vec<RunId> {
         self.held.read().keys().copied().collect()
     }
-    fn epoch(&self, run: RunId) -> Option<i64> {
+    pub(crate) fn epoch(&self, run: RunId) -> Option<i64> {
         self.held.read().get(&run).map(|h| h.epoch)
     }
     pub(crate) fn hold(&self, run: RunId, epoch: i64) {
@@ -157,14 +174,30 @@ impl Node {
     pub(crate) fn forget(&self, run: RunId) {
         self.held.write().remove(&run);
     }
+    /// Forgets `run` only if this node still believes it holds `epoch`, avoiding clobbering a
+    /// newly acquired replacement lease when stale work finishes late.
+    pub(crate) fn forget_if(&self, run: RunId, epoch: i64) {
+        let mut held = self.held.write();
+        if held.get(&run).is_some_and(|h| h.epoch == epoch) {
+            held.remove(&run);
+        }
+    }
     /// Runs nobody has written since `before`.
     pub(crate) fn idle(&self, before: i64) -> Vec<RunId> {
         self.held.read().iter().filter(|(_, h)| h.wrote_ms < before).map(|(run, _)| *run).collect()
     }
 
     /// Takes the run unless another node's lease on it is still good. The epoch goes up unless the
-    /// lease was this owner's already.
+    /// lease was this owner's already. Serialized against unleased `Node::check` commits via a
+    /// schema-scoped transaction advisory lock so first-time acquisition cannot race with an
+    /// `Exact(None)` fence.
     async fn lease(&self, run: RunId, owner: &str, ttl: Duration) -> Result<Option<i64>> {
+        let mut tx = begin(&self.pool).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':lease:' || $1::text, 0))")
+            .bind(run.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let sql = format!(
             "INSERT INTO trk_run_leases AS l (run_id, owner_id, lease_epoch, expires_at_ms) \
              VALUES ($1, $2, 1, {NOW} + $3) \
@@ -174,8 +207,15 @@ impl Node {
              WHERE l.owner_id = $2 OR l.expires_at_ms <= {NOW} \
              RETURNING lease_epoch"
         );
-        let query = sqlx::query_scalar(&sql).bind(run.0).bind(owner).bind(ttl.as_millis() as i64);
-        query.fetch_optional(&self.pool).await.map_err(db)
+        let epoch = sqlx::query_scalar(&sql)
+            .bind(run.0)
+            .bind(owner)
+            .bind(ttl.as_millis() as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(epoch)
     }
 
     /// The epoch under which this node may now write the run.
@@ -194,6 +234,26 @@ impl Node {
             h.epoch
         };
         self.expire(run, epoch).await
+    }
+
+    /// Releases every lease held by this node in one batched SQL statement, locking lease rows in
+    /// `run_id` order to match [`Self::renew`].
+    pub(crate) async fn release_all(&self) -> Result<()> {
+        let mut drained: Vec<(i64, i64)> = {
+            let mut held = self.held.write();
+            held.drain().map(|(run, h)| (run.0, h.epoch)).collect()
+        };
+        if drained.is_empty() {
+            return Ok(());
+        }
+        drained.sort_unstable_by_key(|(run, _)| *run);
+        let (runs, epochs): (Vec<i64>, Vec<i64>) = drained.into_iter().unzip();
+        let sql = "WITH l AS (SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) ORDER BY run_id FOR UPDATE) \
+                   UPDATE trk_run_leases t SET expires_at_ms = 0 \
+                   FROM l JOIN unnest($1::bigint[], $2::bigint[]) AS mine(run_id, epoch) \
+                     ON mine.run_id = l.run_id AND mine.epoch = l.lease_epoch \
+                   WHERE t.run_id = l.run_id";
+        sqlx::query(sql).bind(runs).bind(epochs).execute(&self.pool).await.map(drop).map_err(db)
     }
 
     async fn expire(&self, run: RunId, epoch: i64) -> Result<()> {
@@ -253,23 +313,29 @@ impl Node {
         Ok(tail)
     }
 
-    /// Tells the other nodes the newest values of these runs and returns what they told, at most
-    /// every two seconds.
-    pub(crate) async fn exchange(&self, told: Vec<(RunId, LiveSummary)>) -> Result<Vec<(RunId, LiveSummary)>> {
+    /// Tells the other nodes the newest values of these runs (fenced atomically in SQL by each
+    /// run's originating `lease_epoch`) and returns what they told, at most every two seconds.
+    pub(crate) async fn exchange(&self, told: Vec<(RunId, i64, LiveSummary)>) -> Result<Vec<(RunId, LiveSummary)>> {
         if !told.is_empty() {
-            let (runs, live): (Vec<i64>, Vec<String>) = told
-                .into_iter()
-                .map(|(run, l)| {
-                    let latest = l.latest.into_iter().map(|(name, v)| (name, Float(v))).collect();
-                    let live = Live { step: l.last_step, ms: l.last_visible_ms, latest, gone: l.gone };
-                    (run.0, serde_json::to_string(&live).unwrap_or_default())
-                })
-                .unzip();
+            let (mut runs, mut epochs, mut live) =
+                (Vec::with_capacity(told.len()), Vec::with_capacity(told.len()), Vec::with_capacity(told.len()));
+            for (run, epoch, l) in told {
+                let latest = l.latest.into_iter().map(|(name, v)| (name, Float(v))).collect();
+                let entry = Live { step: l.last_step, ms: l.last_visible_ms, latest, gone: l.gone };
+                runs.push(run.0);
+                epochs.push(epoch);
+                live.push(serde_json::to_string(&entry).unwrap_or_default());
+            }
             let sql = format!(
-                "INSERT INTO trk_live SELECT run_id, live::jsonb, {NOW} FROM unnest($1::bigint[], $2::text[]) AS t(run_id, live) \
+                "WITH mine AS (SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) \
+                               ORDER BY run_id FOR SHARE) \
+                 INSERT INTO trk_live (run_id, live, updated_ms) \
+                 SELECT t.run_id, t.live::jsonb, {NOW} \
+                 FROM unnest($1::bigint[], $2::bigint[], $3::text[]) AS t(run_id, epoch, live) \
+                 JOIN mine ON mine.run_id = t.run_id AND mine.lease_epoch = t.epoch \
                  ON CONFLICT (run_id) DO UPDATE SET live = EXCLUDED.live, updated_ms = EXCLUDED.updated_ms"
             );
-            sqlx::query(&sql).bind(runs).bind(live).execute(&self.pool).await.map_err(db)?;
+            sqlx::query(&sql).bind(runs).bind(epochs).bind(live).execute(&self.pool).await.map_err(db)?;
         }
         let now = now_ms();
         if now - self.exchanged_ms.load(Relaxed) < 2_000 {
@@ -297,7 +363,10 @@ impl Node {
     }
 
     /// Fails unless every run these changes touch is this node's, or was never anybody's.
-    async fn check(&self, tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
+    /// When `fence` is `Some((run, expected))`, `run` must match that exact lease state in
+    /// PostgreSQL (`Some(e)` requires epoch `e`; `None` requires never leased) even if this node
+    /// acquired or re-acquired the run under a newer epoch meanwhile.
+    async fn check(&self, tx: &mut PgConnection, ops: &[Op], fence: Option<(RunId, Option<i64>)>) -> Result<()> {
         let (mut strict, mut lenient, mut purged) = (FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
         for op in ops {
             match op {
@@ -310,17 +379,35 @@ impl Node {
                 _ => {}
             }
         }
+        if let Some((run, _)) = fence {
+            strict.insert(run);
+        }
         lenient.retain(|run| !strict.contains(run) && self.holds(*run));
         let runs: Vec<RunId> = strict.into_iter().chain(lenient).filter(|r| !purged.contains(r)).collect();
         if runs.is_empty() {
             return Ok(());
         }
-        // The lock keeps the lease where it is until this commit is through.
+        let expected_for = |run: RunId| match fence {
+            Some((r, epoch)) if r == run => epoch,
+            _ => self.epoch(run),
+        };
+        // `SELECT ... FOR SHARE` only locks existing rows. For runs expected to have no lease row
+        // yet (`None`), take shared transaction advisory locks before reading `trk_run_leases` so a
+        // concurrent first-time `Node::lease` (which takes the matching exclusive lock) cannot
+        // insert and commit before this transaction finishes.
+        let unleased: Vec<i64> = runs.iter().copied().filter(|r| expected_for(*r).is_none()).map(|r| r.0).collect();
+        if !unleased.is_empty() {
+            let lock_sql = "SELECT pg_advisory_xact_lock_shared(k) \
+                            FROM (SELECT DISTINCT hashtextextended(current_schema() || ':lease:' || r::text, 0) AS k \
+                                  FROM unnest($1::bigint[]) AS r ORDER BY k) keys";
+            sqlx::query(lock_sql).bind(unleased).execute(&mut *tx).await.map_err(db)?;
+        }
+        // The lock keeps existing leases where they are until this commit is through.
         let sql = "SELECT run_id, lease_epoch FROM trk_run_leases WHERE run_id = ANY($1) ORDER BY run_id FOR SHARE";
         let rows: Vec<(i64, i64)> =
             sqlx::query_as(sql).bind(ids(runs.iter().copied())).fetch_all(tx).await.map_err(db)?;
         let epochs: FxHashMap<i64, i64> = rows.into_iter().collect();
-        if runs.iter().all(|run| epochs.get(&run.0).copied() == self.epoch(*run)) { Ok(()) } else { Err(fenced()) }
+        if runs.iter().all(|run| epochs.get(&run.0).copied() == expected_for(*run)) { Ok(()) } else { Err(fenced()) }
     }
 }
 
@@ -359,10 +446,12 @@ impl BatchLog {
 const LIVE_NOTIFY_MS: i64 = 150;
 
 async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<Job>) {
-    // Their run was let go of while they waited.
-    let (group, late): (Vec<Job>, Vec<Job>) =
-        group.into_iter().partition(|j| !j.hot.stale.load(Relaxed) && node.holds(j.hot.run));
-    for job in late {
+    // Their run was let go of or re-acquired under a different lease epoch while they waited.
+    let (group, late): (Vec<Job>, Vec<Job>) = group
+        .into_iter()
+        .partition(|j| j.epoch.is_some() && j.epoch == node.epoch(j.hot.run) && !j.hot.stale.load(Acquire));
+    for mut job in late {
+        drop(job._permit.take());
         let _ = job.reply.send(Err(Error::Unavailable("the run is moving to another node; retry".into())));
     }
     let now = now_ms();
@@ -375,7 +464,7 @@ async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<
         *sent.entry(run).or_default() += 1;
         runs.push(run.0);
         revisions.push(*revision);
-        epochs.push(node.epoch(run).unwrap_or(-1));
+        epochs.push(job.epoch.unwrap_or(-1));
         frames.push(if let Body::Batch { frame, .. } = &job.body { Some(&frame[..]) } else { None });
     }
     let mut stored: FxHashMap<RunId, i64> = FxHashMap::default();
@@ -399,7 +488,7 @@ async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<
                 failure = Some(db(e));
                 // The connection may have died after the commit. What is in the table decides, so
                 // the runs are loaded again before anything else is written to them.
-                group.iter().for_each(|j| j.hot.stale.store(true, Relaxed));
+                group.iter().for_each(|j| j.hot.stale.store(true, Release));
             }
         }
         counters.commits.fetch_add(1, Relaxed);
@@ -508,10 +597,26 @@ impl Journal for Shared {
     }
 
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
+        self.commit_fenced(turn, ops, None).await
+    }
+
+    async fn verify_fence(&self, turn: Option<Turn>, fence: (RunId, Option<i64>)) -> Result<()> {
         let Some(Turn { mut tx, .. }) = turn else {
             return Err(Error::Unavailable("a shared catalog commits in turns".into()));
         };
-        self.node.check(&mut tx, &ops).await?;
+        self.node.check(&mut tx, &[], Some(fence)).await
+    }
+
+    async fn commit_fenced(
+        &self,
+        turn: Option<Turn>,
+        ops: Arc<Vec<Op>>,
+        fence: Option<(RunId, Option<i64>)>,
+    ) -> Result<()> {
+        let Some(Turn { mut tx, .. }) = turn else {
+            return Err(Error::Unavailable("a shared catalog commits in turns".into()));
+        };
+        self.node.check(&mut tx, &ops, fence).await?;
         pg::write_ops(&mut tx, &ops).await?;
         let heads = ops.iter().filter_map(|op| match op {
             Op::Head { run, head: RunHead { covered_rev, .. } } => Some((run.0, *covered_rev)),

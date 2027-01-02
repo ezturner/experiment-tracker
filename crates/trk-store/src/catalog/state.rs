@@ -215,6 +215,8 @@ struct RunEntry {
     tables: BTreeMap<String, TableFile>,
     /// Value of [`State::changes`] when the manifest or an attempt last changed.
     version: u64,
+    /// Set by [`State::update_live`] (in-memory only) and cleared when `Op::Run` is durably applied.
+    live_dirty: bool,
 }
 
 #[derive(Default)]
@@ -330,6 +332,7 @@ impl State {
                     }
                 }
                 entry.record = *r;
+                entry.live_dirty = false;
             }
             Op::Attempt(a) => {
                 self.next.attempt = self.next.attempt.max(a.id.0.saturating_add(1));
@@ -1101,12 +1104,33 @@ impl State {
             Some(_) => false,
             None => entry.head.recount || !new.is_empty(),
         };
-        let mut ops: Vec<Op> = new.into_iter().cloned().map(Op::Part).collect();
-        ops.extend(seal.receipts.iter().cloned().map(Op::Receipts));
         let head = RunHead { head: entry.head.head.max(covered), covered_rev: covered, recount, ..entry.head };
-        ops.push(Op::Head { run: seal.run, head });
         let mut record = entry.record.clone();
         merge_live(&mut record, &seal.live);
+        let new_receipts: Vec<&ReceiptBlock> = seal
+            .receipts
+            .iter()
+            .filter(|b| {
+                !entry.receipts.get(&(b.attempt, b.writer)).is_some_and(|old| {
+                    old.min_retained_seq == b.min_retained_seq
+                        && old.entries.iter().all(|x| x.seq >= b.min_retained_seq)
+                        && b.entries.iter().all(|e| old.entries.contains(e))
+                })
+            })
+            .collect();
+        // True no-op retry of an already-committed seal: emit zero redundant catalog ops only when
+        // no unpersisted `update_live` changes are waiting to be durably written.
+        if !entry.live_dirty
+            && new.is_empty()
+            && new_receipts.is_empty()
+            && head == entry.head
+            && record == entry.record
+        {
+            return Ok(vec![]);
+        }
+        let mut ops: Vec<Op> = new.into_iter().cloned().map(Op::Part).collect();
+        ops.extend(new_receipts.into_iter().cloned().map(Op::Receipts));
+        ops.push(Op::Head { run: seal.run, head });
         ops.push(Op::Run(Box::new(record)));
         Ok(ops)
     }
@@ -1175,7 +1199,11 @@ impl State {
 
     pub fn update_live(&mut self, run: RunId, live: &LiveSummary) -> Result<()> {
         let entry = self.runs.get_mut(&run).ok_or_else(|| no_run(run))?;
+        let before = entry.record.clone();
         merge_live(&mut entry.record, live);
+        if entry.record != before {
+            entry.live_dirty = true;
+        }
         if entry.record.deleted_at.is_none()
             && let Some((_, p)) = self.projects.get_mut(&entry.record.project)
         {

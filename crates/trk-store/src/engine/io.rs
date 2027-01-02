@@ -37,6 +37,29 @@ pub trait SegmentIo: Send + Sync {
     fn counters(&self) -> (u64, u64);
 }
 
+/// Removes an unpublished staging file on drop so failed writes never accumulate temp files.
+pub(crate) struct StagedFile(Option<PathBuf>);
+
+impl StagedFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("staged file already consumed")
+    }
+    pub fn published(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Ranges closer than this are fetched together: a skipped gap costs less than a round trip.
 const GAP: u64 = 64 << 10;
 
@@ -85,9 +108,11 @@ impl SegmentIo for LocalIo {
     }
 
     fn put(&self, path: &str, data: &[u8]) -> Result<()> {
-        let tmp = self.staging(path)?;
-        File::create(&tmp).and_then(|mut f| f.write_all(data)).map_err(io_err("write segment"))?;
-        self.publish(&tmp, path)
+        let staged = StagedFile::new(self.staging(path)?);
+        File::create(staged.path()).and_then(|mut f| f.write_all(data)).map_err(io_err("write segment"))?;
+        self.publish(staged.path(), path)?;
+        staged.published();
+        Ok(())
     }
 
     fn sync(&self, paths: &[&str]) -> Result<()> {
@@ -154,8 +179,10 @@ impl SegmentIo for LocalIo {
     }
 
     fn staging(&self, path: &str) -> Result<PathBuf> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let id = SERIAL.fetch_add(1, Relaxed);
         let mut full = self.root.join(path).into_os_string();
-        full.push(".tmp");
+        full.push(format!(".{}.{id:x}.tmp", std::process::id()));
         let full = PathBuf::from(full);
         if let Some(dir) = full.parent() {
             std::fs::create_dir_all(dir).map_err(io_err("create segment directory"))?;
@@ -229,5 +256,28 @@ mod tests {
         assert_eq!(io.counters().0, 2);
         assert!(io.get_ranges("a/b", &[999_999..1_000_001]).is_err());
         assert!(io.get_ranges("missing", &[0..1]).is_err());
+    }
+
+    #[test]
+    fn staged_file_cleans_up_on_drop_unless_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = LocalIo::new(dir.path().to_owned());
+        let p1 = io.staging("segments/1/a.parquet").unwrap();
+        {
+            let guard = StagedFile::new(p1.clone());
+            std::fs::write(guard.path(), b"partial").unwrap();
+            assert!(p1.exists());
+        }
+        assert!(!p1.exists(), "dropping an unpublished StagedFile must remove it");
+
+        let p2 = io.staging("segments/1/b.parquet").unwrap();
+        {
+            let guard = StagedFile::new(p2.clone());
+            std::fs::write(guard.path(), b"complete").unwrap();
+            io.publish(guard.path(), "segments/1/b.parquet").unwrap();
+            guard.published();
+        }
+        assert!(!p2.exists());
+        assert_eq!(std::fs::read(dir.path().join("segments/1/b.parquet")).unwrap(), b"complete");
     }
 }

@@ -424,7 +424,9 @@ impl SegmentIo for ObjectIo {
     }
 
     fn staging(&self, path: &str) -> Result<PathBuf> {
-        Ok(self.scratch.dir.join(path.replace('/', "_")))
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let id = SERIAL.fetch_add(1, Relaxed);
+        Ok(self.scratch.dir.join(format!("{}.{id:x}.tmp", path.replace('/', "_"))))
     }
 
     fn publish(&self, staged: &Path, path: &str) -> Result<()> {

@@ -44,6 +44,22 @@ pub trait Journal: Send + Sync {
         Ok(None)
     }
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()>;
+    /// Like [`Self::commit`], asserting that `fence` `(run, expected_epoch)` matches PostgreSQL's
+    /// lease state inside the same database transaction (`Some(e)` requires epoch `e`; `None`
+    /// requires the run to have never been leased). Non-cluster journals ignore `fence`.
+    async fn commit_fenced(
+        &self,
+        turn: Option<Turn>,
+        ops: Arc<Vec<Op>>,
+        _fence: Option<(RunId, Option<i64>)>,
+    ) -> Result<()> {
+        self.commit(turn, ops).await
+    }
+    /// Asserts that `fence` `(run, expected_epoch)` still matches PostgreSQL's lease state when
+    /// planning produced no catalog operations. Non-cluster journals ignore `fence`.
+    async fn verify_fence(&self, _turn: Option<Turn>, _fence: (RunId, Option<i64>)) -> Result<()> {
+        Ok(())
+    }
     /// Whether other nodes write to the same catalog.
     fn shared(&self) -> bool {
         false
@@ -225,6 +241,14 @@ impl Catalog {
     /// Plans under the state lock, then commits and applies in a detached task. If the caller goes
     /// away mid-commit, memory still ends up matching what the journal accepted.
     async fn write<T: Send + 'static>(&self, plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>) -> Result<T> {
+        self.write_fenced(None, plan).await
+    }
+
+    async fn write_fenced<T: Send + 'static>(
+        &self,
+        fence: Option<(RunId, Option<i64>)>,
+        plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>,
+    ) -> Result<T> {
         let guard = self.writer.clone().lock_owned().await;
         let mut turn = self.inner.journal.turn().await?;
         if let Some(t) = &mut turn {
@@ -239,13 +263,16 @@ impl Catalog {
             (out, ops)
         };
         if ops.is_empty() {
+            if let Some(fence) = fence {
+                self.inner.journal.verify_fence(turn, fence).await?;
+            }
             return Ok(out);
         }
         let inner = self.inner.clone();
         let task = tokio::spawn(async move {
             let _guard = guard;
             let ops = Arc::new(ops);
-            inner.journal.commit(turn, ops.clone()).await?;
+            inner.journal.commit_fenced(turn, ops.clone(), fence).await?;
             {
                 let mut state = inner.state.write();
                 Arc::unwrap_or_clone(ops).into_iter().for_each(|op| state.apply(op));
@@ -382,7 +409,24 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
-        self.edit(run, |s| Ok(((), s.plan_delete_attempt(run, attempt)?))).await
+        self.delete_attempt_fenced(run, attempt, None).await
+    }
+
+    async fn delete_attempt_fenced(
+        &self,
+        run: RunId,
+        attempt: GlobalAttemptId,
+        expected_epoch: Option<i64>,
+    ) -> Result<()> {
+        let fence = expected_epoch.map(|e| (run, Some(e)));
+        self.write_fenced(fence, |s| {
+            let mut ops = s.plan_delete_attempt(run, attempt)?;
+            if !ops.is_empty() {
+                ops.extend(s.plan_claim(run));
+            }
+            Ok(((), ops))
+        })
+        .await
     }
 
     async fn register_writer(&self, run: RunId, spec: &WriterSpec) -> Result<WriterRecord> {
@@ -463,11 +507,19 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn commit_seal(&self, seal: &SealCommit) -> Result<()> {
-        self.write(|s| Ok(((), s.plan_seal(seal)?))).await
+        let fence = match seal.fence {
+            LeaseFence::Current => None,
+            LeaseFence::Exact(epoch) => Some((seal.run, epoch)),
+        };
+        self.write_fenced(fence, |s| Ok(((), s.plan_seal(seal)?))).await
     }
 
     async fn commit_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<()> {
-        self.write(|s| Ok(((), s.plan_compaction(run, swap)?))).await
+        let fence = match swap.fence {
+            LeaseFence::Current => None,
+            LeaseFence::Exact(epoch) => Some((run, epoch)),
+        };
+        self.write_fenced(fence, |s| Ok(((), s.plan_compaction(run, swap)?))).await
     }
 
     async fn update_live(&self, run: RunId, live: &LiveSummary) -> Result<()> {

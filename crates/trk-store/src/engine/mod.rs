@@ -27,7 +27,7 @@ use crate::{
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use io::SegmentIo;
+use io::{SegmentIo, StagedFile};
 use mem::{LiveCounts, LiveScalars, MemTable};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -37,10 +37,13 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicI64, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use trk_core::{
     BatchV4, Clock, Error, GlobalAttemptId, MetricId, MetricKind, NULL, Receipt, Result, RunId, ScalarColumns,
     ScalarView, SchemaOrPlacementSpec, ViewMode, Watermarks, WriterId,
@@ -58,6 +61,9 @@ const MAX_HOT: usize = 4096;
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
     pub live_ring_bytes: usize,
+    /// Maximum encoded+decoded bytes allowed in flight inside the WAL commit queue before pushing
+    /// back with `Error::Busy` (HTTP 429).
+    pub wal_queue_bytes: usize,
     pub tile_cache_bytes: u64,
     /// Seal a run once its live tail reaches this size or age.
     pub seal_bytes: usize,
@@ -71,6 +77,7 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             live_ring_bytes: 1 << 30,
+            wal_queue_bytes: 64 << 20,
             tile_cache_bytes: 512 << 20,
             seal_bytes: 64 << 20,
             seal_age_ms: 5 * 60_000,
@@ -149,6 +156,9 @@ pub struct Hot {
     used: AtomicI64,
     /// Catalog version this was built from.
     version: u64,
+    /// Lease epoch this `Hot` was synced and bound to (`0` for unowned/follower instances).
+    /// Immutable after load so a retained `Arc<Hot>` can never commit under any replacement epoch.
+    pub(super) lease_epoch: i64,
     /// Set when the commit log and this may disagree. It is then loaded again.
     pub(crate) stale: AtomicBool,
     /// When the commit log was last asked for batches of other nodes.
@@ -235,7 +245,7 @@ impl Hot {
         let dict = self.dict.read().clone();
         let mut s = self.state.write();
         // Once it is evicted nobody takes its bytes off the count again.
-        if p.revision <= s.applied || self.stale.load(Relaxed) {
+        if p.revision <= s.applied || self.stale.load(Acquire) {
             return;
         }
         s.applied = p.revision;
@@ -304,6 +314,9 @@ pub struct Engine {
     initial_wal_offsets: RwLock<BTreeMap<u64, u64>>,
     /// Timestamp of the last `refresh_live` run, used to coalesce concurrent fleet-patch refreshes.
     last_live_refresh_ms: AtomicI64,
+    /// Bounded in-flight WAL queue byte budget (in 1 KiB units) to prevent OOM during disk/PG stalls.
+    wal_budget: Arc<Semaphore>,
+    wal_budget_kib: u32,
 }
 
 /// Where batches become durable before they are acknowledged.
@@ -354,6 +367,7 @@ impl Unsealed {
 
 impl Engine {
     fn new(runs: Arc<dyn RunStoreV4>, io: Arc<dyn SegmentIo>, options: EngineOptions) -> Self {
+        let wal_budget_kib = options.wal_queue_bytes.div_ceil(1024).clamp(1, u32::MAX as usize) as u32;
         Self {
             log: None,
             runs,
@@ -375,6 +389,8 @@ impl Engine {
             events: Arc::new(EventBus::new()),
             initial_wal_offsets: RwLock::default(),
             last_live_refresh_ms: AtomicI64::new(0),
+            wal_budget: Arc::new(Semaphore::new(wal_budget_kib as usize)),
+            wal_budget_kib,
         }
     }
 
@@ -624,16 +640,32 @@ impl Engine {
             return Ok(h);
         }
         self.evict(run);
+        if let Some(node) = &self.node {
+            let epoch = node.epoch(run);
+            if epoch.is_some() {
+                // Direct lease acquisition (e.g. `Shared::lease`) can advance `node.epoch` without
+                // syncing the catalog first; sync before binding a fresh `Hot` to that epoch.
+                self.runs.sync().await?;
+            }
+            let hot = self.load_fresh(node, run, epoch.unwrap_or(0)).await?;
+            if epoch.is_some() && node.epoch(run) != epoch {
+                self.release_memory(&hot);
+                return Err(Error::Conflict(cluster::FENCED.into()));
+            }
+            self.keep(&hot);
+            return Ok(hot);
+        }
+        let hot = self.load(run, 0).await?;
+        self.keep(&hot);
+        Ok(hot)
+    }
+
+    async fn load_fresh(&self, node: &Node, run: RunId, lease_epoch: i64) -> Result<Arc<Hot>> {
         for _ in 0..16 {
-            let hot = self.load(run).await?;
-            let Some(node) = &self.node else {
-                self.keep(&hot);
-                return Ok(hot);
-            };
+            let hot = self.load(run, lease_epoch).await?;
             // Between the catalog and the log another node may have sealed. Then neither has the
             // batches that moved, and both must be read again.
             if self.follow(node, &hot).await? {
-                self.keep(&hot);
                 return Ok(hot);
             }
             self.release_memory(&hot);
@@ -658,12 +690,13 @@ impl Engine {
         let Some(hot) = self.hot.read().get(&run).cloned() else { return Ok(None) };
         hot.used.store(crate::now_ms(), Relaxed);
         let Some(node) = &self.node else { return Ok(Some(hot)) };
-        if hot.stale.load(Relaxed) {
+        if hot.stale.load(Acquire) {
             return Ok(None);
         }
-        // Its own changes are in memory before anyone hears of them.
-        if node.holds(run) {
-            return Ok(Some(hot));
+        // Its own changes are in memory before anyone hears of them, provided this `Hot` was
+        // synced and bound to the currently held lease epoch.
+        if let Some(epoch) = node.epoch(run) {
+            return Ok((hot.lease_epoch == epoch).then_some(hot));
         }
         if hot.version != self.runs.manifest_version(run).await? {
             return Ok(None);
@@ -704,14 +737,14 @@ impl Engine {
         }
         *followed = crate::now_ms();
         // It may have been evicted since, and then it lacks these batches.
-        Ok(!hot.stale.load(Relaxed))
+        Ok(!hot.stale.load(Acquire))
     }
 
     /// Takes what a run holds off the count. Batches still queued for it must not land in memory
     /// nobody looks at.
     fn release_memory(&self, hot: &Hot) {
         let mut s = hot.state.write();
-        hot.stale.store(true, Relaxed);
+        hot.stale.store(true, Release);
         if !std::mem::replace(&mut s.released, true) {
             let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
             self.counters.live_bytes.fetch_sub(bytes, Relaxed);
@@ -724,7 +757,7 @@ impl Engine {
         if self.node.is_some()
             && let Some(hot) = self.hot.read().get(&run)
         {
-            hot.stale.store(true, Relaxed);
+            hot.stale.store(true, Release);
         }
     }
 
@@ -740,6 +773,18 @@ impl Engine {
 
     fn evict(&self, run: RunId) {
         let old = self.hot.write().remove(&run);
+        if let Some(old) = old {
+            self.release_memory(&old);
+        }
+    }
+
+    /// Evicts `hot` only if it is still the active entry in `self.hot`, so stale fenced work never
+    /// tears down a replacement `Hot` loaded under a newer lease.
+    fn evict_if(&self, hot: &Arc<Hot>) {
+        let old = {
+            let mut map = self.hot.write();
+            if map.get(&hot.run).is_some_and(|cur| Arc::ptr_eq(cur, hot)) { map.remove(&hot.run) } else { None }
+        };
         if let Some(old) = old {
             self.release_memory(&old);
         }
@@ -772,27 +817,52 @@ impl Engine {
     }
 
     /// The state of a run that is about to change. In a cluster that takes the run's lease, which
-    /// fails while another node holds it.
+    /// fails while another node holds it, and binds a freshly synced `Hot` immutably to that epoch.
     async fn own(&self, run: RunId) -> Result<Arc<Hot>> {
         if self.log.is_none() {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
-        if let Some(node) = &self.node
-            && !node.holds(run)
-        {
-            let _guard = node.acquiring.lock().await;
-            if !node.holds(run) {
-                self.runs.graph(run).await?;
-                let epoch = node.acquire(run).await?;
-                // From here on the last holder can commit nothing, so this reads its final state.
-                self.runs.sync().await?;
-                {
-                    let _guard = self.loading.lock().await;
-                    self.evict(run);
-                }
-                self.hot(run).await?;
-                node.hold(run, epoch);
+        if let Some(node) = &self.node {
+            if let Some(epoch) = node.epoch(run)
+                && let Some(hot) = self.hot.read().get(&run).cloned()
+                && !hot.stale.load(Acquire)
+                && hot.lease_epoch == epoch
+            {
+                hot.used.store(crate::now_ms(), Relaxed);
+                return Ok(hot);
             }
+            let lock = node.acquire_lock(run);
+            let _guard = lock.lock().await;
+            let existing = node.epoch(run);
+            if let Some(epoch) = existing
+                && let Some(hot) = self.hot.read().get(&run).cloned()
+                && !hot.stale.load(Acquire)
+                && hot.lease_epoch == epoch
+            {
+                hot.used.store(crate::now_ms(), Relaxed);
+                return Ok(hot);
+            }
+            self.runs.graph(run).await?;
+            let epoch = match existing {
+                Some(epoch) => epoch,
+                None => node.acquire(run).await?,
+            };
+            // From here on the last holder can commit nothing, so this reads its final state.
+            self.runs.sync().await?;
+            let hot = {
+                let _guard = self.loading.lock().await;
+                self.evict(run);
+                let hot = self.load_fresh(node, run, epoch).await?;
+                self.keep(&hot);
+                hot
+            };
+            if existing.is_none() {
+                node.hold(run, epoch);
+            } else if node.epoch(run) != Some(epoch) {
+                self.evict_if(&hot);
+                return Err(Error::Unavailable("another node took over this run; retry".into()));
+            }
+            return Ok(hot);
         }
         self.hot(run).await
     }
@@ -813,18 +883,68 @@ impl Engine {
         done
     }
 
-    /// Passes an error on. If it says that another node took the run over, this one lets go of it.
-    fn lost<T>(&self, run: RunId, result: Result<T>) -> Result<T> {
+    /// Epoch- and `Hot`-scoped error handling: only forgets `epoch`, evicts `hot`, or marks `hot`
+    /// stale, leaving any newly acquired replacement lease or `Hot` untouched.
+    pub(super) fn lost_for<T>(&self, hot: &Arc<Hot>, epoch: Option<i64>, result: Result<T>) -> Result<T> {
         if let (Some(node), Err(Error::Conflict(m))) = (&self.node, &result)
             && m == cluster::FENCED
         {
-            node.forget(run);
-            self.evict(run);
+            if let Some(epoch) = epoch {
+                node.forget_if(hot.run, epoch);
+            }
+            self.evict_if(hot);
         }
-        if moved(&result) {
-            self.reload(run);
+        if moved(&result) && self.node.is_some() {
+            hot.stale.store(true, Release);
         }
         result
+    }
+
+    pub(crate) fn lease_epoch(&self, run: RunId) -> Option<i64> {
+        self.node.as_ref().and_then(|n| n.epoch(run))
+    }
+
+    pub(crate) fn forget_lease(&self, run: RunId, epoch: i64) {
+        if let Some(node) = &self.node {
+            node.forget_if(run, epoch);
+        }
+    }
+
+    /// Returns `(lease_epoch, head)` from a validated `Hot` instance for [`crate::Store::recount`].
+    /// In cluster mode, ensures `hot` is synced to the currently held lease epoch (or unleased)
+    /// so a stale cached `Hot` can never be paired with a replacement epoch.
+    pub(crate) async fn recount_head(&self, run: RunId) -> Result<(Option<i64>, i64)> {
+        let hot = self.hot(run).await?;
+        let head = hot.head();
+        if self.node.is_none() {
+            return Ok((None, head));
+        }
+        let bound = (hot.lease_epoch > 0).then_some(hot.lease_epoch);
+        if self.lease_epoch(run) != bound || hot.stale.load(Acquire) {
+            return self.lost_for(&hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
+        Ok((bound, head))
+    }
+
+    /// Returns the immutable lease epoch bound to `hot` if this node still holds that exact epoch
+    /// and `hot` has not been marked stale.
+    ///
+    /// Because `hot.lease_epoch` is fixed at load time, a retained `Arc<Hot>` can never borrow a
+    /// replacement lease's epoch even if `node.hold()` was updated directly without invalidating
+    /// `hot.stale`.
+    pub(super) fn hot_epoch(&self, hot: &Arc<Hot>) -> Result<Option<i64>> {
+        if self.node.is_none() {
+            return Ok(None);
+        }
+        let held = self.lease_epoch(hot.run);
+        if hot.lease_epoch <= 0 || held != Some(hot.lease_epoch) || hot.stale.load(Acquire) {
+            return self.lost_for(hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
+        Ok(Some(hot.lease_epoch))
+    }
+
+    pub(super) fn seal_fence(&self, epoch: Option<i64>) -> LeaseFence {
+        if self.node.is_some() { LeaseFence::Exact(epoch) } else { LeaseFence::Current }
     }
 
     /// Renews what this node writes and lets go of what it has not written for a while.
@@ -845,24 +965,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Hands every run back, so that other nodes need not wait for the leases to run out.
+    /// Hands every run back in a single batched statement, so other nodes need not wait for leases.
     pub async fn leave(&self) -> Result<()> {
         let Some(node) = &self.node else { return Ok(()) };
-        let mut first_err = None;
-        for run in node.held() {
-            if let Err(e) = node.release(run, i64::MAX).await {
-                tracing::warn!("releasing lease for run {run} failed: {e}");
-                first_err.get_or_insert(e);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        node.release_all().await
     }
 
     fn mine(&self, run: RunId) -> bool {
         self.node.as_ref().is_none_or(|n| n.holds(run))
     }
 
-    async fn load(&self, run: RunId) -> Result<Arc<Hot>> {
+    async fn load(&self, run: RunId, lease_epoch: i64) -> Result<Arc<Hot>> {
         let graph = self.runs.graph(run).await?;
         // Taken before the rest, so that a change in between is noticed.
         let version = self.runs.manifest_version(run).await?;
@@ -901,6 +1014,7 @@ impl Engine {
             dirty: AtomicBool::new(false),
             used: AtomicI64::new(crate::now_ms()),
             version,
+            lease_epoch,
             stale: AtomicBool::new(false),
             followed: tokio::sync::Mutex::new(0),
         });
@@ -966,10 +1080,16 @@ impl Engine {
         Ok(Body::Batch { digest, frame, decoded: Box::new(Frame { key, digest, scalars, counts }) })
     }
 
-    async fn submit(&self, hot: Arc<Hot>, body: Body) -> Result<Receipt> {
-        let run = hot.run;
+    async fn submit(&self, hot: Arc<Hot>, body: Body, permit: Option<OwnedSemaphorePermit>) -> Result<Receipt> {
+        let epoch = match self.hot_epoch(&hot) {
+            Ok(epoch) => epoch,
+            Err(Error::Conflict(m)) if m == cluster::FENCED => {
+                return Err(Error::Unavailable("another node took over this run; retry".into()));
+            }
+            Err(e) => return Err(e),
+        };
         let (reply, done) = oneshot::channel();
-        let job = Job { hot, body, reply };
+        let job = Job { hot: hot.clone(), body, epoch, _permit: permit, reply };
         match &self.log {
             None => return Err(Error::Unsupported("the store is open read-only".into())),
             Some(Log::Local(wal)) => wal.submit(job)?,
@@ -977,7 +1097,7 @@ impl Engine {
         }
         let result = done.await.map_err(|_| Error::Unavailable("the commit log stopped".into()))?;
         // The batch is fine and belongs with the node that has the run now, so the client retries.
-        self.lost(run, result).map_err(|e| match e {
+        self.lost_for(&hot, epoch, result).map_err(|e| match e {
             Error::Conflict(m) if m == cluster::FENCED => {
                 Error::Unavailable("another node took over this run; retry".into())
             }
@@ -1028,18 +1148,34 @@ impl Engine {
         self.hot.read().values().filter(|h| h.needs_seal() && self.mine(h.run)).map(|h| h.run).collect()
     }
 
+    fn is_current_hot(&self, hot: &Arc<Hot>) -> bool {
+        !hot.stale.load(Acquire) && self.hot.read().get(&hot.run).is_some_and(|cur| Arc::ptr_eq(cur, hot))
+    }
+
     /// Pushes the newest values of runs that changed since the last call into the runs table.
     pub async fn refresh_live(&self) -> Result<()> {
         self.last_live_refresh_ms.store(crate::now_ms(), Relaxed);
         let dirty: Vec<Arc<Hot>> = self.hot.read().values().filter(|h| h.dirty.swap(false, Relaxed)).cloned().collect();
         let mut told = vec![];
         for h in dirty {
+            if !self.is_current_hot(&h) {
+                continue;
+            }
+            let bound = (h.lease_epoch > 0).then_some(h.lease_epoch);
             let live = self.live_summary(&h, false).await;
+            if !self.is_current_hot(&h) {
+                continue;
+            }
+            if self.node.is_some() && self.lease_epoch(h.run) != bound {
+                continue;
+            }
             self.runs.update_live(h.run, &live).await?;
-            told.push((h.run, live));
+            if let Some(epoch) = bound {
+                told.push((h.run, epoch, live));
+            }
         }
         if let Some(node) = &self.node {
-            told.retain(|(run, _)| node.holds(*run));
+            told.retain(|(run, epoch, _)| node.epoch(*run) == Some(*epoch));
             for (run, live) in node.exchange(told).await? {
                 // Runs this node has not heard of yet come with the next change of the catalog.
                 let _ = self.runs.update_live(run, &live).await;
@@ -1087,26 +1223,33 @@ impl Engine {
     /// A commit goes on when its caller is cancelled, and its reply can get lost. So whoever repeats
     /// the seal names the same files, which changes nothing if they have been published already.
     async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
+        let epoch = self.hot_epoch(hot)?;
         let graph = self.runs.graph(hot.run).await?;
+        let from = hot.state.read().covered;
         // A seal that was interrupted has used up what had changed, so this one repeats it.
         let mut live = self.live_summary(hot, true).await;
         let mut parts = match parts {
             Some(parts) => parts,
             None => {
-                let parts = self.write_out(hot.run, graph.clone(), table.clone(), covered).await?;
+                let parts =
+                    self.write_out(hot.run, graph.clone(), table.clone(), from, covered, epoch.unwrap_or(0)).await?;
                 if let Some(s) = &mut hot.state.write().sealing {
                     s.parts = Some(parts.clone());
                 }
                 parts
             }
         };
+        // Fast-fail locally if ownership moved mid-seal, and also enforce `fence` atomically inside
+        // the catalog transaction to close any TOCTOU window.
+        if self.node.is_some() && (self.lease_epoch(hot.run) != epoch || hot.stale.load(Acquire)) {
+            return self.lost_for(hot, epoch, Err(Error::Conflict(cluster::FENCED.into())));
+        }
         // An attempt may have been deleted since they were written.
         parts.retain(|p| graph.attempt(p.attempt).is_some_and(|a| !a.deleted));
         let receipts = hot.take_receipts(covered);
         if live.last_visible_ms.is_none() {
             live.last_visible_ms = Some(crate::now_ms());
         }
-        let from = hot.state.read().covered;
         let commit = SealCommit {
             run: hot.run,
             covered_rev: covered,
@@ -1115,9 +1258,10 @@ impl Engine {
             live,
             // Anywhere else there is one copy of a run, which cannot be loaded again.
             from_rev: self.node.is_some().then_some(from),
+            fence: self.seal_fence(epoch),
             ..SealCommit::default()
         };
-        self.lost(hot.run, self.runs.commit_seal(&commit).await)?;
+        self.lost_for(hot, epoch, self.runs.commit_seal(&commit).await)?;
         self.changed(hot).await;
         {
             let mut s = hot.state.write();
@@ -1141,10 +1285,11 @@ impl Engine {
         run: RunId,
         graph: Arc<RunGraph>,
         table: Arc<RwLock<MemTable>>,
+        from_rev: i64,
         covered: i64,
+        epoch: i64,
     ) -> Result<Vec<SegmentPart>> {
         let io = self.io.clone();
-        let serial = self.serial.fetch_add(1, Relaxed);
         blocking(move || {
             let t = table.read();
             let mut parts = vec![];
@@ -1152,21 +1297,25 @@ impl Engine {
                 if graph.attempt(GlobalAttemptId(attempt)).is_none_or(|a| a.deleted) {
                     continue;
                 }
-                let name = |kind| segment_path(run, attempt, 0, covered, serial, kind);
+                let name = |kind| seal_segment_path(run, attempt, from_rev, covered, epoch, kind);
                 let scalars = LiveScalars::new(&t, attempt);
                 if !scalars.is_empty() {
                     let path = name("scalars");
-                    let staged = io.staging(&path)?;
+                    let staged = StagedFile::new(io.staging(&path)?);
                     let single = write::SeriesSource::single(&scalars);
-                    let w = write::write_scalars(&staged, &scalars, false)?;
-                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::Scalars, 0, single, w)?);
+                    let w = write::write_scalars(staged.path(), &scalars, false)?;
+                    let part = publish(&*io, staged.path(), path, run, attempt, PartKind::Scalars, 0, single, w)?;
+                    staged.published();
+                    parts.push(part);
                 }
                 let counts = LiveCounts::new(&t, attempt);
                 if !counts.is_empty() {
                     let path = name("counts");
-                    let staged = io.staging(&path)?;
-                    let w = counts::write_counts(&staged, &counts, false)?;
-                    parts.push(publish(&*io, &staged, path, run, attempt, PartKind::FixedCounts, 0, false, w)?);
+                    let staged = StagedFile::new(io.staging(&path)?);
+                    let w = counts::write_counts(staged.path(), &counts, false)?;
+                    let part = publish(&*io, staged.path(), path, run, attempt, PartKind::FixedCounts, 0, false, w)?;
+                    staged.published();
+                    parts.push(part);
                 }
             }
             sync_parts(&*io, &parts)?;
@@ -1219,6 +1368,19 @@ impl Engine {
     pub fn cache(&self) -> &TileCache {
         &self.cache
     }
+}
+
+/// Deterministic path for L0 seals so retrying an ambiguous commit under the same lease epoch
+/// names the identical key without leaking duplicate orphan segments.
+pub(crate) fn seal_segment_path(
+    run: RunId,
+    attempt: i32,
+    from_rev: i64,
+    covered: i64,
+    epoch: i64,
+    kind: &str,
+) -> String {
+    format!("segments/{run}/a{attempt}-l0-r{from_rev}-{covered}-e{epoch}.{kind}.parquet")
 }
 
 pub(crate) fn segment_path(run: RunId, attempt: i32, level: i16, covered: i64, serial: u64, kind: &str) -> String {
@@ -1379,6 +1541,24 @@ fn check_counts(dict: &MetricDict, graph: &RunGraph, c: &trk_core::FixedCountsBa
     Ok(())
 }
 
+/// Estimates encoded + decoded in-flight WAL bytes for `batch` in 1 KiB units, capped to the
+/// semaphore's total capacity so a single valid batch can always proceed when the queue is empty.
+/// Always accounts for both the compressed frame and the decoded scalar/count columns.
+fn batch_weight_kib(batch: &BatchV4, cap_kib: u32) -> u32 {
+    let encoded = batch.frame.as_ref().map_or(0usize, |f| f.len());
+    let scalars = batch.scalars.as_ref().map_or(0usize, |b| b.num_rows().saturating_mul(48));
+    let counts: usize = batch.fixed_counts.as_ref().map_or(0usize, |c| {
+        c.series.iter().fold(0usize, |acc, s| {
+            let row_bytes = (s.width as usize).saturating_mul(8).saturating_add(16);
+            acc.saturating_add(s.steps.len().saturating_mul(row_bytes))
+        })
+    });
+    let decoded = scalars.saturating_add(counts);
+    // When `frame` is absent, `prepare()` will encode one of roughly `decoded` bytes as well.
+    let total = if batch.frame.is_some() { encoded.saturating_add(decoded) } else { decoded.saturating_mul(2) };
+    total.div_ceil(1024).max(1).min(cap_kib as usize) as u32
+}
+
 #[async_trait]
 impl MetricStoreV4 for Engine {
     async fn append(&self, batch: BatchV4) -> Result<Receipt> {
@@ -1390,9 +1570,15 @@ impl MetricStoreV4 for Engine {
         if live > self.options.live_ring_bytes / 100 * 95 {
             return Err(Error::Busy("the live ring is full; retry shortly".into()));
         }
+        let units = batch_weight_kib(&batch, self.wal_budget_kib);
+        let permit = self
+            .wal_budget
+            .clone()
+            .try_acquire_many_owned(units)
+            .map_err(|_| Error::Busy("the write queue is full; retry shortly".into()))?;
         let hot = self.own(batch.run).await?;
         let body = self.prepare(&hot, batch).await?;
-        self.submit(hot, body).await
+        self.submit(hot, body, Some(permit)).await
     }
 
     async fn seal(&self, run: RunId) -> Result<usize> {
@@ -1492,13 +1678,14 @@ impl MetricStoreV4 for Engine {
     }
     async fn bump_revision(&self, run: RunId) -> Result<i64> {
         let hot = self.own(run).await?;
-        Ok(self.submit(hot, Body::Bump).await?.snapshot)
+        Ok(self.submit(hot, Body::Bump, None).await?.snapshot)
     }
 
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
-        self.lost(run, self.runs.delete_attempt(run, attempt).await)?;
+        let epoch = self.hot_epoch(&hot)?;
+        self.lost_for(&hot, epoch, self.runs.delete_attempt_fenced(run, attempt, epoch).await)?;
         self.changed(&hot).await;
         let mut s = hot.state.write();
         s.segments = Arc::new(s.segments.iter().filter(|p| p.part.attempt != attempt).cloned().collect());
@@ -1518,11 +1705,17 @@ impl MetricStoreV4 for Engine {
     async fn import_segments(&self, seal: SealCommit) -> Result<()> {
         let hot = self.own(seal.run).await?;
         let _guard = hot.maintenance.lock().await;
+        let epoch = self.hot_epoch(&hot)?;
         // Covering revisions that only the WAL holds would lose them after a crash.
         if hot.needs_seal() {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
-        self.lost(seal.run, self.runs.commit_seal(&seal).await)?;
+        let fence = match seal.fence {
+            LeaseFence::Current => self.seal_fence(epoch),
+            explicit => explicit,
+        };
+        let seal = SealCommit { fence, ..seal };
+        self.lost_for(&hot, epoch, self.runs.commit_seal(&seal).await)?;
         self.changed(&hot).await;
         // These samples never were in the tail.
         *hot.latest.lock().await = latest::Latest::default();
@@ -1563,5 +1756,44 @@ impl MetricStoreV4 for Engine {
             range_bytes,
             tile_cache_bytes: self.cache.weighted_size(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_budget_enforces_backpressure_and_recovers_on_drop() {
+        let sem = Arc::new(Semaphore::new(4));
+        let batch = BatchV4 {
+            project: trk_core::ProjectId(1),
+            run: RunId(1),
+            attempt: GlobalAttemptId(1),
+            writer: WriterId(1),
+            seq: 1,
+            digest: [0; 32],
+            scalars: None,
+            fixed_counts: None,
+            frame: Some(bytes::Bytes::from(vec![0u8; 2048])),
+        };
+        let units = batch_weight_kib(&batch, 4);
+        assert_eq!(units, 2);
+        let permit = sem.clone().try_acquire_many_owned(units).expect("first batch fits");
+        assert!(sem.clone().try_acquire_many_owned(3).is_err(), "queue full must push back");
+        drop(permit);
+        assert!(sem.clone().try_acquire_many_owned(units).is_ok(), "dropping job releases budget");
+
+        // A tiny compressed frame carrying large decoded columns must charge decoded size too.
+        let mut cols = ScalarColumns::default();
+        for s in 0..1000 {
+            cols.push(1, Some(s), None, None, 1.0);
+        }
+        let compressed = BatchV4 {
+            scalars: Some(cols.into_batch().unwrap()),
+            frame: Some(bytes::Bytes::from_static(&[1, 2, 3, 4])),
+            ..batch
+        };
+        assert!(batch_weight_kib(&compressed, 1024) >= 40, "decoded rows must be charged alongside compressed frame");
     }
 }

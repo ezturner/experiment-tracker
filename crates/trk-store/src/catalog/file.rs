@@ -499,7 +499,12 @@ mod tests {
         assert_eq!((paths().await, c.run_head(run).await.unwrap().covered_rev), (vec!["a".to_owned()], 2));
         c.commit_seal(&seal(2, 3, "b")).await.unwrap();
 
-        let swap = CompactionSwap { add: vec![part("ab")], retire: vec!["a".into(), "b".into()], snapshot_floor: 0 };
+        let swap = CompactionSwap {
+            add: vec![part("ab")],
+            retire: vec!["a".into(), "b".into()],
+            snapshot_floor: 0,
+            ..CompactionSwap::default()
+        };
         c.commit_compaction(run, &swap).await.unwrap();
         assert!(moved(c.commit_compaction(run, &CompactionSwap { add: vec![part("ba")], ..swap }).await));
         c.commit_seal(&seal(2, 3, "b")).await.unwrap();

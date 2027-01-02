@@ -3,6 +3,7 @@
 use super::{
     Engine, Hot,
     counts::{self, CountRow, CountSource},
+    io::StagedFile,
     publish,
     rows::Rows,
     segment::{Columns, Opened, Segment},
@@ -14,7 +15,10 @@ use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::Ordering::{Acquire, Relaxed},
+    },
 };
 use trk_core::{Error, GlobalAttemptId, Result, RunId};
 
@@ -149,8 +153,9 @@ impl Engine {
     }
 
     /// The caller holds the maintenance lock.
-    async fn merge(&self, hot: &Hot, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
+    async fn merge(&self, hot: &Arc<Hot>, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
         let run = hot.run;
+        let epoch = self.hot_epoch(hot)?;
         let archive = min_parts < 3;
         let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
         let (segments, covered) = {
@@ -175,32 +180,45 @@ impl Engine {
             let (io, taken) = (self.io.clone(), inputs.clone());
             let part = blocking(move || {
                 let merge = Merge::new(&taken)?;
-                let staged = io.staging(&path)?;
+                let staged = StagedFile::new(io.staging(&path)?);
                 let single = is_scalars && merge.single();
                 let w = if is_scalars {
-                    write::write_scalars(&staged, &merge, true)?
+                    write::write_scalars(staged.path(), &merge, true)?
                 } else {
-                    counts::write_counts(&staged, &merge, true)?
+                    counts::write_counts(staged.path(), &merge, true)?
                 };
-                let part = publish(&*io, &staged, path, run, attempt, kind, level, single, w)?;
+                let part = publish(&*io, staged.path(), path, run, attempt, kind, level, single, w)?;
+                staged.published();
                 sync_parts(&*io, std::slice::from_ref(&part))?;
                 Ok(part)
             })
             .await?;
-            let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
-            // Dropping replaced samples changes what snapshots at or below the retired inputs'
-            // newest revision would read; snapshots strictly newer than all retired inputs are
-            // unaffected.
-            let floor = if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
-            let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
-            let swap = CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor };
-            let done = self.runs.commit_compaction(run, &swap).await;
+            // Guard against committing a compaction built under an earlier lease epoch both locally
+            // and atomically inside the catalog transaction via `fence`.
+            let done = if self.node.is_some() && (self.lease_epoch(run) != epoch || hot.stale.load(Acquire)) {
+                Err(Error::Conflict(crate::cluster::FENCED.into()))
+            } else {
+                let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
+                // Dropping replaced samples changes what snapshots at or below the retired inputs'
+                // newest revision would read; snapshots strictly newer than all retired inputs are
+                // unaffected.
+                let floor =
+                    if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
+                let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
+                let swap = CompactionSwap {
+                    add: vec![part.clone()],
+                    retire,
+                    snapshot_floor: floor,
+                    fence: self.seal_fence(epoch),
+                };
+                self.runs.commit_compaction(run, &swap).await.map(|()| (swap, floor))
+            };
             if let Err(Error::Conflict(_)) = &done {
                 // Refused, so nothing will ever name the new file.
                 let (io, files) = (self.io.clone(), [Some(part.path.clone()), part.sidecar.clone()]);
                 let _ = blocking(move || io.remove(&files.into_iter().flatten().collect::<Vec<_>>())).await;
             }
-            self.lost(run, done)?;
+            let (swap, floor) = self.lost_for(hot, epoch, done)?;
             self.changed(hot).await;
             let mut s = hot.state.write();
             let mut list: Vec<Arc<Segment>> =

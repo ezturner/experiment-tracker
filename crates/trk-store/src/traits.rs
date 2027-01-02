@@ -352,6 +352,21 @@ pub struct TableFile {
 /// The message of the [`Error::Conflict`] for a change to segments that are not as the caller thinks.
 pub const MOVED: &str = "the segments of this run have changed; retry";
 
+/// Cluster lease fence for catalog commits.
+///
+/// - [`Self::Current`]: enforce whatever lease epoch this node currently holds (default for direct
+///   catalog calls and tests).
+/// - [`Self::Exact`] with `Some(epoch)`: require PostgreSQL's `trk_run_leases.lease_epoch` for the
+///   run to equal `epoch`.
+/// - [`Self::Exact`] with `None`: require the run to have never been leased (no row in
+///   `trk_run_leases`), as for freshly seeded unleased runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeaseFence {
+    #[default]
+    Current,
+    Exact(Option<i64>),
+}
+
 /// One atomic publication: segments, receipts and the revision they cover.
 #[derive(Clone, Debug, Default)]
 pub struct SealCommit {
@@ -366,6 +381,8 @@ pub struct SealCommit {
     /// Set if `live` has the counts and extremes of everything up to this revision. They are due
     /// after every commit of segments.
     pub counted_rev: Option<i64>,
+    /// Cluster lease fence captured before writing segments; enforced atomically inside commits.
+    pub fence: LeaseFence,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -375,6 +392,8 @@ pub struct CompactionSwap {
     pub retire: Vec<String>,
     /// Snapshots below this may have lost superseded rows.
     pub snapshot_floor: i64,
+    /// Cluster lease fence captured before merging segments; enforced atomically inside commits.
+    pub fence: LeaseFence,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -440,6 +459,15 @@ pub trait RunStoreV4: Send + Sync {
     async fn create_or_join_attempt(&self, run: RunId, new: &NewAttempt) -> Result<AttemptRecord>;
     async fn find_attempt(&self, run: RunId, token: &str) -> Result<Option<AttemptRecord>>;
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()>;
+    /// Like [`Self::delete_attempt`], enforcing `expected_epoch` atomically inside cluster commits.
+    async fn delete_attempt_fenced(
+        &self,
+        run: RunId,
+        attempt: GlobalAttemptId,
+        _expected_epoch: Option<i64>,
+    ) -> Result<()> {
+        self.delete_attempt(run, attempt).await
+    }
     async fn register_writer(&self, run: RunId, spec: &WriterSpec) -> Result<WriterRecord>;
     async fn heartbeat(&self, run: RunId, writer: WriterId, step_finalized: Option<i64>) -> Result<()>;
     async fn intern_metrics(&self, project: ProjectId, specs: &[MetricSpec]) -> Result<Vec<Arc<MetricDef>>>;

@@ -1162,7 +1162,7 @@ impl Store {
 
     /// Counts spikes and NaNs in the `lineage` view and records the extremes of the headline metrics.
     pub async fn recount(&self, run: RunId) -> Result<()> {
-        let counted_rev = self.metrics.head(run).await?;
+        let (epoch, counted_rev) = self.engine.recount_head(run).await?;
         let all = self.tally(run, Some(counted_rev)).await?;
         let counts = [all.spikes, all.nans].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
         let dict = self.runs.metrics(self.runs.graph(run).await?.project).await?;
@@ -1194,8 +1194,16 @@ impl Store {
                 .collect(),
             ..LiveSummary::default()
         };
-        let counted = SealCommit { run, live, counted_rev: Some(counted_rev), ..SealCommit::default() };
-        self.runs.commit_seal(&counted).await?;
+        let fence = if self.mode == Mode::Cluster { LeaseFence::Exact(epoch) } else { LeaseFence::Current };
+        let counted = SealCommit { run, live, counted_rev: Some(counted_rev), fence, ..SealCommit::default() };
+        if let Err(e) = self.runs.commit_seal(&counted).await {
+            if let (Error::Conflict(m), Some(e_epoch)) = (&e, epoch)
+                && m == crate::cluster::FENCED
+            {
+                self.engine.forget_lease(run, e_epoch);
+            }
+            return Err(e);
+        }
         if let Ok(r) = self.runs.get_run_by_id(run).await {
             self.events.emit(StoreEvent::RunDetail {
                 project: r.project,
