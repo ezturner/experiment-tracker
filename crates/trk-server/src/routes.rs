@@ -76,6 +76,7 @@ pub fn router(expose_metrics_on_main: bool) -> Router<Shared> {
         .route(&run("/tables"), get(run_tables))
         .route(&run("/tables/{table}"), post(add_table))
         .route(&run("/tables/{table}/query"), post(table_query))
+        .route(&run("/media"), get(run_media))
         .route(&run("/files/{*name}"), get(get_run_file))
         .route("/perfetto", get(perfetto_page))
         .route("/v1/projects/{project}/blobs/presign", post(blob_presign))
@@ -902,18 +903,47 @@ fn raw_file_response(content_type: &str, bytes: Bytes) -> Response {
     resp
 }
 
+#[derive(Deserialize)]
+struct MediaParams {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn run_media(
+    State(app): State<Shared>,
+    Named((project, run)): RunPath,
+    Params(q): Params<MediaParams>,
+) -> ApiResult<Response> {
+    let start = Instant::now();
+    let proj = app.store.project(&project).await?;
+    let rec = app.store.run(&project, &run).await?;
+    let media = app.store.list_run_media(&proj, &rec, q.limit).await?;
+    let rows = media.items.len();
+    Ok(timed(&app, media, rows, start))
+}
+
 async fn get_run_file(
     State(app): State<Shared>,
     Named((project, run, name)): Named<(String, String, String)>,
 ) -> ApiResult<Response> {
     let (_, run) = find(&app, &(project, run)).await?;
     let bytes = app.store.read_file(run, &name).await?;
-    let kind = if name.ends_with(".json") || name.ends_with(".jsonl") {
-        "application/json"
-    } else if name.ends_with(".log") || name.ends_with(".txt") || name.ends_with(".yaml") || name.ends_with(".yml") {
-        "text/plain; charset=utf-8"
-    } else {
-        "application/octet-stream"
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let kind = match ext {
+        "json" | "jsonl" => "application/json",
+        "log" | "txt" | "md" | "yaml" | "yml" => "text/plain; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        // Keep `.html`, `.svg`, and unknown types as octet-stream alongside CSP sandbox + nosniff.
+        _ => "application/octet-stream",
     };
     Ok(raw_file_response(kind, bytes))
 }

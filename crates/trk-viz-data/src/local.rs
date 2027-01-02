@@ -354,8 +354,15 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
             let list = store.table_list(store.project(&project).await?.id).await?;
             Ok((took(Meta::default()), Answer::Tables(list)))
         }
+        Ask::Artifacts { project } => {
+            let proj = store.project(&project).await?;
+            let list = store.list_artifacts(&proj).await?;
+            Ok((took(Meta::default()), Answer::Artifacts(list)))
+        }
         Ask::Of { project, run, of } => {
-            let id = store.run(&project, &run).await?.id;
+            let proj = store.project(&project).await?;
+            let rec = store.run(&project, &run).await?;
+            let id = rec.id;
             let answer = match of {
                 Of::Summary { step } => Answer::Summary(Box::new(store.trace_summary(id, Some(step)).await?)),
                 Of::Flame { step, target, reference, ref_step } => Answer::Flame(Box::new(
@@ -374,6 +381,17 @@ async fn answer(store: &Store, sql: &Sql, ask: Ask) -> Result<(Meta, Answer)> {
                     Answer::File(File::parquet(&run, step, &query, store.export_rollouts(id, &q).await?.1))
                 }
                 Of::Logs(q) => Answer::Logs(Box::new(store.console_logs(id, &q).await?)),
+                Of::Media => Answer::Media(Box::new(store.list_run_media(&proj, &rec, None).await?)),
+                Of::RunTables => Answer::RunTables(store.list_run_tables(id).await?),
+                Of::TableQuery { table, query } => {
+                    let a = store.query_table(id, &table, &query).await?;
+                    Answer::TableQuery(Box::new(crate::TablePage {
+                        batch: a.batch,
+                        total: a.total,
+                        matched: a.matched,
+                        step: a.step,
+                    }))
+                }
             };
             Ok((took(Meta::default()), answer))
         }

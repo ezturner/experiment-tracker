@@ -1118,6 +1118,8 @@ enum Command {
     Profiler,
     Pin,
     Ledger,
+    Tables,
+    Artifacts,
     Sql(Option<usize>),
     OnlyChecked,
     CopyLink,
@@ -1150,6 +1152,8 @@ fn commands(ctx: &egui::Context, screen: Screen, checked: usize, narrow: bool) -
         _ => {}
     }
     add(Command::Ledger, "toggle: integrity ledger", "i");
+    add(Command::Tables, "toggle: table inspector", "");
+    add(Command::Artifacts, "toggle: artifacts & media", "");
     add(Command::Sql(None), "toggle: SQL drawer", "Shift S");
     add(Command::View(ViewName::Lineage), "view: Lineage", "v");
     add(Command::View(ViewName::Execution), "view: Exec", "v");
@@ -1333,6 +1337,30 @@ fn execute(cx: &mut Cx<'_>, ctx: &egui::Context, c: Command) {
             cx.scene.ledger = if from_settings { true } else { !on };
             if cx.scene.ledger {
                 cx.scene.logs = false;
+                cx.scene.artifacts = false;
+                cx.scene.tables = false;
+            }
+        }
+        Command::Tables => {
+            let from_settings = cx.scene.settings;
+            let on = cx.scene.screen == Screen::Run && cx.scene.tables;
+            cx.go(Screen::Run);
+            cx.scene.tables = if from_settings { true } else { !on };
+            if cx.scene.tables {
+                cx.scene.ledger = false;
+                cx.scene.logs = false;
+                cx.scene.artifacts = false;
+            }
+        }
+        Command::Artifacts => {
+            let from_settings = cx.scene.settings;
+            let on = cx.scene.screen == Screen::Run && cx.scene.artifacts;
+            cx.go(Screen::Run);
+            cx.scene.artifacts = if from_settings { true } else { !on };
+            if cx.scene.artifacts {
+                cx.scene.ledger = false;
+                cx.scene.logs = false;
+                cx.scene.tables = false;
             }
         }
         Command::Sql(None) => crate::sql::open_or_toggle(cx.scene, cx.local),

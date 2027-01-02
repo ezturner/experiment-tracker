@@ -527,6 +527,8 @@ impl App {
                 self.scene.ledger = !self.scene.ledger;
                 if self.scene.ledger {
                     self.scene.logs = false;
+                    self.scene.artifacts = false;
+                    self.scene.tables = false;
                 }
             }
             if pressed(Modifiers::NONE, Key::B) {
@@ -569,6 +571,10 @@ impl App {
             s.ledger = false;
         } else if s.logs {
             s.logs = false;
+        } else if s.artifacts {
+            s.artifacts = false;
+        } else if s.tables {
+            s.tables = false;
         } else if s.sql.open {
             s.sql.open = false;
         } else if s.help {

@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod artifacts;
 mod brush;
 mod chrome;
 mod compare;
@@ -24,6 +25,7 @@ mod run;
 mod runs;
 mod settings;
 mod sql;
+mod tables;
 mod theme;
 mod traces;
 #[cfg(target_arch = "wasm32")]

@@ -380,6 +380,41 @@ pub struct ArtifactSummary {
     pub aliases: BTreeMap<String, i32>,
 }
 
+/// One media asset, file, or artifact entry associated with a run (`GET .../runs/{run}/media`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunMediaItem {
+    pub path: String,
+    /// Coarse media category: `"image"`, `"audio"`, `"video"`, `"html"`, `"table"`, `"artifact"`, or `"file"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
+    /// Direct API or external URI for `Rerun`, `marimo`, or UI download/handoff.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// Origin: `"event"`, `"file"`, or `"artifact"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Response of `GET /v1/projects/{project}/runs/{run}/media`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunMediaList {
+    pub items: Vec<RunMediaItem>,
+    /// Total matching media items before applying the response limit.
+    #[serde(default)]
+    pub total: usize,
+    /// True when more media items exist than returned in `items`.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// Hyperparameter sweep record (persisted in catalog for compatibility and reproducibility).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SweepRecord {

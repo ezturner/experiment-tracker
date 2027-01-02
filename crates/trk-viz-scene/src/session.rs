@@ -71,6 +71,10 @@ pub enum Part {
     Delta,
     Health,
     Logs,
+    Artifacts,
+    Media,
+    RunTables,
+    TableQuery,
     Sql,
     /// One of the runs being compared.
     Side(sides::Part),
@@ -288,6 +292,10 @@ pub struct Session {
     epochs: Slot<Routing>,
     health: Slot<Health>,
     logs: Slot<trk_core::console::ConsoleLogPage>,
+    artifacts: Slot<Vec<trk_core::artifact::ArtifactSummary>>,
+    media: Slot<trk_core::artifact::RunMediaList>,
+    run_tables: Slot<Vec<trk_core::api::RunTableInfo>>,
+    table_page: Slot<trk_viz_data::TablePage>,
     sql: Slot<Rows>,
     sides: sides::Sides,
     evals: evals::Evals,
@@ -342,6 +350,10 @@ impl Session {
             epochs: Slot::default(),
             health: Slot::default(),
             logs: Slot::default(),
+            artifacts: Slot::default(),
+            media: Slot::default(),
+            run_tables: Slot::default(),
+            table_page: Slot::default(),
             sql: Slot::default(),
             sides: sides::Sides::default(),
             evals: evals::Evals::default(),
@@ -442,6 +454,8 @@ impl Session {
                 }
                 self.ask_health(scene, now, &mut wake);
                 self.ask_logs(scene, now, &mut wake);
+                self.ask_artifacts_and_media(scene, now, &mut wake);
+                self.ask_run_tables(scene, now, &mut wake);
             }
         }
         self.ask_files(scene, now, &mut wake);
@@ -496,6 +510,78 @@ impl Session {
                 ..trk_core::console::ConsoleLogQuery::default()
             };
             self.client.ask((Part::Logs, seq), Ask::Of { project, run, of: trk_viz_data::Of::Logs(query) });
+        }
+    }
+
+    fn ask_artifacts_and_media(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
+        if !scene.artifacts || scene.screen != Screen::Run {
+            return;
+        }
+        let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
+        let a_key = Key { project: project.clone(), refresh: scene.artifacts_refresh, ..Key::default() };
+        if self.artifacts.due(&a_key, Pace::Now, now, wake) {
+            let seq = self.next();
+            self.artifacts.send(seq, a_key, now);
+            self.client.ask((Part::Artifacts, seq), Ask::Artifacts { project: project.clone() });
+        }
+        let m_key =
+            Key { project: project.clone(), run: run.clone(), refresh: scene.artifacts_refresh, ..Key::default() };
+        if self.media.due(&m_key, Pace::Now, now, wake) {
+            let seq = self.next();
+            self.media.send(seq, m_key, now);
+            self.client.ask((Part::Media, seq), Ask::Of { project, run, of: trk_viz_data::Of::Media });
+        }
+    }
+
+    fn ask_run_tables(&mut self, scene: &Scene, now: f64, wake: &mut f64) {
+        if !scene.tables || scene.screen != Screen::Run {
+            return;
+        }
+        let (Some(project), Some(run)) = (scene.project.clone(), scene.run.clone()) else { return };
+        let list_key =
+            Key { project: project.clone(), run: run.clone(), refresh: scene.tables_refresh, ..Key::default() };
+        if self.run_tables.due(&list_key, Pace::Now, now, wake) {
+            let seq = self.next();
+            self.run_tables.send(seq, list_key, now);
+            self.client.ask(
+                (Part::RunTables, seq),
+                Ask::Of { project: project.clone(), run: run.clone(), of: trk_viz_data::Of::RunTables },
+            );
+        }
+        let selected = scene
+            .table_name
+            .clone()
+            .or_else(|| self.run_tables.value().and_then(|v| v.first().map(|t| t.name.clone())));
+        let Some(table) = selected else { return };
+        let q = scene.table_filter.trim().to_owned();
+        let sort = scene.table_sort.clone().unwrap_or_default();
+        let step_s = scene.table_step.map(|s| s.to_string()).unwrap_or_default();
+        let q_key = Key {
+            project: project.clone(),
+            run: run.clone(),
+            group: Some(table.clone()),
+            more: vec![q.clone(), sort.clone(), step_s, scene.table_offset.to_string()],
+            refresh: scene.tables_refresh,
+            ..Key::default()
+        };
+        let filter_changed = self.table_page.have.as_ref().is_some_and(|h| h.key.more.first() != Some(&q))
+            || self.table_page.want.as_ref().is_some_and(|w| w.0.more.first() != Some(&q));
+        let pace = if filter_changed && !q.is_empty() { Pace::Settle } else { Pace::Now };
+        if self.table_page.due(&q_key, pace, now, wake) {
+            let seq = self.next();
+            self.table_page.send(seq, q_key, now);
+            let req = trk_core::api::TableQueryRequest {
+                step: scene.table_step,
+                q: (!q.is_empty()).then_some(q),
+                sort: scene.table_sort.clone(),
+                offset: Some(scene.table_offset),
+                limit: Some(50),
+                ..trk_core::api::TableQueryRequest::default()
+            };
+            self.client.ask(
+                (Part::TableQuery, seq),
+                Ask::Of { project, run, of: trk_viz_data::Of::TableQuery { table, query: Box::new(req) } },
+            );
         }
     }
 
@@ -554,6 +640,10 @@ impl Session {
         self.epochs = Slot::default();
         self.health = Slot::default();
         self.logs = Slot::default();
+        self.artifacts = Slot::default();
+        self.media = Slot::default();
+        self.run_tables = Slot::default();
+        self.table_page = Slot::default();
         self.files.forget_run();
         self.delta = None;
         self.head = None;
@@ -618,6 +708,10 @@ impl Session {
                 Part::Epochs => file!(epochs, Routing),
                 Part::Health => file!(health, Health, *),
                 Part::Logs => file!(logs, Logs, *),
+                Part::Artifacts => file!(artifacts, Artifacts),
+                Part::Media => file!(media, Media, *),
+                Part::RunTables => file!(run_tables, RunTables),
+                Part::TableQuery => file!(table_page, TableQuery, *),
                 Part::Sql => {
                     file!(sql, Sql);
                     // A query runs because someone said so, and nothing else on screen changes what it asked.
@@ -1101,6 +1195,10 @@ impl Session {
         self.epochs.failed = None;
         self.health.failed = None;
         self.logs.failed = None;
+        self.artifacts.failed = None;
+        self.media.failed = None;
+        self.run_tables.failed = None;
+        self.table_page.failed = None;
         self.sides.retry();
         self.evals.retry();
         self.files.retry();
@@ -1188,6 +1286,10 @@ impl Session {
             || sent(&self.routing)
             || sent(&self.health)
             || sent(&self.logs)
+            || sent(&self.artifacts)
+            || sent(&self.media)
+            || sent(&self.run_tables)
+            || sent(&self.table_page)
             || sent(&self.sql)
             || self.sides.is_loading()
             || self.evals.is_loading()
@@ -1261,6 +1363,44 @@ impl Session {
             Some((_, f, _)) => Err(f),
             None => Ok(self.logs.value()),
         }
+    }
+    /// Project artifacts summary list, or why loading failed.
+    pub fn artifacts(&self) -> Result<Option<&Arc<Vec<trk_core::artifact::ArtifactSummary>>>, &Failure> {
+        match &self.artifacts.failed {
+            Some((_, f, _)) => Err(f),
+            None => Ok(self.artifacts.value()),
+        }
+    }
+    /// Media assets, run files, and artifact entries for the open run.
+    pub fn media(&self) -> Result<Option<&Arc<trk_core::artifact::RunMediaList>>, &Failure> {
+        match &self.media.failed {
+            Some((_, f, _)) => Err(f),
+            None => Ok(self.media.value()),
+        }
+    }
+    /// Queryable tables (`rollouts` and custom tables) logged on the open run.
+    pub fn run_tables(&self) -> Result<Option<&Arc<Vec<trk_core::api::RunTableInfo>>>, &Failure> {
+        match &self.run_tables.failed {
+            Some((_, f, _)) => Err(f),
+            None => Ok(self.run_tables.value()),
+        }
+    }
+    /// Current paginated/sorted page of rows for the Table Inspector drawer.
+    pub fn table_page(&self) -> Result<Option<&Arc<trk_viz_data::TablePage>>, &Failure> {
+        match &self.table_page.failed {
+            Some((_, f, _)) => Err(f),
+            None => Ok(self.table_page.value()),
+        }
+    }
+    /// Current paginated/sorted page of rows matching `table`, returning `Ok(None)` while a
+    /// newly selected table is still loading so stale rows/headers from another table are never shown.
+    pub fn table_page_for(&self, table: &str) -> Result<Option<&Arc<trk_viz_data::TablePage>>, &Failure> {
+        if let Some((k, f, _)) = &self.table_page.failed
+            && k.group.as_deref() == Some(table)
+        {
+            return Err(f);
+        }
+        Ok(self.table_page.have.as_ref().filter(|h| h.key.group.as_deref() == Some(table)).map(|h| &h.value))
     }
     /// The answer to the drawer's last query, or why there is none. `None` before the first one.
     pub fn sql(&self) -> Option<Result<(&Arc<Rows>, &Meta), &Failure>> {

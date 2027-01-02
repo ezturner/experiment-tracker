@@ -87,17 +87,26 @@ impl Tables {
                 }
             }
         };
-        let of_run = NAMES[1..].iter().copied().find(|n| wanted.contains(*n));
-        let run = match (&request.run, of_run) {
+        let of_run_builtin = NAMES[1..4].iter().copied().find(|n| wanted.contains(*n));
+        let of_run_any = wanted.iter().find(|n| n.as_str() != NAMES[0]).map(String::as_str);
+        let run = match (&request.run, of_run_any) {
             (Some(name), _) => Some(store.run(&project.slug, name).await?.id),
-            (None, Some(t)) => return Err(Error::Invalid(format!("table '{t}' describes one run; name it"))),
+            (None, Some(t)) if NAMES[1..].contains(&t) => {
+                return Err(Error::Invalid(format!("table '{t}' describes one run; name it")));
+            }
+            (None, Some(t)) => {
+                let names = NAMES.join(", ");
+                return Err(Error::Invalid(format!(
+                    "table '{t}' not found; there are {names} (or name a run to query custom tables)"
+                )));
+            }
             (None, None) if request.snapshot.is_some() => {
                 return Err(Error::invalid("a snapshot is one of a run; name the run as well"));
             }
             (None, None) => None,
         };
         let mut out = Loaded { tables: vec![], run, snapshot: None };
-        let detail = match (run, of_run) {
+        let detail = match (run, of_run_builtin) {
             (Some(run), Some(_)) => Some(store.run_detail_at(run, request.snapshot).await?),
             (Some(run), None) => {
                 let q = QueryRequest { snapshot: request.snapshot, ..QueryRequest::new(QueryKind::Summary) };

@@ -1887,3 +1887,125 @@ async fn main_listener_metrics_obey_expose_flag_and_bearer_auth() {
     serve_task.await.unwrap();
     store.close().await.unwrap();
 }
+
+both_modes!(run_media_and_custom_table_sql_endpoints, env, {
+    let api = env.serve(Options::default()).await;
+    api.post("/v1/projects/demo/runs", json!({ "name": "r1" })).await.ok();
+
+    // 1. Upload a content-addressed blob and attach it via both a media event and an artifact.
+    let img = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+    let digest = blake3::hash(img).to_hex().to_string();
+    let presign = api
+        .post(
+            "/v1/projects/demo/blobs/presign",
+            json!({ "blake3": digest, "size": img.len(), "content_type": "image/png" }),
+        )
+        .await
+        .ok()
+        .json();
+    let token = presign["token"].as_str().unwrap();
+    api.send(api.request(Method::PUT, &format!("/v1/blobs/upload/{token}")).body(img.to_vec())).await.ok();
+    api.post(
+        "/v1/projects/demo/runs/r1/events",
+        json!({
+            "kind": "media",
+            "step": 42,
+            "detail": { "path": "samples/step42.png", "blake3": digest, "bytes": img.len(), "content_type": "image/png", "caption": "sample" }
+        }),
+    )
+    .await
+    .ok();
+    api.post(
+        "/v1/projects/demo/artifacts",
+        json!({
+            "name": "eval-dump",
+            "kind": "dataset",
+            "producer_run": "r1",
+            "producer_step": 42,
+            "files": [{ "path": "preview.png", "blake3": digest, "size": img.len(), "content_type": "image/png" }]
+        }),
+    )
+    .await
+    .ok();
+    let run_rec = api.server.store.run("demo", "r1").await.unwrap();
+    api.server.store.blobs().put(&format!("files/{}/trace.rrd", run_rec.id.0), b"rrd-bytes").unwrap();
+    // File with spaces and `#` must be percent-encoded in GET .../media and served as image/png.
+    api.server.store.blobs().put(&format!("files/{}/plots/eval #1.png", run_rec.id.0), img).unwrap();
+
+    // Unsafe media event schemes / traversal paths / bogus blake3 must be sanitized out.
+    api.post(
+        "/v1/projects/demo/runs/r1/events",
+        json!({
+            "kind": "media",
+            "step": 43,
+            "detail": { "path": "../../escape.png", "uri": "javascript:alert(1)", "blake3": "not/a/valid/64char/hash/!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" }
+        }),
+    )
+    .await
+    .ok();
+
+    // GET .../runs/r1/media returns event media, disk files, and logged artifact entries.
+    let media = api.get("/v1/projects/demo/runs/r1/media").await.ok().json();
+    let items = media["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["source"] == "event" && i["path"] == "samples/step42.png" && i["kind"] == "image"),
+        "{items:?}"
+    );
+    assert!(
+        items.iter().any(|i| i["source"] == "file" && i["path"] == "trace.rrd" && i["kind"] == "rerun"),
+        "{items:?}"
+    );
+    let encoded_item = items.iter().find(|i| i["path"] == "plots/eval #1.png").expect("percent-encoded png item");
+    let encoded_url = encoded_item["url"].as_str().unwrap();
+    assert!(encoded_url.ends_with("/files/plots/eval%20%231.png"), "{encoded_url}");
+    let fetched_png = api.get(encoded_url).await.ok();
+    assert_eq!(fetched_png.headers.get("content-type").and_then(|v| v.to_str().ok()), Some("image/png"));
+    assert_eq!(fetched_png.body.as_ref(), img);
+    assert!(items.iter().any(|i| i["source"] == "artifact" && i["path"] == "eval-dump:v1/preview.png"), "{items:?}");
+    assert!(items.iter().all(|i| !i["url"].as_str().unwrap_or("").contains("javascript:")), "{items:?}");
+    assert!(items.iter().all(|i| !i["url"].as_str().unwrap_or("").contains("..")), "{items:?}");
+
+    // Limit cap & truncation metadata on GET .../media?limit=1.
+    let media_limited = api.get("/v1/projects/demo/runs/r1/media?limit=1").await.ok().json();
+    assert_eq!(media_limited["items"].as_array().unwrap().len(), 1);
+    assert_eq!(media_limited["truncated"], true);
+    assert!(media_limited["total"].as_u64().unwrap() >= 4);
+
+    // Reserved built-in SQL table names and file-extension suffixes are rejected on upload.
+    for bad_name in ["metrics", "runs", "anomalies", "routing", "rollouts", "eval.json", "preds.csv"] {
+        api.post(
+            &format!("/v1/projects/demo/runs/r1/tables/{bad_name}"),
+            json!({ "step": 1, "columns": ["x"], "rows": [[1]] }),
+        )
+        .await
+        .error(400, "Invalid");
+    }
+
+    // 2. Log a custom named table and query it via POST /v1/query/sql.
+    api.post(
+        "/v1/projects/demo/runs/r1/tables/predictions",
+        json!({
+            "step": 10,
+            "columns": ["id", "acc"],
+            "rows": [["a", 0.95], ["b", 0.40]]
+        }),
+    )
+    .await
+    .ok();
+    let sql_batch = api
+        .post(
+            "/v1/query/sql",
+            json!({
+                "project": "demo",
+                "run": "r1",
+                "sql": "SELECT step, id, acc FROM predictions WHERE acc > 0.5"
+            }),
+        )
+        .await
+        .table();
+    assert_eq!(sql_batch.num_rows(), 1);
+    assert_eq!(sql_batch.column_by_name("id").unwrap().as_string::<i32>().value(0), "a");
+    assert_eq!(ints::<Int64Type>(&sql_batch, "step"), [10]);
+
+    api.server.stop().await.unwrap();
+});

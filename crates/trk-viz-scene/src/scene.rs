@@ -89,6 +89,17 @@ pub struct Scene {
     pub logs: bool,
     pub logs_filter: String,
     pub logs_refresh: u64,
+    /// Compact read-only Artifacts & Media drawer on Screen 2.
+    pub artifacts: bool,
+    pub artifacts_refresh: u64,
+    /// Compact read-only Table Inspector drawer on Screen 2.
+    pub tables: bool,
+    pub tables_refresh: u64,
+    pub table_name: Option<String>,
+    pub table_step: Option<i64>,
+    pub table_filter: String,
+    pub table_sort: Option<String>,
+    pub table_offset: usize,
     pub sql: Drawer,
 
     pub compute: ComputePolicy,
@@ -207,6 +218,15 @@ impl Default for Scene {
             logs: false,
             logs_filter: String::new(),
             logs_refresh: 0,
+            artifacts: false,
+            artifacts_refresh: 0,
+            tables: false,
+            tables_refresh: 0,
+            table_name: None,
+            table_step: None,
+            table_filter: String::new(),
+            table_sort: None,
+            table_offset: 0,
             sql: Drawer::default(),
             compute: ComputePolicy::Auto,
             gpu_available: true,
@@ -555,6 +575,13 @@ impl Scene {
         self.ledger = false;
         self.logs = false;
         self.logs_filter.clear();
+        self.artifacts = false;
+        self.tables = false;
+        self.table_name = None;
+        self.table_step = None;
+        self.table_filter.clear();
+        self.table_sort = None;
+        self.table_offset = 0;
         self.tree_search.clear();
         self.anomaly_filter.clear();
         self.kept = None;
@@ -584,6 +611,13 @@ impl Scene {
         self.ledger = false;
         self.logs = false;
         self.logs_filter.clear();
+        self.artifacts = false;
+        self.tables = false;
+        self.table_name = None;
+        self.table_step = None;
+        self.table_filter.clear();
+        self.table_sort = None;
+        self.table_offset = 0;
         self.anomaly_filter.clear();
         self.kept = None;
         self.traces = Traces { absolute: self.traces.absolute, table: self.traces.table, ..Traces::default() };
@@ -636,6 +670,8 @@ impl Scene {
         self.screen = screen;
         self.ledger &= screen == Screen::Run;
         self.logs &= screen == Screen::Run;
+        self.artifacts &= screen == Screen::Run;
+        self.tables &= screen == Screen::Run;
         self.display_menu = false;
         self.close_settings();
     }
@@ -691,6 +727,8 @@ impl Scene {
         self.screen = Screen::Traces;
         self.ledger = false;
         self.logs = false;
+        self.artifacts = false;
+        self.tables = false;
         self.close_settings();
         self.traces.open(step);
     }
@@ -699,6 +737,8 @@ impl Scene {
         self.screen = Screen::Rollouts;
         self.ledger = false;
         self.logs = false;
+        self.artifacts = false;
+        self.tables = false;
         self.close_settings();
         self.rollouts.open(step);
         self.rollouts.filter_by(status);
@@ -715,6 +755,8 @@ impl Scene {
         self.anomaly_filter.clear();
         self.ledger = false;
         self.logs = false;
+        self.artifacts = false;
+        self.tables = false;
         self.close_settings();
         self.screen = Screen::Routing;
     }
