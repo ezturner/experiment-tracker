@@ -52,6 +52,12 @@ pub fn show(cx: &mut Cx<'_>, ui: &mut Ui) {
         if cx.scene.logs {
             crate::logs::show(cx, ui, pos2(anchor, strip.bottom() + 4.0));
         }
+        if cx.scene.artifacts {
+            crate::artifacts::show(cx, ui, pos2(anchor, strip.bottom() + 4.0));
+        }
+        if cx.scene.tables {
+            crate::tables::show(cx, ui, pos2(anchor, strip.bottom() + 4.0));
+        }
         paint::hline(ui.painter(), all.left()..=all.right(), strip.bottom() - 1.0, t.hairline);
 
         let work = Rect::from_min_max(pos2(all.left(), strip.bottom()), all.max);
@@ -179,6 +185,8 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
             cx.scene.ledger = !cx.scene.ledger;
             if cx.scene.ledger {
                 cx.scene.logs = false;
+                cx.scene.artifacts = false;
+                cx.scene.tables = false;
             }
         }
     }
@@ -190,6 +198,8 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
         cx.scene.logs = !cx.scene.logs;
         if cx.scene.logs {
             cx.scene.ledger = false;
+            cx.scene.artifacts = false;
+            cx.scene.tables = false;
         }
     }
     if cx.scene.is_zoomed() {
@@ -213,6 +223,38 @@ fn scrubber(cx: &mut Cx<'_>, ui: &mut Ui, d: &RunDetail, marks: &[plot::Mark], r
         let w = label.clone().galley(bar.ui.painter()).size().x.ceil() + 20.0;
         bar.room() >= w + min_keep
     };
+
+    // Priority 1.5 (Right, optional when narrow): Table Inspector and Artifacts & Media drawers.
+    let tables_ink = if cx.scene.tables { t.accent_active } else { t.ink_secondary };
+    let tables_spans = Spans::new("Tables", font::tick(), tables_ink);
+    if fits(&bar, &tables_spans) {
+        bar.separator(Side::Right);
+        if let Some(btn) = bar.button(Side::Right, "toggle_tables", tables_spans)
+            && btn.on_hover_text("Toggle paginated Table Inspector drawer (with 1-click SQL handoff)").clicked()
+        {
+            cx.scene.tables = !cx.scene.tables;
+            if cx.scene.tables {
+                cx.scene.ledger = false;
+                cx.scene.logs = false;
+                cx.scene.artifacts = false;
+            }
+        }
+    }
+    let art_ink = if cx.scene.artifacts { t.accent_active } else { t.ink_secondary };
+    let art_spans = Spans::new("Artifacts", font::tick(), art_ink);
+    if fits(&bar, &art_spans) {
+        bar.separator(Side::Right);
+        if let Some(btn) = bar.button(Side::Right, "toggle_artifacts", art_spans)
+            && btn.on_hover_text("Toggle Artifacts & Media drawer").clicked()
+        {
+            cx.scene.artifacts = !cx.scene.artifacts;
+            if cx.scene.artifacts {
+                cx.scene.ledger = false;
+                cx.scene.logs = false;
+                cx.scene.tables = false;
+            }
+        }
+    }
 
     // Priority 2 (Right, optional): clickable anomaly counts jumping straight to filtered Screen 3.
     if hits_loaded && (spikes > 0 || nans > 0) {

@@ -11,6 +11,7 @@
 //! counts towards the same deadline. The caller gets an answer in time even if one operator, or one
 //! read, should take longer than that; until the last of them ends the query keeps its slot.
 
+mod custom;
 mod deadline;
 pub mod engine;
 pub mod guard;
@@ -214,25 +215,73 @@ impl Work {
         let sql = request.sql.clone();
         let checked = apart(move || guard::check(&sql)).await?;
         let known: BTreeSet<&str> = tables::NAMES.into();
-        if let Some(t) = checked.tables.iter().find(|t| !known.contains(t.as_str())) {
-            let names = tables::NAMES.join(", ");
-            return Err(Error::Invalid(format!("table '{t}' not found; there are {names}")));
-        }
+        let custom_names: Vec<String> =
+            checked.tables.iter().filter(|t| !known.contains(t.as_str())).cloned().collect();
         let Self { store, base, limits, tables, ends, slot } = self;
         let found = tables.load(&store, request, &checked.tables).await?;
-        let mut all = vec![];
+        let mut all: Vec<(String, Arc<dyn TableProvider>)> = vec![];
         for (name, b) in &found.tables {
-            all.push((*name, in_memory(b)?));
+            all.push(((*name).to_owned(), in_memory(b)?));
         }
         if let Some(run) = found.run.filter(|_| checked.tables.contains("rollouts")) {
-            let rollouts = Rollouts::new(&store, run, tables.of_files, slot.clone()).await?;
-            all.push(("rollouts", Arc::new(rollouts)));
+            let rollouts = Rollouts::new(&store, run, tables.of_files.clone(), slot.clone()).await?;
+            all.push(("rollouts".into(), Arc::new(rollouts)));
+        }
+        if !custom_names.is_empty() {
+            let Some(run) = found.run else {
+                let names = tables::NAMES.join(", ");
+                return Err(Error::Invalid(format!("table '{}' not found; there are {names}", custom_names[0])));
+            };
+            for cname in &custom_names {
+                let opened = match custom::CustomTable::open(&store, run, cname, tables.of_files.clone(), slot.clone())
+                    .await?
+                {
+                    Some(tbl) => Some(tbl),
+                    None => {
+                        // DataFusion lowercases unquoted identifiers; resolve uniquely by case-insensitive name.
+                        let avail = store.list_run_tables(run).await.unwrap_or_default();
+                        let ci: Vec<&str> = avail
+                            .iter()
+                            .filter(|t| t.name != "rollouts" && t.name.eq_ignore_ascii_case(cname))
+                            .map(|t| t.name.as_str())
+                            .collect();
+                        if ci.len() == 1 {
+                            custom::CustomTable::open(&store, run, ci[0], tables.of_files.clone(), slot.clone()).await?
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match opened {
+                    Some(tbl) => all.push((cname.clone(), Arc::new(tbl))),
+                    None => {
+                        let names = tables::NAMES.join(", ");
+                        let avail: Vec<String> = store
+                            .list_run_tables(run)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|t| t.name != "rollouts")
+                            .map(|t| t.name)
+                            .collect();
+                        let extra = if avail.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; custom tables on this run: {}", avail.join(", "))
+                        };
+                        return Err(Error::Invalid(format!("table '{cname}' not found; there are {names}{extra}")));
+                    }
+                }
+            }
         }
         if gone() || Instant::now() >= ends {
             return Err(late(&limits));
         }
         let snapshot = found.snapshot;
-        let live = tables::LIVE.into_iter().filter(|t| checked.tables.contains(*t)).collect();
+        let mut live: Vec<&'static str> = tables::LIVE.into_iter().filter(|t| checked.tables.contains(*t)).collect();
+        if !custom_names.is_empty() {
+            live.push("tables");
+        }
         let work = apart(move || {
             // Held until the query has really ended, whoever still waits for it.
             let _slot = slot;
@@ -287,10 +336,10 @@ fn in_memory(b: &RecordBatch) -> Result<Arc<dyn TableProvider>> {
 }
 
 /// A session that knows `tables` and nothing else.
-fn with_tables(base: SessionState, tables: Vec<(&'static str, Arc<dyn TableProvider>)>) -> Result<SessionContext> {
+fn with_tables(base: SessionState, tables: Vec<(String, Arc<dyn TableProvider>)>) -> Result<SessionContext> {
     let schema = Arc::new(MemorySchemaProvider::new());
     for (name, table) in tables {
-        schema.register_table(name.into(), table).map_err(|e| explain(&e))?;
+        schema.register_table(name, table).map_err(|e| explain(&e))?;
     }
     let catalog = MemoryCatalogProvider::new();
     catalog.register_schema(SCHEMA, schema).map_err(|e| explain(&e))?;
@@ -305,7 +354,7 @@ fn with_tables(base: SessionState, tables: Vec<(&'static str, Arc<dyn TableProvi
 async fn execute(
     base: SessionState,
     statement: datafusion::sql::parser::Statement,
-    tables: Vec<(&'static str, Arc<dyn TableProvider>)>,
+    tables: Vec<(String, Arc<dyn TableProvider>)>,
     limits: Limits,
     ends: Instant,
 ) -> Result<(RecordBatch, bool)> {
@@ -413,10 +462,10 @@ mod tests {
     use arrow_array::Int64Array;
     use datafusion::{execution::memory_pool::MemoryConsumer, physical_plan::collect};
 
-    fn holding(value: i64) -> Vec<(&'static str, Arc<dyn TableProvider>)> {
+    fn holding(value: i64) -> Vec<(String, Arc<dyn TableProvider>)> {
         let column: ArrayRef = Arc::new(Int64Array::from(vec![value]));
         let batch = RecordBatch::try_from_iter([("n", column)]).unwrap();
-        vec![("metrics", in_memory(&batch).unwrap())]
+        vec![("metrics".into(), in_memory(&batch).unwrap())]
     }
 
     /// Both queries have registered their tables before either is planned.

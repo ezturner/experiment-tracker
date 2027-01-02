@@ -725,6 +725,11 @@ impl RunStoreV4 for Catalog {
         self.read(|s| s.list_artifacts(project))
     }
 
+    async fn run_artifacts(&self, run: RunId) -> Result<Vec<ArtifactDetail>> {
+        self.sync().await?;
+        self.read(|s| Ok(s.run_artifacts(run)))
+    }
+
     async fn patch_artifact(
         &self,
         project: ProjectId,

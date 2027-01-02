@@ -1322,30 +1322,73 @@ impl State {
         Ok((Some(updated.clone()), vec![Op::Blob(updated)]))
     }
 
-    pub fn blob_gc_status(&self, now_ms: i64) -> HashMap<String, Option<i64>> {
-        let mut referenced: HashSet<(&str, &str)> = HashSet::new();
+    /// Collects `(org, blake3)` pairs referenced by any live artifact version or run event.
+    fn referenced_blobs(&self) -> HashSet<(&str, String)> {
+        let mut referenced: HashSet<(&str, String)> = HashSet::new();
         for v in self.artifact_versions.values() {
             let Some((proj, _)) = self.projects.get(&v.project) else { continue };
             let org = proj.org.as_str();
-            if let Some(mb) = &v.manifest_blob {
-                referenced.insert((org, mb.as_str()));
+            if let Some(mb) = &v.manifest_blob
+                && let Ok(h) = check_blake3(mb)
+            {
+                referenced.insert((org, h));
             }
             for f in &v.files {
                 if f.uri.is_none()
                     && let Some(h) = &f.blake3
+                    && let Ok(h) = check_blake3(h)
                 {
-                    referenced.insert((org, h.as_str()));
+                    referenced.insert((org, h));
                 }
             }
         }
+        for r in self.runs.values() {
+            let Some((proj, _)) = self.projects.get(&r.record.project) else { continue };
+            let org = proj.org.as_str();
+            for ev in &r.events {
+                let Some(o) = ev.detail.as_object() else { continue };
+                for key in ["blake3", "sha"] {
+                    if let Some(s) = o.get(key).and_then(|v| v.as_str())
+                        && let Ok(h) = check_blake3(s)
+                    {
+                        referenced.insert((org, h));
+                    }
+                }
+            }
+        }
+        referenced
+    }
+
+    pub fn blob_gc_status(&self, now_ms: i64) -> HashMap<String, Option<i64>> {
+        let referenced = self.referenced_blobs();
         let mut out = HashMap::with_capacity(self.blobs.len());
         for b in self.blobs.values() {
             let path = crate::blobs::blob_path(&b.org, &b.blake3);
-            let live = referenced.contains(&(b.org.as_str(), b.blake3.as_str()))
+            let live = referenced.contains(&(b.org.as_str(), b.blake3.clone()))
                 || b.pending_until_ms.is_some_and(|until| until > now_ms);
             let status = if live { None } else { Some(b.pending_until_ms.unwrap_or(b.created_at)) };
             out.insert(path, status);
         }
+        out
+    }
+
+    pub fn run_artifacts(&self, run: RunId) -> Vec<ArtifactDetail> {
+        let mut vids: HashSet<ArtifactVersionId> = HashSet::new();
+        for v in self.artifact_versions.values() {
+            if v.producer_run == Some(run) {
+                vids.insert(v.id);
+            }
+        }
+        for (r, vid, dir) in self.artifact_edges.keys() {
+            if *r == run && *dir == ArtifactEdgeDirection::Logged {
+                vids.insert(*vid);
+            }
+        }
+        let mut out: Vec<ArtifactDetail> =
+            vids.into_iter().filter_map(|vid| self.build_artifact_detail(vid).ok()).collect();
+        out.sort_by(|a, b| {
+            a.artifact.name.cmp(&b.artifact.name).then(a.version.version_num.cmp(&b.version.version_num))
+        });
         out
     }
 

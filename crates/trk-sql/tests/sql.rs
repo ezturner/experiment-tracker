@@ -567,3 +567,70 @@ async fn a_snapshot_is_checked_and_tables_without_one_are_named() {
     let of_none = SqlRequest { sql: "SELECT name FROM runs".into(), snapshot: Some(head), ..SqlRequest::default() };
     assert_eq!(sql.query(&of_none).await.unwrap_err().http_status(), 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_named_tables_are_queryable_via_sql() {
+    use arrow_array::cast::AsArray;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut request) = with_rollouts(dir.path(), 1).await;
+    let run = store.run("lab", "alpha").await.unwrap();
+
+    let batch1 = arrow_array::RecordBatch::try_from_iter(vec![
+        ("prompt", std::sync::Arc::new(arrow_array::StringArray::from(vec!["q1", "q2"])) as arrow_array::ArrayRef),
+        ("score", std::sync::Arc::new(arrow_array::Float64Array::from(vec![0.4, 0.9])) as arrow_array::ArrayRef),
+    ])
+    .unwrap();
+    let batch2 = arrow_array::RecordBatch::try_from_iter(vec![
+        ("prompt", std::sync::Arc::new(arrow_array::StringArray::from(vec!["q3"])) as arrow_array::ArrayRef),
+        ("score", std::sync::Arc::new(arrow_array::Float64Array::from(vec![0.95])) as arrow_array::ArrayRef),
+    ])
+    .unwrap();
+    store.put_custom_table(run.id, "eval_predictions", 10, batch1).await.unwrap();
+    store.put_custom_table(run.id, "eval_predictions", 20, batch2).await.unwrap();
+
+    let sql = patient(store.clone());
+    request.sql = "SELECT step, prompt, score FROM eval_predictions WHERE score >= 0.8 ORDER BY step".into();
+    let ans = sql.query(&request).await.unwrap();
+    assert!(ans.live.contains(&"tables"), "expected 'tables' in live: {:?}", ans.live);
+    assert_eq!(ans.batch.num_rows(), 2);
+    let steps = ans.batch.column_by_name("step").unwrap().as_primitive::<arrow_array::types::Int64Type>().values();
+    assert_eq!(steps, &[10, 20]);
+    let prompts: Vec<&str> =
+        (0..2).map(|i| ans.batch.column_by_name("prompt").unwrap().as_string::<i32>().value(i)).collect();
+    assert_eq!(prompts, vec!["q2", "q3"]);
+
+    // Unknown table lists available custom tables on the run.
+    request.sql = "SELECT * FROM no_such_custom_table".into();
+    let err = sql.query(&request).await.unwrap_err().to_string();
+    assert!(err.contains("eval_predictions"), "{err}");
+
+    // Schema evolution across steps: earlier column retained, Int64 -> Float64 widened, and mixed
+    // explicit vs implicit `step` column works without wrong pushdown or silent NULLs.
+    let evo1 = arrow_array::RecordBatch::try_from_iter(vec![
+        ("step", std::sync::Arc::new(arrow_array::Int64Array::from(vec![7])) as arrow_array::ArrayRef),
+        ("only_early", std::sync::Arc::new(arrow_array::StringArray::from(vec!["keep-me"])) as arrow_array::ArrayRef),
+        ("metric_val", std::sync::Arc::new(arrow_array::Int64Array::from(vec![42])) as arrow_array::ArrayRef),
+    ])
+    .unwrap();
+    let evo2 = arrow_array::RecordBatch::try_from_iter(vec![
+        ("metric_val", std::sync::Arc::new(arrow_array::Float64Array::from(vec![3.5])) as arrow_array::ArrayRef),
+        ("only_late", std::sync::Arc::new(arrow_array::StringArray::from(vec!["new-col"])) as arrow_array::ArrayRef),
+    ])
+    .unwrap();
+    store.put_custom_table(run.id, "evolved_tbl", 10, evo1).await.unwrap();
+    store.put_custom_table(run.id, "evolved_tbl", 20, evo2).await.unwrap();
+
+    // Explicit `step = 7` in step-10 file must NOT be pruned or overwritten with 10,
+    // and step-20 file lacking `step` must get fallback `step = 20`.
+    request.sql = "SELECT step, only_early, only_late, metric_val FROM evolved_tbl ORDER BY step".into();
+    let evo_ans = sql.query(&request).await.unwrap();
+    assert_eq!(evo_ans.batch.num_rows(), 2);
+    assert_eq!(
+        evo_ans.batch.column_by_name("step").unwrap().as_primitive::<arrow_array::types::Int64Type>().values(),
+        &[7, 20]
+    );
+    assert_eq!(evo_ans.batch.column_by_name("only_early").unwrap().as_string::<i32>().value(0), "keep-me");
+    assert_eq!(evo_ans.batch.column_by_name("only_late").unwrap().as_string::<i32>().value(1), "new-col");
+    let vals = evo_ans.batch.column_by_name("metric_val").unwrap().as_primitive::<arrow_array::types::Float64Type>();
+    assert!((vals.value(0) - 42.0).abs() < 1e-9 && (vals.value(1) - 3.5).abs() < 1e-9);
+}

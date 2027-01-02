@@ -1142,14 +1142,36 @@ fn encode_custom_table(batch: &RecordBatch) -> Result<Vec<u8>> {
 }
 
 fn read_parquet_all(io: &dyn BlobStore, file: &TableFile) -> Result<RecordBatch> {
+    read_parquet_projected(io, file, None)
+}
+
+fn read_parquet_projected(io: &dyn BlobStore, file: &TableFile, columns: Option<&[String]>) -> Result<RecordBatch> {
     let (size, meta) = load_meta(io, &file.path, file.bytes as u64)?;
     let num_rows = meta.metadata().file_metadata().num_rows() as u64;
-    if num_rows == 0 {
-        return Ok(RecordBatch::new_empty(meta.schema().clone()));
+    let keep_name = |name: &str| match columns {
+        None => true,
+        Some(cols) => cols.iter().any(|c| c == name),
+    };
+    let descr = meta.metadata().file_metadata().schema_descr();
+    let keep_leaf =
+        |leaf: usize| descr.column(leaf).path().parts().first().is_some_and(|root| keep_name(root.as_str()));
+    let any_leaf = (0..descr.num_columns()).any(keep_leaf);
+    if num_rows == 0 || !any_leaf {
+        let fields: Vec<Field> =
+            meta.schema().fields().iter().filter(|f| keep_name(f.name())).map(|f| f.as_ref().clone()).collect();
+        if fields.is_empty() {
+            let opts = arrow_array::RecordBatchOptions::new().with_row_count(Some(num_rows as usize));
+            return Ok(RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &opts)?);
+        }
+        return Ok(RecordBatch::new_empty(Arc::new(Schema::new(fields))));
     }
-    let batches = read_rows(io, &file.path, &meta, size, &[0..num_rows], |_| true)?;
+    let batches = read_rows(io, &file.path, &meta, size, &[0..num_rows], keep_leaf)?;
     match &batches[..] {
-        [] => Ok(RecordBatch::new_empty(meta.schema().clone())),
+        [] => {
+            let fields: Vec<Field> =
+                meta.schema().fields().iter().filter(|f| keep_name(f.name())).map(|f| f.as_ref().clone()).collect();
+            Ok(RecordBatch::new_empty(Arc::new(Schema::new(fields))))
+        }
         [one] => Ok(one.clone()),
         many => Ok(arrow_select::concat::concat_batches(&many[0].schema(), many)?),
     }
@@ -1415,6 +1437,40 @@ fn timeline_to_batch(
 }
 
 impl Store {
+    /// Live Parquet files for a custom named table visible on `run` (including inherited parent
+    /// steps), sorted by ascending `step`. Used by `trk-sql` to stream custom tables.
+    pub async fn custom_table_files_list(&self, run: RunId, table_name: &str) -> Result<Vec<TableFile>> {
+        Ok(self.custom_table_files(run, table_name).await?.into_iter().map(|f| f.file).collect())
+    }
+
+    /// Reads only the Parquet footer schema of one table file without decoding any rows.
+    pub async fn read_table_schema(&self, file: &TableFile) -> Result<Arc<Schema>> {
+        let io = self.blobs.clone();
+        let path = file.path.clone();
+        let bytes = file.bytes as u64;
+        blocking(move || {
+            let (_, meta) = load_meta(&*io, &path, bytes)?;
+            Ok(meta.schema().clone())
+        })
+        .await
+    }
+
+    /// Reads every row of one Parquet table file (optionally projecting to `columns`) into a [`RecordBatch`].
+    pub async fn read_table_file_projected(
+        &self,
+        file: &TableFile,
+        columns: Option<Vec<String>>,
+    ) -> Result<RecordBatch> {
+        let io = self.blobs.clone();
+        let file = file.clone();
+        blocking(move || read_parquet_projected(&*io, &file, columns.as_deref())).await
+    }
+
+    /// Reads every row of one Parquet table file into a [`RecordBatch`].
+    pub async fn read_table_file(&self, file: &TableFile) -> Result<RecordBatch> {
+        self.read_table_file_projected(file, None).await
+    }
+
     async fn custom_table_files(&self, run: RunId, table_name: &str) -> Result<Vec<Found>> {
         let mut out: Vec<Found> = vec![];
         let (mut next, mut end) = (Some(run), i64::MAX);
@@ -1449,8 +1505,23 @@ impl Store {
             return Err(Error::Unsupported("the store is open read-only".into()));
         }
         check_slug("table", table_name)?;
-        if table_name == "rollouts" {
-            return Err(Error::invalid("'rollouts' is reserved for RL rollout tables; use POST .../rollouts"));
+        if table_name.starts_with('.') {
+            return Err(Error::Invalid(format!(
+                "table name '{table_name}' cannot start with '.' (blocked by SQL file-access guard)"
+            )));
+        }
+        let lower_name = table_name.to_ascii_lowercase();
+        if matches!(lower_name.as_str(), "runs" | "anomalies" | "routing" | "metrics" | "rollouts") {
+            return Err(Error::Invalid(format!(
+                "'{table_name}' is a reserved built-in SQL table name; choose another custom table name"
+            )));
+        }
+        if let Some((_, ext)) = lower_name.rsplit_once('.')
+            && matches!(ext, "csv" | "tsv" | "json" | "jsonl" | "parquet" | "arrow" | "avro" | "log")
+        {
+            return Err(Error::Invalid(format!(
+                "table name '{table_name}' cannot end with file extension '.{ext}' (blocked by SQL file-access guard)"
+            )));
         }
         let schema = batch.schema();
         if schema.fields().is_empty() {

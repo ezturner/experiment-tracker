@@ -72,6 +72,10 @@ pub enum Ask {
     Tables {
         project: String,
     },
+    /// Project artifacts summary list (`GET /v1/projects/{project}/artifacts`).
+    Artifacts {
+        project: String,
+    },
     Of {
         project: String,
         run: String,
@@ -109,6 +113,15 @@ pub enum Of {
     },
     /// Append-only redacted console log tail.
     Logs(trk_core::console::ConsoleLogQuery),
+    /// Media assets, run files, and logged artifact entries for the run.
+    Media,
+    /// List of queryable tables (`rollouts` + custom tables) on the run.
+    RunTables,
+    /// Paginated/sortable Arrow query over one named table on the run.
+    TableQuery {
+        table: String,
+        query: Box<trk_core::api::TableQueryRequest>,
+    },
 }
 
 #[cfg(feature = "http")]
@@ -152,6 +165,9 @@ impl Of {
                 }
                 if qs.is_empty() { "logs".into() } else { format!("logs?{}", qs.join("&")) }
             }
+            Self::Media => "media".into(),
+            Self::RunTables => "tables".into(),
+            Self::TableQuery { table, .. } => format!("tables/{}/query", encode(table)),
         }
     }
 }
@@ -200,6 +216,15 @@ pub struct Rows {
     pub live: String,
 }
 
+/// One page of rows from `POST .../runs/{run}/tables/{table}/query`.
+#[derive(Clone, Debug)]
+pub struct TablePage {
+    pub batch: arrow_array::RecordBatch,
+    pub total: usize,
+    pub matched: usize,
+    pub step: i64,
+}
+
 #[derive(Clone, Debug)]
 pub enum Answer {
     Projects(ProjectList),
@@ -213,11 +238,15 @@ pub enum Answer {
     Health(Box<Health>),
     Sql(Rows),
     Tables(TableList),
+    Artifacts(Vec<trk_core::artifact::ArtifactSummary>),
     Summary(Box<TraceSummary>),
     Flame(Box<Flame>),
     Rollouts(Box<RolloutPage>),
     Healthy(Box<Healthy>),
     Logs(Box<trk_core::console::ConsoleLogPage>),
+    Media(Box<trk_core::artifact::RunMediaList>),
+    RunTables(Vec<trk_core::api::RunTableInfo>),
+    TableQuery(Box<TablePage>),
     File(File),
 }
 
@@ -577,9 +606,16 @@ fn request(base: &str, token: Option<&str>, ask: &Ask) -> HttpRequest {
             r
         }
         Ask::Tables { project: p } => HttpRequest::get(format!("{}/tables", project(p))),
-        Ask::Of { project: p, run, of } => {
-            HttpRequest::get(format!("{}/runs/{}/{}", project(p), encode(run), of.path()))
-        }
+        Ask::Artifacts { project: p } => HttpRequest::get(format!("{}/artifacts", project(p))),
+        Ask::Of { project: p, run, of } => match of {
+            Of::TableQuery { query, .. } => {
+                let body = serde_json::to_vec(query).unwrap_or_default();
+                let mut r = HttpRequest::post(format!("{}/runs/{}/{}", project(p), encode(run), of.path()), body);
+                r.headers = headers();
+                r
+            }
+            _ => HttpRequest::get(format!("{}/runs/{}/{}", project(p), encode(run), of.path())),
+        },
     };
     if let Some(token) = token {
         r.headers.push(("Authorization".into(), format!("Bearer {token}")));
@@ -647,6 +683,19 @@ fn read(ask: &Ask, response: std::result::Result<HttpResponse, String>) -> (Meta
         let rows = ipc::read_file(&r.bytes).map(|(batch, _)| Answer::Sql(Rows { batch, truncated, live }));
         return (meta, rows.map_err(|e| Failure { status: r.status, message: e.to_string() }));
     }
+    if let Ask::Of { of: Of::TableQuery { query, .. }, .. } = ask {
+        let total = r.header(headers::TOTAL).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        let matched = r.header(headers::MATCHED).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(total);
+        let page = ipc::read_file(&r.bytes).map(|(batch, md)| {
+            let step = md
+                .iter()
+                .find_map(|(k, v)| (k == "step").then(|| v.parse::<i64>().ok()).flatten())
+                .or(query.step)
+                .unwrap_or(0);
+            Answer::TableQuery(Box::new(TablePage { batch, total, matched, step }))
+        });
+        return (meta, page.map_err(|e| Failure { status: r.status, message: e.to_string() }));
+    }
     let answer = parse(ask, &r.bytes, &meta).map_err(|e| Failure { status: r.status, message: e.to_string() });
     (meta, answer)
 }
@@ -669,12 +718,16 @@ fn parse(ask: &Ask, data: &[u8], meta: &Meta) -> Result<Answer> {
         Ask::Health { .. } => Answer::Health(json(data)?),
         Ask::Sql(_) => return Err(Error::invalid("decoded with its headers")),
         Ask::Tables { .. } => Answer::Tables(json(data)?),
+        Ask::Artifacts { .. } => Answer::Artifacts(json(data)?),
         Ask::Of { run, of, .. } => match of {
             Of::Summary { .. } => Answer::Summary(json(data)?),
             Of::Flame { .. } => Answer::Flame(json(data)?),
             Of::Rollouts(_) => Answer::Rollouts(json(data)?),
             Of::Healthy { .. } => Answer::Healthy(json(data)?),
             Of::Logs(_) => Answer::Logs(json(data)?),
+            Of::Media => Answer::Media(json(data)?),
+            Of::RunTables => Answer::RunTables(json(data)?),
+            Of::TableQuery { .. } => return Err(Error::invalid("decoded with its headers")),
             Of::Perfetto { step, rank } => Answer::File(File::perfetto(run, *step, *rank, data.to_vec())),
             Of::Export { step, query } => Answer::File(File::parquet(run, *step, query, data.to_vec())),
         },

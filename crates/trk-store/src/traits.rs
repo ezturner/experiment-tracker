@@ -708,6 +708,10 @@ pub trait RunStoreV4: Send + Sync {
     async fn get_artifact(&self, project: ProjectId, name: &str, version_or_alias: &str) -> Result<ArtifactDetail>;
     async fn get_artifact_by_version_id(&self, id: ArtifactVersionId) -> Result<ArtifactDetail>;
     async fn list_artifacts(&self, project: ProjectId) -> Result<Vec<ArtifactSummary>>;
+    /// Artifact versions produced/logged by `run`.
+    async fn run_artifacts(&self, _run: RunId) -> Result<Vec<ArtifactDetail>> {
+        Ok(vec![])
+    }
     async fn patch_artifact(
         &self,
         project: ProjectId,
