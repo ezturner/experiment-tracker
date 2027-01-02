@@ -1,3 +1,8 @@
+output "namespace" {
+  description = "Target Kubernetes namespace (ordered after kubernetes_namespace_v1 when create_namespace = true)."
+  value       = local.effective_namespace
+}
+
 output "secret_name" {
   description = "Name of the Kubernetes Secret containing TRK_* credentials (existingSecret for Helm)."
   value       = var.create_k8s_secret ? kubernetes_secret_v1.credentials[0].metadata[0].name : var.secret_name
@@ -29,8 +34,7 @@ output "trk_token" {
 }
 
 output "helm_values" {
-  description = "Structured Helm chart values map (including Wave 2 s3/tls extensions) for charts/experiment-tracker."
-  sensitive   = true
+  description = "Non-secret structured Helm chart values map (including Wave 2 s3/tls extensions) for charts/experiment-tracker."
   value = merge(
     {
       mode           = "cluster"

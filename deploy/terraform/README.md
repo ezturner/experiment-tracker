@@ -40,7 +40,7 @@ deploy/terraform/
 
 | Target Environment | Recommended Modules | Catalog Database | Object Endpoint & Style | Region | Bucket Auto-Create | Auth / Credential Strategy |
 | --- | --- | --- | --- | --- | --- | --- |
-| **AWS (EKS + RDS + S3)** | `aws` + `helm-release` | RDS PostgreSQL 17 (`rds.force_ssl=1`, `?sslmode=verify-full`) | `https://s3.<region>.amazonaws.com` (virtual-hosted recommended) | AWS region (e.g. `us-west-2`) | `false` (pre-created by IaC; IAM omits `s3:CreateBucket`) | EKS IRSA IAM Role (`eks.amazonaws.com/role-arn`) + AWS Secrets Manager |
+| **AWS (EKS + RDS + S3)** | `aws` + `helm-release` | RDS PostgreSQL 17 (`rds.force_ssl=1`, `?sslmode=require` default; `verify-full` with RDS CA bundle) | `https://s3.<region>.amazonaws.com` (virtual-hosted recommended) | AWS region (e.g. `us-west-2`) | `false` (pre-created by IaC; IAM omits `s3:CreateBucket`) | EKS IRSA IAM Role (`eks.amazonaws.com/role-arn`) + AWS Secrets Manager |
 | **GCP (GKE + Cloud SQL + GCS)** | `gcp` + `helm-release` | Cloud SQL PostgreSQL 17 (`ENCRYPTED_ONLY` SSL, Private IP) | `https://storage.googleapis.com` (S3-interop) | GCS location (e.g. `us-central1`) | `false` (`roles/storage.objectUser` on bucket only) | Scoped SA HMAC key (`create_hmac_key = true`) + GKE Workload Identity binding |
 | **Cloudflare R2** | `cloudflare-r2` + `s3-compatible` + `helm-release` | External PostgreSQL 17 (`?sslmode=verify-full`) | `https://<account_id>.r2.cloudflarestorage.com` (path-style) | `auto` | `false` | Bucket-scoped R2 API Token (Object Read & Write) in Kubernetes `Secret` |
 | **MinIO (Self-Hosted)** | `s3-compatible` (`minio`) + `helm-release` | External / in-cluster PostgreSQL 17 | `https://minio.example.internal:9000` (path-style) | `us-east-1` (default) | `false` | Dedicated MinIO service account + optional internal PEM CA bundle `ConfigMap` |
@@ -57,7 +57,7 @@ deploy/terraform/
 | **OpenTofu** / **Terraform** | `>= 1.6.0` | OpenTofu `1.13.x` / Terraform `1.6+` |
 | `hashicorp/aws` | `>= 5.80` | `~> 5.80` |
 | `hashicorp/google` | `>= 6.20` | `~> 6.20` |
-| `cloudflare/cloudflare` | `>= 5.0` | `~> 5.0` |
+| `cloudflare/cloudflare` | `>= 5.30` | `~> 5.30` |
 | `hashicorp/kubernetes` | `>= 2.35` | `~> 2.35` |
 | `hashicorp/helm` | `>= 2.16` | `~> 2.16` |
 | `hashicorp/random` | `>= 3.6` | `~> 3.6` |
@@ -67,7 +67,7 @@ deploy/terraform/
 ## Remote State & Secret Hygiene
 
 > **Security Warning — Sensitive Values in State:**
-> Even though every secret variable and output (`database_url`, `trk_token`, `hmac_secret`, `access_key`, `secret_key`, `helm_values`) is marked `sensitive = true` to redact CLI/CI logs, **OpenTofu and Terraform persist resource attributes (including generated `random_password` values, Cloud SQL / RDS passwords, GCS `google_storage_hmac_key` secrets, and `kubernetes_secret_v1` payloads) in the state file**.
+> Even though every secret variable and output (`database_url`, `trk_token`, `hmac_access_id`, `hmac_secret`, `access_key`, `secret_key`) is marked `sensitive = true` to redact CLI/CI logs, **OpenTofu and Terraform persist resource attributes (including generated `random_password` values, Cloud SQL / RDS passwords, GCS `google_storage_hmac_key` secrets, and `kubernetes_secret_v1` payloads) in the state file**.
 >
 > **Never commit `terraform.tfstate`, `.tfvars`, or crash logs to Git.** Always configure an encrypted remote backend with state locking and strict IAM access controls, and enable OpenTofu client-side state encryption where available.
 
@@ -91,9 +91,9 @@ terraform {
 ```hcl
 terraform {
   backend "gcs" {
-    bucket         = "org-prod-tfstate"
-    prefix         = "experiment-tracker/prod"
-    kms_key_name   = "projects/my-project/locations/us-central1/keyRings/tfstate/cryptoKeys/state"
+    bucket             = "org-prod-tfstate"
+    prefix             = "experiment-tracker/prod"
+    kms_encryption_key = "projects/my-project/locations/us-central1/keyRings/tfstate/cryptoKeys/state"
   }
 }
 ```

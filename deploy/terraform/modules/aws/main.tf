@@ -1,4 +1,5 @@
 data "aws_region" "current" {}
+data "aws_caller_identity" "current" {}
 
 resource "random_password" "db" {
   count   = var.db_password == null ? 1 : 0
@@ -7,28 +8,28 @@ resource "random_password" "db" {
 }
 
 resource "random_password" "trk_token" {
-  count   = var.trk_token == null ? 1 : 0
+  count   = var.generate_trk_token ? (var.trk_token == null ? 1 : 0) : 0
   length  = 48
   special = false
 }
 
 locals {
   db_password        = var.db_password != null ? var.db_password : random_password.db[0].result
-  trk_token          = var.trk_token != null ? var.trk_token : random_password.trk_token[0].result
+  trk_token          = var.generate_trk_token ? (var.trk_token != null ? var.trk_token : random_password.trk_token[0].result) : (var.trk_token != null ? var.trk_token : "")
   s3_bucket_name     = coalesce(var.s3_bucket_name, "${var.name_prefix}-objects")
   trimmed_prefix     = trim(var.s3_object_prefix, "/")
   normalized_prefix  = local.trimmed_prefix == "" ? "" : "${local.trimmed_prefix}/"
   s3_region          = data.aws_region.current.name
   s3_endpoint        = "https://s3.${local.s3_region}.amazonaws.com"
-  oidc_issuer_domain = replace(coalesce(var.eks_oidc_issuer_url, "https://oidc.eks.amazonaws.com"), "https://", "")
+  oidc_issuer_domain = trim(replace(coalesce(var.eks_oidc_issuer_url, "https://oidc.eks.amazonaws.com"), "https://", ""), "/")
 
   database_url = format(
     "postgresql://%s:%s@%s:%d/%s?sslmode=%s",
-    urlencode(var.db_username),
-    urlencode(local.db_password),
+    replace(urlencode(var.db_username), "+", "%20"),
+    replace(urlencode(local.db_password), "+", "%20"),
     aws_db_instance.postgres.address,
     aws_db_instance.postgres.port,
-    urlencode(var.db_name),
+    replace(urlencode(var.db_name), "+", "%20"),
     var.postgres_ssl_mode,
   )
 
@@ -138,6 +139,13 @@ resource "aws_db_instance" "postgres" {
   performance_insights_kms_key_id = var.performance_insights_enabled ? var.rds_kms_key_arn : null
 
   tags = local.common_tags
+
+  lifecycle {
+    precondition {
+      condition     = var.generate_trk_token ? true : var.trk_token != null
+      error_message = "trk_token must be provided when generate_trk_token = false."
+    }
+  }
 }
 
 # ------------------------------------------------------------------------------
@@ -267,6 +275,18 @@ data "aws_iam_policy_document" "s3_crr_assume_role" {
       type        = "Service"
       identifiers = ["s3.amazonaws.com"]
     }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = [aws_s3_bucket.objects.arn]
+    }
   }
 }
 
@@ -378,6 +398,13 @@ resource "aws_s3_bucket_replication_configuration" "crr" {
   }
 
   depends_on = [aws_s3_bucket_versioning.objects]
+
+  lifecycle {
+    precondition {
+      condition     = var.s3_kms_key_arn == null ? true : (var.crr_destination_kms_key_arn == null ? false : trimspace(var.crr_destination_kms_key_arn) != "")
+      error_message = "crr_destination_kms_key_arn must be provided when both crr_destination_bucket_arn and s3_kms_key_arn are configured."
+    }
+  }
 }
 
 # ------------------------------------------------------------------------------
@@ -420,8 +447,11 @@ resource "aws_iam_role" "irsa" {
 
   lifecycle {
     precondition {
-      condition     = var.eks_oidc_provider_arn != null && var.eks_oidc_issuer_url != null
-      error_message = "eks_oidc_provider_arn and eks_oidc_issuer_url must both be provided when enable_irsa = true."
+      condition = (
+        (var.eks_oidc_provider_arn == null ? false : trimspace(var.eks_oidc_provider_arn) != "") &&
+        (var.eks_oidc_issuer_url == null ? false : trimspace(var.eks_oidc_issuer_url) != "")
+      )
+      error_message = "eks_oidc_provider_arn and eks_oidc_issuer_url must both be non-empty when enable_irsa = true."
     }
   }
 }

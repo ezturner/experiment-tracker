@@ -78,8 +78,8 @@ module "helm" {
 
   extra_values = [
     yamlencode({
-      serviceAccount = nonsensitive(module.gcp.helm_values.serviceAccount)
-      s3             = nonsensitive(module.gcp.helm_values.s3)
+      serviceAccount = module.gcp.helm_values.serviceAccount
+      s3             = module.gcp.helm_values.s3
     }),
   ]
 }

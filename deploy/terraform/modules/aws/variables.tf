@@ -169,9 +169,9 @@ variable "performance_insights_enabled" {
 }
 
 variable "postgres_ssl_mode" {
-  description = "PostgreSQL sslmode query parameter appended to TRK_DATABASE_URL."
+  description = "PostgreSQL sslmode query parameter appended to TRK_DATABASE_URL. Defaults to 'require' (TLS enforced by rds.force_ssl = 1); set to 'verify-full' when mounting the AWS RDS CA bundle into pods."
   type        = string
-  default     = "verify-full"
+  default     = "require"
 
   validation {
     condition     = contains(["require", "verify-ca", "verify-full"], var.postgres_ssl_mode)
@@ -196,7 +196,7 @@ variable "s3_bucket_name" {
 }
 
 variable "s3_object_prefix" {
-  description = "Optional S3 key prefix (without leading slash, e.g. 'prod/') used to scope least-privilege IRSA object permissions."
+  description = "Optional S3 key prefix (without leading slash, e.g. 'prod/') used to scope least-privilege IRSA object permissions. Leave empty until Wave 3 TRK_S3_PREFIX runtime support is enabled, as current trk-store probes 'trk-probe' at bucket root."
   type        = string
   default     = ""
 }
@@ -241,7 +241,7 @@ variable "transition_to_ia_days" {
   default     = null
 
   validation {
-    condition     = var.transition_to_ia_days == null || var.transition_to_ia_days >= 30
+    condition     = var.transition_to_ia_days == null ? true : var.transition_to_ia_days >= 30
     error_message = "transition_to_ia_days must be null or >= 30 (AWS S3 minimum duration for STANDARD_IA)."
   }
 }
@@ -320,14 +320,20 @@ variable "secrets_manager_recovery_window_in_days" {
   default     = 30
 }
 
+variable "generate_trk_token" {
+  description = "Automatically generate a 48-character random TRK_TOKEN when trk_token is null. Set false when passing a computed token from another module."
+  type        = bool
+  default     = true
+}
+
 variable "trk_token" {
-  description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients. Generated automatically (48 chars) when null."
+  description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients. Generated automatically (48 chars) when null and generate_trk_token = true."
   type        = string
   default     = null
   sensitive   = true
 
   validation {
-    condition     = var.trk_token == null || length(var.trk_token) >= 16
+    condition     = var.trk_token == null ? true : length(var.trk_token) >= 16
     error_message = "trk_token must be at least 16 characters when explicitly supplied."
   }
 }

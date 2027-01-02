@@ -26,7 +26,6 @@ jobs:
     timeout-minutes: 15
     env:
       TF_IN_AUTOMATION: "1"
-      TF_PLUGIN_CACHE_DIR: /tmp/trk-tf-plugin-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,13 +49,13 @@ jobs:
           restore-keys: |
             opentofu-plugins-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Prepare plugin cache directory
-        run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
-
       - name: Validate all OpenTofu modules and examples
         shell: bash
+        env:
+          TF_PLUGIN_CACHE_DIR: /tmp/trk-tf-plugin-cache
         run: |
           set -euo pipefail
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
           shopt -s nullglob
 
           targets=(

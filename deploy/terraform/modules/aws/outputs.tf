@@ -1,5 +1,5 @@
 output "database_url" {
-  description = "PostgreSQL 17 connection URL with TLS verification (?sslmode=verify-full by default)."
+  description = "PostgreSQL 17 connection URL with TLS (?sslmode=require by default; configurable via postgres_ssl_mode)."
   value       = local.database_url
   sensitive   = true
 }
@@ -61,8 +61,7 @@ output "trk_token" {
 }
 
 output "helm_values" {
-  description = "Structured Helm chart values map (including Wave 2 serviceAccount/s3 extensions) for charts/experiment-tracker."
-  sensitive   = true
+  description = "Non-secret structured Helm chart values map (including Wave 2 serviceAccount/s3 extensions) for charts/experiment-tracker."
   value = {
     mode           = "cluster"
     databaseSchema = var.database_schema
@@ -83,7 +82,7 @@ output "helm_values" {
       virtualHostedStyle = true
       createBucket       = false
       sse                = var.s3_kms_key_arn != null ? "aws:kms" : "AES256"
-      sseKmsKeyId        = coalesce(var.s3_kms_key_arn, "")
+      sseKmsKeyId        = var.s3_kms_key_arn != null ? var.s3_kms_key_arn : ""
     }
   }
 }

@@ -36,7 +36,7 @@ module "helm" {
   source = "../../modules/helm-release"
 
   release_name     = "tracker"
-  namespace        = var.namespace
+  namespace        = module.s3.namespace
   create_namespace = false
 
   mode             = "cluster"
@@ -49,7 +49,7 @@ module "helm" {
 
   extra_values = [
     yamlencode({
-      s3 = nonsensitive(module.s3.helm_values.s3)
+      s3 = module.s3.helm_values.s3
     }),
   ]
 }

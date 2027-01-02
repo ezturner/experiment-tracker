@@ -23,15 +23,8 @@ output "s3_create_bucket" {
   value       = false
 }
 
-output "trk_token" {
-  description = "Bearer token (TRK_TOKEN) configured for experiment-tracker clients."
-  value       = local.trk_token
-  sensitive   = true
-}
-
 output "helm_values" {
-  description = "Structured Helm chart values map (including Wave 2 s3 extensions) for charts/experiment-tracker."
-  sensitive   = true
+  description = "Non-secret structured Helm chart values map (including Wave 2 s3 extensions) for charts/experiment-tracker."
   value = {
     mode           = "cluster"
     databaseSchema = var.database_schema

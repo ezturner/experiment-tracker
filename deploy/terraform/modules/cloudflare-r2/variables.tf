@@ -24,7 +24,7 @@ variable "location" {
   default     = "enam"
 
   validation {
-    condition     = var.location == null || contains(["apac", "eeur", "enam", "weur", "wnam", "oc"], var.location)
+    condition     = var.location == null ? true : contains(["apac", "eeur", "enam", "weur", "wnam", "oc"], var.location)
     error_message = "location must be null or one of: apac, eeur, enam, weur, wnam, oc."
   }
 }
@@ -81,38 +81,8 @@ variable "cors_rules" {
   default = []
 }
 
-variable "database_url" {
-  description = "External PostgreSQL 17 connection URL (e.g. 'postgresql://...?sslmode=verify-full') paired with R2 in cluster mode."
-  type        = string
-  sensitive   = true
-}
-
 variable "database_schema" {
-  description = "Optional PostgreSQL schema name for experiment-tracker tables."
+  description = "Optional PostgreSQL schema name included in the rendered helm_values map."
   type        = string
   default     = ""
-}
-
-variable "r2_access_key_id" {
-  description = "Bucket-scoped Cloudflare R2 S3 API Access Key ID (Object Read & Write permission on this bucket only)."
-  type        = string
-  sensitive   = true
-}
-
-variable "r2_secret_access_key" {
-  description = "Bucket-scoped Cloudflare R2 S3 API Secret Access Key."
-  type        = string
-  sensitive   = true
-}
-
-variable "trk_token" {
-  description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients. Generated automatically (48 chars) when null."
-  type        = string
-  default     = null
-  sensitive   = true
-
-  validation {
-    condition     = var.trk_token == null || length(var.trk_token) >= 16
-    error_message = "trk_token must be at least 16 characters when explicitly supplied."
-  }
 }

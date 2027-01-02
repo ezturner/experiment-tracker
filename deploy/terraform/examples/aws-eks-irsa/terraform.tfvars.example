@@ -8,6 +8,13 @@ eks_oidc_issuer_url         = "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMP
 
 db_instance_class = "db.t4g.medium"
 multi_az          = true
+postgres_ssl_mode = "require"
+
+# Until Wave 2 chart + P3a-2 runtime ambient IAM support land, keep enable_keyless_irsa = false
+# and export scoped S3 credentials via environment variables:
+# export TF_VAR_s3_access_key="..."
+# export TF_VAR_s3_secret_key="..."
+enable_keyless_irsa = false
 
 kubeconfig_path  = "~/.kube/config"
 namespace        = "experiments"

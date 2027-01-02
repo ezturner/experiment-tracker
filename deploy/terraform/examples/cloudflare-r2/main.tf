@@ -16,15 +16,11 @@ provider "helm" {
 module "r2" {
   source = "../../modules/cloudflare-r2"
 
-  account_id           = var.cloudflare_account_id
-  bucket_name          = var.r2_bucket_name
-  location             = var.r2_location
-  jurisdiction         = var.r2_jurisdiction
-  database_url         = var.database_url
-  database_schema      = var.database_schema
-  r2_access_key_id     = var.r2_access_key_id
-  r2_secret_access_key = var.r2_secret_access_key
-  trk_token            = var.trk_token
+  account_id      = var.cloudflare_account_id
+  bucket_name     = var.r2_bucket_name
+  location        = var.r2_location
+  jurisdiction    = var.r2_jurisdiction
+  database_schema = var.database_schema
 }
 
 module "s3_secret" {
@@ -40,7 +36,7 @@ module "s3_secret" {
   create_bucket        = module.r2.s3_create_bucket
   database_url         = var.database_url
   database_schema      = var.database_schema
-  trk_token            = module.r2.trk_token
+  trk_token            = var.trk_token
 
   create_namespace  = true
   namespace         = var.namespace
@@ -52,7 +48,7 @@ module "helm" {
   source = "../../modules/helm-release"
 
   release_name     = "tracker"
-  namespace        = var.namespace
+  namespace        = module.s3_secret.namespace
   create_namespace = false
 
   mode             = "cluster"
@@ -65,7 +61,7 @@ module "helm" {
 
   extra_values = [
     yamlencode({
-      s3 = nonsensitive(module.r2.helm_values.s3)
+      s3 = module.r2.helm_values.s3
     }),
   ]
 }

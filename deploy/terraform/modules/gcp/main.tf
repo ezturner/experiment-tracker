@@ -5,14 +5,14 @@ resource "random_password" "db" {
 }
 
 resource "random_password" "trk_token" {
-  count   = var.trk_token == null ? 1 : 0
+  count   = var.generate_trk_token ? (var.trk_token == null ? 1 : 0) : 0
   length  = 48
   special = false
 }
 
 locals {
   db_password        = var.db_password != null ? var.db_password : random_password.db[0].result
-  trk_token          = var.trk_token != null ? var.trk_token : random_password.trk_token[0].result
+  trk_token          = var.generate_trk_token ? (var.trk_token != null ? var.trk_token : random_password.trk_token[0].result) : (var.trk_token != null ? var.trk_token : "")
   gcs_bucket_name    = coalesce(var.gcs_bucket_name, "${var.project_id}-${var.name_prefix}-objects")
   gcs_location       = coalesce(var.gcs_location, var.region)
   service_account_id = coalesce(var.service_account_id, "${var.name_prefix}-trk")
@@ -27,10 +27,10 @@ locals {
 
   database_url = format(
     "postgresql://%s:%s@%s:5432/%s?sslmode=%s",
-    urlencode(var.db_username),
-    urlencode(local.db_password),
+    replace(urlencode(var.db_username), "+", "%20"),
+    replace(urlencode(local.db_password), "+", "%20"),
     local.db_host,
-    urlencode(var.db_name),
+    replace(urlencode(var.db_name), "+", "%20"),
     var.postgres_ssl_mode,
   )
 
@@ -67,13 +67,14 @@ resource "google_sql_database_instance" "postgres" {
   encryption_key_name = var.cloudsql_kms_key_name
 
   settings {
-    tier              = var.db_tier
-    edition           = var.db_edition
-    availability_type = var.availability_type
-    disk_type         = "PD_SSD"
-    disk_size         = var.disk_size_gb
-    disk_autoresize   = var.disk_autoresize
-    user_labels       = local.common_labels
+    tier                        = var.db_tier
+    edition                     = var.db_edition
+    availability_type           = var.availability_type
+    deletion_protection_enabled = var.deletion_protection
+    disk_type                   = "PD_SSD"
+    disk_size                   = var.disk_size_gb
+    disk_autoresize             = var.disk_autoresize
+    user_labels                 = local.common_labels
 
     ip_configuration {
       ipv4_enabled       = var.ipv4_enabled
@@ -99,6 +100,10 @@ resource "google_sql_database_instance" "postgres" {
     precondition {
       condition     = var.ipv4_enabled || var.private_network != null
       error_message = "Either private_network must be set (recommended) or ipv4_enabled must be true so Cloud SQL has a reachable IP endpoint."
+    }
+    precondition {
+      condition     = var.generate_trk_token ? true : var.trk_token != null
+      error_message = "trk_token must be provided when generate_trk_token = false."
     }
   }
 }

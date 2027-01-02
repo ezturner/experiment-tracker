@@ -63,8 +63,7 @@ output "secret_manager_secret_ids" {
 }
 
 output "helm_values" {
-  description = "Structured Helm chart values map (including Wave 2 serviceAccount/s3 extensions) for charts/experiment-tracker."
-  sensitive   = true
+  description = "Non-secret structured Helm chart values map (including Wave 2 serviceAccount/s3 extensions) for charts/experiment-tracker."
   value = {
     mode           = "cluster"
     databaseSchema = var.database_schema

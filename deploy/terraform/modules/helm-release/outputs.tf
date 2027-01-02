@@ -15,12 +15,12 @@ output "status" {
 
 output "chart_version" {
   description = "Deployed Helm chart version."
-  value       = helm_release.experiment_tracker.metadata[0].version
+  value       = try(helm_release.experiment_tracker.metadata[0].version, null)
 }
 
 output "app_version" {
   description = "Deployed experiment-tracker application version."
-  value       = helm_release.experiment_tracker.metadata[0].app_version
+  value       = try(helm_release.experiment_tracker.metadata[0].app_version, null)
 }
 
 output "service_endpoint" {

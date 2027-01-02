@@ -160,6 +160,26 @@ variable "cache_mib" {
   default     = 64
 }
 
+variable "backends" {
+  description = "Optional DAL backend overrides matching charts/experiment-tracker values.yaml (`catalog`, `blobs`, `nvmeCacheMiB`)."
+  type = object({
+    catalog        = optional(string, "")
+    blobs          = optional(string, "")
+    nvme_cache_mib = optional(number, 0)
+  })
+  default = {}
+
+  validation {
+    condition = (
+      contains(["", "file", "sqlite", "postgres"], var.backends.catalog) &&
+      contains(["", "local", "s3", "gcs", "azure"], var.backends.blobs) &&
+      var.backends.nvme_cache_mib >= 0 &&
+      floor(var.backends.nvme_cache_mib) == var.backends.nvme_cache_mib
+    )
+    error_message = "backends.catalog must be in ['', 'file', 'sqlite', 'postgres'], backends.blobs in ['', 'local', 's3', 'gcs', 'azure'], and backends.nvme_cache_mib an integer >= 0."
+  }
+}
+
 variable "resources" {
   description = "Kubernetes CPU/memory resource requests and limits for tracker server pods."
   type = object({

@@ -3,9 +3,9 @@ terraform {
 
   # Production recommendation: uncomment and configure an encrypted remote GCS backend.
   # backend "gcs" {
-  #   bucket       = "org-prod-tfstate"
-  #   prefix       = "experiment-tracker/gcp-gke"
-  #   kms_key_name = "projects/my-project/locations/us-central1/keyRings/tfstate/cryptoKeys/state"
+  #   bucket             = "org-prod-tfstate"
+  #   prefix             = "experiment-tracker/gcp-gke"
+  #   kms_encryption_key = "projects/my-project/locations/us-central1/keyRings/tfstate/cryptoKeys/state"
   # }
 
   required_providers {

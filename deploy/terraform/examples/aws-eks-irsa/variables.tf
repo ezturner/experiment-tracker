@@ -60,6 +60,49 @@ variable "crr_destination_bucket_arn" {
   default     = null
 }
 
+variable "crr_destination_kms_key_arn" {
+  description = "Destination region KMS key ARN for replicated objects (required when both s3_kms_key_arn and crr_destination_bucket_arn are set)."
+  type        = string
+  default     = null
+}
+
+variable "postgres_ssl_mode" {
+  description = "PostgreSQL sslmode appended to TRK_DATABASE_URL. Defaults to 'require' (TLS enforced by rds.force_ssl = 1); set to 'verify-full' when rds_ca_bundle_pem is mounted via Wave 2 tls.caBundle."
+  type        = string
+  default     = "require"
+
+  validation {
+    condition     = contains(["require", "verify-ca", "verify-full"], var.postgres_ssl_mode)
+    error_message = "postgres_ssl_mode must be one of: require, verify-ca, verify-full."
+  }
+}
+
+variable "rds_ca_bundle_pem" {
+  description = "Optional AWS RDS CA certificate bundle PEM. When non-empty, creates a trk-rds-ca-bundle ConfigMap and wires Wave 2 tls.caBundle so postgres_ssl_mode = 'verify-full' validates RDS server certificates."
+  type        = string
+  default     = ""
+}
+
+variable "enable_keyless_irsa" {
+  description = "Omit TRK_S3_ACCESS_KEY/TRK_S3_SECRET_KEY from trk-credentials and set s3.authMode = 'irsa'. Keep false on chart v0.1.0; switch to true once Wave 2 chart + P3a-2 runtime ambient IAM support are deployed."
+  type        = bool
+  default     = false
+}
+
+variable "s3_access_key" {
+  description = "Scoped S3 Access Key ID included in trk-credentials when enable_keyless_irsa = false (supply via TF_VAR_s3_access_key)."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "s3_secret_key" {
+  description = "Scoped S3 Secret Access Key included in trk-credentials when enable_keyless_irsa = false (supply via TF_VAR_s3_secret_key)."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
 variable "db_instance_class" {
   description = "RDS PostgreSQL instance class."
   type        = string

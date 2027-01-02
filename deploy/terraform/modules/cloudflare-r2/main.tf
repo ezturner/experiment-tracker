@@ -1,17 +1,11 @@
-resource "random_password" "trk_token" {
-  count   = var.trk_token == null ? 1 : 0
-  length  = 48
-  special = false
-}
-
 locals {
-  trk_token  = var.trk_token != null ? var.trk_token : random_password.trk_token[0].result
-  account_lc = lower(var.account_id)
+  account_lc       = lower(var.account_id)
+  api_jurisdiction = contains(["eu", "fedramp"], var.jurisdiction) ? var.jurisdiction : "default"
 
-  # Cloudflare R2 uses `<account_id>.r2.cloudflarestorage.com` for `default`/`us` and
-  # `<account_id>.<jurisdiction>.r2.cloudflarestorage.com` for `eu` and `fedramp` jurisdictions.
+  # Cloudflare R2 omits the jurisdiction label only for `default`; `eu`, `fedramp`, and `us`
+  # require `https://<account_id>.<jurisdiction>.r2.cloudflarestorage.com`.
   s3_endpoint = (
-    contains(["default", "us"], var.jurisdiction)
+    var.jurisdiction == "default"
     ? "https://${local.account_lc}.r2.cloudflarestorage.com"
     : "https://${local.account_lc}.${var.jurisdiction}.r2.cloudflarestorage.com"
   )
@@ -29,7 +23,7 @@ resource "cloudflare_r2_bucket" "objects" {
 resource "cloudflare_r2_bucket_lifecycle" "objects" {
   account_id   = local.account_lc
   bucket_name  = cloudflare_r2_bucket.objects.name
-  jurisdiction = var.jurisdiction
+  jurisdiction = local.api_jurisdiction
 
   rules = [
     {
@@ -52,7 +46,7 @@ resource "cloudflare_r2_bucket_cors" "objects" {
   count        = length(var.cors_rules) > 0 ? 1 : 0
   account_id   = local.account_lc
   bucket_name  = cloudflare_r2_bucket.objects.name
-  jurisdiction = var.jurisdiction
+  jurisdiction = local.api_jurisdiction
 
   rules = [
     for idx, rule in var.cors_rules : {

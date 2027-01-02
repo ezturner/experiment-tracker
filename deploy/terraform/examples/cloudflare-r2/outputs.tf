@@ -20,6 +20,6 @@ output "service_endpoint" {
 
 output "trk_token" {
   description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients."
-  value       = module.r2.trk_token
+  value       = module.s3_secret.trk_token
   sensitive   = true
 }

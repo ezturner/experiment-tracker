@@ -1,11 +1,11 @@
 resource "random_password" "trk_token" {
-  count   = var.trk_token == null ? 1 : 0
+  count   = var.generate_trk_token ? (var.trk_token == null ? 1 : 0) : 0
   length  = 48
   special = false
 }
 
 locals {
-  trk_token     = var.trk_token != null ? var.trk_token : random_password.trk_token[0].result
+  trk_token     = var.generate_trk_token ? (var.trk_token != null ? var.trk_token : random_password.trk_token[0].result) : (var.trk_token != null ? var.trk_token : "")
   has_ca_bundle = trimspace(var.ca_bundle_pem) != ""
 
   b2_extracted_region = (
@@ -55,8 +55,20 @@ resource "terraform_data" "validate_tls" {
 
   lifecycle {
     precondition {
-      condition     = var.allow_http || startswith(var.endpoint, "https://")
+      condition     = var.allow_http ? true : startswith(var.endpoint, "https://")
       error_message = "Plaintext http:// S3 endpoint requires allow_http = true; use https:// in production."
+    }
+    precondition {
+      condition     = var.generate_trk_token ? true : var.trk_token != null
+      error_message = "trk_token must be provided when generate_trk_token = false."
+    }
+    precondition {
+      condition = (
+        var.provider_preset == "b2"
+        ? (var.region == null ? can(regex("^https?://s3\\.([a-z0-9-]+)\\.backblazeb2\\.com", var.endpoint)) : true)
+        : true
+      )
+      error_message = "When provider_preset = 'b2' and region is null, endpoint must match 'https://s3.<region>.backblazeb2.com' so the signing region can be inferred (or set region explicitly)."
     }
   }
 }

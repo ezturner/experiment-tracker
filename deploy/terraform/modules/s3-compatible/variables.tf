@@ -95,14 +95,20 @@ variable "database_schema" {
   default     = ""
 }
 
+variable "generate_trk_token" {
+  description = "Automatically generate a 48-character random TRK_TOKEN when trk_token is null. Set false when passing a computed token output from another module (e.g. modules/cloudflare-r2)."
+  type        = bool
+  default     = true
+}
+
 variable "trk_token" {
-  description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients. Generated automatically (48 chars) when null."
+  description = "Bearer token (TRK_TOKEN) for experiment-tracker API clients. Generated automatically (48 chars) when null and generate_trk_token = true."
   type        = string
   default     = null
   sensitive   = true
 
   validation {
-    condition     = var.trk_token == null || length(var.trk_token) >= 16
+    condition     = var.trk_token == null ? true : length(var.trk_token) >= 16
     error_message = "trk_token must be at least 16 characters when explicitly supplied."
   }
 }

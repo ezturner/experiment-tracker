@@ -32,6 +32,11 @@ locals {
     }
     liveRingMiB = var.live_ring_mib
     cacheMiB    = var.cache_mib
+    backends = {
+      catalog      = var.backends.catalog
+      blobs        = var.backends.blobs
+      nvmeCacheMiB = var.backends.nvme_cache_mib
+    }
     resources = {
       requests = {
         cpu    = var.resources.requests.cpu
