@@ -37,6 +37,7 @@ from trk._types import (
     Config,
     Histogram,
     Image,
+    Routing,
     Settings,
     Summary,
     Table,
@@ -273,6 +274,76 @@ def _validate_timeout(value: float, name: str = "timeout") -> float:
     return val
 
 
+def _parse_fork_spec(
+    fork_from: str | None,
+    fork_step: int | None,
+    fork_pinned_snapshot: int | None,
+    history_parent: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Parses `fork_from`/`fork_step` (including wandb `parent?_step=N` syntax) or `history_parent`."""
+    if history_parent is not None:
+        if fork_from is not None or fork_step is not None or fork_pinned_snapshot is not None:
+            raise InvalidArgumentError("Specify either `history_parent` or `fork_from`/`fork_step`, not both")
+        raw_parent = history_parent.get("parent_run")
+        raw_step = history_parent.get("fork_step_inclusive")
+        if raw_step is None:
+            raw_step = history_parent.get("fork_step")
+        raw_snap = history_parent.get("pinned_snapshot")
+        if not isinstance(raw_parent, str) or not raw_parent.strip():
+            raise InvalidArgumentError("history_parent.parent_run must be a non-empty string")
+        if raw_step is None or isinstance(raw_step, bool):
+            raise InvalidArgumentError("history_parent.fork_step_inclusive must be an integer")
+        parent_slug = raw_parent.strip()
+        step_int = int(raw_step)
+        snap_int = int(raw_snap) if raw_snap is not None else None
+    elif fork_from is not None:
+        raw = str(fork_from).strip()
+        if not raw:
+            raise InvalidArgumentError("fork_from cannot be empty")
+        parsed_step = fork_step
+        if "?" in raw:
+            parent_part, query_part = raw.split("?", 1)
+            parent_slug = parent_part.strip()
+            for kv in query_part.split("&"):
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    if k.strip() in ("_step", "step"):
+                        if parsed_step is None:
+                            try:
+                                parsed_step = int(v.strip())
+                            except ValueError as exc:
+                                raise InvalidArgumentError(
+                                    f"Invalid step in fork_from {fork_from!r}"
+                                ) from exc
+        elif ":" in raw and parsed_step is None:
+            parent_part, step_part = raw.rsplit(":", 1)
+            parent_slug = parent_part.strip()
+            try:
+                parsed_step = int(step_part.strip())
+            except ValueError as exc:
+                raise InvalidArgumentError(f"Invalid step in fork_from {fork_from!r}") from exc
+        else:
+            parent_slug = raw
+        if parsed_step is None or isinstance(parsed_step, bool):
+            raise InvalidArgumentError(
+                "fork_step is required when fork_from is set (or pass fork_from='parent?_step=N')"
+            )
+        step_int = int(parsed_step)
+        snap_int = int(fork_pinned_snapshot) if fork_pinned_snapshot is not None else None
+    else:
+        if fork_step is not None or fork_pinned_snapshot is not None:
+            raise InvalidArgumentError("fork_from is required when fork_step or fork_pinned_snapshot is set")
+        return None
+
+    check_slug("parent_run", parent_slug)
+    if step_int < 0:
+        raise InvalidArgumentError(f"fork_step must be non-negative, got {step_int}")
+    out: dict[str, Any] = {"parent_run": parent_slug, "fork_step_inclusive": step_int}
+    if snap_int is not None:
+        out["pinned_snapshot"] = snap_int
+    return out
+
+
 @contextlib.contextmanager
 def _artifact_store_lock(store_dir: Path) -> Any:
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -354,6 +425,10 @@ class Run:
         writer_label: str = "rank-0",
         client_attempt_token: str | None = None,
         leader: bool = True,
+        fork_from: str | None = None,
+        fork_step: int | None = None,
+        fork_pinned_snapshot: int | None = None,
+        history_parent: Mapping[str, Any] | None = None,
         on_finish: Any = None,
     ) -> None:
         _ = reinit
@@ -422,11 +497,20 @@ class Run:
         )
         self._on_finish = on_finish
 
+        self._history_parent: dict[str, Any] | None = _parse_fork_spec(
+            fork_from, fork_step, fork_pinned_snapshot, history_parent
+        )
+        effective_attempt_token = client_attempt_token or os.environ.get("TRK_ATTEMPT_TOKEN")
+        if effective_attempt_token is not None and not str(effective_attempt_token).strip():
+            effective_attempt_token = None
+
         # Determine root directory & local spool directory
         base_dir_raw = dir or self.settings.get("root_dir") or os.environ.get("TRK_DIR") or os.environ.get("WANDB_DIR")
         self._root_dir = Path(base_dir_raw).resolve() if base_dir_raw else (Path.cwd() / ".trk").resolve()
         if spool_dir is not None:
             self.spool_dir = Path(spool_dir).resolve()
+        elif writer_label != "rank-0" or not self._leader:
+            self.spool_dir = self._root_dir / "runs" / self.project / f"{self.id}__{_safe_filename(writer_label)}"
         else:
             self.spool_dir = self._root_dir / "runs" / self.project / self.id
         self.dir: str = str(self.spool_dir)
@@ -439,6 +523,8 @@ class Run:
         self._step: int = 0
         self._last_committed_step: int = -1
         self._apply_resume_policy(resume)
+        if self._history_parent is not None and self._step == 0 and self._last_committed_step == -1:
+            self._step = int(self._history_parent["fork_step_inclusive"]) + 1
 
         self._config_dirty = False
         self._summary_dirty = False
@@ -462,13 +548,9 @@ class Run:
         # Alert rate limiting: (title, level) -> last_sent_monotonic
         self._alert_timestamps: dict[tuple[str, str], float] = {}
 
-        # Auxiliary background worker for non-blocking media/histogram/event HTTP uploads
+        # Auxiliary background worker for non-blocking media/event HTTP uploads
         self._aux_queue: queue.Queue[Callable[[], None] | None] | None = None
         self._aux_thread: threading.Thread | None = None
-        self._hist_attempt_id: int | None = None
-        self._hist_writer_id: int | None = None
-        self._hist_seq: int = 0
-        self._hist_schema_cache: dict[tuple[float, ...], int] = {}
         self._run_ensured_remote: bool = False
         self._watchers: list[_ModelWatcher] = []
 
@@ -492,8 +574,11 @@ class Run:
                 notes=self.notes,
                 group=self.group,
                 tags=list(self.tags),
+                fork_from=self._history_parent["parent_run"] if self._history_parent else None,
+                fork_step=self._history_parent["fork_step_inclusive"] if self._history_parent else None,
+                fork_pinned_snapshot=self._history_parent.get("pinned_snapshot") if self._history_parent else None,
                 writer_label=writer_label,
-                client_attempt_token=client_attempt_token,
+                client_attempt_token=effective_attempt_token,
                 offline=self.offline,
             )
             if self.mode == "online":
@@ -587,10 +672,6 @@ class Run:
         self._pending_scalars = {}
         self._pending_media = {}
         self._pending_step = None
-        self._hist_attempt_id = None
-        self._hist_writer_id = None
-        self._hist_seq = 0
-        self._hist_schema_cache = {}
         self._aux_queue = None
         self._aux_thread = None
 
@@ -619,6 +700,15 @@ class Run:
     @property
     def native_handle(self) -> RunHandle | None:
         return self._handle
+
+    @property
+    def attempt_token(self) -> str | None:
+        """Active `client_attempt_token` shared across ranks joining the same attempt."""
+        return self._handle.active_attempt_token if self._handle is not None else None
+
+    @property
+    def history_parent(self) -> dict[str, Any] | None:
+        return dict(self._history_parent) if self._history_parent is not None else None
 
     @property
     def client(self) -> TrkHttpClient | None:
@@ -808,7 +898,36 @@ class Run:
             if default_scalars:
                 self._emit_scalars(step, default_scalars, time_ms=time_ms)
         if media:
+            hist_batch: list[tuple[str, list[float], list[int]]] = []
+            routing_batch: list[tuple[str, list[int], list[int] | None]] = []
+            other_media: list[tuple[str, Any]] = []
+
+            def _collect(k: str, obj: Any) -> None:
+                if isinstance(obj, list):
+                    for idx, item in enumerate(obj):
+                        _collect(f"{k}_{idx}", item)
+                    return
+                if isinstance(obj, Histogram):
+                    self.summary._set_auto(k, obj.to_json_dict())
+                    hist_batch.append((k, list(obj.bins), list(obj.histogram)))
+                elif isinstance(obj, Routing):
+                    self.summary._set_auto(k, obj.to_json_dict())
+                    routing_batch.append(
+                        (k, list(obj.counts), list(obj.placement) if obj.placement is not None else None)
+                    )
+                else:
+                    other_media.append((k, obj))
+
             for key, obj in media.items():
+                _collect(key, obj)
+
+            ts_opt = int(time_ms) if time_ms is not None else None
+            if not self.disabled and self._handle is not None:
+                if hist_batch:
+                    self._handle.log_histogram_batch(step, hist_batch, time_ms=ts_opt)
+                if routing_batch:
+                    self._handle.log_routing_batch(step, routing_batch, time_ms=ts_opt)
+            for key, obj in other_media:
                 self._handle_media(step, key, obj)
 
     def _emit_scalars(self, step: int, scalars: dict[str, float], *, time_ms: int | None = None) -> None:
@@ -856,6 +975,58 @@ class Run:
                 return 0
             return self._handle.log_wall_time(int(time_ms), flat)
 
+    def log_routing(
+        self,
+        step: int,
+        metric_or_counts: str | Mapping[str, Routing | Sequence[Any]],
+        counts: Sequence[Any] | Routing | None = None,
+        *,
+        placement: Sequence[int] | None = None,
+        time_ms: int | None = None,
+    ) -> int:
+        """Native fast path for logging MoE expert routing counts to the local WAL spool.
+
+        Accepts either a single metric:
+            `run.log_routing(step, "moe/layer_0/expert_counts", [12, 8, 15, 9], placement=[...])`
+        or a mapping of `{metric_name: counts_or_Routing}` (e.g. all 48 MoE layers in one WAL frame):
+            `run.log_routing(step, {"moe/layer_0/expert_counts": counts_0, ...})`
+        """
+        step_int = int(step)
+        if step_int < 0:
+            raise InvalidArgumentError(f"step must be non-negative, got {step_int}")
+
+        items: list[tuple[str, list[int], list[int] | None]] = []
+        if isinstance(metric_or_counts, Mapping):
+            if counts is not None or placement is not None:
+                raise InvalidArgumentError(
+                    "Do not pass `counts` or `placement` when `metric_or_counts` is a mapping"
+                )
+            for k, v in metric_or_counts.items():
+                r = v if isinstance(v, Routing) else Routing(v)
+                items.append((str(k), list(r.counts), list(r.placement) if r.placement is not None else None))
+        else:
+            if counts is None:
+                raise InvalidArgumentError("`counts` is required when logging a single routing metric")
+            if isinstance(counts, Routing):
+                if placement is not None:
+                    r = Routing(counts.counts, placement=placement)
+                else:
+                    r = counts
+            else:
+                r = Routing(counts, placement=placement)
+            items.append((str(metric_or_counts), list(r.counts), list(r.placement) if r.placement is not None else None))
+
+        if not items:
+            raise InvalidArgumentError("at least one routing metric is required")
+
+        with self._lock:
+            if self._finished:
+                raise InvalidArgumentError("Cannot call log_routing() on a finished run")
+            if self._handle is None:
+                return 0
+            ts_opt = int(time_ms) if time_ms is not None else None
+            return self._handle.log_routing_batch(step_int, items, time_ms=ts_opt)
+
     # ------------------------------------------------------------------ media & histograms
 
     def _ensure_remote_run(self, *, timeout: float | None = None) -> bool:
@@ -872,40 +1043,13 @@ class Run:
                 tags=list(self.tags),
                 notes=self.notes,
                 config=self.config.as_dict(),
+                history_parent=self._history_parent,
                 timeout=timeout,
             )
             self._run_ensured_remote = True
             return True
         except Exception:
             return False
-
-    def _ensure_histogram_writer(self) -> tuple[int, int] | None:
-        if self._http is None:
-            return None
-        if self._hist_attempt_id is not None and self._hist_writer_id is not None:
-            return self._hist_attempt_id, self._hist_writer_id
-        if not self._ensure_remote_run():
-            return None
-        try:
-            attempt_token = (
-                self._handle.active_attempt_token if self._handle is not None else f"trk-hist-{self.id}"
-            )
-            att = self._http.create_attempt(self.project, self.id, client_attempt_token=attempt_token)
-            attempt_id = int(att["attempt_id"])
-            # Unique per-rank and per-process label prevents (writer, seq) collisions across resumes/forks.
-            hist_label = f"histogram-{self._writer_label}-pid-{os.getpid()}-{attempt_token[-8:]}"
-            writer = self._http.create_writer(
-                self.project,
-                self.id,
-                attempt_id,
-                label=hist_label[:128],
-                role="trainer",
-            )
-            self._hist_attempt_id = attempt_id
-            self._hist_writer_id = int(writer["writer_id"])
-            return self._hist_attempt_id, self._hist_writer_id
-        except Exception:
-            return None
 
     def _handle_media(self, step: int, key: str, obj: Any) -> None:
         if self.disabled:
@@ -915,7 +1059,18 @@ class Run:
                 self._handle_media(step, f"{key}_{idx}", item)
             return
         if isinstance(obj, Histogram):
-            self._log_histogram(step, key, obj)
+            self.summary._set_auto(key, obj.to_json_dict())
+            if self._handle is not None:
+                self._handle.log_histogram(step, key, list(obj.bins), list(obj.histogram))
+        elif isinstance(obj, Routing):
+            self.summary._set_auto(key, obj.to_json_dict())
+            if self._handle is not None:
+                self._handle.log_routing(
+                    step,
+                    key,
+                    list(obj.counts),
+                    placement=list(obj.placement) if obj.placement is not None else None,
+                )
         elif isinstance(obj, Table):
             self._log_table(step, key, obj)
         elif isinstance(obj, Image):
@@ -929,47 +1084,6 @@ class Run:
         path = out_dir / f"{_safe_filename(key)}_step_{step}.json"
         path.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
         return path
-
-    def _log_histogram(self, step: int, key: str, hist: Histogram) -> None:
-        self._save_local_media_json("histograms", key, step, hist.to_json_dict())
-        self.summary._set_auto(key, hist.to_json_dict())
-        if self._http is None:
-            return
-        ts = _now_ms()
-
-        def _upload() -> None:
-            assert self._http is not None
-            writer_info = self._ensure_histogram_writer()
-            if writer_info is None:
-                return
-            attempt_id, writer_id = writer_info
-            try:
-                edges_key = tuple(hist.bins)
-                schema_id = self._hist_schema_cache.get(edges_key)
-                if schema_id is None:
-                    resp = self._http.register_schema(self.project, self.id, hist.to_schema_spec())
-                    schema_id = int(resp["schema_id"])
-                    self._hist_schema_cache[edges_key] = schema_id
-                self._hist_seq += 1
-                batch = {
-                    "attempt": attempt_id,
-                    "writer": writer_id,
-                    "seq": self._hist_seq,
-                    "fixed_counts": [
-                        {
-                            "metric": key,
-                            "step": step,
-                            "time_ms": ts,
-                            "schema_id": schema_id,
-                            "counts": hist.histogram,
-                        }
-                    ],
-                }
-                self._http.append_json_batch(self.project, self.id, batch)
-            except Exception:
-                pass
-
-        self._enqueue_aux(_upload)
 
     def _log_table(self, step: int, key: str, table: Table) -> None:
         payload = table.to_json_dict()
@@ -1725,6 +1839,10 @@ def init(
     writer_label: str = "rank-0",
     client_attempt_token: str | None = None,
     leader: bool = True,
+    fork_from: str | None = None,
+    fork_step: int | None = None,
+    fork_pinned_snapshot: int | None = None,
+    history_parent: Mapping[str, Any] | None = None,
 ) -> Run:
     """Opens a new native `trk.Run` backed by `trk-client`'s WAL spool & background uploader."""
     return Run(
@@ -1749,6 +1867,10 @@ def init(
         writer_label=writer_label,
         client_attempt_token=client_attempt_token,
         leader=leader,
+        fork_from=fork_from,
+        fork_step=fork_step,
+        fork_pinned_snapshot=fork_pinned_snapshot,
+        history_parent=history_parent,
     )
 
 

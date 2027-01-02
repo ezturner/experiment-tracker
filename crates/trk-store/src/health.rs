@@ -87,6 +87,46 @@ pub(crate) fn gaps(buckets: &[(i64, i64)], width: i64) -> Vec<[i64; 2]> {
     buckets.windows(2).filter(long).map(|w| [w[0].0 + width, w[1].0 - 1]).collect()
 }
 
+/// Non-gradient auxiliary bias parameters (such as Marin / DeepSeek-V3's auxiliary-loss-free MoE
+/// `router_bias` or `e_score_correction_bias`, or standalone `.bias` tensors) legitimately carry
+/// zero gradient norm at every step because they are updated via non-gradient rules.
+pub(crate) fn is_auxiliary_bias_group(group_key: &str) -> bool {
+    group_key.split(['/', '.']).any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        lower == "bias" || lower.ends_with("_bias")
+    })
+}
+
+/// Evaluates per-layer gradient liveness from `(layer, is_auxiliary, moving)` parameter verdicts.
+///
+/// A layer is dead as soon as any of its primary (non-auxiliary) parameters stopped moving.
+/// Auxiliary bias parameters (e.g. `router_bias`) do not mark a layer dead when primary gradient
+/// norms in that layer are actively moving, and are only used as a fallback if a layer has no
+/// primary gradient metrics at all.
+pub(crate) fn check_layers(params: impl IntoIterator<Item = (i32, bool, bool)>) -> Option<LayerCheck> {
+    // Per layer: (primary_seen, primary_all_moving, aux_seen, aux_all_moving).
+    let mut layers: BTreeMap<i32, (bool, bool, bool, bool)> = BTreeMap::new();
+    for (layer, is_aux, moves) in params {
+        let entry = layers.entry(layer).or_insert((false, true, false, true));
+        if is_aux {
+            entry.2 = true;
+            entry.3 &= moves;
+        } else {
+            entry.0 = true;
+            entry.1 &= moves;
+        }
+    }
+    if layers.is_empty() {
+        return None;
+    }
+    let dead = layers
+        .iter()
+        .filter(|&(_, &(prim_seen, prim_ok, _aux_seen, aux_ok))| if prim_seen { !prim_ok } else { !aux_ok })
+        .map(|(&l, _)| l)
+        .collect();
+    Some(LayerCheck { layers: layers.len(), dead })
+}
+
 impl Store {
     /// Checks what the `lineage` view shows at `snapshot`, or now. Done once per snapshot.
     pub async fn health(&self, run: RunId, snapshot: Option<i64>) -> Result<Health> {
@@ -172,9 +212,11 @@ impl Store {
     }
 
     async fn layers(&self, d: &RunDetail, last: i64) -> Result<Option<LayerCheck>> {
-        let mut layer_of: HashMap<MetricId, i32> = HashMap::new();
+        let mut layer_of: HashMap<MetricId, (i32, bool)> = HashMap::new();
         for g in d.groups.iter().filter(|g| g.kind == GroupKind::LayerAxis && g.key.contains("grad")) {
-            layer_of.extend(g.metrics.iter().zip(&g.axes).filter_map(|(m, a)| Some((*m, *a.first()? as i32))));
+            let is_aux = is_auxiliary_bias_group(&g.key);
+            layer_of
+                .extend(g.metrics.iter().zip(&g.axes).filter_map(|(m, a)| Some((*m, (*a.first()? as i32, is_aux)))));
         }
         let scalar = |m: &MetricInfo| m.kind == MetricKind::Scalar && m.clock == Clock::Step;
         let recent = d.metrics.iter().filter(|m| scalar(m) && layer_of.contains_key(&m.id));
@@ -189,21 +231,16 @@ impl Store {
         };
         let t = Table(self.query(d.run.id, &q).await?.1.batch);
         let (metric, min, max, count) = (t.i32("metric")?, t.f64("min")?, t.f64("max")?, t.i64("count")?);
-        // A layer is dead as soon as one of its parameters stopped moving. Bucket edges may split
-        // the window, so a parameter is judged over all of its buckets.
+        // Bucket edges may split the window, so a parameter is judged over all of its buckets.
         let mut moving: BTreeMap<i32, bool> = BTreeMap::new();
         for i in (0..metric.len()).filter(|i| count[*i] > 0) {
             let still = min[i] == 0.0 && max[i] == 0.0;
             *moving.entry(metric[i]).or_default() |= !still;
         }
-        let mut layers: BTreeMap<i32, bool> = BTreeMap::new();
-        for (m, moves) in moving {
-            if let Some(l) = layer_of.get(&MetricId(m)) {
-                *layers.entry(*l).or_insert(true) &= moves;
-            }
-        }
-        let dead = layers.iter().filter(|(_, moves)| !**moves).map(|(l, _)| *l).collect();
-        Ok((!layers.is_empty()).then_some(LayerCheck { layers: layers.len(), dead }))
+        let verdicts = moving
+            .into_iter()
+            .filter_map(|(m, moves)| layer_of.get(&MetricId(m)).map(|&(layer, is_aux)| (layer, is_aux, moves)));
+        Ok(check_layers(verdicts))
     }
 }
 
@@ -249,5 +286,137 @@ mod tests {
         assert!(gaps(&every(&[0, 64, 128, 192]), 8).is_empty());
         assert_eq!(gaps(&every(&[0, 64, 128, 512, 576]), 8), [[136, 511]]);
         assert!(gaps(&[], 8).is_empty() && gaps(&every(&[5]), 8).is_empty());
+    }
+
+    #[test]
+    fn auxiliary_bias_classification_and_layer_liveness() {
+        assert!(is_auxiliary_bias_group("grad/norm/stacked_blocks.N.mlp.router_bias"));
+        assert!(is_auxiliary_bias_group("grad/norm/layers.N.mlp.gate.e_score_correction_bias"));
+        assert!(is_auxiliary_bias_group("grad/norm/layers.N.attn.q_proj.bias"));
+        assert!(!is_auxiliary_bias_group("grad/norm/stacked_blocks.N.mlp.router"));
+        assert!(!is_auxiliary_bias_group("grad/norm/stacked_blocks.N.attn.w_o"));
+        assert!(!is_auxiliary_bias_group("grad/norm/stacked_blocks.N.mlp.expert_mlp.w_down"));
+        assert!(!is_auxiliary_bias_group("grad/norm/layers.N.mlp.bias_proj"));
+
+        // Marin 535B pattern: all 48 layers have zero router_bias grad while primary projections move.
+        let mut params = Vec::new();
+        for l in 0..48 {
+            params.push((l, false, true)); // attn.w_o moving
+            params.push((l, false, true)); // mlp.router moving
+            params.push((l, true, false)); // mlp.router_bias == 0.0
+        }
+        assert_eq!(check_layers(params.clone()), Some(LayerCheck { layers: 48, dead: vec![] }));
+
+        // A genuinely dead primary projection in layer 17 is still caught even when router_bias is present.
+        params.push((17, false, false));
+        assert_eq!(check_layers(params), Some(LayerCheck { layers: 48, dead: vec![17] }));
+
+        // Fallback: if a run logs ONLY auxiliary bias gradients, a dead layer is still detected.
+        let aux_only = (0..4).map(|l| (l, true, l != 2));
+        assert_eq!(check_layers(aux_only), Some(LayerCheck { layers: 4, dead: vec![2] }));
+
+        assert_eq!(check_layers(std::iter::empty()), None);
+    }
+
+    #[tokio::test]
+    async fn marin_zero_router_bias_grad_is_not_reported_as_dead_layers() {
+        use crate::store::{Mode, StoreConfig};
+        use trk_core::{
+            AttemptSpec, FixedCountsBatch, MetricSpec, ScalarColumns, WriterSpec, api::CreateRun, frame::Key,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(StoreConfig { background: false, ..StoreConfig::new(Mode::File, dir.path()) }).await.unwrap();
+        let project = store.runs.ensure_project("default", "marin").await.unwrap().id;
+        let run = RunId(
+            store
+                .create_run(project, CreateRun { name: "marin-535b".into(), ..CreateRun::default() })
+                .await
+                .unwrap()
+                .run_id,
+        );
+        let attempt = store.create_attempt(run, AttemptSpec::default()).await.unwrap().attempt_id;
+        let writer = store
+            .runs
+            .register_writer(run, &WriterSpec { label: "rank-0".into(), ..WriterSpec::default() })
+            .await
+            .unwrap()
+            .id
+            .0;
+
+        let n_layers = 8;
+        let mut specs = vec![MetricSpec::scalar("train/loss")];
+        for l in 0..n_layers {
+            specs.push(MetricSpec::scalar(format!("grad/norm/stacked_blocks.{l}.attn.w_o")));
+            specs.push(MetricSpec::scalar(format!("grad/norm/stacked_blocks.{l}.mlp.router")));
+            specs.push(MetricSpec::scalar(format!("grad/norm/stacked_blocks.{l}.mlp.router_bias")));
+        }
+        let defs = store.runs.intern_metrics(project, &specs).await.unwrap();
+        let id_of = |name: &str| defs.iter().find(|d| d.spec.name == name).unwrap().id.0;
+
+        let mut cols = ScalarColumns::default();
+        for step in 0..10i64 {
+            cols.push(id_of("train/loss"), Some(step), None, None, 2.5 - step as f64 * 0.05);
+            for l in 0..n_layers {
+                cols.push(id_of(&format!("grad/norm/stacked_blocks.{l}.attn.w_o")), Some(step), None, None, 0.42);
+                cols.push(id_of(&format!("grad/norm/stacked_blocks.{l}.mlp.router")), Some(step), None, None, 0.15);
+                // Auxiliary-loss-free MoE router bias is updated without gradients -> legitimately 0.0.
+                cols.push(id_of(&format!("grad/norm/stacked_blocks.{l}.mlp.router_bias")), Some(step), None, None, 0.0);
+            }
+        }
+        store
+            .append_columns(project, run, Key { attempt, writer, seq: 1 }, cols, FixedCountsBatch::default())
+            .await
+            .unwrap();
+
+        let h = store.health(run, None).await.unwrap();
+        assert_eq!(h.layers, Some(LayerCheck { layers: n_layers, dead: vec![] }));
+
+        // Now freeze a primary projection on layer 5 in a new run -> must be flagged dead.
+        let bad_run = RunId(
+            store
+                .create_run(project, CreateRun { name: "marin-dead-l5".into(), ..CreateRun::default() })
+                .await
+                .unwrap()
+                .run_id,
+        );
+        let bad_att = store.create_attempt(bad_run, AttemptSpec::default()).await.unwrap().attempt_id;
+        let bad_writer = store
+            .runs
+            .register_writer(bad_run, &WriterSpec { label: "rank-0".into(), ..WriterSpec::default() })
+            .await
+            .unwrap()
+            .id
+            .0;
+        let mut bad_cols = ScalarColumns::default();
+        for step in 0..10i64 {
+            for l in 0..n_layers {
+                let w_o = if l == 5 { 0.0 } else { 0.42 };
+                bad_cols.push(id_of(&format!("grad/norm/stacked_blocks.{l}.attn.w_o")), Some(step), None, None, w_o);
+                bad_cols.push(id_of(&format!("grad/norm/stacked_blocks.{l}.mlp.router")), Some(step), None, None, 0.15);
+                bad_cols.push(
+                    id_of(&format!("grad/norm/stacked_blocks.{l}.mlp.router_bias")),
+                    Some(step),
+                    None,
+                    None,
+                    0.0,
+                );
+            }
+        }
+        store
+            .append_columns(
+                project,
+                bad_run,
+                Key { attempt: bad_att, writer: bad_writer, seq: 1 },
+                bad_cols,
+                FixedCountsBatch::default(),
+            )
+            .await
+            .unwrap();
+
+        let bad_h = store.health(bad_run, None).await.unwrap();
+        assert_eq!(bad_h.layers, Some(LayerCheck { layers: n_layers, dead: vec![5] }));
+        store.close().await.unwrap();
     }
 }

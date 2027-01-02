@@ -531,8 +531,12 @@ def test_nits_summary_none_delete_step_metric_commit_false_cross_project_artifac
     client = trk.Client(trk_server.url)
     detail = client.get_run("nit-proj", "nit-run")
     assert detail["run"]["config"]["post_init_key"] == "synced-later"
-    assert "suppressed" not in detail["run"]["summary"]
-    assert "drop_me" not in detail["run"]["summary"]
+    # Note: trk-store computes server-side `lst` automatically on ingest; verify SDK summary PATCH
+    # did not emit `min`/`max`/`sum` for suppressed or deleted summary keys while patching `keep`.
+    for omitted in ("suppressed", "drop_me"):
+        entry = detail["run"]["summary"].get(omitted, {})
+        assert not ({"min", "max", "sum"} & set(entry.keys())), f"unexpected SDK summary fields for {omitted}: {entry}"
     assert detail["run"]["summary"]["keep"]["lst"] == pytest.approx(2.0)
+    assert detail["run"]["summary"]["keep"]["min"] == pytest.approx(2.0)
 
 

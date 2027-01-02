@@ -15,6 +15,8 @@ mod spool;
 mod uploader;
 
 pub use error::{ClientError, Result};
+pub use spool::WalFixedCounts;
+pub use trk_core::{SchemaOrPlacementSpec, api::ForkSpec};
 
 use fork_slot::ForkSlot;
 use serde_json::json;
@@ -34,8 +36,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use trk_core::{
-    CheckpointInput, MetricSpec, SchemaOrPlacementSpec,
-    api::ForkSpec,
+    CheckpointInput, MetricSpec,
     console::{ConsoleChunkUpload, ConsoleStream},
     redact,
     rollout::RolloutUpload,
@@ -581,6 +582,82 @@ impl RunHandle {
         self.append_record(None, Some(time_ms), metrics)
     }
 
+    /// Appends a single histogram count sample at `step` to `spool.wal` and wakes the uploader.
+    pub fn log_histogram(&self, step: i64, metric: &str, edges: &[f64], counts: &[u64]) -> Result<u64> {
+        self.log_histogram_with_time(step, now_ms(), metric, edges, counts)
+    }
+
+    /// Appends a single histogram count sample at `step` with an explicit `time_ms` timestamp.
+    pub fn log_histogram_with_time(
+        &self,
+        step: i64,
+        time_ms: i64,
+        metric: &str,
+        edges: &[f64],
+        counts: &[u64],
+    ) -> Result<u64> {
+        let entry = WalFixedCounts {
+            metric: metric.to_owned(),
+            spec: SchemaOrPlacementSpec::Histogram { edges: edges.to_vec() },
+            placement: None,
+            counts: counts.to_vec(),
+        };
+        self.log_fixed_counts(step, Some(time_ms), &[entry])
+    }
+
+    /// Appends MoE expert routing counts at `step` (with optional physical-to-logical `placement`)
+    /// to `spool.wal` and wakes the background uploader.
+    pub fn log_routing(&self, step: i64, metric: &str, counts: &[u64], placement: Option<&[u32]>) -> Result<u64> {
+        self.log_routing_with_time(step, now_ms(), metric, counts, placement)
+    }
+
+    /// Appends MoE expert routing counts at `step` with an explicit `time_ms` timestamp.
+    pub fn log_routing_with_time(
+        &self,
+        step: i64,
+        time_ms: i64,
+        metric: &str,
+        counts: &[u64],
+        placement: Option<&[u32]>,
+    ) -> Result<u64> {
+        let experts = u32::try_from(counts.len())
+            .map_err(|_| ClientError::Invalid("routing counts length exceeds u32::MAX".into()))?;
+        let entry = WalFixedCounts {
+            metric: metric.to_owned(),
+            spec: SchemaOrPlacementSpec::Routing { experts },
+            placement: placement.map(|p| p.to_vec()),
+            counts: counts.to_vec(),
+        };
+        self.log_fixed_counts(step, Some(time_ms), &[entry])
+    }
+
+    /// Appends a batch of [`WalFixedCounts`] entries (e.g. all 48 MoE layers at one step) as a
+    /// single BLAKE3-checksummed frame in `spool.wal` and wakes the background uploader.
+    pub fn log_fixed_counts(&self, step: i64, time_ms: Option<i64>, entries: &[WalFixedCounts]) -> Result<u64> {
+        trk_core::check_step(step)?;
+        let ts = time_ms.unwrap_or_else(now_ms);
+        validate_time_ms(ts)?;
+        validate_fixed_counts(entries)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+        }
+        let inner = self.current_inner()?;
+        let (seq, wal_len, logged_points) = {
+            let mut w = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(ClientError::Invalid("run handle is already finished or closed".into()));
+            }
+            let seq = w.append_fixed_counts(step, Some(ts), entries)?;
+            (seq, w.wal_len(), w.logged_points())
+        };
+        inner.progress.record_append(seq, wal_len, logged_points);
+        let guard = inner.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.tx.send(WorkerCommand::Wake);
+        }
+        Ok(seq)
+    }
+
     fn append_record(&self, step: Option<i64>, time_ms: Option<i64>, metrics: &[(&str, f64)]) -> Result<u64> {
         if self.closed.load(Ordering::Acquire) {
             return Err(ClientError::Invalid("run handle is already finished or closed".into()));
@@ -1092,6 +1169,50 @@ fn validate_config(cfg: &ClientConfig) -> Result<()> {
     }
     if cfg.max_batch_points == 0 {
         return Err(ClientError::Invalid("max_batch_points must be at least 1".into()));
+    }
+    if let Some(hp) = &cfg.fork_from {
+        trk_core::check_slug("parent_run", &hp.parent_run)?;
+        trk_core::check_step(hp.fork_step_inclusive)?;
+    }
+    Ok(())
+}
+
+fn validate_fixed_counts(entries: &[WalFixedCounts]) -> Result<()> {
+    if entries.is_empty() {
+        return Err(ClientError::Invalid("at least one fixed_counts entry is required".into()));
+    }
+    for fc in entries {
+        if fc.metric.is_empty() {
+            return Err(ClientError::Invalid("metric name cannot be empty".into()));
+        }
+        trk_core::check_text("metric", &fc.metric, 512)?;
+        fc.spec.check()?;
+        let expected_width = match &fc.spec {
+            SchemaOrPlacementSpec::Histogram { edges } => edges.len() - 1,
+            SchemaOrPlacementSpec::Routing { experts } => *experts as usize,
+            SchemaOrPlacementSpec::Placement { .. } => {
+                return Err(ClientError::Invalid(
+                    "fixed_counts spec must be Histogram or Routing (pass Placement via `placement`)".into(),
+                ));
+            }
+        };
+        if fc.counts.len() != expected_width {
+            return Err(ClientError::Invalid(format!(
+                "metric '{}' has {} counts but schema expects {expected_width}",
+                fc.metric,
+                fc.counts.len()
+            )));
+        }
+        if let Some(logical) = &fc.placement {
+            if logical.len() != expected_width {
+                return Err(ClientError::Invalid(format!(
+                    "metric '{}' placement length {} does not match counts length {expected_width}",
+                    fc.metric,
+                    logical.len()
+                )));
+            }
+            SchemaOrPlacementSpec::Placement { logical: logical.clone() }.check()?;
+        }
     }
     Ok(())
 }
