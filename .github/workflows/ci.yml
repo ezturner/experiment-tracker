@@ -246,7 +246,9 @@ jobs:
         run: |
           wasm="$(find /tmp/trk-web-dist -maxdepth 1 -name '*.wasm' | head -n1)"
           test -n "$wasm"
-          wasm-tools validate --features=-all,bulk-memory,mutable-globals,sign-extension,saturating-float-to-int,multi-value,reference-types "$wasm"
+          # Match index.html's baseline wasm-opt flags (`mvp` keeps floats/gc-types required by wasmparser 0.264+;
+          # `wasm-tools` spells `mutable-global` singular, unlike Binaryen's `--enable-mutable-globals`).
+          wasm-tools validate --features=mvp,bulk-memory,mutable-global,sign-extension,saturating-float-to-int,multi-value,reference-types "$wasm"
           gz_bytes="$(gzip -9 -c "$wasm" | wc -c)"
           echo "WASM raw: $(wc -c < "$wasm") bytes, gzipped: ${gz_bytes} bytes"
           # Guard against accidental bloat (e.g. pulling native/Arrow/TLS stacks into wasm32).
