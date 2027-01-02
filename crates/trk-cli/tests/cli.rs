@@ -607,3 +607,57 @@ fn import_wandb_parquet_cli_catalog_and_validation() {
     assert_eq!(q_rows[1]["name"], "marin-run-b");
     assert_eq!(q_rows[1]["state"], "crashed");
 }
+
+#[test]
+fn auth_subcommand_manages_users_roles_and_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+
+    let created = stdout(&run(
+        &store_dir,
+        &["auth", "create-user", "--email", "ops@lab.ai", "--name", "Ops", "--role", "viewer"],
+    ));
+    assert!(created.contains("ops@lab.ai") && created.contains("role=viewer"), "{created}");
+
+    let updated = stdout(&run(&store_dir, &["auth", "set-role", "--email", "ops@lab.ai", "--role", "admin"]));
+    assert!(updated.contains("global role to admin"), "{updated}");
+
+    let proj_role = stdout(&run(
+        &store_dir,
+        &["auth", "set-role", "--email", "ops@lab.ai", "--project", "east", "--role", "writer"],
+    ));
+    assert!(proj_role.contains("project 'east' to writer"), "{proj_role}");
+
+    let key_out = stdout(&run(
+        &store_dir,
+        &[
+            "auth",
+            "create-key",
+            "--email",
+            "ops@lab.ai",
+            "--name",
+            "ci-bot",
+            "--role",
+            "writer",
+            "--projects",
+            "east",
+            "--expires-days",
+            "7",
+        ],
+    ));
+    let raw_key = key_out.lines().last().unwrap_or("");
+    assert!(raw_key.starts_with("trk_k_") && raw_key.len() > 30, "{key_out}");
+
+    // Zero or out-of-range expiration days must be rejected cleanly.
+    let zero_exp =
+        run(&store_dir, &["auth", "create-key", "--email", "ops@lab.ai", "--name", "bad0", "--expires-days", "0"]);
+    assert!(!zero_exp.status.success(), "zero expiry must fail");
+    let huge_exp = run(
+        &store_dir,
+        &["auth", "create-key", "--email", "ops@lab.ai", "--name", "badmax", "--expires-days", "999999"],
+    );
+    assert!(!huge_exp.status.success(), "out-of-range expiry must fail");
+
+    let users = stdout(&run(&store_dir, &["auth", "list-users"]));
+    assert!(users.contains("ops@lab.ai\tadmin\tlocal\tactive"), "{users}");
+}

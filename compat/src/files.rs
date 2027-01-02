@@ -24,9 +24,15 @@ pub(crate) fn encode(segment: &str) -> String {
 
 impl Adapter {
     /// Tells the client where to upload each file: back to this server, by the name it reached it.
-    pub async fn create_files(&self, input: &Value, headers: &HeaderMap) -> Result<Value> {
+    pub async fn create_files(
+        &self,
+        principal: &trk_core::auth::Principal,
+        input: &Value,
+        headers: &HeaderMap,
+    ) -> Result<Value> {
         let text = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
         let (entity, project, run) = (text("entityName"), text("projectName"), text("runName"));
+        principal.require_project(&crate::project_slug(entity, project), trk_core::auth::ProjectAction::Write)?;
         let found = self.run(entity, project, run).await?;
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         let entity = if entity.is_empty() { crate::LOCAL } else { entity };
@@ -84,9 +90,12 @@ fn parse_wandb_table_file(name: &str, body: &[u8]) -> Option<ParsedTableFile> {
 
 pub async fn upload(
     State(app): State<Shared>,
+    extensions: axum::http::Extensions,
     Path((entity, project, run, name)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
+    crate::principal_from(&extensions)?
+        .require_project(&crate::project_slug(&entity, &project), trk_core::auth::ProjectAction::Write)?;
     let run = app.run(&entity, &project, &run).await?;
     app.store.save_file(run.id, &name, body.clone()).await?;
     if name.ends_with(".table.json")
@@ -100,8 +109,11 @@ pub async fn upload(
 
 pub async fn download(
     State(app): State<Shared>,
+    extensions: axum::http::Extensions,
     Path((entity, project, run, name)): Path<(String, String, String, String)>,
 ) -> Result<Response, Failure> {
+    crate::principal_from(&extensions)?
+        .require_project(&crate::project_slug(&entity, &project), trk_core::auth::ProjectAction::Read)?;
     let run = app.run(&entity, &project, &run).await?;
     let bytes = app.store.read_file(run.id, &name).await?;
     let kind = if name.ends_with(".json") || name.ends_with(".jsonl") {

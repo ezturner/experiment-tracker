@@ -22,6 +22,10 @@ use trk_core::{
     artifact::{
         ArtifactDetail, ArtifactSummary, ArtifactVersionId, BlobRecord, CreateArtifact, PatchArtifact, SweepRecord,
     },
+    auth::{
+        ApiKeyId, ApiKeyRecord, CreateUserRequest, PatchUserRequest, ProjectMembership, Role, SessionRecord, UserId,
+        UserRecord,
+    },
 };
 
 /// What other nodes changed.
@@ -767,8 +771,184 @@ impl RunStoreV4 for Catalog {
         self.write(|s| s.plan_bump_sweep_runs(project, &name)).await
     }
 
+    async fn upsert_oauth_user(
+        &self,
+        provider: &str,
+        sub: &str,
+        email: &str,
+        name: Option<String>,
+        picture: Option<String>,
+        default_role: Role,
+        promote_admin: bool,
+    ) -> Result<UserRecord> {
+        let (provider, sub, email) = (provider.to_owned(), sub.to_owned(), email.to_owned());
+        self.write(|s| {
+            s.plan_upsert_oauth_user(
+                &provider,
+                &sub,
+                &email,
+                name.clone(),
+                picture.clone(),
+                default_role,
+                promote_admin,
+            )
+        })
+        .await
+    }
+
+    async fn create_user(&self, req: &CreateUserRequest) -> Result<UserRecord> {
+        let req = req.clone();
+        self.write(|s| s.plan_create_user(&req)).await
+    }
+
+    async fn patch_user(&self, id: UserId, patch: &PatchUserRequest) -> Result<UserRecord> {
+        self.patch_user_guarded(id, patch, false).await
+    }
+
+    async fn patch_user_guarded(
+        &self,
+        id: UserId,
+        patch: &PatchUserRequest,
+        forbid_last_admin_removal: bool,
+    ) -> Result<UserRecord> {
+        let patch = patch.clone();
+        self.write(|s| s.plan_patch_user(id, &patch, forbid_last_admin_removal)).await
+    }
+
+    async fn get_user(&self, id: UserId) -> Result<UserRecord> {
+        self.find(|s| s.get_user(id)).await
+    }
+
+    async fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>> {
+        if let Some(u) = self.read(|s| Ok(s.get_user_by_email(email)))? {
+            return Ok(Some(u));
+        }
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.get_user_by_email(email)))
+    }
+
+    async fn list_users(&self) -> Result<Vec<UserRecord>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_users()))
+    }
+
+    async fn set_project_member(&self, project: &str, user_id: UserId, role: Role) -> Result<ProjectMembership> {
+        let project = project.to_owned();
+        self.write(|s| s.plan_set_project_member(&project, user_id, role)).await
+    }
+
+    async fn remove_project_member(&self, project: &str, user_id: UserId) -> Result<()> {
+        let project = project.to_owned();
+        self.write(|s| Ok(((), s.plan_remove_project_member(&project, user_id)?))).await
+    }
+
+    async fn list_project_members(&self, project: &str) -> Result<Vec<ProjectMembership>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_project_members(project)))
+    }
+
+    async fn user_memberships(&self, user_id: UserId) -> Result<Vec<ProjectMembership>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.user_memberships(user_id)))
+    }
+
+    async fn create_api_key(&self, key: &ApiKeyRecord) -> Result<ApiKeyRecord> {
+        let key = key.clone();
+        self.write(|s| s.plan_create_api_key(&key)).await
+    }
+
+    async fn revoke_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord> {
+        self.write(|s| s.plan_revoke_api_key(id)).await
+    }
+
+    async fn get_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord> {
+        self.find(|s| s.get_api_key(id)).await
+    }
+
+    async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRecord>> {
+        if let Some(k) = self.read(|s| Ok(s.find_api_key_by_hash(key_hash)))? {
+            return Ok(Some(k));
+        }
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.find_api_key_by_hash(key_hash)))
+    }
+
+    async fn list_api_keys(&self, user_id: Option<UserId>) -> Result<Vec<ApiKeyRecord>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_api_keys(user_id)))
+    }
+
+    async fn touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> Result<()> {
+        if !self.read(|s| Ok(s.needs_touch_api_key(id, at_ms)))? {
+            return Ok(());
+        }
+        self.write(|s| Ok(((), s.plan_touch_api_key(id, at_ms)))).await
+    }
+
+    async fn create_session(&self, session: &SessionRecord) -> Result<SessionRecord> {
+        let session = session.clone();
+        self.write(|s| s.plan_create_session(&session)).await
+    }
+
+    async fn find_session_by_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>> {
+        if let Some(sess) = self.read(|s| Ok(s.find_session_by_hash(token_hash)))? {
+            return Ok(Some(sess));
+        }
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.find_session_by_hash(token_hash)))
+    }
+
+    async fn get_session(&self, id: &str) -> Result<SessionRecord> {
+        self.find(|s| s.get_session(id)).await
+    }
+
+    async fn list_sessions(&self, user_id: Option<UserId>) -> Result<Vec<SessionRecord>> {
+        if self.inner.journal.shared() {
+            self.sync().await?;
+        }
+        self.read(|s| Ok(s.list_sessions(user_id)))
+    }
+
+    async fn revoke_session(&self, id: &str) -> Result<SessionRecord> {
+        let id = id.to_owned();
+        self.write(|s| s.plan_revoke_session(&id)).await
+    }
+
+    async fn touch_session(&self, id: &str, at_ms: i64) -> Result<()> {
+        if !self.read(|s| Ok(s.needs_touch_session(id, at_ms)))? {
+            return Ok(());
+        }
+        let id = id.to_owned();
+        self.write(|s| Ok(((), s.plan_touch_session(&id, at_ms)))).await
+    }
+
+    async fn prune_sessions(&self, before_ms: i64) -> Result<usize> {
+        if self.read(|s| Ok(s.count_prunable_sessions(before_ms)))? == 0 {
+            return Ok(0);
+        }
+        self.write(|s| Ok(s.plan_prune_sessions(before_ms))).await
+    }
+
     async fn ping(&self) -> Result<()> {
         self.inner.journal.ping().await
+    }
+
+    fn is_shared(&self) -> bool {
+        self.inner.journal.shared()
     }
 
     async fn run_row_patch(&self, run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
@@ -799,5 +979,95 @@ impl RunStoreV4 for Catalog {
 
     fn attach_events(&self, events: Arc<crate::events::EventBus>) {
         *self.inner.events.write() = Some(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use trk_core::auth::hash_secret;
+
+    struct ToggleFailJournal {
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Journal for ToggleFailJournal {
+        async fn commit(&self, _: Option<Turn>, _: Arc<Vec<Op>>) -> Result<()> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::Unavailable("injected journal failure".into()));
+            }
+            Ok(())
+        }
+        async fn ping(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_api_key_and_session_never_mutate_memory_on_journal_failure() {
+        let journal = Arc::new(ToggleFailJournal { fail: AtomicBool::new(false) });
+        struct Wrap(Arc<ToggleFailJournal>);
+        #[async_trait]
+        impl Journal for Wrap {
+            async fn commit(&self, t: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()> {
+                self.0.commit(t, ops).await
+            }
+            async fn ping(&self) -> Result<()> {
+                self.0.ping().await
+            }
+        }
+        let cat = Catalog::new(State::default(), Box::new(Wrap(journal.clone())));
+        let u = cat
+            .create_user(&CreateUserRequest {
+                email: "durability@lab.ai".into(),
+                name: None,
+                role: Role::Writer,
+                disabled: false,
+            })
+            .await
+            .unwrap();
+        let key = cat
+            .create_api_key(&ApiKeyRecord {
+                id: ApiKeyId(0),
+                user_id: u.id,
+                name: "k1".into(),
+                prefix: "trk_k_12345678".into(),
+                key_hash: hash_secret("trk_k_durability_test_1234567890"),
+                role: Role::Writer,
+                projects: vec![],
+                created_at: 1_000,
+                expires_at: None,
+                last_used_at: None,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        cat.create_session(&SessionRecord {
+            id: "sess_dur".into(),
+            user_id: u.id,
+            token_hash: hash_secret("trk_s_durability_test_1234567890"),
+            created_at: 1_000,
+            expires_at: 1_000_000,
+            last_seen_at: Some(1_000),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+        // Inject journal failure: touch must fail AND leave in-memory timestamps completely unchanged!
+        journal.fail.store(true, Ordering::Relaxed);
+        assert!(cat.touch_api_key(key.id, 100_000).await.is_err());
+        assert!(cat.touch_session("sess_dur", 100_000).await.is_err());
+        assert_eq!(cat.get_api_key(key.id).await.unwrap().last_used_at, None);
+        assert_eq!(cat.get_session("sess_dur").await.unwrap().last_seen_at, Some(1_000));
+
+        // Once journal recovers, the same timestamp is NOT suppressed by a stale debounce window.
+        journal.fail.store(false, Ordering::Relaxed);
+        cat.touch_api_key(key.id, 100_000).await.unwrap();
+        cat.touch_session("sess_dur", 100_000).await.unwrap();
+        assert_eq!(cat.get_api_key(key.id).await.unwrap().last_used_at, Some(100_000));
+        assert_eq!(cat.get_session("sess_dur").await.unwrap().last_seen_at, Some(100_000));
     }
 }

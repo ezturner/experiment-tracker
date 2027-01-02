@@ -30,6 +30,10 @@ use trk_core::{
         ArtifactRecord, ArtifactSummary, ArtifactVersionId, ArtifactVersionRecord, BlobRecord, CreateArtifact,
         PatchArtifact, SweepRecord, check_alias, check_blake3, check_content_type, manifest_digest,
     },
+    auth::{
+        ApiKeyId, ApiKeyRecord, CreateUserRequest, PatchUserRequest, ProjectMembership, Role, SessionRecord, UserId,
+        UserRecord, check_api_key_name, normalize_email, normalize_project_scopes,
+    },
     check_slug, check_step, check_text,
 };
 
@@ -112,6 +116,18 @@ pub enum Op {
     },
     ArtifactEdge(ArtifactEdge),
     Sweep(SweepRecord),
+    User(UserRecord),
+    ProjectMember(ProjectMembership),
+    ProjectMemberRemove {
+        project: String,
+        user_id: UserId,
+    },
+    ApiKey(ApiKeyRecord),
+    Session(SessionRecord),
+    /// Removes sessions that expired or were revoked at or before `before_ms`.
+    SessionPrune {
+        before_ms: i64,
+    },
 }
 
 /// What a new sample took the place of.
@@ -243,6 +259,14 @@ pub struct State {
     artifact_aliases: BTreeMap<(ArtifactId, String), ArtifactAlias>,
     artifact_edges: BTreeMap<(RunId, ArtifactVersionId, ArtifactEdgeDirection), ArtifactEdge>,
     sweeps: BTreeMap<(ProjectId, String), SweepRecord>,
+    users: BTreeMap<UserId, UserRecord>,
+    user_emails: HashMap<String, UserId>,
+    user_subs: HashMap<(String, String), UserId>,
+    project_members: BTreeMap<(String, UserId), ProjectMembership>,
+    api_keys: BTreeMap<ApiKeyId, ApiKeyRecord>,
+    api_key_hashes: HashMap<String, ApiKeyId>,
+    sessions: BTreeMap<String, SessionRecord>,
+    session_hashes: HashMap<String, String>,
     pub next: Next,
     changes: u64,
 }
@@ -266,6 +290,10 @@ pub struct Next {
     pub artifact_version: i64,
     #[serde(default = "one_i64")]
     pub sweep: i64,
+    #[serde(default = "one_i64")]
+    pub user: i64,
+    #[serde(default = "one_i64")]
+    pub api_key: i64,
 }
 impl Default for Next {
     fn default() -> Self {
@@ -279,6 +307,8 @@ impl Default for Next {
             artifact: 1,
             artifact_version: 1,
             sweep: 1,
+            user: 1,
+            api_key: 1,
         }
     }
 }
@@ -438,6 +468,8 @@ impl State {
                 next.artifact = next.artifact.max(n.artifact.max(1));
                 next.artifact_version = next.artifact_version.max(n.artifact_version.max(1));
                 next.sweep = next.sweep.max(n.sweep.max(1));
+                next.user = next.user.max(n.user.max(1));
+                next.api_key = next.api_key.max(n.api_key.max(1));
             }
             Op::Purge { runs } => {
                 let gone: HashSet<RunId> = runs.into_iter().collect();
@@ -496,6 +528,49 @@ impl State {
                 self.next.sweep = self.next.sweep.max(sw.id + 1);
                 self.sweeps.insert((sw.project, sw.name.clone()), sw);
             }
+            Op::User(u) => {
+                self.next.user = self.next.user.max(u.id.0 + 1);
+                if let Some(old) = self.users.get(&u.id) {
+                    if self.user_emails.get(&old.email) == Some(&u.id) {
+                        self.user_emails.remove(&old.email);
+                    }
+                    if let Some(sub) = &old.provider_sub {
+                        let key = (old.provider.clone(), sub.clone());
+                        if self.user_subs.get(&key) == Some(&u.id) {
+                            self.user_subs.remove(&key);
+                        }
+                    }
+                }
+                self.user_emails.insert(u.email.clone(), u.id);
+                if let Some(sub) = &u.provider_sub {
+                    self.user_subs.insert((u.provider.clone(), sub.clone()), u.id);
+                }
+                self.users.insert(u.id, u);
+            }
+            Op::ProjectMember(m) => {
+                self.project_members.insert((m.project.clone(), m.user_id), m);
+            }
+            Op::ProjectMemberRemove { project, user_id } => {
+                self.project_members.remove(&(project, user_id));
+            }
+            Op::ApiKey(k) => {
+                self.next.api_key = self.next.api_key.max(k.id.0 + 1);
+                self.api_key_hashes.insert(k.key_hash.clone(), k.id);
+                self.api_keys.insert(k.id, k);
+            }
+            Op::Session(sess) => {
+                self.session_hashes.insert(sess.token_hash.clone(), sess.id.clone());
+                self.sessions.insert(sess.id.clone(), sess);
+            }
+            Op::SessionPrune { before_ms } => {
+                self.sessions.retain(|_, s| {
+                    let drop = s.expires_at <= before_ms || s.revoked_at.is_some_and(|r| r <= before_ms);
+                    if drop && self.session_hashes.get(&s.token_hash).is_some_and(|id| id == &s.id) {
+                        self.session_hashes.remove(&s.token_hash);
+                    }
+                    !drop
+                });
+            }
         }
     }
 
@@ -535,6 +610,10 @@ impl State {
         ops.extend(self.artifact_aliases.values().cloned().map(Op::ArtifactAlias));
         ops.extend(self.artifact_edges.values().cloned().map(Op::ArtifactEdge));
         ops.extend(self.sweeps.values().cloned().map(Op::Sweep));
+        ops.extend(self.users.values().cloned().map(Op::User));
+        ops.extend(self.project_members.values().cloned().map(Op::ProjectMember));
+        ops.extend(self.api_keys.values().cloned().map(Op::ApiKey));
+        ops.extend(self.sessions.values().cloned().map(Op::Session));
         if self.next != Next::default() {
             ops.push(Op::Next(self.next));
         }
@@ -1843,6 +1922,309 @@ impl State {
         sw.run_count += 1;
         sw.updated_at = now_ms();
         Ok((sw.clone(), vec![Op::Sweep(sw)]))
+    }
+
+    // ------------------------------------------------------------------------------- auth & rbac
+
+    pub fn get_user(&self, id: UserId) -> Result<UserRecord> {
+        self.users.get(&id).cloned().ok_or_else(|| Error::NotFound(format!("user {id} not found")))
+    }
+
+    pub fn get_user_by_email(&self, email: &str) -> Option<UserRecord> {
+        let norm = email.trim().to_ascii_lowercase();
+        self.user_emails.get(&norm).and_then(|id| self.users.get(id)).cloned()
+    }
+
+    pub fn list_users(&self) -> Vec<UserRecord> {
+        self.users.values().cloned().collect()
+    }
+
+    pub fn plan_create_user(&mut self, req: &CreateUserRequest) -> Result<(UserRecord, Vec<Op>)> {
+        let email = normalize_email(&req.email)?;
+        if self.user_emails.contains_key(&email) {
+            return Err(Error::Conflict(format!("user '{email}' already exists")));
+        }
+        if let Some(name) = &req.name {
+            check_text("name", name, 256)?;
+        }
+        let now = now_ms();
+        let id = UserId(self.next.user);
+        self.next.user += 1;
+        let user = UserRecord {
+            id,
+            email,
+            name: req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            picture: None,
+            provider: "local".into(),
+            provider_sub: None,
+            role: req.role,
+            disabled: req.disabled,
+            created_at: now,
+            updated_at: now,
+            last_login_at: None,
+        };
+        Ok((user.clone(), vec![Op::User(user)]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_upsert_oauth_user(
+        &mut self,
+        provider: &str,
+        sub: &str,
+        email: &str,
+        name: Option<String>,
+        picture: Option<String>,
+        default_role: Role,
+        promote_admin: bool,
+    ) -> Result<(UserRecord, Vec<Op>)> {
+        let email = normalize_email(email)?;
+        if sub.trim().is_empty() {
+            return Err(Error::Invalid("oauth subject must not be empty".into()));
+        }
+        let now = now_ms();
+        let existing = self
+            .user_subs
+            .get(&(provider.to_owned(), sub.to_owned()))
+            .copied()
+            .or_else(|| self.user_emails.get(&email).copied());
+        let user = match existing.and_then(|id| self.users.get(&id).cloned()) {
+            Some(mut u) => {
+                if u.disabled {
+                    return Err(Error::Forbidden("user account is disabled".into()));
+                }
+                if let Some(existing_sub) = &u.provider_sub
+                    && (u.provider != provider || existing_sub != sub)
+                {
+                    return Err(Error::Conflict("email is already bound to a different OAuth identity".into()));
+                }
+                if let Some(&owner_id) = self.user_emails.get(&email)
+                    && owner_id != u.id
+                {
+                    return Err(Error::Conflict(format!("email '{email}' belongs to another user")));
+                }
+                u.email = email;
+                u.provider = provider.to_owned();
+                u.provider_sub = Some(sub.to_owned());
+                if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+                    u.name = Some(n);
+                }
+                if let Some(p) = picture.filter(|s| !s.trim().is_empty()) {
+                    u.picture = Some(p);
+                }
+                if promote_admin {
+                    u.role = Role::Admin;
+                }
+                u.updated_at = now;
+                u.last_login_at = Some(now);
+                u
+            }
+            None => {
+                let id = UserId(self.next.user);
+                self.next.user += 1;
+                UserRecord {
+                    id,
+                    email,
+                    name: name.filter(|s| !s.trim().is_empty()),
+                    picture: picture.filter(|s| !s.trim().is_empty()),
+                    provider: provider.to_owned(),
+                    provider_sub: Some(sub.to_owned()),
+                    role: if promote_admin { Role::Admin } else { default_role },
+                    disabled: false,
+                    created_at: now,
+                    updated_at: now,
+                    last_login_at: Some(now),
+                }
+            }
+        };
+        Ok((user.clone(), vec![Op::User(user)]))
+    }
+
+    pub fn plan_patch_user(
+        &self,
+        id: UserId,
+        patch: &PatchUserRequest,
+        forbid_last_admin_removal: bool,
+    ) -> Result<(UserRecord, Vec<Op>)> {
+        let mut user = self.get_user(id)?;
+        let was_active_admin = !user.disabled && user.role == Role::Admin;
+        if let Some(name) = &patch.name {
+            check_text("name", name, 256)?;
+            let trimmed = name.trim();
+            user.name = if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) };
+        }
+        if let Some(role) = patch.role {
+            user.role = role;
+        }
+        if let Some(disabled) = patch.disabled {
+            user.disabled = disabled;
+        }
+        let still_active_admin = !user.disabled && user.role == Role::Admin;
+        if forbid_last_admin_removal && was_active_admin && !still_active_admin {
+            let other_admins = self.users.values().any(|u| u.id != id && !u.disabled && u.role == Role::Admin);
+            if !other_admins {
+                return Err(Error::Conflict("cannot demote or disable the last active system admin".into()));
+            }
+        }
+        user.updated_at = now_ms();
+        Ok((user.clone(), vec![Op::User(user)]))
+    }
+
+    pub fn plan_set_project_member(
+        &self,
+        project: &str,
+        user_id: UserId,
+        role: Role,
+    ) -> Result<(ProjectMembership, Vec<Op>)> {
+        check_slug("project", project)?;
+        self.get_user(user_id)?;
+        let m = ProjectMembership { project: project.to_owned(), user_id, role, updated_at: now_ms() };
+        Ok((m.clone(), vec![Op::ProjectMember(m)]))
+    }
+
+    pub fn plan_remove_project_member(&self, project: &str, user_id: UserId) -> Result<Vec<Op>> {
+        check_slug("project", project)?;
+        if !self.project_members.contains_key(&(project.to_owned(), user_id)) {
+            return Err(Error::NotFound(format!("membership for user {user_id} in project '{project}' not found")));
+        }
+        Ok(vec![Op::ProjectMemberRemove { project: project.to_owned(), user_id }])
+    }
+
+    pub fn list_project_members(&self, project: &str) -> Vec<ProjectMembership> {
+        self.project_members.iter().filter(|((p, _), _)| p == project).map(|(_, m)| m.clone()).collect()
+    }
+
+    pub fn user_memberships(&self, user_id: UserId) -> Vec<ProjectMembership> {
+        self.project_members.iter().filter(|((_, u), _)| *u == user_id).map(|(_, m)| m.clone()).collect()
+    }
+
+    pub fn plan_create_api_key(&mut self, key: &ApiKeyRecord) -> Result<(ApiKeyRecord, Vec<Op>)> {
+        self.get_user(key.user_id)?;
+        let name = check_api_key_name(&key.name)?;
+        let projects = normalize_project_scopes(&key.projects)?;
+        if key.role == Role::None {
+            return Err(Error::Invalid("api key role must be viewer, writer, or admin".into()));
+        }
+        if self.api_key_hashes.contains_key(&key.key_hash) {
+            return Err(Error::Conflict("duplicate api key hash".into()));
+        }
+        let mut rec = key.clone();
+        rec.id = ApiKeyId(self.next.api_key);
+        self.next.api_key += 1;
+        rec.name = name;
+        rec.projects = projects;
+        Ok((rec.clone(), vec![Op::ApiKey(rec)]))
+    }
+
+    pub fn plan_revoke_api_key(&self, id: ApiKeyId) -> Result<(ApiKeyRecord, Vec<Op>)> {
+        let mut key = self.get_api_key(id)?;
+        if key.revoked_at.is_none() {
+            key.revoked_at = Some(now_ms());
+            return Ok((key.clone(), vec![Op::ApiKey(key)]));
+        }
+        Ok((key, vec![]))
+    }
+
+    pub fn get_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord> {
+        self.api_keys.get(&id).cloned().ok_or_else(|| Error::NotFound(format!("api key {id} not found")))
+    }
+
+    pub fn find_api_key_by_hash(&self, key_hash: &str) -> Option<ApiKeyRecord> {
+        self.api_key_hashes.get(key_hash).and_then(|id| self.api_keys.get(id)).cloned()
+    }
+
+    pub fn list_api_keys(&self, user_id: Option<UserId>) -> Vec<ApiKeyRecord> {
+        self.api_keys.values().filter(|k| user_id.is_none_or(|uid| k.user_id == uid)).cloned().collect()
+    }
+
+    /// Fast-path read check for debounced `last_used_at` update (skips revoked or recently touched keys).
+    pub fn needs_touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> bool {
+        self.api_keys.get(&id).is_some_and(|k| {
+            k.revoked_at.is_none() && k.last_used_at.is_none_or(|prev| at_ms.saturating_sub(prev) >= 60_000)
+        })
+    }
+
+    /// Plans a debounced `last_used_at` update from synced catalog state (never un-revokes a revoked key).
+    pub fn plan_touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> Vec<Op> {
+        let Some(key) = self.api_keys.get(&id) else {
+            return vec![];
+        };
+        if key.revoked_at.is_some() || key.last_used_at.is_some_and(|prev| at_ms.saturating_sub(prev) < 60_000) {
+            return vec![];
+        }
+        let mut updated = key.clone();
+        updated.last_used_at = Some(at_ms);
+        vec![Op::ApiKey(updated)]
+    }
+
+    pub fn plan_create_session(&self, session: &SessionRecord) -> Result<(SessionRecord, Vec<Op>)> {
+        self.get_user(session.user_id)?;
+        if session.id.is_empty() || session.token_hash.is_empty() {
+            return Err(Error::Invalid("session id and hash must not be empty".into()));
+        }
+        if self.sessions.contains_key(&session.id) || self.session_hashes.contains_key(&session.token_hash) {
+            return Err(Error::Conflict("duplicate session".into()));
+        }
+        let mut ops = vec![Op::Session(session.clone())];
+        // Piggyback retention pruning of sessions expired or revoked more than 24h ago so
+        // catalog memory, snapshots, and DB tables stay bounded automatically.
+        let prune_before = session.created_at.saturating_sub(86_400_000);
+        if self.count_prunable_sessions(prune_before) > 0 {
+            ops.push(Op::SessionPrune { before_ms: prune_before });
+        }
+        Ok((session.clone(), ops))
+    }
+
+    pub fn count_prunable_sessions(&self, before_ms: i64) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.expires_at <= before_ms || s.revoked_at.is_some_and(|r| r <= before_ms))
+            .count()
+    }
+
+    pub fn plan_prune_sessions(&self, before_ms: i64) -> (usize, Vec<Op>) {
+        let n = self.count_prunable_sessions(before_ms);
+        if n == 0 { (0, vec![]) } else { (n, vec![Op::SessionPrune { before_ms }]) }
+    }
+
+    pub fn find_session_by_hash(&self, token_hash: &str) -> Option<SessionRecord> {
+        self.session_hashes.get(token_hash).and_then(|id| self.sessions.get(id)).cloned()
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<SessionRecord> {
+        self.sessions.get(id).cloned().ok_or_else(|| Error::NotFound(format!("session '{id}' not found")))
+    }
+
+    pub fn list_sessions(&self, user_id: Option<UserId>) -> Vec<SessionRecord> {
+        self.sessions.values().filter(|s| user_id.is_none_or(|uid| s.user_id == uid)).cloned().collect()
+    }
+
+    pub fn plan_revoke_session(&self, id: &str) -> Result<(SessionRecord, Vec<Op>)> {
+        let mut sess = self.get_session(id)?;
+        if sess.revoked_at.is_none() {
+            sess.revoked_at = Some(now_ms());
+            return Ok((sess.clone(), vec![Op::Session(sess)]));
+        }
+        Ok((sess, vec![]))
+    }
+
+    /// Fast-path read check for debounced `last_seen_at` update (skips revoked or recently touched sessions).
+    pub fn needs_touch_session(&self, id: &str, at_ms: i64) -> bool {
+        self.sessions.get(id).is_some_and(|s| {
+            s.revoked_at.is_none() && s.last_seen_at.is_none_or(|prev| at_ms.saturating_sub(prev) >= 60_000)
+        })
+    }
+
+    /// Plans a debounced `last_seen_at` update from synced catalog state (never un-revokes a revoked session).
+    pub fn plan_touch_session(&self, id: &str, at_ms: i64) -> Vec<Op> {
+        let Some(sess) = self.sessions.get(id) else {
+            return vec![];
+        };
+        if sess.revoked_at.is_some() || sess.last_seen_at.is_some_and(|prev| at_ms.saturating_sub(prev) < 60_000) {
+            return vec![];
+        }
+        let mut updated = sess.clone();
+        updated.last_seen_at = Some(at_ms);
+        vec![Op::Session(updated)]
     }
 }
 

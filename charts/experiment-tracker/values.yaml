@@ -65,6 +65,21 @@ backends:
   blobs: ""
   nvmeCacheMiB: 0
 
+# Optional authentication, RBAC, and Google OAuth settings.
+# When auth.google.enabled is true, TRK_GOOGLE_CLIENT_ID and TRK_GOOGLE_CLIENT_SECRET
+# are loaded from existingSecret (along with optional TRK_AUTH_SECRET).
+auth:
+  required: false
+  publicUrl: ""
+  defaultRole: "viewer"
+  sessionTtlSecs: 604800
+  google:
+    enabled: false
+    redirectUri: ""
+    allowedDomains: []
+    allowedEmails: []
+    adminEmails: []
+
 # Internal Prometheus metrics listener on server pods (TRK_METRICS_LISTEN).
 metrics:
   enabled: false
@@ -110,7 +125,6 @@ extraEnv: []
 extraEnvFrom: []
 extraVolumes: []
 extraVolumeMounts: []
-
 resources:
   requests:
     cpu: 250m

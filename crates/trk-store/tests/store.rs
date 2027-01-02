@@ -2491,3 +2491,144 @@ async fn copy_store_preserves_fork_snapshot_when_parent_keeps_logging_and_overwr
     src.close().await.unwrap();
     dst.close().await.unwrap();
 }
+
+every_mode!(auth_catalog_persists_users_members_keys_and_sessions, env, {
+    use trk_core::auth::{
+        ApiKeyId, ApiKeyRecord, CreateUserRequest, PatchUserRequest, Role, SessionRecord, hash_secret,
+    };
+
+    let store = env.open().await;
+    // OAuth upsert creates user; second upsert with same (provider, sub) updates profile.
+    let u1 = store
+        .runs
+        .upsert_oauth_user(
+            "google",
+            "sub-1",
+            "Alice@Lab.AI",
+            Some("Alice".into()),
+            Some("https://example.com/a.png".into()),
+            Role::Viewer,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(u1.email, "alice@lab.ai");
+    assert_eq!(u1.role, Role::Viewer);
+
+    let u1b = store
+        .runs
+        .upsert_oauth_user("google", "sub-1", "alice@lab.ai", Some("Alice A".into()), None, Role::Viewer, true)
+        .await
+        .unwrap();
+    assert_eq!(u1b.id, u1.id);
+    assert_eq!(u1b.role, Role::Admin);
+    assert_eq!(u1b.name.as_deref(), Some("Alice A"));
+
+    let u2 = store
+        .runs
+        .create_user(&CreateUserRequest {
+            email: "bob@lab.ai".into(),
+            name: Some("Bob".into()),
+            role: Role::None,
+            disabled: false,
+        })
+        .await
+        .unwrap();
+    store.runs.set_project_member("proj-a", u2.id, Role::Writer).await.unwrap();
+    store.runs.set_project_member("proj-b", u2.id, Role::Viewer).await.unwrap();
+    store.runs.remove_project_member("proj-b", u2.id).await.unwrap();
+
+    let key_hash = hash_secret("trk_k_test_secret_1234567890");
+    let key = store
+        .runs
+        .create_api_key(&ApiKeyRecord {
+            id: ApiKeyId(0),
+            user_id: u2.id,
+            name: "ci".into(),
+            prefix: "trk_k_test_sec".into(),
+            key_hash: key_hash.clone(),
+            role: Role::Writer,
+            projects: vec!["proj-a".into()],
+            created_at: 1000,
+            expires_at: Some(9_000_000_000_000),
+            last_used_at: None,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let sess_hash = hash_secret("trk_s_test_session_1234567890");
+    store
+        .runs
+        .create_session(&SessionRecord {
+            id: "sess_test1".into(),
+            user_id: u1.id,
+            token_hash: sess_hash.clone(),
+            created_at: 1000,
+            expires_at: 9_000_000_000_000,
+            last_seen_at: Some(1000),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    store.close().await.unwrap();
+    drop(store);
+
+    // Reopen from durable storage (`file`, `sqlite`, or `local` PostgreSQL) and verify everything survived!
+    let reopened = env.open().await;
+    let users = reopened.runs.list_users().await.unwrap();
+    assert_eq!(users.len(), 2);
+    let got_u1 = reopened.runs.get_user_by_email("ALICE@lab.ai").await.unwrap().unwrap();
+    assert_eq!(got_u1.role, Role::Admin);
+    assert_eq!(got_u1.provider_sub.as_deref(), Some("sub-1"));
+
+    let members = reopened.runs.user_memberships(u2.id).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!((members[0].project.as_str(), members[0].role), ("proj-a", Role::Writer));
+
+    let got_key = reopened.runs.find_api_key_by_hash(&key_hash).await.unwrap().unwrap();
+    assert_eq!(got_key.id, key.id);
+    assert_eq!(got_key.projects, vec!["proj-a".to_owned()]);
+
+    let got_sess = reopened.runs.find_session_by_hash(&sess_hash).await.unwrap().unwrap();
+    assert_eq!(got_sess.id, "sess_test1");
+    assert_eq!(got_sess.user_id, u1.id);
+
+    // Revoke key & session and disable user, then verify durability across another reopen.
+    reopened.runs.revoke_api_key(key.id).await.unwrap();
+    reopened.runs.revoke_session("sess_test1").await.unwrap();
+    reopened.runs.patch_user(u2.id, &PatchUserRequest { disabled: Some(true), ..Default::default() }).await.unwrap();
+    reopened.close().await.unwrap();
+    drop(reopened);
+
+    let final_store = env.open().await;
+    assert!(final_store.runs.find_api_key_by_hash(&key_hash).await.unwrap().unwrap().revoked_at.is_some());
+    assert!(final_store.runs.find_session_by_hash(&sess_hash).await.unwrap().unwrap().revoked_at.is_some());
+    assert!(final_store.runs.get_user(u2.id).await.unwrap().disabled);
+
+    // Create an expired session, prune expired/revoked sessions, and verify pruning survives reopen.
+    let expired_hash = hash_secret("trk_s_expired_session_1234567890");
+    final_store
+        .runs
+        .create_session(&SessionRecord {
+            id: "sess_expired".into(),
+            user_id: u1.id,
+            token_hash: expired_hash.clone(),
+            created_at: 100,
+            expires_at: 500,
+            last_seen_at: Some(100),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let pruned = final_store.runs.prune_sessions(1_000).await.unwrap();
+    assert_eq!(pruned, 1);
+    assert!(final_store.runs.find_session_by_hash(&expired_hash).await.unwrap().is_none());
+    final_store.close().await.unwrap();
+    drop(final_store);
+
+    let after_prune = env.open().await;
+    assert!(after_prune.runs.find_session_by_hash(&expired_hash).await.unwrap().is_none());
+    after_prune.close().await.unwrap();
+});

@@ -35,13 +35,13 @@ enum Command {
     Serve {
         #[command(flatten)]
         store: StoreArgs,
-        /// Anything but a loopback address needs --token.
+        /// Anything but a loopback address needs --token, Google OAuth, or --auth-required.
         #[arg(long, env = "TRK_LISTEN", default_value = "127.0.0.1:8080")]
         listen: std::net::SocketAddr,
         /// Dedicated internal Prometheus scrape listener (serves only `GET /metrics`).
         #[arg(long, env = "TRK_METRICS_LISTEN")]
         metrics_listen: Option<std::net::SocketAddr>,
-        /// Also expose `GET /metrics` on the main `--listen` port (protected by `--token` when set).
+        /// Also expose `GET /metrics` on the main `--listen` port (requires admin auth when auth is enabled).
         #[arg(
             long,
             env = "TRK_METRICS",
@@ -49,9 +49,45 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         expose_metrics: bool,
-        /// Require the given token in the HTTP Authorization header.
+        /// Require the given static admin token in the HTTP Authorization header.
         #[arg(long, env = "TRK_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Require authentication (API keys / sessions / OAuth) even on loopback without --token.
+        #[arg(long, env = "TRK_AUTH_REQUIRED")]
+        auth_required: bool,
+        /// Shared secret for signing OAuth state cookies and blob upload tokens across cluster replicas.
+        #[arg(long, env = "TRK_AUTH_SECRET", hide_env_values = true)]
+        auth_secret: Option<String>,
+        /// Canonical external server origin (e.g. https://trk.example.com) for OAuth callbacks & cookies.
+        #[arg(long, env = "TRK_PUBLIC_URL")]
+        public_url: Option<String>,
+        /// Default role for newly provisioned OAuth users (none, viewer, writer).
+        #[arg(long, env = "TRK_AUTH_DEFAULT_ROLE", default_value = "viewer")]
+        auth_default_role: String,
+        /// Interactive session lifetime in seconds.
+        #[arg(long, env = "TRK_AUTH_SESSION_TTL_SECS", default_value_t = 7 * 24 * 3600)]
+        auth_session_ttl_secs: u64,
+        /// Override `Secure` attribute on auth cookies (defaults to auto-detect from HTTPS / public URL).
+        #[arg(long, env = "TRK_AUTH_COOKIE_SECURE")]
+        auth_cookie_secure: Option<bool>,
+        /// Google OAuth 2.0 Client ID (enables Sign in with Google when paired with --google-client-secret).
+        #[arg(long, env = "TRK_GOOGLE_CLIENT_ID")]
+        google_client_id: Option<String>,
+        /// Google OAuth 2.0 Client Secret.
+        #[arg(long, env = "TRK_GOOGLE_CLIENT_SECRET", hide_env_values = true)]
+        google_client_secret: Option<String>,
+        /// Explicit Google OAuth callback URL (defaults to <public-url>/v1/auth/google/callback).
+        #[arg(long, env = "TRK_GOOGLE_REDIRECT_URI")]
+        google_redirect_uri: Option<String>,
+        /// Comma-separated allowed Google email domains (e.g. company.com,lab.org).
+        #[arg(long, env = "TRK_GOOGLE_ALLOWED_DOMAINS", value_delimiter = ',')]
+        google_allowed_domains: Vec<String>,
+        /// Comma-separated allowed Google email addresses.
+        #[arg(long, env = "TRK_GOOGLE_ALLOWED_EMAILS", value_delimiter = ',')]
+        google_allowed_emails: Vec<String>,
+        /// Comma-separated Google emails automatically promoted to system admin on sign-in.
+        #[arg(long, env = "TRK_GOOGLE_ADMIN_EMAILS", value_delimiter = ',')]
+        google_admin_emails: Vec<String>,
         /// Directory with the built web UI.
         #[arg(long, env = "TRK_WEB_DIR")]
         web_dir: Option<PathBuf>,
@@ -61,6 +97,11 @@ enum Command {
         /// Perfetto to open traces in, for networks where the public one is out of reach.
         #[arg(long, env = "TRK_PERFETTO_URL", default_value = trk_server::PERFETTO)]
         perfetto_url: String,
+    },
+    /// Manage users, roles, and API keys directly in a store.
+    Auth {
+        #[command(subcommand)]
+        what: AuthCommand,
     },
     /// Ask a store with SQL, or check the health of a run. Reads only, also next to a running server.
     ///
@@ -115,6 +156,55 @@ enum Command {
     },
     /// Import real GPU profiler traces (torch.profiler/kineto, JAX/XLA xprof, TraceML, nsys stats) into a run.
     ImportTrace(import::ImportTrace),
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Create a user (or pre-provision an email before first Google sign-in).
+    CreateUser {
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "viewer")]
+        role: String,
+    },
+    /// Update a user's global role or grant a per-project role.
+    SetRole {
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        role: String,
+        /// Optional project slug; omits to set global role.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Mint a scoped API key for a user (prints the secret once).
+    CreateKey {
+        #[command(flatten)]
+        store: StoreArgs,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "writer")]
+        role: String,
+        /// Optional comma-separated list of project slugs this key may access.
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        /// Optional expiration in days.
+        #[arg(long)]
+        expires_days: Option<u64>,
+    },
+    /// List users in the store.
+    ListUsers {
+        #[command(flatten)]
+        store: StoreArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -323,8 +413,59 @@ fn mib(bytes: u64) -> String {
 /// Returns the process exit code (`ExitCode::FAILURE` for completed checks that found problems).
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Serve { store, listen, metrics_listen, expose_metrics, token, web_dir, cors_origin, perfetto_url } => {
+        Command::Serve {
+            store,
+            listen,
+            metrics_listen,
+            expose_metrics,
+            token,
+            auth_required,
+            auth_secret,
+            public_url,
+            auth_default_role,
+            auth_session_ttl_secs,
+            auth_cookie_secure,
+            google_client_id,
+            google_client_secret,
+            google_redirect_uri,
+            google_allowed_domains,
+            google_allowed_emails,
+            google_admin_emails,
+            web_dir,
+            cors_origin,
+            perfetto_url,
+        } => {
             let perfetto = perfetto_url.trim_end_matches('/').to_owned();
+            let default_role = trk_core::auth::Role::parse(&auth_default_role)?;
+            let google = match (google_client_id, google_client_secret) {
+                (Some(client_id), Some(client_secret)) => Some(trk_server::GoogleOAuthConfig {
+                    redirect_uri: google_redirect_uri,
+                    allowed_domains: google_allowed_domains.into_iter().filter(|s| !s.trim().is_empty()).collect(),
+                    allowed_emails: google_allowed_emails.into_iter().filter(|s| !s.trim().is_empty()).collect(),
+                    admin_emails: google_admin_emails.into_iter().filter(|s| !s.trim().is_empty()).collect(),
+                    ..trk_server::GoogleOAuthConfig::new(client_id, client_secret)
+                }),
+                (Some(_), None) => {
+                    return Err(trk_core::Error::invalid(
+                        "--google-client-id requires --google-client-secret (TRK_GOOGLE_CLIENT_SECRET)",
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(trk_core::Error::invalid(
+                        "--google-client-secret requires --google-client-id (TRK_GOOGLE_CLIENT_ID)",
+                    ));
+                }
+                (None, None) => None,
+            };
+            let auth = trk_server::AuthConfig {
+                required: auth_required,
+                google,
+                public_url: public_url.map(|u| u.trim_end_matches('/').to_owned()),
+                secret: auth_secret,
+                default_role,
+                session_ttl_secs: auth_session_ttl_secs,
+                cookie_secure: auth_cookie_secure,
+            };
             let mut options = trk_server::Options {
                 listen,
                 metrics_listen,
@@ -334,6 +475,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 cors_origin,
                 perfetto,
                 sql: store.sql_config()?,
+                auth,
                 ..trk_server::Options::default()
             };
             if store.no_cache {
@@ -341,6 +483,105 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             trk_server::serve(store.config()?, options).await?;
         }
+        Command::Auth { what } => match what {
+            AuthCommand::CreateUser { store, email, name, role } => {
+                let role = trk_core::auth::Role::parse(&role)?;
+                let cfg = StoreConfig { background: false, ..store.config()? };
+                let st = Store::open(cfg).await?;
+                let user = st
+                    .runs
+                    .create_user(&trk_core::auth::CreateUserRequest { email, name, role, disabled: false })
+                    .await?;
+                st.close().await?;
+                say!("created user #{} {} (role={})", user.id, user.email, user.role);
+            }
+            AuthCommand::SetRole { store, email, role, project } => {
+                let role = trk_core::auth::Role::parse(&role)?;
+                let cfg = StoreConfig { background: false, ..store.config()? };
+                let st = Store::open(cfg).await?;
+                let user = st
+                    .runs
+                    .get_user_by_email(&email)
+                    .await?
+                    .ok_or_else(|| trk_core::Error::NotFound(format!("user '{email}' not found")))?;
+                if let Some(proj) = project {
+                    let m = st.runs.set_project_member(&proj, user.id, role).await?;
+                    say!("set {} role on project '{}' to {}", user.email, m.project, m.role);
+                } else {
+                    let updated = st
+                        .runs
+                        .patch_user(
+                            user.id,
+                            &trk_core::auth::PatchUserRequest { role: Some(role), ..Default::default() },
+                        )
+                        .await?;
+                    say!("set {} global role to {}", updated.email, updated.role);
+                }
+                st.close().await?;
+            }
+            AuthCommand::CreateKey { store, email, name, role, projects, expires_days } => {
+                let role = trk_core::auth::Role::parse(&role)?;
+                let projects: Vec<String> = projects.into_iter().filter(|s| !s.trim().is_empty()).collect();
+                let cfg = StoreConfig { background: false, ..store.config()? };
+                let st = Store::open(cfg).await?;
+                let user = st
+                    .runs
+                    .get_user_by_email(&email)
+                    .await?
+                    .ok_or_else(|| trk_core::Error::NotFound(format!("user '{email}' not found")))?;
+                if user.disabled {
+                    return Err(trk_core::Error::Forbidden(format!(
+                        "cannot create API key for disabled user '{}'",
+                        user.email
+                    )));
+                }
+                let (raw, prefix, key_hash) = trk_server::auth::mint_api_key()?;
+                let now = trk_store::now_ms();
+                let expires_at = expires_days
+                    .map(|days| {
+                        let secs = days
+                            .checked_mul(86_400)
+                            .ok_or_else(|| trk_core::Error::Invalid("API key expiration overflow".into()))?;
+                        trk_core::auth::compute_api_key_expiry(now, secs)
+                    })
+                    .transpose()?;
+                let rec = st
+                    .runs
+                    .create_api_key(&trk_core::auth::ApiKeyRecord {
+                        id: trk_core::auth::ApiKeyId(0),
+                        user_id: user.id,
+                        name,
+                        prefix,
+                        key_hash,
+                        role,
+                        projects,
+                        created_at: now,
+                        expires_at,
+                        last_used_at: None,
+                        revoked_at: None,
+                    })
+                    .await?;
+                st.close().await?;
+                say!(
+                    "created api key #{} '{}' ({}…) for {} (role={})",
+                    rec.id,
+                    rec.name,
+                    rec.prefix,
+                    user.email,
+                    rec.role
+                );
+                say!("{raw}");
+            }
+            AuthCommand::ListUsers { store } => {
+                let cfg = StoreConfig { read_only: true, background: false, ..store.config()? };
+                let st = Store::open(cfg).await?;
+                let users = st.runs.list_users().await?;
+                for u in users {
+                    let state = if u.disabled { "disabled" } else { "active" };
+                    say!("{}\t{}\t{}\t{}\t{}", u.id, u.email, u.role, u.provider, state);
+                }
+            }
+        },
         Command::Query(q) => {
             return Ok(if query::run(q).await? { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }

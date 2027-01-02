@@ -398,6 +398,38 @@ class ChartTest(unittest.TestCase):
         env = {item["name"]: item for item in by_key["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertNotIn("TRK_DATABASE_URL", env)
 
+    def test_google_oauth_and_auth_wiring(self):
+        objects = render(
+            "cluster",
+            "--set", "auth.required=true",
+            "--set", "auth.publicUrl=https://trk.example.com",
+            "--set", "auth.defaultRole=none",
+            "--set", "auth.google.enabled=true",
+            "--set", "auth.google.allowedDomains={example.com,lab.org}",
+            "--set", "auth.google.adminEmails={admin@example.com}",
+        )
+        env = {
+            item["name"]: item
+            for item in objects["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(env["TRK_AUTH_REQUIRED"]["value"], "true")
+        self.assertEqual(env["TRK_PUBLIC_URL"]["value"], "https://trk.example.com")
+        self.assertEqual(env["TRK_AUTH_DEFAULT_ROLE"]["value"], "none")
+        self.assertEqual(env["TRK_GOOGLE_ALLOWED_DOMAINS"]["value"], "example.com,lab.org")
+        self.assertEqual(env["TRK_GOOGLE_ADMIN_EMAILS"]["value"], "admin@example.com")
+        self.assertIn("secretKeyRef", env["TRK_GOOGLE_CLIENT_ID"]["valueFrom"])
+        self.assertIn("secretKeyRef", env["TRK_GOOGLE_CLIENT_SECRET"]["valueFrom"])
+        self.assertTrue(env["TRK_AUTH_SECRET"]["valueFrom"]["secretKeyRef"]["optional"])
+        # Google-only deployments must allow omitting TRK_TOKEN from the Secret.
+        self.assertTrue(env["TRK_TOKEN"]["valueFrom"]["secretKeyRef"]["optional"])
+
+        # Default static-token profiles keep TRK_TOKEN required (no optional: true).
+        default_env = {
+            item["name"]: item
+            for item in render("cluster")["StatefulSet", "tracker"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertNotIn("optional", default_env["TRK_TOKEN"]["valueFrom"]["secretKeyRef"])
+
     def test_unsafe_settings_are_rejected(self):
         for settings in (
             "mode=file,replicaCount=2",

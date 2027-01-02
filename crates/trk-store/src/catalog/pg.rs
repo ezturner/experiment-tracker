@@ -27,10 +27,11 @@ use trk_core::{
         ArtifactAlias, ArtifactEdge, ArtifactEdgeDirection, ArtifactId, ArtifactKind, ArtifactRecord,
         ArtifactVersionId, ArtifactVersionRecord, BlobRecord, SweepRecord,
     },
+    auth::{ApiKeyId, ApiKeyRecord, ProjectMembership, Role, SessionRecord, UserId, UserRecord},
 };
 
 /// Versioned, forward-only.
-const MIGRATIONS: [(i32, &str); 7] = [
+const MIGRATIONS: [(i32, &str); 8] = [
     (1, include_str!("schema.sql")),
     (2, include_str!("schema2.sql")),
     (3, include_str!("schema3.sql")),
@@ -38,6 +39,7 @@ const MIGRATIONS: [(i32, &str); 7] = [
     (5, include_str!("schema5.sql")),
     (6, include_str!("schema6.sql")),
     (7, include_str!("schema7.sql")),
+    (8, include_str!("schema8.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x74726b5f6d696772;
 
@@ -576,6 +578,81 @@ pub(crate) async fn write_ops(tx: &mut PgConnection, ops: &[Op]) -> Result<()> {
         "created_at": "bigint" => |sw| sw.created_at,
         "updated_at": "bigint" => |sw| sw.updated_at,
     });
+    upsert!(tx, latest(pick!(ops, User), |u| u.id), "trk_users", "user_id", {
+        "user_id": "bigint" => |u| u.id.0,
+        "email": "text" => |u| u.email.as_str(),
+        "name": "text" => |u| u.name.as_deref(),
+        "picture": "text" => |u| u.picture.as_deref(),
+        "provider": "text" => |u| u.provider.as_str(),
+        "provider_sub": "text" => |u| u.provider_sub.as_deref(),
+        "role": "text" => |u| u.role.as_str(),
+        "disabled": "bool" => |u| u.disabled,
+        "created_at": "bigint" => |u| u.created_at,
+        "updated_at": "bigint" => |u| u.updated_at,
+        "last_login_at": "bigint" => |u| u.last_login_at,
+    });
+    let mut final_members: BTreeMap<(&str, UserId), Option<&ProjectMembership>> = BTreeMap::new();
+    for op in ops {
+        match op {
+            Op::ProjectMember(m) => {
+                final_members.insert((m.project.as_str(), m.user_id), Some(m));
+            }
+            Op::ProjectMemberRemove { project, user_id } => {
+                final_members.insert((project.as_str(), *user_id), None);
+            }
+            _ => {}
+        }
+    }
+    let upsert_members: Vec<&ProjectMembership> = final_members.values().filter_map(|v| *v).collect();
+    upsert!(tx, upsert_members, "trk_project_members", "project, user_id", {
+        "project": "text" => |m| m.project.as_str(),
+        "user_id": "bigint" => |m| m.user_id.0,
+        "role": "text" => |m| m.role.as_str(),
+        "updated_at": "bigint" => |m| m.updated_at,
+    });
+    for ((project, user_id), state) in final_members {
+        if state.is_none() {
+            sqlx::query("DELETE FROM trk_project_members WHERE project = $1 AND user_id = $2")
+                .bind(project)
+                .bind(user_id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+    }
+    upsert!(tx, latest(pick!(ops, ApiKey), |k| k.id), "trk_api_keys", "api_key_id", {
+        "api_key_id": "bigint" => |k| k.id.0,
+        "user_id": "bigint" => |k| k.user_id.0,
+        "name": "text" => |k| k.name.as_str(),
+        "prefix": "text" => |k| k.prefix.as_str(),
+        "key_hash": "text" => |k| k.key_hash.as_str(),
+        "role": "text" => |k| k.role.as_str(),
+        "projects": "jsonb" => |k| json(&k.projects),
+        "created_at": "bigint" => |k| k.created_at,
+        "expires_at": "bigint" => |k| k.expires_at,
+        "last_used_at": "bigint" => |k| k.last_used_at,
+        "revoked_at": "bigint" => |k| k.revoked_at,
+    });
+    upsert!(tx, latest(pick!(ops, Session), |sess| sess.id.clone()), "trk_sessions", "session_id", {
+        "session_id": "text" => |sess| sess.id.as_str(),
+        "user_id": "bigint" => |sess| sess.user_id.0,
+        "token_hash": "text" => |sess| sess.token_hash.as_str(),
+        "created_at": "bigint" => |sess| sess.created_at,
+        "expires_at": "bigint" => |sess| sess.expires_at,
+        "last_seen_at": "bigint" => |sess| sess.last_seen_at,
+        "revoked_at": "bigint" => |sess| sess.revoked_at,
+    });
+    for op in ops {
+        if let Op::SessionPrune { before_ms } = op {
+            sqlx::query(
+                "DELETE FROM trk_sessions WHERE expires_at <= $1 OR (revoked_at IS NOT NULL AND revoked_at <= $1)",
+            )
+            .bind(before_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+    }
     for op in ops {
         if let Op::Sample { runs, ours } = op {
             let runs: Vec<i64> = runs.iter().map(|r| r.0).collect();
@@ -961,6 +1038,76 @@ pub(crate) async fn read_state(conn: &mut PgConnection) -> Result<State> {
                 run_count: col(r, "run_count")?,
                 created_at: col(r, "created_at")?,
                 updated_at: col(r, "updated_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+    }
+    // Migration 8 tables: authn/z (absent only when opening a pre-v8 catalog read-only).
+    let has_v8: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'trk_users')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)?;
+    if has_v8 {
+        each(conn, "SELECT * FROM trk_users ORDER BY user_id", |r| {
+            let role_s: &str = col(r, "role")?;
+            s.apply(Op::User(UserRecord {
+                id: UserId(col(r, "user_id")?),
+                email: col(r, "email")?,
+                name: col(r, "name")?,
+                picture: col(r, "picture")?,
+                provider: col(r, "provider")?,
+                provider_sub: col(r, "provider_sub")?,
+                role: Role::parse(role_s).map_err(|_| Error::Corrupt(format!("user role '{role_s}'")))?,
+                disabled: col(r, "disabled")?,
+                created_at: col(r, "created_at")?,
+                updated_at: col(r, "updated_at")?,
+                last_login_at: col(r, "last_login_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_project_members", |r| {
+            let role_s: &str = col(r, "role")?;
+            s.apply(Op::ProjectMember(ProjectMembership {
+                project: col(r, "project")?,
+                user_id: UserId(col(r, "user_id")?),
+                role: Role::parse(role_s).map_err(|_| Error::Corrupt(format!("member role '{role_s}'")))?,
+                updated_at: col(r, "updated_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_api_keys ORDER BY api_key_id", |r| {
+            let role_s: &str = col(r, "role")?;
+            s.apply(Op::ApiKey(ApiKeyRecord {
+                id: ApiKeyId(col(r, "api_key_id")?),
+                user_id: UserId(col(r, "user_id")?),
+                name: col(r, "name")?,
+                prefix: col(r, "prefix")?,
+                key_hash: col(r, "key_hash")?,
+                role: Role::parse(role_s).map_err(|_| Error::Corrupt(format!("api key role '{role_s}'")))?,
+                projects: doc(r, "projects")?,
+                created_at: col(r, "created_at")?,
+                expires_at: col(r, "expires_at")?,
+                last_used_at: col(r, "last_used_at")?,
+                revoked_at: col(r, "revoked_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_sessions", |r| {
+            s.apply(Op::Session(SessionRecord {
+                id: col(r, "session_id")?,
+                user_id: UserId(col(r, "user_id")?),
+                token_hash: col(r, "token_hash")?,
+                created_at: col(r, "created_at")?,
+                expires_at: col(r, "expires_at")?,
+                last_seen_at: col(r, "last_seen_at")?,
+                revoked_at: col(r, "revoked_at")?,
             }));
             Ok(())
         })

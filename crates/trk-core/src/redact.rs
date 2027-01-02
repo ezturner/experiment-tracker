@@ -22,7 +22,7 @@ fn is_secret_key(key: &str) -> bool {
 }
 
 fn is_secret_value(word: &str) -> bool {
-    const PREFIXES: [(&str, usize); 10] = [
+    const PREFIXES: [(&str, usize); 12] = [
         ("hf_", 20),
         ("ghp_", 20),
         ("gho_", 20),
@@ -33,6 +33,8 @@ fn is_secret_value(word: &str) -> bool {
         ("ASIA", 20),
         ("xoxb-", 20),
         ("glpat-", 20),
+        ("trk_k_", 20),
+        ("trk_s_", 20),
     ];
     // Versioned API credentials use a short provider name followed by a version and payload.
     let versioned = word.len() >= 20

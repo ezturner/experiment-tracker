@@ -27,9 +27,10 @@ use trk_core::{
         ArtifactAlias, ArtifactEdge, ArtifactEdgeDirection, ArtifactId, ArtifactKind, ArtifactRecord,
         ArtifactVersionId, ArtifactVersionRecord, BlobRecord, SweepRecord,
     },
+    auth::{ApiKeyId, ApiKeyRecord, ProjectMembership, Role, SessionRecord, UserId, UserRecord},
 };
 
-const MIGRATIONS: [(i32, &str); 1] = [(1, include_str!("schema_sqlite.sql"))];
+const MIGRATIONS: [(i32, &str); 2] = [(1, include_str!("schema_sqlite.sql")), (2, include_str!("schema_sqlite2.sql"))];
 
 fn db(e: sqlx::Error) -> Error {
     tracing::error!("sqlite: {e}");
@@ -789,6 +790,131 @@ async fn write_ops(tx: &mut SqliteConnection, ops: &[Op]) -> Result<()> {
         qb.build().execute(&mut *tx).await.map_err(db)?;
     }
 
+    let users = latest(pick!(ops, User), |u| u.id);
+    for chunk in users.chunks((MAX_BIND_VARS / 11).max(1)) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO trk_users (user_id, email, name, picture, provider, provider_sub, role, disabled, \
+             created_at, updated_at, last_login_at) ",
+        );
+        qb.push_values(chunk, |mut b, u| {
+            b.push_bind(u.id.0)
+                .push_bind(&u.email)
+                .push_bind(u.name.as_deref())
+                .push_bind(u.picture.as_deref())
+                .push_bind(&u.provider)
+                .push_bind(u.provider_sub.as_deref())
+                .push_bind(u.role.as_str())
+                .push_bind(i32::from(u.disabled))
+                .push_bind(u.created_at)
+                .push_bind(u.updated_at)
+                .push_bind(u.last_login_at);
+        });
+        qb.push(
+            " ON CONFLICT(user_id) DO UPDATE SET email=excluded.email, name=excluded.name, picture=excluded.picture, \
+             provider=excluded.provider, provider_sub=excluded.provider_sub, role=excluded.role, \
+             disabled=excluded.disabled, created_at=excluded.created_at, updated_at=excluded.updated_at, \
+             last_login_at=excluded.last_login_at",
+        );
+        qb.build().execute(&mut *tx).await.map_err(db)?;
+    }
+
+    let mut final_members: std::collections::BTreeMap<(&str, UserId), Option<&ProjectMembership>> =
+        std::collections::BTreeMap::new();
+    for op in ops {
+        match op {
+            Op::ProjectMember(m) => {
+                final_members.insert((m.project.as_str(), m.user_id), Some(m));
+            }
+            Op::ProjectMemberRemove { project, user_id } => {
+                final_members.insert((project.as_str(), *user_id), None);
+            }
+            _ => {}
+        }
+    }
+    let members: Vec<&ProjectMembership> = final_members.values().filter_map(|v| *v).collect();
+    for chunk in members.chunks((MAX_BIND_VARS / 4).max(1)) {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("INSERT INTO trk_project_members (project, user_id, role, updated_at) ");
+        qb.push_values(chunk, |mut b, m| {
+            b.push_bind(&m.project).push_bind(m.user_id.0).push_bind(m.role.as_str()).push_bind(m.updated_at);
+        });
+        qb.push(" ON CONFLICT(project, user_id) DO UPDATE SET role=excluded.role, updated_at=excluded.updated_at");
+        qb.build().execute(&mut *tx).await.map_err(db)?;
+    }
+    for ((project, user_id), state) in final_members {
+        if state.is_none() {
+            sqlx::query("DELETE FROM trk_project_members WHERE project = ? AND user_id = ?")
+                .bind(project)
+                .bind(user_id.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+    }
+
+    let api_keys = latest(pick!(ops, ApiKey), |k| k.id);
+    for chunk in api_keys.chunks((MAX_BIND_VARS / 11).max(1)) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO trk_api_keys (api_key_id, user_id, name, prefix, key_hash, role, projects, created_at, \
+             expires_at, last_used_at, revoked_at) ",
+        );
+        qb.push_values(chunk, |mut b, k| {
+            b.push_bind(k.id.0)
+                .push_bind(k.user_id.0)
+                .push_bind(&k.name)
+                .push_bind(&k.prefix)
+                .push_bind(&k.key_hash)
+                .push_bind(k.role.as_str())
+                .push_bind(json(&k.projects))
+                .push_bind(k.created_at)
+                .push_bind(k.expires_at)
+                .push_bind(k.last_used_at)
+                .push_bind(k.revoked_at);
+        });
+        qb.push(
+            " ON CONFLICT(api_key_id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, \
+             prefix=excluded.prefix, key_hash=excluded.key_hash, role=excluded.role, projects=excluded.projects, \
+             created_at=excluded.created_at, expires_at=excluded.expires_at, last_used_at=excluded.last_used_at, \
+             revoked_at=excluded.revoked_at",
+        );
+        qb.build().execute(&mut *tx).await.map_err(db)?;
+    }
+
+    let sessions = latest(pick!(ops, Session), |sess| sess.id.clone());
+    for chunk in sessions.chunks((MAX_BIND_VARS / 7).max(1)) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO trk_sessions (session_id, user_id, token_hash, created_at, expires_at, last_seen_at, \
+             revoked_at) ",
+        );
+        qb.push_values(chunk, |mut b, sess| {
+            b.push_bind(&sess.id)
+                .push_bind(sess.user_id.0)
+                .push_bind(&sess.token_hash)
+                .push_bind(sess.created_at)
+                .push_bind(sess.expires_at)
+                .push_bind(sess.last_seen_at)
+                .push_bind(sess.revoked_at);
+        });
+        qb.push(
+            " ON CONFLICT(session_id) DO UPDATE SET user_id=excluded.user_id, token_hash=excluded.token_hash, \
+             created_at=excluded.created_at, expires_at=excluded.expires_at, last_seen_at=excluded.last_seen_at, \
+             revoked_at=excluded.revoked_at",
+        );
+        qb.build().execute(&mut *tx).await.map_err(db)?;
+    }
+    for op in ops {
+        if let Op::SessionPrune { before_ms } = op {
+            sqlx::query(
+                "DELETE FROM trk_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)",
+            )
+            .bind(before_ms)
+            .bind(before_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+    }
+
     for op in ops {
         if let Op::Sample { runs, ours } = op {
             for chunk in runs.chunks(MAX_BIND_VARS.max(1)) {
@@ -1227,6 +1353,75 @@ async fn read_state(conn: &mut SqliteConnection) -> Result<State> {
         .await?;
     }
 
+    let has_auth: bool =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'trk_users'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db)?
+            > 0;
+    if has_auth {
+        each(conn, "SELECT * FROM trk_users ORDER BY user_id", |r| {
+            let role_s: String = col(r, "role")?;
+            s.apply(Op::User(UserRecord {
+                id: UserId(col(r, "user_id")?),
+                email: col(r, "email")?,
+                name: col(r, "name")?,
+                picture: col(r, "picture")?,
+                provider: col(r, "provider")?,
+                provider_sub: col(r, "provider_sub")?,
+                role: Role::parse(&role_s).map_err(|_| Error::Corrupt(format!("user role '{role_s}'")))?,
+                disabled: col::<i32>(r, "disabled")? != 0,
+                created_at: col(r, "created_at")?,
+                updated_at: col(r, "updated_at")?,
+                last_login_at: col(r, "last_login_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_project_members", |r| {
+            let role_s: String = col(r, "role")?;
+            s.apply(Op::ProjectMember(ProjectMembership {
+                project: col(r, "project")?,
+                user_id: UserId(col(r, "user_id")?),
+                role: Role::parse(&role_s).map_err(|_| Error::Corrupt(format!("member role '{role_s}'")))?,
+                updated_at: col(r, "updated_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_api_keys ORDER BY api_key_id", |r| {
+            let role_s: String = col(r, "role")?;
+            s.apply(Op::ApiKey(ApiKeyRecord {
+                id: ApiKeyId(col(r, "api_key_id")?),
+                user_id: UserId(col(r, "user_id")?),
+                name: col(r, "name")?,
+                prefix: col(r, "prefix")?,
+                key_hash: col(r, "key_hash")?,
+                role: Role::parse(&role_s).map_err(|_| Error::Corrupt(format!("api key role '{role_s}'")))?,
+                projects: doc(r, "projects")?,
+                created_at: col(r, "created_at")?,
+                expires_at: col(r, "expires_at")?,
+                last_used_at: col(r, "last_used_at")?,
+                revoked_at: col(r, "revoked_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+        each(conn, "SELECT * FROM trk_sessions", |r| {
+            s.apply(Op::Session(SessionRecord {
+                id: col(r, "session_id")?,
+                user_id: UserId(col(r, "user_id")?),
+                token_hash: col(r, "token_hash")?,
+                created_at: col(r, "created_at")?,
+                expires_at: col(r, "expires_at")?,
+                last_seen_at: col(r, "last_seen_at")?,
+                revoked_at: col(r, "revoked_at")?,
+            }));
+            Ok(())
+        })
+        .await?;
+    }
+
     if let Ok(rows) = sqlx::query("SELECT next_ids FROM trk_instance WHERE id = 1 AND next_ids IS NOT NULL")
         .fetch_all(&mut *conn)
         .await
@@ -1237,4 +1432,93 @@ async fn read_state(conn: &mut SqliteConnection) -> Result<State> {
     }
 
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Mode, Store, StoreConfig};
+    use trk_core::auth::{CreateUserRequest, hash_secret};
+
+    #[tokio::test]
+    async fn sqlite_v1_to_v2_upgrade_and_readonly_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        std::fs::write(dir.path().join("store_id"), "legacy-v1-store\n").unwrap();
+
+        // Create a pure schema v1 SQLite database (no `trk_users` / auth tables yet) with one project.
+        let pool = connect_pool(&db_path, false, false).await.unwrap();
+        let mut tx = begin_immediate(&pool).await.unwrap();
+        for stmt in [
+            "CREATE TABLE trk_schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            "CREATE TABLE trk_instance (id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, store_id TEXT, next_ids TEXT)",
+            "INSERT INTO trk_instance (id, epoch, store_id) VALUES (1, 1, 'legacy-v1-store')",
+        ] {
+            sqlx::query(stmt).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(include_str!("schema_sqlite.sql"))).await.unwrap();
+        sqlx::query("INSERT INTO trk_schema_migrations (version, applied_at) VALUES (1, 1000)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO trk_projects (project_id, org_id, slug, created_at) VALUES (1, 'local', 'legacy-proj', 1000)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        pool.close().await;
+
+        // 1) Read-only open on a v1 catalog without auth tables must succeed without errors.
+        let ro = load(&db_path, true).await.unwrap();
+        assert_eq!(ro.store_id.as_deref(), Some("legacy-v1-store"));
+        assert!(ro.state.project("legacy-proj").is_ok());
+        assert!(ro.state.list_users().is_empty());
+        ro.pool.close().await;
+
+        // 2) Opening via Store::open runs migration v2 in place while preserving existing projects.
+        let cfg = StoreConfig { background: false, ..StoreConfig::new(Mode::Sqlite, dir.path()) };
+        let store = Store::open(cfg.clone()).await.unwrap();
+        let projects = store.runs.list_projects().await.unwrap();
+        assert!(projects.iter().any(|(p, _)| p.slug == "legacy-proj"));
+
+        let u = store
+            .runs
+            .create_user(&CreateUserRequest {
+                email: "upgraded@lab.ai".into(),
+                name: Some("Upgraded".into()),
+                role: Role::Admin,
+                disabled: false,
+            })
+            .await
+            .unwrap();
+        let key_hash = hash_secret("trk_k_upgrade_test_secret_123456");
+        store
+            .runs
+            .create_api_key(&ApiKeyRecord {
+                id: ApiKeyId(0),
+                user_id: u.id,
+                name: "k".into(),
+                prefix: "trk_k_upgrade".into(),
+                key_hash: key_hash.clone(),
+                role: Role::Admin,
+                projects: vec![],
+                created_at: 2_000,
+                expires_at: None,
+                last_used_at: None,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        drop(store);
+
+        // 3) Reopen and verify both legacy project and post-upgrade auth state persisted at schema v2.
+        let reopened = Store::open(cfg).await.unwrap();
+        assert!(reopened.runs.list_projects().await.unwrap().iter().any(|(p, _)| p.slug == "legacy-proj"));
+        assert_eq!(reopened.runs.get_user_by_email("upgraded@lab.ai").await.unwrap().unwrap().id, u.id);
+        assert!(reopened.runs.find_api_key_by_hash(&key_hash).await.unwrap().is_some());
+        reopened.close().await.unwrap();
+    }
 }

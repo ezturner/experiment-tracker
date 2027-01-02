@@ -22,6 +22,10 @@ use trk_core::{
     artifact::{
         ArtifactDetail, ArtifactSummary, ArtifactVersionId, BlobRecord, CreateArtifact, PatchArtifact, SweepRecord,
     },
+    auth::{
+        ApiKeyId, ApiKeyRecord, CreateUserRequest, PatchUserRequest, ProjectMembership, Role, SessionRecord, UserId,
+        UserRecord,
+    },
     rollout::{Healthy, Rollout, RolloutInfo, RolloutPage, RolloutQuery, RolloutUpload},
     schema::PrecisionMode,
     trace::{Flame, Pick, RankTrace, TraceInfo, TraceSummary, TraceUpload},
@@ -729,7 +733,55 @@ pub trait RunStoreV4: Send + Sync {
     async fn get_sweep(&self, project: ProjectId, name: &str) -> Result<SweepRecord>;
     async fn bump_sweep_runs(&self, project: ProjectId, name: &str) -> Result<SweepRecord>;
 
+    // Authentication & RBAC (users, project memberships, scoped API keys, interactive sessions).
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_oauth_user(
+        &self,
+        provider: &str,
+        sub: &str,
+        email: &str,
+        name: Option<String>,
+        picture: Option<String>,
+        default_role: Role,
+        promote_admin: bool,
+    ) -> Result<UserRecord>;
+    async fn create_user(&self, req: &CreateUserRequest) -> Result<UserRecord>;
+    async fn patch_user(&self, id: UserId, patch: &PatchUserRequest) -> Result<UserRecord>;
+    async fn patch_user_guarded(
+        &self,
+        id: UserId,
+        patch: &PatchUserRequest,
+        forbid_last_admin_removal: bool,
+    ) -> Result<UserRecord> {
+        let _ = forbid_last_admin_removal;
+        self.patch_user(id, patch).await
+    }
+    async fn get_user(&self, id: UserId) -> Result<UserRecord>;
+    async fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>>;
+    async fn list_users(&self) -> Result<Vec<UserRecord>>;
+    async fn set_project_member(&self, project: &str, user_id: UserId, role: Role) -> Result<ProjectMembership>;
+    async fn remove_project_member(&self, project: &str, user_id: UserId) -> Result<()>;
+    async fn list_project_members(&self, project: &str) -> Result<Vec<ProjectMembership>>;
+    async fn user_memberships(&self, user_id: UserId) -> Result<Vec<ProjectMembership>>;
+    async fn create_api_key(&self, key: &ApiKeyRecord) -> Result<ApiKeyRecord>;
+    async fn revoke_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord>;
+    async fn get_api_key(&self, id: ApiKeyId) -> Result<ApiKeyRecord>;
+    async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKeyRecord>>;
+    async fn list_api_keys(&self, user_id: Option<UserId>) -> Result<Vec<ApiKeyRecord>>;
+    async fn touch_api_key(&self, id: ApiKeyId, at_ms: i64) -> Result<()>;
+    async fn create_session(&self, session: &SessionRecord) -> Result<SessionRecord>;
+    async fn find_session_by_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>>;
+    async fn get_session(&self, id: &str) -> Result<SessionRecord>;
+    async fn list_sessions(&self, user_id: Option<UserId>) -> Result<Vec<SessionRecord>>;
+    async fn revoke_session(&self, id: &str) -> Result<SessionRecord>;
+    async fn touch_session(&self, id: &str, at_ms: i64) -> Result<()>;
+    async fn prune_sessions(&self, before_ms: i64) -> Result<usize>;
+
     async fn ping(&self) -> Result<()>;
+    /// Whether this catalog is shared across multiple cluster nodes (`postgres-cluster`).
+    fn is_shared(&self) -> bool {
+        false
+    }
     /// Compact row patch for one active run, matching `/runs/columns` headline aliases.
     async fn run_row_patch(&self, _run: RunId) -> Result<Option<trk_core::watch::RunRowPatch>> {
         Ok(None)

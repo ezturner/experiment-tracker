@@ -1,5 +1,6 @@
 //! The native HTTP API, optional client adapter and web UI share one store.
 
+pub mod auth;
 mod conn;
 mod error;
 mod guard;
@@ -29,6 +30,7 @@ use tower_http::{
 use trk_core::{Error, Result, api::headers};
 use trk_store::{Store, StoreConfig};
 
+pub use auth::{AuthConfig, GoogleOAuthConfig};
 pub use error::ApiError;
 
 /// Largest request body: 2^20 samples fit with room to spare.
@@ -54,6 +56,8 @@ pub struct Options {
     pub perfetto: String,
     /// Pluggable SQL engine configuration (defaults to embedded DataFusion).
     pub sql: trk_sql::SqlConfig,
+    /// Authentication, RBAC, and Google OAuth configuration.
+    pub auth: AuthConfig,
 }
 
 /// The public Perfetto.
@@ -71,6 +75,7 @@ impl Default for Options {
             result_cache_bytes: 128 << 20,
             perfetto: PERFETTO.into(),
             sql: trk_sql::SqlConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
@@ -78,6 +83,7 @@ impl Default for Options {
 pub(crate) struct App {
     pub store: Arc<Store>,
     pub options: Options,
+    pub auth: auth::AuthRuntime,
     pub queries: query::Queries,
     pub sql: Arc<dyn trk_sql::SqlEngine>,
     pub mcp: trk_mcp::HttpMcp,
@@ -112,6 +118,7 @@ fn build_app(store: Arc<Store>, options: Options, draining: tokio::sync::watch::
         tracing::error!("falling back to DataFusion SQL engine: {e}");
         Arc::new(trk_sql::Sql::new(store.clone()))
     });
+    let auth_runtime = auth::AuthRuntime::new(options.auth.clone(), options.token.as_deref());
     let state: Shared = Arc::new(App {
         queries: query::Queries::new(result_cache_bytes, cores.max(4)),
         sql: sql_engine.clone(),
@@ -125,6 +132,7 @@ fn build_app(store: Arc<Store>, options: Options, draining: tokio::sync::watch::
         draining,
         instance: format!("{}-{:x}", std::process::id(), trk_store::now_ms()),
         started: Instant::now(),
+        auth: auth_runtime,
         store,
         options,
     });
@@ -265,14 +273,27 @@ impl Running {
 }
 
 pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
-    if !options.listen.ip().is_loopback() && options.token.is_none() {
+    if !options.listen.ip().is_loopback() && !options.auth.is_enabled(&options.token) {
         return Err(Error::Invalid(format!(
-            "{} is reachable from other machines; set --token (TRK_TOKEN) or listen on 127.0.0.1",
+            "{} is reachable from other machines; set --token (TRK_TOKEN), configure Google OAuth, or listen on 127.0.0.1",
             options.listen
         )));
     }
     if options.token.as_deref().is_some_and(|t| t.trim().len() < 16) {
         return Err(Error::invalid("the token must have at least 16 characters"));
+    }
+    options.auth.validate()?;
+    let is_cluster =
+        cfg.mode == trk_store::Mode::Cluster || cfg.backends.catalog == trk_store::CatalogBackend::PostgresCluster;
+    if is_cluster
+        && options.auth.is_enabled(&options.token)
+        && options.auth.secret.is_none()
+        && options.token.is_none()
+        && options.auth.google.is_none()
+    {
+        return Err(Error::invalid(
+            "cluster mode with --auth-required needs --auth-secret (TRK_AUTH_SECRET), --token, or Google OAuth so replicas share a signing key",
+        ));
     }
     if !routes::is_origin(&options.perfetto) {
         return Err(Error::Invalid(format!("'{}' is not an origin such as https://ui.perfetto.dev", options.perfetto)));

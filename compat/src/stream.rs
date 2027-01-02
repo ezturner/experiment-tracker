@@ -680,10 +680,13 @@ impl Adapter {
 
 pub async fn file_stream(
     State(app): State<Shared>,
+    extensions: axum::http::Extensions,
     Path((entity, project, run)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, Failure> {
+    crate::principal_from(&extensions)?
+        .require_project(&crate::project_slug(&entity, &project), trk_core::auth::ProjectAction::Write)?;
     let run = app.run(&entity, &project, &run).await?;
     let gzip = headers.get(header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
