@@ -37,7 +37,10 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicI64, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
@@ -239,7 +242,7 @@ impl Hot {
         let dict = self.dict.read().clone();
         let mut s = self.state.write();
         // Once it is evicted nobody takes its bytes off the count again.
-        if p.revision <= s.applied || self.stale.load(Relaxed) {
+        if p.revision <= s.applied || self.stale.load(Acquire) {
             return;
         }
         s.applied = p.revision;
@@ -668,7 +671,7 @@ impl Engine {
         let Some(hot) = self.hot.read().get(&run).cloned() else { return Ok(None) };
         hot.used.store(crate::now_ms(), Relaxed);
         let Some(node) = &self.node else { return Ok(Some(hot)) };
-        if hot.stale.load(Relaxed) {
+        if hot.stale.load(Acquire) {
             return Ok(None);
         }
         // Its own changes are in memory before anyone hears of them.
@@ -714,14 +717,14 @@ impl Engine {
         }
         *followed = crate::now_ms();
         // It may have been evicted since, and then it lacks these batches.
-        Ok(!hot.stale.load(Relaxed))
+        Ok(!hot.stale.load(Acquire))
     }
 
     /// Takes what a run holds off the count. Batches still queued for it must not land in memory
     /// nobody looks at.
     fn release_memory(&self, hot: &Hot) {
         let mut s = hot.state.write();
-        hot.stale.store(true, Relaxed);
+        hot.stale.store(true, Release);
         if !std::mem::replace(&mut s.released, true) {
             let bytes = s.active.read().bytes + s.sealing.as_ref().map_or(0, |s| s.table.read().bytes);
             self.counters.live_bytes.fetch_sub(bytes, Relaxed);
@@ -734,7 +737,7 @@ impl Engine {
         if self.node.is_some()
             && let Some(hot) = self.hot.read().get(&run)
         {
-            hot.stale.store(true, Relaxed);
+            hot.stale.store(true, Release);
         }
     }
 
@@ -848,13 +851,36 @@ impl Engine {
             self.evict_if(hot);
         }
         if moved(&result) && self.node.is_some() {
-            hot.stale.store(true, Relaxed);
+            hot.stale.store(true, Release);
         }
         result
     }
 
     pub(crate) fn lease_epoch(&self, run: RunId) -> Option<i64> {
         self.node.as_ref().and_then(|n| n.epoch(run))
+    }
+
+    pub(crate) fn forget_lease(&self, run: RunId, epoch: i64) {
+        if let Some(node) = &self.node {
+            node.forget_if(run, epoch);
+        }
+    }
+
+    /// Captures the lease epoch for `hot` after verifying `hot` has not been marked stale.
+    ///
+    /// Reading `hot.stale` with `Acquire` *after* `self.lease_epoch` pairs with `Release` stores in
+    /// `release_memory`/`reload` (which precede `node.hold(run, new_epoch)` in `own`), preventing a
+    /// stale `Arc<Hot>` awaiting `hot.maintenance` from borrowing a replacement lease's epoch.
+    pub(super) fn hot_epoch(&self, hot: &Arc<Hot>) -> Result<Option<i64>> {
+        let epoch = self.lease_epoch(hot.run);
+        if self.node.is_some() && (epoch.is_none() || hot.stale.load(Acquire)) {
+            return self.lost_for(hot, None, Err(Error::Conflict(cluster::FENCED.into())));
+        }
+        Ok(epoch)
+    }
+
+    pub(super) fn seal_fence(&self, epoch: Option<i64>) -> LeaseFence {
+        if self.node.is_some() { LeaseFence::Exact(epoch) } else { LeaseFence::Current }
     }
 
     /// Renews what this node writes and lets go of what it has not written for a while.
@@ -990,8 +1016,13 @@ impl Engine {
     }
 
     async fn submit(&self, hot: Arc<Hot>, body: Body, permit: Option<OwnedSemaphorePermit>) -> Result<Receipt> {
-        let run = hot.run;
-        let epoch = self.node.as_ref().and_then(|n| n.epoch(run));
+        let epoch = match self.hot_epoch(&hot) {
+            Ok(epoch) => epoch,
+            Err(Error::Conflict(m)) if m == cluster::FENCED => {
+                return Err(Error::Unavailable("another node took over this run; retry".into()));
+            }
+            Err(e) => return Err(e),
+        };
         let (reply, done) = oneshot::channel();
         let job = Job { hot: hot.clone(), body, epoch, _permit: permit, reply };
         match &self.log {
@@ -1111,10 +1142,7 @@ impl Engine {
     /// A commit goes on when its caller is cancelled, and its reply can get lost. So whoever repeats
     /// the seal names the same files, which changes nothing if they have been published already.
     async fn flush(&self, hot: &Arc<Hot>, Sealing { table, covered, parts }: Sealing) -> Result<usize> {
-        let epoch = self.node.as_ref().and_then(|n| n.epoch(hot.run));
-        if self.node.is_some() && epoch.is_none() {
-            return self.lost_for(hot, None, Err(Error::Conflict(cluster::FENCED.into())));
-        }
+        let epoch = self.hot_epoch(hot)?;
         let graph = self.runs.graph(hot.run).await?;
         let from = hot.state.read().covered;
         // A seal that was interrupted has used up what had changed, so this one repeats it.
@@ -1130,9 +1158,9 @@ impl Engine {
                 parts
             }
         };
-        // Fast-fail locally if ownership moved mid-seal, and also enforce `expected_epoch`
-        // atomically inside the catalog transaction to close any TOCTOU window.
-        if self.node.as_ref().and_then(|n| n.epoch(hot.run)) != epoch {
+        // Fast-fail locally if ownership moved mid-seal, and also enforce `fence` atomically inside
+        // the catalog transaction to close any TOCTOU window.
+        if self.node.is_some() && (self.lease_epoch(hot.run) != epoch || hot.stale.load(Acquire)) {
             return self.lost_for(hot, epoch, Err(Error::Conflict(cluster::FENCED.into())));
         }
         // An attempt may have been deleted since they were written.
@@ -1149,7 +1177,7 @@ impl Engine {
             live,
             // Anywhere else there is one copy of a run, which cannot be loaded again.
             from_rev: self.node.is_some().then_some(from),
-            expected_epoch: epoch,
+            fence: self.seal_fence(epoch),
             ..SealCommit::default()
         };
         self.lost_for(hot, epoch, self.runs.commit_seal(&commit).await)?;
@@ -1575,10 +1603,7 @@ impl MetricStoreV4 for Engine {
     async fn delete_attempt(&self, run: RunId, attempt: GlobalAttemptId) -> Result<()> {
         let hot = self.own(run).await?;
         let _guard = hot.maintenance.lock().await;
-        let epoch = self.lease_epoch(run);
-        if self.node.is_some() && epoch.is_none() {
-            return self.lost_for(&hot, None, Err(Error::Conflict(cluster::FENCED.into())));
-        }
+        let epoch = self.hot_epoch(&hot)?;
         self.lost_for(&hot, epoch, self.runs.delete_attempt_fenced(run, attempt, epoch).await)?;
         self.changed(&hot).await;
         let mut s = hot.state.write();
@@ -1599,15 +1624,16 @@ impl MetricStoreV4 for Engine {
     async fn import_segments(&self, seal: SealCommit) -> Result<()> {
         let hot = self.own(seal.run).await?;
         let _guard = hot.maintenance.lock().await;
-        let epoch = self.lease_epoch(seal.run);
-        if self.node.is_some() && epoch.is_none() {
-            return self.lost_for(&hot, None, Err(Error::Conflict(cluster::FENCED.into())));
-        }
+        let epoch = self.hot_epoch(&hot)?;
         // Covering revisions that only the WAL holds would lose them after a crash.
         if hot.needs_seal() {
             return Err(Error::Conflict("seal the run's live data before importing into it".into()));
         }
-        let seal = SealCommit { expected_epoch: seal.expected_epoch.or(epoch), ..seal };
+        let fence = match seal.fence {
+            LeaseFence::Current => self.seal_fence(epoch),
+            explicit => explicit,
+        };
+        let seal = SealCommit { fence, ..seal };
         self.lost_for(&hot, epoch, self.runs.commit_seal(&seal).await)?;
         self.changed(&hot).await;
         // These samples never were in the tail.

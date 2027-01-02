@@ -41,9 +41,15 @@ pub trait Journal: Send + Sync {
         Ok(None)
     }
     async fn commit(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>) -> Result<()>;
-    /// Like [`Self::commit`], asserting that `fence` `(run, expected_epoch)` still owns the run
-    /// inside the same database transaction. Non-cluster journals ignore `fence`.
-    async fn commit_fenced(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>, _fence: Option<(RunId, i64)>) -> Result<()> {
+    /// Like [`Self::commit`], asserting that `fence` `(run, expected_epoch)` matches PostgreSQL's
+    /// lease state inside the same database transaction (`Some(e)` requires epoch `e`; `None`
+    /// requires the run to have never been leased). Non-cluster journals ignore `fence`.
+    async fn commit_fenced(
+        &self,
+        turn: Option<Turn>,
+        ops: Arc<Vec<Op>>,
+        _fence: Option<(RunId, Option<i64>)>,
+    ) -> Result<()> {
         self.commit(turn, ops).await
     }
     /// Whether other nodes write to the same catalog.
@@ -232,7 +238,7 @@ impl Catalog {
 
     async fn write_fenced<T: Send + 'static>(
         &self,
-        fence: Option<(RunId, i64)>,
+        fence: Option<(RunId, Option<i64>)>,
         plan: impl FnOnce(&mut State) -> Result<(T, Vec<Op>)>,
     ) -> Result<T> {
         let guard = self.writer.clone().lock_owned().await;
@@ -401,7 +407,7 @@ impl RunStoreV4 for Catalog {
         attempt: GlobalAttemptId,
         expected_epoch: Option<i64>,
     ) -> Result<()> {
-        let fence = expected_epoch.map(|e| (run, e));
+        let fence = expected_epoch.map(|e| (run, Some(e)));
         self.write_fenced(fence, |s| {
             let mut ops = s.plan_delete_attempt(run, attempt)?;
             if !ops.is_empty() {
@@ -490,12 +496,18 @@ impl RunStoreV4 for Catalog {
     }
 
     async fn commit_seal(&self, seal: &SealCommit) -> Result<()> {
-        let fence = seal.expected_epoch.map(|e| (seal.run, e));
+        let fence = match seal.fence {
+            LeaseFence::Current => None,
+            LeaseFence::Exact(epoch) => Some((seal.run, epoch)),
+        };
         self.write_fenced(fence, |s| Ok(((), s.plan_seal(seal)?))).await
     }
 
     async fn commit_compaction(&self, run: RunId, swap: &CompactionSwap) -> Result<()> {
-        let fence = swap.expected_epoch.map(|e| (run, e));
+        let fence = match swap.fence {
+            LeaseFence::Current => None,
+            LeaseFence::Exact(epoch) => Some((run, epoch)),
+        };
         self.write_fenced(fence, |s| Ok(((), s.plan_compaction(run, swap)?))).await
     }
 

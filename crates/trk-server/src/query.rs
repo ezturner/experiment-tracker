@@ -157,8 +157,16 @@ fn key(run: RunId, r: &Resolved, q: &QueryRequest, compression: Compression) -> 
     let pinned = QueryRequest { snapshot: Some(r.scope.snapshot), ..q.clone() };
     let mut h = blake3::Hasher::new();
     let view = format!("{:?}", r.scope.view);
-    let text =
-        (run.0, r.lineage_epoch, &r.scope.pieces, &*r.scope.renamed, view, compression == Compression::Lz4, pinned);
+    let text = (
+        run.0,
+        r.lineage_epoch,
+        &r.scope.pieces,
+        &r.scope.lineage,
+        &*r.scope.renamed,
+        view,
+        compression == Compression::Lz4,
+        pinned,
+    );
     h.update(&serde_json::to_vec(&text).unwrap_or_default());
     h.finalize().into()
 }

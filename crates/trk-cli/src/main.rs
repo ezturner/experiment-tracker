@@ -159,6 +159,9 @@ struct StoreArgs {
     /// Memory for rows that are not in a segment yet, in MiB.
     #[arg(long, env = "TRK_LIVE_RING_MIB", default_value_t = 1024, hide_short_help = true)]
     live_ring_mib: usize,
+    /// Memory for in-flight WAL write batches before returning Busy, in MiB.
+    #[arg(long, env = "TRK_WAL_QUEUE_MIB", default_value_t = 64, hide_short_help = true)]
+    wal_queue_mib: usize,
     /// Memory for decoded tiles, in MiB.
     #[arg(long, env = "TRK_CACHE_MIB", default_value_t = 512, hide_short_help = true)]
     cache_mib: u64,
@@ -188,6 +191,7 @@ impl StoreArgs {
             ..env
         };
         cfg.engine.live_ring_bytes = self.live_ring_mib << 20;
+        cfg.engine.wal_queue_bytes = self.wal_queue_mib.max(1) << 20;
         cfg.cache = !self.no_cache;
         cfg.engine.tile_cache_bytes = if self.no_cache { 0 } else { self.cache_mib << 20 };
         cfg

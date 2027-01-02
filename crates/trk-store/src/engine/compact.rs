@@ -15,7 +15,10 @@ use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::Ordering::{Acquire, Relaxed},
+    },
 };
 use trk_core::{Error, GlobalAttemptId, Result, RunId};
 
@@ -152,10 +155,7 @@ impl Engine {
     /// The caller holds the maintenance lock.
     async fn merge(&self, hot: &Arc<Hot>, pins: &[i64], min_parts: usize, merged: &mut usize) -> Result<()> {
         let run = hot.run;
-        let epoch = self.node.as_ref().and_then(|n| n.epoch(run));
-        if self.node.is_some() && epoch.is_none() {
-            return self.lost_for(hot, None, Err(Error::Conflict(crate::cluster::FENCED.into())));
-        }
+        let epoch = self.hot_epoch(hot)?;
         let archive = min_parts < 3;
         let mut groups: BTreeMap<(i32, bool, usize, i16), Vec<Arc<Segment>>> = BTreeMap::new();
         let (segments, covered) = {
@@ -194,8 +194,8 @@ impl Engine {
             })
             .await?;
             // Guard against committing a compaction built under an earlier lease epoch both locally
-            // and atomically inside the catalog transaction via `expected_epoch`.
-            let done = if self.node.as_ref().and_then(|n| n.epoch(run)) != epoch {
+            // and atomically inside the catalog transaction via `fence`.
+            let done = if self.node.is_some() && (self.lease_epoch(run) != epoch || hot.stale.load(Acquire)) {
                 Err(Error::Conflict(crate::cluster::FENCED.into()))
             } else {
                 let before: i64 = inputs.iter().map(|s| s.part.rows).sum();
@@ -205,8 +205,12 @@ impl Engine {
                 let floor =
                     if part.rows < before { inputs.iter().map(|s| s.part.rev_hi).max().unwrap_or(0) } else { 0 };
                 let retire: Vec<String> = inputs.iter().map(|s| s.part.path.clone()).collect();
-                let swap =
-                    CompactionSwap { add: vec![part.clone()], retire, snapshot_floor: floor, expected_epoch: epoch };
+                let swap = CompactionSwap {
+                    add: vec![part.clone()],
+                    retire,
+                    snapshot_floor: floor,
+                    fence: self.seal_fence(epoch),
+                };
                 self.runs.commit_compaction(run, &swap).await.map(|()| (swap, floor))
             };
             if let Err(Error::Conflict(_)) = &done {

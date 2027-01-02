@@ -38,7 +38,10 @@ use sqlx::{PgConnection, PgPool, postgres::PgListener};
 use std::{
     sync::{
         Arc, Weak,
-        atomic::{AtomicI64, Ordering::Relaxed},
+        atomic::{
+            AtomicI64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     time::Duration,
 };
@@ -339,9 +342,10 @@ impl Node {
     }
 
     /// Fails unless every run these changes touch is this node's, or was never anybody's.
-    /// When `fence` is `Some((run, expected))`, `run` must match that exact captured epoch in
-    /// PostgreSQL even if this node re-acquired the run under a newer epoch meanwhile.
-    async fn check(&self, tx: &mut PgConnection, ops: &[Op], fence: Option<(RunId, i64)>) -> Result<()> {
+    /// When `fence` is `Some((run, expected))`, `run` must match that exact lease state in
+    /// PostgreSQL (`Some(e)` requires epoch `e`; `None` requires never leased) even if this node
+    /// acquired or re-acquired the run under a newer epoch meanwhile.
+    async fn check(&self, tx: &mut PgConnection, ops: &[Op], fence: Option<(RunId, Option<i64>)>) -> Result<()> {
         let (mut strict, mut lenient, mut purged) = (FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
         for op in ops {
             match op {
@@ -368,7 +372,7 @@ impl Node {
             sqlx::query_as(sql).bind(ids(runs.iter().copied())).fetch_all(tx).await.map_err(db)?;
         let epochs: FxHashMap<i64, i64> = rows.into_iter().collect();
         let expected_for = |run: RunId| match fence {
-            Some((r, epoch)) if r == run => Some(epoch),
+            Some((r, epoch)) if r == run => epoch,
             _ => self.epoch(run),
         };
         if runs.iter().all(|run| epochs.get(&run.0).copied() == expected_for(*run)) { Ok(()) } else { Err(fenced()) }
@@ -413,7 +417,7 @@ async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<
     // Their run was let go of or re-acquired under a different lease epoch while they waited.
     let (group, late): (Vec<Job>, Vec<Job>) = group
         .into_iter()
-        .partition(|j| !j.hot.stale.load(Relaxed) && j.epoch.is_some() && j.epoch == node.epoch(j.hot.run));
+        .partition(|j| j.epoch.is_some() && j.epoch == node.epoch(j.hot.run) && !j.hot.stale.load(Acquire));
     for mut job in late {
         drop(job._permit.take());
         let _ = job.reply.send(Err(Error::Unavailable("the run is moving to another node; retry".into())));
@@ -452,7 +456,7 @@ async fn commit(node: &Node, counters: &Counters, events: &EventBus, group: Vec<
                 failure = Some(db(e));
                 // The connection may have died after the commit. What is in the table decides, so
                 // the runs are loaded again before anything else is written to them.
-                group.iter().for_each(|j| j.hot.stale.store(true, Relaxed));
+                group.iter().for_each(|j| j.hot.stale.store(true, Release));
             }
         }
         counters.commits.fetch_add(1, Relaxed);
@@ -564,7 +568,12 @@ impl Journal for Shared {
         self.commit_fenced(turn, ops, None).await
     }
 
-    async fn commit_fenced(&self, turn: Option<Turn>, ops: Arc<Vec<Op>>, fence: Option<(RunId, i64)>) -> Result<()> {
+    async fn commit_fenced(
+        &self,
+        turn: Option<Turn>,
+        ops: Arc<Vec<Op>>,
+        fence: Option<(RunId, Option<i64>)>,
+    ) -> Result<()> {
         let Some(Turn { mut tx, .. }) = turn else {
             return Err(Error::Unavailable("a shared catalog commits in turns".into()));
         };

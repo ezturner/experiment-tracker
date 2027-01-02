@@ -344,6 +344,21 @@ pub struct TableFile {
 /// The message of the [`Error::Conflict`] for a change to segments that are not as the caller thinks.
 pub const MOVED: &str = "the segments of this run have changed; retry";
 
+/// Cluster lease fence for catalog commits.
+///
+/// - [`Self::Current`]: enforce whatever lease epoch this node currently holds (default for direct
+///   catalog calls and tests).
+/// - [`Self::Exact`] with `Some(epoch)`: require PostgreSQL's `trk_run_leases.lease_epoch` for the
+///   run to equal `epoch`.
+/// - [`Self::Exact`] with `None`: require the run to have never been leased (no row in
+///   `trk_run_leases`), as for freshly seeded unleased runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeaseFence {
+    #[default]
+    Current,
+    Exact(Option<i64>),
+}
+
 /// One atomic publication: segments, receipts and the revision they cover.
 #[derive(Clone, Debug, Default)]
 pub struct SealCommit {
@@ -358,8 +373,8 @@ pub struct SealCommit {
     /// Set if `live` has the counts and extremes of everything up to this revision. They are due
     /// after every commit of segments.
     pub counted_rev: Option<i64>,
-    /// Lease epoch captured before writing segments; enforced atomically inside cluster commits.
-    pub expected_epoch: Option<i64>,
+    /// Cluster lease fence captured before writing segments; enforced atomically inside commits.
+    pub fence: LeaseFence,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -369,8 +384,8 @@ pub struct CompactionSwap {
     pub retire: Vec<String>,
     /// Snapshots below this may have lost superseded rows.
     pub snapshot_floor: i64,
-    /// Lease epoch captured before merging segments; enforced atomically inside cluster commits.
-    pub expected_epoch: Option<i64>,
+    /// Cluster lease fence captured before merging segments; enforced atomically inside commits.
+    pub fence: LeaseFence,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -17,7 +17,10 @@ use crate::{
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::sync::{
+    Arc,
+    atomic::Ordering::{Acquire, Relaxed},
+};
 use trk_core::{Clock, MetricId, PieceV4, Result, ViewMode};
 
 #[derive(Clone, Copy, Debug)]
@@ -46,9 +49,10 @@ impl Engine {
     /// What the runs table should say about a run now. `all` names every metric and not only those
     /// that may have changed since the last time, for a caller who cannot be sure that this arrives.
     pub(super) async fn live_summary(&self, hot: &Arc<Hot>, all: bool) -> LiveSummary {
-        // Capture lease epoch alongside `view` before awaiting `hot.latest` so a stale view can
-        // never be paired with a newer replacement lease epoch.
+        // Capture lease epoch alongside `view` before awaiting `hot.latest`, checking `hot.stale`
+        // with `Acquire` afterwards so a stale `Hot` can never borrow a replacement lease epoch.
         let epoch = self.lease_epoch(hot.run);
+        let epoch = if hot.stale.load(Acquire) { None } else { epoch };
         let view = hot.view();
         let mut out = LiveSummary {
             last_step: hot.watermarks().visible_step,
@@ -106,10 +110,11 @@ impl Engine {
                 None => out.gone.push(name),
             }
         }
-        let holds = self.node.is_none() || epoch.is_some();
+        let holds = self.node.is_none() || (epoch.is_some() && !hot.stale.load(Acquire));
         if !same && holds && out.last_visible_ms.is_none() && !(out.latest.is_empty() && out.gone.is_empty()) {
             // The tail is empty, so no seal is coming that would also record this.
-            let seal = SealCommit { run: hot.run, live: out.clone(), expected_epoch: epoch, ..SealCommit::default() };
+            let seal =
+                SealCommit { run: hot.run, live: out.clone(), fence: self.seal_fence(epoch), ..SealCommit::default() };
             self.lost_for(hot, epoch, self.runs.commit_seal(&seal).await)?;
         }
         Ok(())

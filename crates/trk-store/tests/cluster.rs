@@ -856,3 +856,23 @@ async fn batched_release_and_parallel_takeover_across_many_runs() {
     drop((a, b));
     c.close().await;
 }
+
+/// Unleased runs (e.g. freshly seeded sample runs) can be recounted under `LeaseFence::Exact(None)`,
+/// and the same recount is fenced once any node acquires a lease on the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unleased_recount_succeeds_and_fences_once_leased() {
+    let Some(c) = Cluster::new("unleased_recount").await else { return };
+    let (a, b) = (c.node().await, c.node().await);
+    let t = target(&a, "seeded-like").await;
+    // Never leased: `recount` succeeds under `LeaseFence::Exact(None)`.
+    a.recount(t.run).await.unwrap();
+    // Another node acquires a lease (`lease_epoch = 1`): node A's unleased recount must be fenced.
+    let epoch = b.runs.acquire_or_renew_lease(t.run, "other-node", Duration::from_secs(30)).await.unwrap();
+    assert_eq!(epoch, 1);
+    let err = a.recount(t.run).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref m) if m == trk_store::cluster::FENCED), "got {err:?}");
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    drop((a, b));
+    c.close().await;
+}
