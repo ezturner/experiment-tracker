@@ -397,6 +397,11 @@ impl Engine {
         }
     }
 
+    /// Configured maximum capacity of the unsealed in-memory live ring, in bytes.
+    pub fn live_ring_bytes(&self) -> usize {
+        self.options.live_ring_bytes
+    }
+
     /// Opens the engine and replays whatever the last process had not sealed.
     pub async fn open(
         runs: Arc<dyn RunStoreV4>,
@@ -1771,6 +1776,10 @@ impl MetricStoreV4 for Engine {
             range_bytes,
             tile_cache_bytes: self.cache.weighted_size(),
         }
+    }
+
+    fn live_ring_bytes(&self) -> usize {
+        Engine::live_ring_bytes(self)
     }
 
     fn unsealed(&self) -> Vec<RunId> {

@@ -3,6 +3,7 @@
 mod conn;
 mod error;
 mod guard;
+mod metrics;
 mod query;
 mod routes;
 mod watch;
@@ -38,6 +39,10 @@ pub const MAX_UPLOAD: usize = 128 << 20;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub listen: SocketAddr,
+    /// Optional dedicated internal scrape listener (e.g. `0.0.0.0:9090`), serving only `GET /metrics`.
+    pub metrics_listen: Option<SocketAddr>,
+    /// Also serve `GET /metrics` on the main `listen` port (obeying `token` bearer auth when set).
+    pub expose_metrics_on_main: bool,
     /// Shared secret. Needed for anything but loopback.
     pub token: Option<String>,
     pub web_dir: Option<PathBuf>,
@@ -58,6 +63,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            metrics_listen: None,
+            expose_metrics_on_main: false,
             token: None,
             web_dir: None,
             cors_origin: vec![],
@@ -74,6 +81,8 @@ pub(crate) struct App {
     pub queries: query::Queries,
     pub sql: Arc<dyn trk_sql::SqlEngine>,
     pub mcp: trk_mcp::HttpMcp,
+    pub http_metrics: Arc<metrics::HttpMetrics>,
+    pub live_ring_capacity_bytes: u64,
     /// Ingest has its own admission pool, so slow queries never hold up a training job.
     pub ingest: Semaphore,
     /// Long-lived SSE control-plane watch streams have their own bounded pool.
@@ -89,14 +98,16 @@ type Shared = Arc<App>;
 
 /// The complete service for an open store.
 pub fn app(store: Arc<Store>, options: Options) -> Router {
-    app_with_drain(store, options, tokio::sync::watch::channel(false).0)
+    build_app(store, options, tokio::sync::watch::channel(false).0).0
 }
 
-fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::watch::Sender<bool>) -> Router {
+fn build_app(store: Arc<Store>, options: Options, draining: tokio::sync::watch::Sender<bool>) -> (Router, Shared) {
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let web = options.web_dir.clone();
+    let expose_metrics = options.expose_metrics_on_main;
     let cors = cors(&options);
     let result_cache_bytes = if store.cache_enabled() { options.result_cache_bytes } else { 0 };
+    let live_ring_capacity_bytes = store.metrics.live_ring_bytes() as u64;
     let sql_engine = trk_sql::open(store.clone(), options.sql.clone()).unwrap_or_else(|e| {
         tracing::error!("falling back to DataFusion SQL engine: {e}");
         Arc::new(trk_sql::Sql::new(store.clone()))
@@ -105,6 +116,8 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
         queries: query::Queries::new(result_cache_bytes, cores.max(4)),
         sql: sql_engine.clone(),
         mcp: trk_mcp::HttpMcp::from_store_with_sql(store.clone(), sql_engine, None),
+        http_metrics: Arc::new(metrics::HttpMetrics::new()),
+        live_ring_capacity_bytes,
         ingest: Semaphore::new(1024),
         watch_slots: Arc::new(Semaphore::new(2048)),
         watch_clients: parking_lot::Mutex::default(),
@@ -115,7 +128,7 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
         store,
         options,
     });
-    let api = routes::router().layer(DefaultBodyLimit::max(MAX_BODY)).with_state(state.clone());
+    let api = routes::router(expose_metrics).layer(DefaultBodyLimit::max(MAX_BODY)).with_state(state.clone());
     #[cfg(feature = "compat")]
     let api = api.merge(trk_compat::router(state.store.clone()));
     let all = match web {
@@ -126,7 +139,12 @@ fn app_with_drain(store: Arc<Store>, options: Options, draining: tokio::sync::wa
         }
         None => api.fallback(routes::not_found),
     };
-    all.layer(middleware::from_fn_with_state(state, guard::check)).layer(cors).layer(middleware::map_response(isolate))
+    let router = all
+        .layer(middleware::from_fn_with_state(state.clone(), guard::check))
+        .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
+        .layer(cors)
+        .layer(middleware::map_response(isolate));
+    (router, state)
 }
 
 /// Isolated pages get a 5 µs clock from the browser instead of a 100 µs one. The UI measures itself.
@@ -156,35 +174,78 @@ fn cors(options: &Options) -> CorsLayer {
         .max_age(Duration::from_secs(600))
 }
 
-/// A server that accepts requests until [`Running::stop`].
-pub struct Running {
-    pub addr: SocketAddr,
-    pub store: Arc<Store>,
-    draining: tokio::sync::watch::Sender<bool>,
+struct ListenerHandle {
     stop: tokio::sync::oneshot::Sender<()>,
     cut: conn::Cut,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
+fn spawn_listener(listener: TcpListener, service: Router) -> ListenerHandle {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let listener = listener.tap_io(|tcp| {
+        // Small responses must not wait for more data.
+        let _ = tcp.set_nodelay(true);
+    });
+    let (listener, cut) = conn::Cuttable::new(listener);
+    let task = tokio::spawn(async move {
+        let stopped = async move {
+            let _ = stopped.await;
+        };
+        axum::serve(listener, service.into_make_service_with_connect_info::<conn::PeerAddr>())
+            .with_graceful_shutdown(stopped)
+            .await
+    });
+    ListenerHandle { stop, cut, task }
+}
+
+async fn finish_listener(handle: ListenerHandle) -> bool {
+    let ListenerHandle { stop, cut, mut task } = handle;
+    let _ = stop.send(());
+    // Idle keep-alive connections or hung requests would hold a graceful shutdown open forever.
+    let late = tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err();
+    if late {
+        cut.cut();
+        if tokio::time::timeout(Duration::from_secs(1), &mut task).await.is_err() {
+            task.abort();
+            let _ = (&mut task).await;
+        }
+    }
+    late
+}
+
+/// A server that accepts requests until [`Running::stop`].
+pub struct Running {
+    pub addr: SocketAddr,
+    pub store: Arc<Store>,
+    metrics_addr: Option<SocketAddr>,
+    draining: tokio::sync::watch::Sender<bool>,
+    main: ListenerHandle,
+    metrics: Option<ListenerHandle>,
+}
+
 impl Running {
+    /// Bound socket address of the dedicated `--metrics-listen` endpoint, when configured.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
     /// Finishes open requests, seals every live tail and frees the data directory.
     ///
     /// Requests that take longer than five seconds are cut off. That is an error, although the store
     /// is closed like after any other stop: their clients got no answer and have to ask again. It is
     /// an error as well if something still uses the store, for then the directory stays locked.
     pub async fn stop(self) -> Result<()> {
-        let Self { store, draining, stop, cut, mut task, .. } = self;
-        // Tell open SSE watch streams to emit `draining` and close cleanly before shutdown.
-        let _ = draining.send(true);
-        let _ = stop.send(());
-        // Idle keep-alive connections would hold a graceful shutdown open forever.
-        let late = tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err();
-        if late {
-            cut.cut();
-            if tokio::time::timeout(Duration::from_secs(1), &mut task).await.is_err() {
-                task.abort();
+        let Self { store, draining, main, metrics, .. } = self;
+        // Tell open and late-arriving SSE watch streams to emit `draining` and close cleanly before
+        // shutdown (`send_replace` updates the stored state even when 0 receivers exist yet).
+        let _ = draining.send_replace(true);
+        let late = match metrics {
+            Some(m) => {
+                let (late_main, late_metrics) = tokio::join!(finish_listener(main), finish_listener(m));
+                late_main || late_metrics
             }
-        }
+            None => finish_listener(main).await,
+        };
         store.close().await?;
         // A query or compaction that is under way lets go of the store when it is done.
         for _ in 0..500 {
@@ -220,27 +281,27 @@ pub async fn start(cfg: StoreConfig, options: Options) -> Result<Running> {
         return Err(Error::Invalid(format!("{} has no index.html", dir.display())));
     }
     let failed = |e: std::io::Error| Error::Unavailable(format!("cannot listen on {}: {e}", options.listen));
-    // The port first: a second server should fail on it before it touches the store.
+    // The port(s) first: a second server should fail on them before it touches the store.
     let listener = TcpListener::bind(options.listen).await.map_err(failed)?;
     let addr = listener.local_addr().map_err(failed)?;
+    let metrics_listener = match options.metrics_listen {
+        Some(want) => {
+            let failed_m = |e: std::io::Error| Error::Unavailable(format!("cannot listen on {want} for metrics: {e}"));
+            let l = TcpListener::bind(want).await.map_err(failed_m)?;
+            let bound = l.local_addr().map_err(failed_m)?;
+            Some((l, bound))
+        }
+        None => None,
+    };
+    let metrics_addr = metrics_listener.as_ref().map(|(_, a)| *a);
     let store = Store::open(cfg).await?;
     let (draining, _) = tokio::sync::watch::channel(false);
-    let service = app_with_drain(store.clone(), Options { listen: addr, ..options }, draining.clone());
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let listener = listener.tap_io(|tcp| {
-        // Small responses must not wait for more data.
-        let _ = tcp.set_nodelay(true);
-    });
-    let (listener, cut) = conn::Cuttable::new(listener);
-    let task = tokio::spawn(async move {
-        let stopped = async move {
-            let _ = stopped.await;
-        };
-        axum::serve(listener, service.into_make_service_with_connect_info::<conn::PeerAddr>())
-            .with_graceful_shutdown(stopped)
-            .await
-    });
-    Ok(Running { addr, store, draining, stop, cut, task })
+    let resolved_options = Options { listen: addr, metrics_listen: metrics_addr, ..options };
+    let (service, state) = build_app(store.clone(), resolved_options, draining.clone());
+    let metrics = metrics_listener.map(|(m_listener, _)| spawn_listener(m_listener, metrics::router(state.clone())));
+    drop(state);
+    let main = spawn_listener(listener, service);
+    Ok(Running { addr, store, metrics_addr, draining, main, metrics })
 }
 
 /// Serves until interrupted, then seals what is still in memory.
@@ -249,6 +310,9 @@ pub async fn serve(cfg: StoreConfig, options: Options) -> Result<()> {
     let ui = options.web_dir.is_some();
     let server = start(cfg, options).await?;
     say(format_args!("trk is serving http://{} (mode {}, data {})", server.addr, mode.as_str(), data.display()));
+    if let Some(m_addr) = server.metrics_addr() {
+        say(format_args!("prometheus metrics listening on http://{m_addr}/metrics"));
+    }
     if !ui {
         say(format_args!("no --web-dir given: API only"));
     }

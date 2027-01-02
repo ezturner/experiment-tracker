@@ -1580,3 +1580,310 @@ both_modes!(mcp_over_http_serves_json_rpc, env, {
     assert_eq!(batch.as_array().unwrap().len(), 2);
     api.server.stop().await.unwrap();
 });
+
+/// Parses a Prometheus `0.0.4` text payload, validating `# HELP` / `# TYPE` headers and returning
+/// `(line_without_value, numeric_value)` pairs for every sample line.
+fn parse_prometheus_text(text: &str) -> Vec<(String, f64)> {
+    assert!(text.ends_with('\n'), "Prometheus 0.0.4 output must end with LF");
+    let mut samples = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        assert!(!line.trim().is_empty(), "unexpected blank line at {}", idx + 1);
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, help) = rest.split_once(' ').expect("valid # HELP line");
+            assert!(!name.is_empty() && !help.is_empty(), "malformed # HELP at line {}", idx + 1);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = rest.split_once(' ').expect("valid # TYPE line");
+            assert!(
+                matches!(kind, "counter" | "gauge" | "histogram" | "summary" | "untyped"),
+                "invalid metric type '{kind}' for {name}"
+            );
+            continue;
+        }
+        assert!(!line.starts_with('#'), "unknown comment directive: {line}");
+        let (series, raw_val) = line.rsplit_once(' ').unwrap_or_else(|| panic!("malformed sample line: {line}"));
+        let val: f64 = match raw_val {
+            "+Inf" => f64::INFINITY,
+            "-Inf" => f64::NEG_INFINITY,
+            "NaN" => f64::NAN,
+            other => other.parse().unwrap_or_else(|e| panic!("bad float '{other}' in '{line}': {e}")),
+        };
+        samples.push((series.to_owned(), val));
+    }
+    samples
+}
+
+both_modes!(prometheus_dedicated_listener_exports_metrics_without_cardinality_leaks, env, {
+    let token = "metrics-test-bearer-secret";
+    let api = env
+        .serve(Options {
+            metrics_listen: Some("127.0.0.1:0".parse().unwrap()),
+            token: Some(token.into()),
+            ..Options::default()
+        })
+        .await;
+    let m_addr = api.server.metrics_addr().expect("dedicated metrics_listen bound");
+    assert_ne!(m_addr, api.server.addr);
+
+    // Main listener does NOT expose /metrics when expose_metrics_on_main == false.
+    let auth_main_metrics = api.request(Method::GET, "/metrics").header("authorization", format!("Bearer {token}"));
+    api.send(auth_main_metrics).await.error(404, "NotFound");
+
+    // Dedicated listener serves ONLY GET /metrics (no API routes, no POST).
+    let m_base = format!("http://{m_addr}");
+    let r_other = api.http.get(format!("{m_base}/v1/projects")).send().await.unwrap();
+    assert_eq!(r_other.status(), StatusCode::NOT_FOUND);
+    let r_livez = api.http.get(format!("{m_base}/livez")).send().await.unwrap();
+    assert_eq!(r_livez.status(), StatusCode::NOT_FOUND);
+    let r_post = api.http.post(format!("{m_base}/metrics")).send().await.unwrap();
+    assert_eq!(r_post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Drive authenticated traffic with canary project/run slugs + 401/404 paths to test cardinality hygiene.
+    let proj = "proj-card-canary-991";
+    let run_slug = "run-secret-slug-8842";
+    let run_path = format!("/v1/projects/{proj}/runs/{run_slug}");
+    let authed =
+        |method: Method, path: &str| api.request(method, path).header("authorization", format!("Bearer {token}"));
+
+    // Unauthenticated call hits guard::check (401) on a parameterized route: must still record template, never slug!
+    api.get(&run_path).await.error(401, "Unauthorized");
+    // Unmatched root 404 and /v1/* catch-all 404 with canary slugs.
+    api.send(authed(Method::GET, "/unrouted-404-canary-7731")).await.error(404, "NotFound");
+    api.send(authed(Method::GET, "/v1/unknown-api-canary-6620")).await.error(404, "NotFound");
+
+    // Register, ingest 10 scalar points, and run a query twice (1 computed + 1 cached).
+    let intern = api
+        .send(authed(Method::POST, &format!("/v1/projects/{proj}/metrics:intern")).json(&json!({
+            "metrics": [{ "name": "train/loss" }]
+        })))
+        .await
+        .ok()
+        .json();
+    let loss_id = intern["ids"][0].as_i64().unwrap() as i32;
+    assert_eq!(
+        api.send(authed(Method::POST, &format!("/v1/projects/{proj}/runs")).json(&json!({ "name": run_slug })))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let attempt = api
+        .send(authed(Method::POST, &format!("{run_path}/attempts")).json(&json!({ "client_attempt_token": "a1" })))
+        .await
+        .ok()
+        .json()["attempt_id"]
+        .as_i64()
+        .unwrap() as i32;
+    let writer = api
+        .send(
+            authed(Method::POST, &format!("{run_path}/attempts/{attempt}/writers"))
+                .json(&json!({ "label": "r0", "rank": 0 })),
+        )
+        .await
+        .ok()
+        .json()["writer_id"]
+        .as_i64()
+        .unwrap() as i32;
+
+    let frame = trk_core::frame::encode(
+        Key { attempt, writer, seq: 1 },
+        &series(loss_id, 0..10, |s| 1.0 / (s as f64 + 1.0)),
+        &FixedCountsBatch::default(),
+    )
+    .0;
+    api.send(
+        authed(Method::POST, &format!("{run_path}/batches"))
+            .header("content-type", "application/vnd.trk.batch.v1")
+            .body(frame),
+    )
+    .await
+    .ok();
+
+    let ask = json!({ "kind": "scan", "metric": "train/loss" });
+    for expected_cache in [false, true] {
+        let r = api.send(authed(Method::POST, &format!("{run_path}/query")).json(&ask)).await.ok();
+        assert_eq!(r.header(headers::PATH) == "cache", expected_cache);
+    }
+
+    // Scrape dedicated /metrics without bearer token (internal scrape port).
+    let scrape = api.http.get(format!("{m_base}/metrics")).send().await.unwrap();
+    assert_eq!(scrape.status(), StatusCode::OK);
+    assert_eq!(
+        scrape.headers().get("content-type").unwrap().to_str().unwrap(),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let body = scrape.text().await.unwrap();
+
+    // Cardinality guard: zero raw project slugs, run names, or 404 path segments in /metrics!
+    for forbidden in [proj, run_slug, "unrouted-404-canary-7731", "unknown-api-canary-6620"] {
+        assert!(!body.contains(forbidden), "raw URI token '{forbidden}' leaked into /metrics:\n{body}");
+    }
+
+    let samples = parse_prometheus_text(&body);
+    let lookup = |series: &str| -> Option<f64> { samples.iter().find(|(k, _)| k == series).map(|(_, v)| *v) };
+
+    let expected_mode = if env.pg.is_some() { "local" } else { "file" };
+    let build_key = format!("trk_build_info{{version=\"{}\",mode=\"{expected_mode}\"}}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(lookup(&build_key), Some(1.0), "{body}");
+    assert!(lookup("trk_uptime_seconds").unwrap() >= 0.0);
+
+    // Matched route templates recorded exact status codes.
+    assert_eq!(
+        lookup("trk_http_requests_total{method=\"GET\",route=\"/v1/projects/{project}/runs/{run}\",status=\"401\"}"),
+        Some(1.0),
+        "{body}"
+    );
+    assert_eq!(
+        lookup("trk_http_requests_total{method=\"GET\",route=\"unmatched\",status=\"404\"}"),
+        Some(1.0),
+        "{body}"
+    );
+    assert_eq!(
+        lookup("trk_http_requests_total{method=\"GET\",route=\"/v1/{*rest}\",status=\"404\"}"),
+        Some(1.0),
+        "{body}"
+    );
+    assert_eq!(
+        lookup(
+            "trk_http_requests_total{method=\"POST\",route=\"/v1/projects/{project}/runs/{run}/batches\",status=\"200\"}"
+        ),
+        Some(1.0),
+        "{body}"
+    );
+    assert_eq!(
+        lookup(
+            "trk_http_requests_total{method=\"POST\",route=\"/v1/projects/{project}/runs/{run}/query\",status=\"200\"}"
+        ),
+        Some(2.0),
+        "{body}"
+    );
+
+    // Histogram buckets for /query are monotonic and +Inf equals _count (2).
+    let bucket_bounds = ["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5", "5.0", "10.0", "+Inf"];
+    let mut prev = 0.0;
+    for le in bucket_bounds {
+        let k = format!(
+            "trk_http_request_duration_seconds_bucket{{method=\"POST\",route=\"/v1/projects/{{project}}/runs/{{run}}/query\",le=\"{le}\"}}"
+        );
+        let v = lookup(&k).unwrap_or_else(|| panic!("missing bucket {k}"));
+        assert!(v >= prev, "non-monotonic histogram bucket {le}: {v} < {prev}");
+        prev = v;
+    }
+    assert_eq!(prev, 2.0);
+    assert_eq!(
+        lookup(
+            "trk_http_request_duration_seconds_count{method=\"POST\",route=\"/v1/projects/{project}/runs/{run}/query\"}"
+        ),
+        Some(2.0)
+    );
+    assert!(
+        lookup(
+            "trk_http_request_duration_seconds_sum{method=\"POST\",route=\"/v1/projects/{project}/runs/{run}/query\"}"
+        )
+        .unwrap()
+            >= 0.0
+    );
+
+    // Engine, query cache, watch, and permit metrics are all present with expected values.
+    assert_eq!(lookup("trk_queries_computed_total"), Some(1.0));
+    assert_eq!(lookup("trk_queries_cached_total"), Some(1.0));
+    assert_eq!(lookup("trk_queries_joined_total"), Some(0.0));
+    assert!(lookup("trk_queries_listed_total").is_some());
+    // Moka updates weighted_size() lazily across maintenance batches, so 1 entry may report >= 0.
+    assert!(lookup("trk_query_cache_bytes").unwrap() >= 0.0);
+    assert_eq!(lookup("trk_engine_batches_total"), Some(1.0));
+    assert_eq!(lookup("trk_engine_points_total"), Some(10.0));
+    assert!(lookup("trk_engine_group_commits_total").unwrap() >= 1.0);
+    assert!(lookup("trk_engine_hot_runs").unwrap() >= 1.0);
+    assert!(lookup("trk_engine_live_bytes").unwrap() > 0.0);
+    assert!(lookup("trk_engine_live_ring_capacity_bytes").unwrap() > 0.0);
+    assert!(lookup("trk_engine_wal_bytes").is_some());
+    assert!(lookup("trk_engine_wal_files").is_some());
+    assert!(lookup("trk_engine_seals_total").is_some());
+    assert!(lookup("trk_engine_compactions_total").is_some());
+    assert!(lookup("trk_engine_range_reads_total").is_some());
+    assert!(lookup("trk_engine_range_bytes_total").is_some());
+    assert!(lookup("trk_engine_tile_cache_bytes").is_some());
+    assert_eq!(lookup("trk_watch_active_streams"), Some(0.0));
+    assert_eq!(lookup("trk_watch_events_sent_total"), Some(0.0));
+    assert_eq!(lookup("trk_watch_ticks_sent_total"), Some(0.0));
+    assert_eq!(lookup("trk_watch_fleet_patches_sent_total"), Some(0.0));
+    assert_eq!(lookup("trk_watch_lagged_total"), Some(0.0));
+    assert_eq!(lookup("trk_ingest_permits_available"), Some(1024.0));
+    assert_eq!(lookup("trk_watch_permits_available"), Some(2048.0));
+
+    // Clean graceful shutdown releases both listeners and the store directory lock.
+    api.server.stop().await.unwrap();
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_listener_metrics_obey_expose_flag_and_bearer_auth() {
+    let env = Env { dir: tempfile::tempdir().unwrap(), pg: None };
+    let web = env.dir.path().join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<p>trk</p>").unwrap();
+
+    // 1. expose_metrics_on_main == false (default): /metrics returns 404 even when web_dir is set.
+    let disabled = env.serve(Options { web_dir: Some(web), expose_metrics_on_main: false, ..Options::default() }).await;
+    assert_eq!(disabled.server.metrics_addr(), None);
+    disabled.get("/metrics").await.error(404, "NotFound");
+    disabled.server.stop().await.unwrap();
+
+    // 2. expose_metrics_on_main == true with token: unauthenticated -> 401, authenticated -> 200.
+    let token = "main-port-prometheus-secret";
+    let guarded =
+        env.serve(Options { token: Some(token.into()), expose_metrics_on_main: true, ..Options::default() }).await;
+    let unauth = guarded.get("/metrics").await;
+    unauth.error(401, "Unauthorized");
+    assert_eq!(unauth.header("www-authenticate"), "Bearer");
+
+    let wrong = guarded.request(Method::GET, "/metrics").header("authorization", "Bearer wrong-token");
+    guarded.send(wrong).await.error(401, "Unauthorized");
+
+    let ok = guarded
+        .send(guarded.request(Method::GET, "/metrics").header("authorization", format!("Bearer {token}")))
+        .await
+        .ok();
+    assert_eq!(ok.header("content-type"), "text/plain; version=0.0.4; charset=utf-8");
+    let text = std::str::from_utf8(&ok.body).unwrap();
+    let samples = parse_prometheus_text(text);
+    assert!(samples.iter().any(|(k, v)| k.starts_with("trk_build_info{") && *v == 1.0));
+    // Rejected 401 calls to /metrics itself were recorded under matched route "/metrics".
+    assert!(
+        samples
+            .contains(&("trk_http_requests_total{method=\"GET\",route=\"/metrics\",status=\"401\"}".to_owned(), 2.0)),
+        "{text}"
+    );
+    guarded.server.stop().await.unwrap();
+
+    // 3. Standalone `trk_server::app(store, ...)` reads custom `live_ring_bytes` from `store` directly.
+    let custom_dir = tempfile::tempdir().unwrap();
+    let mut cfg = trk_store::StoreConfig::new(trk_store::Mode::File, custom_dir.path().join("data"));
+    cfg.engine.live_ring_bytes = 32 << 20;
+    let store = trk_store::Store::open(cfg).await.unwrap();
+    let router = trk_server::app(store.clone(), Options { expose_metrics_on_main: true, ..Options::default() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let client =
+        trk_core::http::build_client(&format!("http://{addr}"), std::time::Duration::from_secs(5), None).unwrap();
+    let resp = client.get(format!("http://{addr}/metrics")).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    let custom_samples = parse_prometheus_text(&body);
+    assert!(
+        custom_samples.contains(&("trk_engine_live_ring_capacity_bytes".to_owned(), (32 << 20) as f64)),
+        "expected custom 32 MiB live_ring_capacity_bytes in app():\n{body}"
+    );
+    let _ = tx.send(());
+    serve_task.await.unwrap();
+    store.close().await.unwrap();
+}
