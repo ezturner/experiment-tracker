@@ -94,11 +94,13 @@ impl Store {
         let d = self.run_detail_at(run, snapshot).await?;
         // Editing a run's history changes what is checked without a new snapshot.
         let key = (run, d.snapshot, d.lineage_epoch, ViewMode::Lineage);
-        let known = match self.healths.get(&key) {
+        let known = match self.cache.then(|| self.healths.get(&key)).flatten() {
             Some(h) => h,
             None => {
                 let h = Arc::new(self.examine(&d).await?);
-                self.healths.insert(key, h.clone());
+                if self.cache {
+                    self.healths.insert(key, h.clone());
+                }
                 h
             }
         };

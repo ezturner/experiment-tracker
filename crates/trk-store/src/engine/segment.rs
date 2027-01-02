@@ -293,8 +293,11 @@ impl Segment {
 
     /// Cached decoded chunks. Misses are fetched together.
     pub fn tiles(&self, o: &Opened, level: &Level, picks: &[usize], cache: &TileCache) -> Result<Vec<Arc<Tiles>>> {
-        let mut out: Vec<Option<Arc<Tiles>>> =
-            picks.iter().map(|i| cache.get(&(self.path.clone(), level.chunks[*i].offset))).collect();
+        let use_cache = cache.policy().max_capacity() != Some(0);
+        let mut out: Vec<Option<Arc<Tiles>>> = picks
+            .iter()
+            .map(|i| use_cache.then(|| cache.get(&(self.path.clone(), level.chunks[*i].offset))).flatten())
+            .collect();
         let missing: Vec<usize> = (0..picks.len()).filter(|i| out[*i].is_none()).collect();
         if !missing.is_empty() {
             let ranges: Vec<Range<u64>> = missing
@@ -312,7 +315,9 @@ impl Segment {
                         return Err(Error::Corrupt("a pyramid chunk is damaged".into()));
                     }
                     let tiles = Arc::new(Tiles::decode(&blob, level.width)?);
-                    cache.insert((self.path.clone(), c.offset), tiles.clone());
+                    if use_cache {
+                        cache.insert((self.path.clone(), c.offset), tiles.clone());
+                    }
                     Ok(tiles)
                 })
                 .collect::<Result<_>>()?;
